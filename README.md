@@ -1,2 +1,142 @@
-# Opentls
-The speed of OpenSSL. The safety of Rust. Zero secret leaks—and drop-in OpenSSL compatibility.
+# OpenTLS
+
+**The speed of OpenSSL. The safety of Rust. Zero secret leaks—and drop-in OpenSSL compatibility.**
+
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+[![Language](https://img.shields.io/badge/language-Rust-orange.svg)](#workspace-architecture)
+[![Security](https://img.shields.io/badge/security-fail--closed-critical.svg)](#non-negotiable-security-invariants)
+[![Packaging](https://img.shields.io/badge/packaging-.rpm%20%7C%20.deb-informational.svg)](#system-coexistence--packaging)
+
+**OpenTLS** is a modular, memory-safe, **fail-closed** implementation of cryptographic primitives, X.509 PKI, TLS 1.3/1.2, and OpenSSL CLI/ABI compatibility written in Rust. Built to coexist cleanly alongside system OpenSSL installations (`/usr/lib64/opentls/` and `opentls`), it combines OpenSSL-class performance with strict secret confinement and zero legacy cryptographic debt.
+
+---
+
+## Why OpenTLS?
+
+Legacy TLS stacks carry decades of memory-safety hazards, permissive fallback modes, and obsolete algorithms. OpenTLS takes an uncompromising security-first approach:
+
+1. **Strict Secret Confinement (`sealed-data` API)**  
+   Private keys, shared secrets, and derivation states are isolated inside `sealed-data` and accessed through a scoped, type-safe API. All sensitive structures implement `Zeroize` + `ZeroizeOnDrop` and never leak raw bytes via `Debug`.
+2. **Fail-Closed & Zero Legacy Debt**  
+   Obsolete protocols (`SSLv2`, `SSLv3`, `TLS 1.0`, `TLS 1.1`, `DTLS 1.0`), weak hashes (`MD5`, `SHA-1` for signatures/TLS), broken ciphers (`DES`, `3DES`, `RC4`, `ECB`, unauthenticated `CBC`), and non-canonical `BER` are strictly prohibited and rejected with typed errors (`Error::Prohibited`).
+3. **Post-Quantum & Modern Cryptography Ready**  
+   Native support for modern classical primitives alongside NIST PQC (`ML-KEM`, `ML-DSA`, `SLH-DSA`), hybrid key exchanges (`X25519MLKEM768`, `SecP256r1MLKEM768`, etc.), composite signatures (RFC 10073), and modern token formats (**JWT** & **PASETO v5**).
+4. **Non-Destructive Drop-In Compatibility**  
+   `compat-openssl` and the `opentls` CLI expose targeted `EVP_*`, `X509_*`, and `SSL_*` C ABI surfaces while distributing as a single `.rpm` or `.deb` package that never overwrites the host system's OpenSSL.
+
+---
+
+## Workspace Architecture
+
+OpenTLS enforces a **strictly acyclic dependency graph** with zero blocking network I/O and zero global `Mutex` locks inside library crates:
+
+```text
+┌─────────────────────────────────────────────────────────────────┐
+│                    Applications & Administration                │
+│         [ cli (`opentls`) ]        [ compat-openssl (C ABI) ]   │
+└─────────────────┬──────────────────────────────┬────────────────┘
+                  │                              │
+                  ▼                              ▼
+        ┌───────────────────┬────────────────────────────┐
+        │   [ tls-proto ]   │        [ pki-x509 ]        │
+        │  (TLS 1.3 / 1.2,  │  (X.509 v3, Chain, SAN,    │
+        │   DTLS 1.3, ECH,  │   CSR, CRL v2, OCSP)       │
+        │   QUIC TLS Iface) │                            │
+        └─────────┬─────────┴──────────────┬─────────────┘
+                  │                        │
+                  ▼                        ▼
+        ┌────────────────────────────────────────────────┐
+        │               [ formats-store ]                │
+        │  (Strict DER/PEM, PKCS#8/12, JWT & PASETO v5)  │
+        └────────────────────────┬───────────────────────┘
+                                 │
+                                 ▼
+        ┌────────────────────────────────────────────────┐
+        │        [ crypto-core ] + [ sealed-data ]       │
+        │  (Constant-Time Primitives, SIMD, Secret API)  │
+        └────────────────────────────────────────────────┘
+```
+
+### Core Crates & Responsibilities
+
+| Crate | Scope & Capabilities |
+| :--- | :--- |
+| **`crypto-core`** | Constant-time classical & post-quantum primitives: `AES-128/192/256-GCM`, `AES-GCM-SIV`, `ChaCha20-Poly1305`, `AES-KW/KWP`, `SHA-256/384/512`, `SHA3`, `SHAKE`, `HMAC`, `HKDF`, `Argon2id`, `PBKDF2`, `P-256/384`, `X25519/X448`, `Ed25519/Ed448`, `RSA-PSS/OAEP (≥2048)`, `ML-KEM`, `ML-DSA`, `SLH-DSA`, hybrid KEMs, composite signatures (RFC 10073), and targeted SIMD acceleration. |
+| **`sealed-data`** | In-memory secret confinement with a controlled access API, mandatory `Zeroize` + `ZeroizeOnDrop`, and strict prevention of raw secret exposure. |
+| **`formats-store`** | Strict `DER` and `PEM` (RFC 7468), modern `PKCS#8` (`PBES2`), modern `PKCS#12`, `AES-KW/KWP`, and modern token handling (**JWT** with strict `alg` enforcement + **PASETO v5**). |
+| **`pki-x509`** | Strict `X.509 v3` DER parsing, `PKCS#10` CSRs, chain validation, `BasicConstraints`, `KeyUsage`, `EKU`, strict `SAN` (RFC 9525, no CN fallback), `NameConstraints`, `CRL v2`, and local `OCSP` verification. |
+| **`tls-proto`** | Sans-I/O protocol state machine: **TLS 1.3 (RFC 8446)** by default (1-RTT, PQC hybrids, key updates, PSK/tickets, replay-protected 0-RTT), **hardened TLS 1.2** on explicit opt-in (ECDHE + AEAD, mandatory EMS, no renegotiation), **DTLS 1.3**, **ECH**, mTLS, ALPN, and an external **QUIC TLS interface** (RFC 9001 §4, §8). |
+| **`compat-openssl`** | Thin, hardened C FFI/ABI translation layer exposing targeted `EVP_*`, `X509_*`, and `SSL_*` symbols with `catch_unwind` boundaries and strict pointer/length validation. |
+| **`cli`** | Administrative and diagnostic CLI (`opentls`) supporting essential commands (`genpkey`, `pkey`, `req`, `x509`, `pkcs12`, `dgst`). |
+
+---
+
+## Non-Negotiable Security Invariants
+
+* **`#![forbid(unsafe_code)]` in Core Crates:** Strictly enforced across `crypto-core`, `formats-store`, `pki-x509`, `tls-proto`, and `cli`. `unsafe` is confined solely to `compat-openssl` (with mandatory `// SAFETY:` proofs) and isolated, audited SIMD modules in `crypto-core`.
+* **Zero-Panic Production Code (`no-panic`):** `unwrap()`, `expect()`, `panic!()`, `todo!()`, `unimplemented!()`, and unchecked slice indexing (`slice[i]`) are forbidden in production paths (enforced via Clippy lints).
+* **Panic-Safe FFI Boundary:** Every `pub unsafe extern "C" fn` in `compat-openssl` wraps execution in `std::panic::catch_unwind`, validates all pointers/lengths/bounds before dereferencing, and converts failures into deterministic error codes.
+* **Constant-Time Execution:** All MAC, AEAD tag, signature, and secret-dependent comparisons execute in constant time (`subtle::ConstantTimeEq`).
+* **Hard Cryptographic Blacklist:** Prohibited primitives and legacy protocol modes cannot be enabled by configuration flags or compatibility switches.
+
+---
+
+## System Coexistence & Packaging
+
+OpenTLS is packaged as a single reproducible **`.rpm`** or **`.deb`** artifact designed to run alongside the distribution's native OpenSSL without conflict:
+
+* **Shared Libraries:** `/usr/lib64/opentls/` (managed via idempotent `ldconfig` hooks)
+* **CLI Binary:** `opentls`
+* **Opt-In Integration:** Existing system binaries continue using system OpenSSL unless explicitly linked or pointed to `/usr/lib64/opentls/`.
+
+---
+
+## Building & Verification
+
+### Build in Release Mode
+
+```bash
+git clone https://github.com/<your-org>/opentls.git
+cd opentls
+cargo build --release
+```
+
+### Run Tests, Lints & Benchmarks
+
+```bash
+# Enforce strict Clippy safety rules
+cargo clippy --workspace --all-targets -- -D warnings
+
+# Run unit and differential test suites
+cargo test --workspace
+
+# Run cryptographic benchmarks
+cargo bench -p crypto-core
+```
+
+---
+
+## Documentation
+
+Detailed architectural decisions, active cryptographic baselines, and RFC specifications live in `docs/specs/`:
+
+* `docs/specs/socle-actif.md` — Active cryptographic primitives and supported formats
+* `docs/specs/decisions.md` — Recorded architectural & security decisions (§1.1–§1.21)
+
+---
+
+## Contributing & Security Reporting
+
+* **Security Vulnerabilities:** Do not open public GitHub issues for security or cryptographic flaws. Please follow the responsible disclosure process in `SECURITY.md`.
+* **Contributions:** All pull requests must satisfy `#![forbid(unsafe_code)]` in core crates, zero-panic lints, and differential tests where applicable. See `CONTRIBUTING.md`.
+
+---
+
+## License
+
+Licensed under either of:
+
+* **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
+* **MIT License** ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
