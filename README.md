@@ -7,7 +7,7 @@
 [![Security](https://img.shields.io/badge/security-fail--closed-critical.svg)](#non-negotiable-security-invariants)
 [![Packaging](https://img.shields.io/badge/packaging-.rpm%20%7C%20.deb-informational.svg)](#system-coexistence--packaging)
 
-**OpenTLS** is a modular, memory-safe, **fail-closed** implementation of cryptographic primitives, X.509 PKI, TLS 1.3/1.2, and OpenSSL CLI/ABI compatibility written in Rust. Built to coexist cleanly alongside system OpenSSL installations (`/usr/lib64/opentls/` and `opentls`), it combines OpenSSL-class performance with strict secret confinement and zero legacy cryptographic debt.
+OpenTLS is a modular, memory-safe, fail-closed implementation of cryptographic primitives, X.509 PKI, TLS 1.3/1.2, and OpenSSL CLI/ABI compatibility written in Rust. Built to coexist cleanly alongside system OpenSSL installations (/usr/lib64/opentls/ and opentls), it combines OpenSSL-class performance with strict secret confinement and zero legacy cryptographic debt. Co-developed with Claude Code (Opus 5.5 · Claude Pro).
 
 ---
 
