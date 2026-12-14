@@ -2,7 +2,7 @@
 
 **The speed of OpenSSL. The safety of Rust. Zero secret leaks—and drop-in OpenSSL compatibility.**
 
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+[![License](https://img.shields.io/badge/Apache--2.0-blue.svg)](#license)
 [![Language](https://img.shields.io/badge/language-Rust-orange.svg)](#workspace-architecture)
 [![Security](https://img.shields.io/badge/security-fail--closed-critical.svg)](#non-negotiable-security-invariants)
 [![Packaging](https://img.shields.io/badge/packaging-.rpm%20%7C%20.deb-informational.svg)](#system-coexistence--packaging)
@@ -62,30 +62,32 @@ See `docs/performance-x86_64.md` for full methodology, microarchitecture port an
 OpenTLS enforces a **strictly acyclic dependency graph** with zero blocking network I/O and zero global `Mutex` locks inside library crates:
 
 ```text
-┌─────────────────────────────────────────────────────────────────┐
-│                    Applications & Administration                │
-│         [ cli (`opentls`) ]        [ compat-openssl (C ABI) ]   │
-└─────────────────┬──────────────────────────────┬────────────────┘
-                  │                              │
-                  ▼                              ▼
-        ┌───────────────────┬────────────────────────────┐
-        │   [ tls-proto ]   │        [ pki-x509 ]        │
-        │  (TLS 1.3 / 1.2,  │  (X.509 v3, Chain, SAN,    │
-        │   DTLS 1.3, ECH,  │   CSR, CRL v2, OCSP)       │
-        │   QUIC TLS Iface) │                            │
-        └─────────┬─────────┴──────────────┬─────────────┘
-                  │                        │
-                  ▼                        ▼
-        ┌────────────────────────────────────────────────┐
-        │               [ formats-store ]                │
-        │  (Strict DER/PEM, PKCS#8/12, JWT & PASETO v5)  │
-        └────────────────────────┬───────────────────────┘
-                                 │
-                                 ▼
-        ┌────────────────────────────────────────────────┐
-        │                 [ crypto-core ]                │
-        │  (Constant-Time Primitives, SIMD, Secret API)  │
-        └────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────┐
+│                 Applications & Administration                │
+│        [ cli (`opentls`) ]       [ compat-openssl (C ABI) ]  │
+└──────────┬───────────────────────────────┬───────────────────┘
+           │                               ▼
+           │             ┌───────────────────────────────────┐
+           │             │            [ tls-proto ]          │
+           │             │  TLS 1.3 / 1.2 renforcé,          │
+           │             │  DTLS 1.3 / 1.2, ECH, 0-RTT, PSK, │
+           │             │  interface TLS pour QUIC          │
+           │             └─────────────────┬─────────────────┘
+           ▼                               ▼
+┌──────────────────────────────────────────────────────────────┐
+│                        [ pki-x509 ]                          │
+│     X.509 v3, chaînes, SAN, CSR, CRL v2, OCSP                │
+└──────────────────────────────┬───────────────────────────────┘
+                               ▼
+┌──────────────────────────────────────────────────────────────┐
+│                     [ formats-store ]                        │
+│  DER / PEM stricts, PKCS#8 / #12, PASETO v5 et v6.public     │
+└──────────────────────────────┬───────────────────────────────┘
+                               ▼
+┌──────────────────────────────────────────────────────────────┐
+│                      [ crypto-core ]                         │
+│  primitives en temps constant, SIMD, secrets et coffre       │
+└──────────────────────────────────────────────────────────────┘
 ```
 
 ### Core Crates & Responsibilities
@@ -168,6 +170,5 @@ Detailed architectural decisions, active cryptographic baselines, and RFC specif
 Licensed under either of:
 
 * **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
-* **MIT License** ([LICENSE-MIT](LICENSE-MIT))
 
 at your option.
