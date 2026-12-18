@@ -1,0 +1,21 @@
+== key types
+CTX_new_from_name(DSA)=NULL [name] {error:0308010C:digital envelope routines::unsupported|DSA is prohibited by the OpenTLS security policy: DSA is withdrawn for signature generation by FIPS 186-5; use ECDSA, EdDSA or ML-DSA}
+CTX_new_from_name(DH)=NULL [name] {error:0308010C:digital envelope routines::unsupported|DH (finite-field Diffie-Hellman) is prohibited by the OpenTLS security policy: finite-field Diffie-Hellman removed from OpenTLS; use X25519, X448, ECDH P-256/384 or a hybrid ML-KEM group}
+CTX_new_from_name(DHX)=NULL [name] {error:0308010C:digital envelope routines::unsupported|DHX (finite-field Diffie-Hellman) is prohibited by the OpenTLS security policy: finite-field Diffie-Hellman removed from OpenTLS; use X25519, X448, ECDH P-256/384 or a hybrid ML-KEM group}
+CTX_new_from_name(SM2)=NULL [name] {error:0308010C:digital envelope routines::unsupported|SM2 is prohibited by the OpenTLS security policy: curve or signature variant removed from OpenTLS (out of scope); use P-256, P-384, X25519, X448, Ed25519 or Ed448}
+CTX_new_from_name(RSA-PSS)=non-NULL [name]
+CTX_new_id(116)=NULL [id] {error:0308010C:digital envelope routines::unsupported|DSA is prohibited by the OpenTLS security policy: DSA is withdrawn for signature generation by FIPS 186-5; use ECDSA, EdDSA or ML-DSA}
+CTX_new_id(28)=NULL [id] {error:0308010C:digital envelope routines::unsupported|DH (finite-field Diffie-Hellman) is prohibited by the OpenTLS security policy: finite-field Diffie-Hellman removed from OpenTLS; use X25519, X448, ECDH P-256/384 or a hybrid ML-KEM group}
+CTX_new_id(920)=NULL [id] {error:0308010C:digital envelope routines::unsupported|DHX (finite-field Diffie-Hellman) is prohibited by the OpenTLS security policy: finite-field Diffie-Hellman removed from OpenTLS; use X25519, X448, ECDH P-256/384 or a hybrid ML-KEM group}
+CTX_new_id(1172)=NULL [id] {error:0308010C:digital envelope routines::unsupported|SM2 is prohibited by the OpenTLS security policy: curve or signature variant removed from OpenTLS (out of scope); use P-256, P-384, X25519, X448, Ed25519 or Ed448}
+CTX_new_id(912)=non-NULL [id]
+Q_keygen(DSA)=NULL [q] {error:0308010C:digital envelope routines::unsupported|DSA is prohibited by the OpenTLS security policy: DSA is withdrawn for signature generation by FIPS 186-5; use ECDSA, EdDSA or ML-DSA}
+== eddsa variants
+Ed25519ph=0 [ph] {error:0308010C:digital envelope routines::unsupported|Ed25519ph (P-224 / P-521 / secp256k1 / Brainpool / Ed25519ctx / Ed25519ph / Ed448ph) is prohibited by the OpenTLS security policy: curve or signature variant removed from OpenTLS (out of scope); use P-256, P-384, X25519, X448, Ed25519 or Ed448}
+Ed25519ctx=0 [ctx] {error:0308010C:digital envelope routines::unsupported|Ed25519ctx (P-224 / P-521 / secp256k1 / Brainpool / Ed25519ctx / Ed25519ph / Ed448ph) is prohibited by the OpenTLS security policy: curve or signature variant removed from OpenTLS (out of scope); use P-256, P-384, X25519, X448, Ed25519 or Ed448}
+Ed25519 + context=0 [ctxstr] {error:0308010C:digital envelope routines::unsupported|Ed25519ctx (Ed25519 with a context string) (P-224 / P-521 / secp256k1 / Brainpool / Ed25519ctx / Ed25519ph / Ed448ph) is prohibited by the OpenTLS security policy: curve or signature variant removed from OpenTLS (out of scope); use P-256, P-384, X25519, X448, Ed25519 or Ed448}
+Ed448ph=0 [ph448] {error:0308010C:digital envelope routines::unsupported|Ed448ph (P-224 / P-521 / secp256k1 / Brainpool / Ed25519ctx / Ed25519ph / Ed448ph) is prohibited by the OpenTLS security policy: curve or signature variant removed from OpenTLS (out of scope); use P-256, P-384, X25519, X448, Ed25519 or Ed448}
+Ed25519 explicit=1 [pure]
+sign=1 len=64 [sign]
+== immutable keys
+keygen into existing=0 same=1 [existing] {error:03080106:digital envelope routines::passed invalid argument|OpenTLS keys are immutable: pass a pointer to NULL to receive a new EVP_PKEY}

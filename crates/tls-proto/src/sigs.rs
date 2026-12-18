@@ -1,0 +1,417 @@
+//! Handshake signature schemes (RFC 8446 §4.2.3,
+//! draft-ietf-tls-mldsa, draft-reddy-tls-slhdsa; decisions.md §1.18).
+//!
+//! Accepted: ECDSA P-256/SHA-256 and P-384/SHA-384, RSA-PSS (`rsae` and
+//! `pss`, SHA-256/384/512), Ed25519, Ed448, ML-DSA-44/65/87, the twelve
+//! SLH-DSA sets (pure version, empty context, IANA codes 0x0911 to 0x091C;
+//! TLS 1.3 only, like ML-DSA). Refused
+//! (unknown): RSA PKCS#1 v1.5, any scheme with SHA-1 or SHA-224, ECDSA
+//! P-521, DSA (CLAUDE.md §0.2, decisions.md §1.12).
+//!
+//! Validation: this module's tests.
+
+use crate::Error;
+use crate::alert::AlertDescription;
+use crypto_core::digest::DigestAlgorithm;
+use crypto_core::ec::EcCurve;
+use crypto_core::pqc::{MlDsaParams, SlhDsaParams};
+use formats_store::key::PublicKey;
+use formats_store::signature::{PssParams, SignatureAlgorithm};
+
+/// Accepted signature scheme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SignatureScheme {
+    /// `ecdsa_secp256r1_sha256` (`0x0403`).
+    EcdsaP256Sha256,
+    /// `ecdsa_secp384r1_sha384` (`0x0503`).
+    EcdsaP384Sha384,
+    /// `rsa_pss_rsae_sha256` (`0x0804`).
+    RsaPssRsaeSha256,
+    /// `rsa_pss_rsae_sha384` (`0x0805`).
+    RsaPssRsaeSha384,
+    /// `rsa_pss_rsae_sha512` (`0x0806`).
+    RsaPssRsaeSha512,
+    /// `ed25519` (`0x0807`).
+    Ed25519,
+    /// `ed448` (`0x0808`).
+    Ed448,
+    /// `rsa_pss_pss_sha256` (`0x0809`).
+    RsaPssPssSha256,
+    /// `rsa_pss_pss_sha384` (`0x080a`).
+    RsaPssPssSha384,
+    /// `rsa_pss_pss_sha512` (`0x080b`).
+    RsaPssPssSha512,
+    /// `mldsa44` (`0x0904`).
+    MlDsa44,
+    /// `mldsa65` (`0x0905`).
+    MlDsa65,
+    /// `mldsa87` (`0x0906`).
+    MlDsa87,
+    /// `slhdsa_*` (`0x0911` to `0x091c`, SLH-DSA parameter set).
+    SlhDsa(SlhDsaParams),
+}
+
+/// SLH-DSA codes in the order of [`SlhDsaParams::ALL`] (0x0911 to 0x091c:
+/// SHA2 128s, 128f, 192s, 192f, 256s, 256f, then SHAKE in the same
+/// order).
+const SLH_DSA_FIRST: u16 = 0x0911;
+
+impl SignatureScheme {
+    /// Default preference (advertised in `signature_algorithms`).
+    pub const DEFAULT: [Self; 25] = [
+        Self::Ed25519,
+        Self::EcdsaP256Sha256,
+        Self::EcdsaP384Sha384,
+        Self::Ed448,
+        Self::RsaPssRsaeSha256,
+        Self::RsaPssRsaeSha384,
+        Self::RsaPssRsaeSha512,
+        Self::RsaPssPssSha256,
+        Self::RsaPssPssSha384,
+        Self::RsaPssPssSha512,
+        Self::MlDsa65,
+        Self::MlDsa87,
+        Self::MlDsa44,
+        Self::SlhDsa(SlhDsaParams::Sha2_128s),
+        Self::SlhDsa(SlhDsaParams::Sha2_128f),
+        Self::SlhDsa(SlhDsaParams::Sha2_192s),
+        Self::SlhDsa(SlhDsaParams::Sha2_192f),
+        Self::SlhDsa(SlhDsaParams::Sha2_256s),
+        Self::SlhDsa(SlhDsaParams::Sha2_256f),
+        Self::SlhDsa(SlhDsaParams::Shake128s),
+        Self::SlhDsa(SlhDsaParams::Shake128f),
+        Self::SlhDsa(SlhDsaParams::Shake192s),
+        Self::SlhDsa(SlhDsaParams::Shake192f),
+        Self::SlhDsa(SlhDsaParams::Shake256s),
+        Self::SlhDsa(SlhDsaParams::Shake256f),
+    ];
+
+    /// Scheme associated with `v`, if it is accepted.
+    #[must_use]
+    pub const fn from_u16(v: u16) -> Option<Self> {
+        Some(match v {
+            0x0403 => Self::EcdsaP256Sha256,
+            0x0503 => Self::EcdsaP384Sha384,
+            0x0804 => Self::RsaPssRsaeSha256,
+            0x0805 => Self::RsaPssRsaeSha384,
+            0x0806 => Self::RsaPssRsaeSha512,
+            0x0807 => Self::Ed25519,
+            0x0808 => Self::Ed448,
+            0x0809 => Self::RsaPssPssSha256,
+            0x080a => Self::RsaPssPssSha384,
+            0x080b => Self::RsaPssPssSha512,
+            0x0904 => Self::MlDsa44,
+            0x0905 => Self::MlDsa65,
+            0x0906 => Self::MlDsa87,
+            0x0911 => Self::SlhDsa(SlhDsaParams::Sha2_128s),
+            0x0912 => Self::SlhDsa(SlhDsaParams::Sha2_128f),
+            0x0913 => Self::SlhDsa(SlhDsaParams::Sha2_192s),
+            0x0914 => Self::SlhDsa(SlhDsaParams::Sha2_192f),
+            0x0915 => Self::SlhDsa(SlhDsaParams::Sha2_256s),
+            0x0916 => Self::SlhDsa(SlhDsaParams::Sha2_256f),
+            0x0917 => Self::SlhDsa(SlhDsaParams::Shake128s),
+            0x0918 => Self::SlhDsa(SlhDsaParams::Shake128f),
+            0x0919 => Self::SlhDsa(SlhDsaParams::Shake192s),
+            0x091a => Self::SlhDsa(SlhDsaParams::Shake192f),
+            0x091b => Self::SlhDsa(SlhDsaParams::Shake256s),
+            0x091c => Self::SlhDsa(SlhDsaParams::Shake256f),
+            _ => return None,
+        })
+    }
+
+    /// Wire value.
+    #[must_use]
+    pub const fn to_u16(self) -> u16 {
+        match self {
+            Self::EcdsaP256Sha256 => 0x0403,
+            Self::EcdsaP384Sha384 => 0x0503,
+            Self::RsaPssRsaeSha256 => 0x0804,
+            Self::RsaPssRsaeSha384 => 0x0805,
+            Self::RsaPssRsaeSha512 => 0x0806,
+            Self::Ed25519 => 0x0807,
+            Self::Ed448 => 0x0808,
+            Self::RsaPssPssSha256 => 0x0809,
+            Self::RsaPssPssSha384 => 0x080a,
+            Self::RsaPssPssSha512 => 0x080b,
+            Self::MlDsa44 => 0x0904,
+            Self::MlDsa65 => 0x0905,
+            Self::MlDsa87 => 0x0906,
+            Self::SlhDsa(p) => SLH_DSA_FIRST + slh_index(p),
+        }
+    }
+
+    /// Associated hash function (ECDSA, RSA-PSS); `None` for the
+    /// schemes that sign the whole message (EdDSA, ML-DSA).
+    #[must_use]
+    pub const fn digest(self) -> Option<DigestAlgorithm> {
+        match self {
+            Self::EcdsaP256Sha256 | Self::RsaPssRsaeSha256 | Self::RsaPssPssSha256 => {
+                Some(DigestAlgorithm::Sha256)
+            }
+            Self::EcdsaP384Sha384 | Self::RsaPssRsaeSha384 | Self::RsaPssPssSha384 => {
+                Some(DigestAlgorithm::Sha384)
+            }
+            Self::RsaPssRsaeSha512 | Self::RsaPssPssSha512 => Some(DigestAlgorithm::Sha512),
+            Self::Ed25519
+            | Self::Ed448
+            | Self::MlDsa44
+            | Self::MlDsa65
+            | Self::MlDsa87
+            | Self::SlhDsa(_) => None,
+        }
+    }
+
+    /// Usable in the hardened TLS 1.2 handshake? (ML-DSA and
+    /// SLH-DSA are excluded there, decisions.md §1.18.)
+    #[must_use]
+    pub const fn allowed_in_tls12(self) -> bool {
+        !matches!(
+            self,
+            Self::MlDsa44 | Self::MlDsa65 | Self::MlDsa87 | Self::SlhDsa(_)
+        )
+    }
+
+    /// TLS 1.2 authentication the scheme belongs to (`None` for ML-DSA
+    /// and SLH-DSA).
+    #[must_use]
+    pub const fn tls12_auth(self) -> Option<crate::suites::Tls12Auth> {
+        use crate::suites::Tls12Auth;
+        match self {
+            Self::EcdsaP256Sha256 | Self::EcdsaP384Sha384 | Self::Ed25519 | Self::Ed448 => {
+                Some(Tls12Auth::Ecdsa)
+            }
+            Self::RsaPssRsaeSha256
+            | Self::RsaPssRsaeSha384
+            | Self::RsaPssRsaeSha512
+            | Self::RsaPssPssSha256
+            | Self::RsaPssPssSha384
+            | Self::RsaPssPssSha512 => Some(Tls12Auth::Rsa),
+            Self::MlDsa44 | Self::MlDsa65 | Self::MlDsa87 | Self::SlhDsa(_) => None,
+        }
+    }
+}
+
+impl SignatureScheme {
+    /// `formats-store` signature algorithm (RSA-PSS: MGF1 with the
+    /// same function, salt the size of the digest, RFC 8446 §4.2.3).
+    #[must_use]
+    pub const fn algorithm(self) -> SignatureAlgorithm {
+        match self {
+            Self::EcdsaP256Sha256 => SignatureAlgorithm::Ecdsa(DigestAlgorithm::Sha256),
+            Self::EcdsaP384Sha384 => SignatureAlgorithm::Ecdsa(DigestAlgorithm::Sha384),
+            Self::RsaPssRsaeSha256 | Self::RsaPssPssSha256 => {
+                SignatureAlgorithm::RsaPss(PssParams::for_digest(DigestAlgorithm::Sha256))
+            }
+            Self::RsaPssRsaeSha384 | Self::RsaPssPssSha384 => {
+                SignatureAlgorithm::RsaPss(PssParams::for_digest(DigestAlgorithm::Sha384))
+            }
+            Self::RsaPssRsaeSha512 | Self::RsaPssPssSha512 => {
+                SignatureAlgorithm::RsaPss(PssParams::for_digest(DigestAlgorithm::Sha512))
+            }
+            Self::Ed25519 => SignatureAlgorithm::Ed25519,
+            Self::Ed448 => SignatureAlgorithm::Ed448,
+            Self::MlDsa44 => SignatureAlgorithm::MlDsa(MlDsaParams::MlDsa44),
+            Self::MlDsa65 => SignatureAlgorithm::MlDsa(MlDsaParams::MlDsa65),
+            Self::MlDsa87 => SignatureAlgorithm::MlDsa(MlDsaParams::MlDsa87),
+            Self::SlhDsa(p) => SignatureAlgorithm::SlhDsa(p),
+        }
+    }
+
+    /// Does the scheme suit the key `key`? (ECDSA bound to its curve in
+    /// TLS 1.3; `rsae` for `rsaEncryption`, `pss` for `id-RSASSA-PSS`;
+    /// ML-DSA bound to its parameter set.)
+    #[must_use]
+    pub fn matches_key(self, key: &PublicKey) -> bool {
+        match (self, key) {
+            (Self::EcdsaP256Sha256, PublicKey::Ec(k)) => k.curve() == EcCurve::P256,
+            (Self::EcdsaP384Sha384, PublicKey::Ec(k)) => k.curve() == EcCurve::P384,
+            (
+                Self::RsaPssRsaeSha256 | Self::RsaPssRsaeSha384 | Self::RsaPssRsaeSha512,
+                PublicKey::Rsa(_),
+            )
+            | (
+                Self::RsaPssPssSha256 | Self::RsaPssPssSha384 | Self::RsaPssPssSha512,
+                PublicKey::RsaPss { .. },
+            )
+            | (Self::Ed25519, PublicKey::Ed25519(_))
+            | (Self::Ed448, PublicKey::Ed448(_)) => true,
+            (Self::MlDsa44, PublicKey::MlDsa(k)) => k.params() == MlDsaParams::MlDsa44,
+            (Self::MlDsa65, PublicKey::MlDsa(k)) => k.params() == MlDsaParams::MlDsa65,
+            (Self::MlDsa87, PublicKey::MlDsa(k)) => k.params() == MlDsaParams::MlDsa87,
+            (Self::SlhDsa(p), PublicKey::SlhDsa(k)) => k.params() == p,
+            _ => false,
+        }
+    }
+
+    /// Like [`Self::matches_key`] for TLS 1.2, where an ECDSA scheme
+    /// designates only the hash function and holds for any accepted curve
+    /// (RFC 5246 §7.4.1.4.1, RFC 8446 §4.2.3): a P-384 server may
+    /// sign with ECDSA-SHA-256.
+    #[must_use]
+    pub fn matches_key_tls12(self, key: &PublicKey) -> bool {
+        match (self, key) {
+            (Self::EcdsaP256Sha256 | Self::EcdsaP384Sha384, PublicKey::Ec(k)) => {
+                matches!(k.curve(), EcCurve::P256 | EcCurve::P384)
+            }
+            _ => self.allowed_in_tls12() && self.matches_key(key),
+        }
+    }
+
+    /// Schemes accepted for `key`, in the order of [`Self::DEFAULT`].
+    #[must_use]
+    pub fn for_key(key: &PublicKey) -> Vec<Self> {
+        Self::DEFAULT
+            .into_iter()
+            .filter(|s| s.matches_key(key))
+            .collect()
+    }
+}
+
+/// Rank of `p` in [`SlhDsaParams::ALL`].
+const fn slh_index(p: SlhDsaParams) -> u16 {
+    match p {
+        SlhDsaParams::Sha2_128s => 0,
+        SlhDsaParams::Sha2_128f => 1,
+        SlhDsaParams::Sha2_192s => 2,
+        SlhDsaParams::Sha2_192f => 3,
+        SlhDsaParams::Sha2_256s => 4,
+        SlhDsaParams::Sha2_256f => 5,
+        SlhDsaParams::Shake128s => 6,
+        SlhDsaParams::Shake128f => 7,
+        SlhDsaParams::Shake192s => 8,
+        SlhDsaParams::Shake192f => 9,
+        SlhDsaParams::Shake256s => 10,
+        SlhDsaParams::Shake256f => 11,
+    }
+}
+
+/// Verifies the signature `signature` of `message` with the DER certificate
+/// `cert` according to `scheme`.
+///
+/// # Errors
+///
+/// `bad_certificate` for an unreadable certificate, `illegal_parameter` if
+/// the scheme does not suit the key, `decrypt_error` if the signature is
+/// wrong.
+pub fn verify_with_certificate(
+    cert: &[u8],
+    scheme: SignatureScheme,
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), Error> {
+    verify_cert_sig(
+        cert,
+        scheme,
+        message,
+        signature,
+        SignatureScheme::matches_key,
+    )
+}
+
+/// Like [`verify_with_certificate`] for TLS 1.2
+/// ([`SignatureScheme::matches_key_tls12`]).
+///
+/// # Errors
+///
+/// Like [`verify_with_certificate`].
+pub fn verify_with_certificate_tls12(
+    cert: &[u8],
+    scheme: SignatureScheme,
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), Error> {
+    verify_cert_sig(
+        cert,
+        scheme,
+        message,
+        signature,
+        SignatureScheme::matches_key_tls12,
+    )
+}
+
+/// Common verification, with the matching rule `matches`.
+fn verify_cert_sig(
+    cert: &[u8],
+    scheme: SignatureScheme,
+    message: &[u8],
+    signature: &[u8],
+    matches: fn(SignatureScheme, &PublicKey) -> bool,
+) -> Result<(), Error> {
+    let c = pki_x509::Certificate::parse(cert)
+        .map_err(|_| Error::protocol(AlertDescription::BadCertificate, "unreadable certificate"))?;
+    let key = c.public_key().map_err(|_| {
+        Error::protocol(
+            AlertDescription::UnsupportedCertificate,
+            "unsupported certificate public key",
+        )
+    })?;
+    if !matches(scheme, &key) {
+        return Err(Error::illegal("signature scheme incompatible with the key"));
+    }
+    key.verify(&scheme.algorithm(), message, signature)
+        .map_err(|_| Error::protocol(AlertDescription::DecryptError, "invalid signature"))
+}
+
+/// Content signed by `CertificateVerify` in TLS 1.3 (RFC 8446 §4.4.3):
+/// 64 spaces, the context string, a zero byte, then the transcript
+/// digest.
+#[must_use]
+pub fn tls13_signed_content(server: bool, transcript_hash: &[u8]) -> Vec<u8> {
+    let context: &[u8] = if server {
+        b"TLS 1.3, server CertificateVerify"
+    } else {
+        b"TLS 1.3, client CertificateVerify"
+    };
+    let mut m = Vec::with_capacity(64 + context.len() + 1 + transcript_hash.len());
+    m.resize(64, 0x20);
+    m.extend_from_slice(context);
+    m.push(0);
+    m.extend_from_slice(transcript_hash);
+    m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scheme_table() {
+        for s in SignatureScheme::DEFAULT {
+            assert_eq!(SignatureScheme::from_u16(s.to_u16()), Some(s));
+        }
+        // rsa_pkcs1_sha256, ecdsa_sha1, ecdsa_secp521r1_sha512: refused.
+        for v in [0x0401, 0x0203, 0x0603, 0x0201] {
+            assert_eq!(SignatureScheme::from_u16(v), None);
+        }
+        assert!(!SignatureScheme::MlDsa65.allowed_in_tls12());
+        // SLH-DSA: IANA codes (draft-reddy-tls-slhdsa), TLS 1.3 only.
+        assert_eq!(
+            SignatureScheme::SlhDsa(SlhDsaParams::Sha2_128s).to_u16(),
+            0x0911
+        );
+        assert_eq!(
+            SignatureScheme::from_u16(0x0916),
+            Some(SignatureScheme::SlhDsa(SlhDsaParams::Sha2_256f))
+        );
+        assert_eq!(
+            SignatureScheme::from_u16(0x091c),
+            Some(SignatureScheme::SlhDsa(SlhDsaParams::Shake256f))
+        );
+        assert_eq!(SignatureScheme::from_u16(0x091d), None);
+        assert_eq!(SignatureScheme::from_u16(0x0910), None);
+        for p in SlhDsaParams::ALL {
+            let s = SignatureScheme::SlhDsa(p);
+            assert!(!s.allowed_in_tls12());
+            assert_eq!(s.digest(), None);
+        }
+    }
+
+    #[test]
+    fn signed_content_layout() {
+        let m = tls13_signed_content(true, &[0xaa; 32]);
+        assert_eq!(m.len(), 64 + 33 + 1 + 32);
+        assert!(m[..64].iter().all(|&b| b == 0x20));
+        assert_eq!(&m[64..97], b"TLS 1.3, server CertificateVerify");
+        assert_eq!(m[97], 0);
+    }
+}

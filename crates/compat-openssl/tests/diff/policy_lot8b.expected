@@ -1,0 +1,6 @@
+get0_pubkey == pkey: 0
+sign(rsa, sha1)=0[] {error:0308010C:digital envelope routines::unsupported|SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger} {error:03000098:digital envelope routines::invalid digest|}
+sign(rsa, md5)=0[] {error:0308010C:digital envelope routines::unsupported|MD5 is prohibited by the OpenTLS security policy: broken hash function (practical collisions); use SHA-256/384/512 or SHA3-256/384/512} {error:03000098:digital envelope routines::invalid digest|}
+signed=0[] {error:068000DE:asn1 encoding routines::illegal zero content|}
+sign(rsa, sha256)=256[]
+verify=1

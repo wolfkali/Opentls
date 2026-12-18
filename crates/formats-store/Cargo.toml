@@ -1,0 +1,25 @@
+[package]
+name = "formats-store"
+description = "OpenTLS — encodings (DER, PEM, PKCS) and management of secrets in memory and at rest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+# No third-party dependencies: only `crypto-core` (decisions.md §1.3, and
+# decision of 2026-11-25: no external parser handles our private keys).
+[dependencies]
+crypto-core = { path = "../crypto-core" }
+
+# Dependency-free benchmarks (std::time): `cargo bench -p formats-store [filter]`.
+[lib]
+bench = false
+
+[[bench]]
+name = "formats"
+harness = false
+
+[lints]
+workspace = true

@@ -1,0 +1,28 @@
+[package]
+name = "compat-openssl"
+description = "OpenTLS — C ABI compatibility for libcrypto (OpenSSL 4.0): translation of C calls to the Rust crates"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+# `staticlib`: archive linked by `scripts/build-libcrypto.sh` into
+# `libcrypto.so.4` with the symbol version script (`OPENSSL_4.0.0`), which
+# rustc's linker setup cannot impose on a `cdylib`.
+# `rlib`: Rust unit tests.
+[lib]
+name = "opentls_crypto"
+crate-type = ["staticlib", "rlib"]
+
+# No third-party dependencies (decisions.md §1.3): the logic lives in the
+# project's crates; compat-openssl only translates.
+[dependencies]
+crypto-core = { path = "../crypto-core" }
+formats-store = { path = "../formats-store" }
+pki-x509 = { path = "../pki-x509" }
+tls-proto = { path = "../tls-proto" }
+
+[lints]
+workspace = true

@@ -1,0 +1,10 @@
+add1_attr_by_NID=0[] {error:0588010C:x509 certificate routines::unsupported|writing certification request attributes is not provided by OpenTLS (decisions.md §1.13); only the extension request (extensionRequest) is written, by X509_REQ_add_extensions}
+add1_attr_by_OBJ=0[] {error:0588010C:x509 certificate routines::unsupported|writing certification request attributes is not provided by OpenTLS (decisions.md §1.13); only the extension request (extensionRequest) is written, by X509_REQ_add_extensions}
+add1_attr_by_txt=0[] {error:0588010C:x509 certificate routines::unsupported|writing certification request attributes is not provided by OpenTLS (decisions.md §1.13); only the extension request (extensionRequest) is written, by X509_REQ_add_extensions}
+add1_attr=0[] {error:0588010C:x509 certificate routines::unsupported|writing certification request attributes is not provided by OpenTLS (decisions.md §1.13); only the extension request (extensionRequest) is written, by X509_REQ_add_extensions}
+add_extensions_nid(ms)=0[] {error:0588010C:x509 certificate routines::unsupported|writing certification request attributes is not provided by OpenTLS (decisions.md §1.13); only the extension request (extensionRequest) is written, by X509_REQ_add_extensions}
+count=0
+to_X509(rsa)=NULL[] {error:0308010C:digital envelope routines::unsupported|MD5 is prohibited by the OpenTLS security policy: broken hash function (practical collisions); use SHA-256/384/512 or SHA3-256/384/512}
+set_md(md5)=0[] {error:0308010C:digital envelope routines::unsupported|MD5 is prohibited by the OpenTLS security policy: broken hash function (practical collisions); use SHA-256/384/512 or SHA3-256/384/512} {error:03000098:digital envelope routines::invalid digest|}
+set_md(sha256)=1[]
+set_extension_nids: cn=0 ext_req=1 first=172

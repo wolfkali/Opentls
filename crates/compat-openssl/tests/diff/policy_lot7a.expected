@@ -1,0 +1,9 @@
+== no subject fallback (RFC 9525)
+root CN 'OpenTLS Test Root'=0
+root CN, ALWAYS_CHECK_SUBJECT=0
+== wildcards
+foo.example.net: default=0 multi_label=0
+f.example.net: default=0 multi_label=0
+a.b.example.org: default=0 multi_label=0
+www.example.com: default=1 multi_label=1
+example.com: default=0 multi_label=0

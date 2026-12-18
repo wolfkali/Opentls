@@ -1,0 +1,18 @@
+== public copy
+get0_pubkey == pkey: 0
+== extensions
+subjectKeyIdentifier = hash: 041421fe31dfa154a261626bf854046fd2271b7bed4b[]
+subjectKeyIdentifier = hash:sha1: 04145b27aa5589179770e47575b162a1ded97b8bfc6d[]
+basicConstraints = ASN1:BOOLEAN:TRUE: [] {error:11000067:X509 V3 routines::extension setting not supported|name=basicConstraints: ASN1: generic extension values (asn1gen) are not provided by OpenTLS; use DER:<hex>} {error:11000080:X509 V3 routines::error in extension|name=basicConstraints, value=ASN1:BOOLEAN:TRUE}
+tlsfeature = status_request: [] {error:11000067:X509 V3 routines::extension setting not supported|name=tlsfeature is not provided by OpenTLS} {error:11000080:X509 V3 routines::error in extension|name=tlsfeature, value=status_request}
+basicConstraints = @section: [] {error:11000069:X509 V3 routines::invalid extension string|name=basicConstraints,section=@section} {error:11000080:X509 V3 routines::error in extension|name=basicConstraints, value=@section}
+== prohibited digests
+sign(ed)=64
+sign(rsa, sha1)=0[] {error:0308010C:digital envelope routines::unsupported|SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger} {error:03000098:digital envelope routines::invalid digest|}
+sign(rsa, md5)=0[] {error:0308010C:digital envelope routines::unsupported|MD5 is prohibited by the OpenTLS security policy: broken hash function (practical collisions); use SHA-256/384/512 or SHA3-256/384/512} {error:03000098:digital envelope routines::invalid digest|}
+after failure sig_nid=1087
+== RSA-SHA3 parameters
+sign(rsa, sha3-256)=256
+algorithm=300b060960864801650304030e3011
+nid=1117 verify=1
+[end]

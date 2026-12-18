@@ -1,0 +1,300 @@
+//! Signing keys and choice of the local certificate (RFC 8446 §4.4.2–4.4.3).
+//!
+//! - [`SigningKey`]: signing trait; an external implementation
+//!   (HSM, service) can plug into it and defer its answer
+//!   ([`Step::Deferred`], module [`step`](crate::step)).
+//!   [`LocalSigningKey`] signs with a `formats-store` private key
+//!   (wiped on release).
+//! - [`CertifiedKey`]: certificate chain (DER, end entity first),
+//!   associated key and OCSP response to staple.
+//! - [`ResolvesServerCert`]: certificate choice according to the SNI and the
+//!   client's schemes; [`SingleCert`] always serves the same one.
+//!
+//! Validation: `tests/handshake.rs` (ECDSA, Ed25519, ML-DSA).
+
+use crate::Error;
+use crate::sigs::SignatureScheme;
+use crate::step::Step;
+use formats_store::key::PrivateKey;
+use std::sync::Arc;
+
+/// Handshake signing key.
+pub trait SigningKey: Send + Sync {
+    /// Schemes the key can produce, in order of preference.
+    fn schemes(&self) -> &[SignatureScheme];
+
+    /// Signs `message` according to `scheme`, immediately or later.
+    ///
+    /// # Errors
+    ///
+    /// Signing error (alert `internal_error`).
+    fn sign(&self, scheme: SignatureScheme, message: &[u8]) -> Result<Step<Vec<u8>>, Error>;
+}
+
+/// In-memory private key.
+pub struct LocalSigningKey {
+    /// Key (secrets wiped on release by `crypto-core`).
+    key: PrivateKey,
+    /// Schemes accepted for this key.
+    schemes: Vec<SignatureScheme>,
+}
+
+impl core::fmt::Debug for LocalSigningKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "LocalSigningKey({:?}, redacted)", self.schemes)
+    }
+}
+
+impl LocalSigningKey {
+    /// Wraps `key`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`] if no accepted TLS scheme suits the
+    /// key (RSA PKCS#1 only, X25519, ML-KEM, SLH-DSA, …).
+    pub fn new(key: PrivateKey) -> Result<Self, Error> {
+        let schemes = SignatureScheme::for_key(&key.public_key());
+        if schemes.is_empty() {
+            return Err(Error::InvalidConfig(
+                "key without an accepted TLS signature scheme",
+            ));
+        }
+        Ok(Self { key, schemes })
+    }
+}
+
+impl SigningKey for LocalSigningKey {
+    fn schemes(&self) -> &[SignatureScheme] {
+        &self.schemes
+    }
+
+    fn sign(&self, scheme: SignatureScheme, message: &[u8]) -> Result<Step<Vec<u8>>, Error> {
+        if !self.schemes.contains(&scheme) {
+            return Err(Error::internal("scheme not accepted for this key"));
+        }
+        self.key
+            .sign(&scheme.algorithm(), message)
+            .map(Step::Ready)
+            .map_err(|_| Error::internal("signing failed"))
+    }
+}
+
+/// Certificate chain and associated key.
+pub struct CertifiedKey {
+    /// DER certificates, end entity first.
+    chain: Vec<Vec<u8>>,
+    /// Signing key.
+    key: Arc<dyn SigningKey>,
+    /// OCSP response (DER) to staple, if any.
+    ocsp: Option<Vec<u8>>,
+}
+
+impl core::fmt::Debug for CertifiedKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "CertifiedKey({} certificate(s))", self.chain.len())
+    }
+}
+
+impl CertifiedKey {
+    /// Associates `chain` (end entity first) and `key`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`] for an empty chain, an unreadable
+    /// certificate or a key none of whose schemes suits the certificate's
+    /// public key.
+    pub fn new(chain: Vec<Vec<u8>>, key: Arc<dyn SigningKey>) -> Result<Self, Error> {
+        let leaf = chain
+            .first()
+            .ok_or(Error::InvalidConfig("empty certificate chain"))?;
+        let cert = pki_x509::Certificate::parse(leaf)
+            .map_err(|_| Error::InvalidConfig("unreadable certificate"))?;
+        let public = cert
+            .public_key()
+            .map_err(|_| Error::InvalidConfig("unsupported certificate key"))?;
+        if !key.schemes().iter().any(|s| s.matches_key(&public)) {
+            return Err(Error::InvalidConfig(
+                "the key does not match the certificate",
+            ));
+        }
+        Ok(Self {
+            chain,
+            key,
+            ocsp: None,
+        })
+    }
+
+    /// Adds an OCSP response to staple.
+    #[must_use]
+    pub fn with_ocsp(mut self, response: Vec<u8>) -> Self {
+        self.ocsp = Some(response);
+        self
+    }
+
+    /// Chain (DER).
+    #[must_use]
+    pub fn chain(&self) -> &[Vec<u8>] {
+        &self.chain
+    }
+
+    /// Signing key.
+    #[must_use]
+    pub fn key(&self) -> &dyn SigningKey {
+        self.key.as_ref()
+    }
+
+    /// OCSP response to staple.
+    #[must_use]
+    pub fn ocsp(&self) -> Option<&[u8]> {
+        self.ocsp.as_deref()
+    }
+}
+
+/// Supplies the OCSP response to staple at handshake time, in
+/// place of the one fixed by [`CertifiedKey::with_ocsp`] (response
+/// refreshed by the application, `libssl`'s `SSL_CTX_set_tlsext_status_cb`
+/// callback). Called only if the client asks for stapling
+/// (`status_request`) and a certificate is sent.
+pub trait OcspResponder: Send + Sync {
+    /// Response (DER) for `certified`, or `None` to staple nothing.
+    ///
+    /// # Errors
+    ///
+    /// Fatal error (alert of the error): the handshake fails.
+    fn response(&self, certified: &CertifiedKey) -> Result<Option<Vec<u8>>, crate::Error>;
+}
+
+impl CertifiedKey {
+    /// Response to staple for a client that asks for it: the one from
+    /// `responder` if there is one, otherwise the fixed response.
+    pub(crate) fn staple(
+        &self,
+        responder: Option<&dyn OcspResponder>,
+    ) -> Result<Option<Vec<u8>>, crate::Error> {
+        match responder {
+            Some(r) => r.response(self),
+            None => Ok(self.ocsp.clone()),
+        }
+    }
+
+    /// Is the chain issued by (or does it contain) one of the
+    /// `authorities` (raw DER `Name`)?
+    #[must_use]
+    pub fn issued_by_any(&self, authorities: &[&[u8]]) -> bool {
+        self.chain.iter().any(|der| {
+            pki_x509::Certificate::parse(der).is_ok_and(|c| {
+                authorities
+                    .iter()
+                    .any(|a| *a == c.issuer.raw || *a == c.subject.raw)
+            })
+        })
+    }
+
+    /// First scheme of the key that the peer accepts.
+    #[must_use]
+    pub fn choose_scheme(&self, peer: &[SignatureScheme]) -> Option<SignatureScheme> {
+        self.key
+            .schemes()
+            .iter()
+            .copied()
+            .find(|s| peer.contains(s))
+    }
+}
+
+/// Choice of the client certificate when the server requests one, made
+/// on receipt of the `CertificateRequest` (like `libssl`'s
+/// `client_cert_cb`): used when the configuration holds no certificate
+/// ([`crate::config::ClientConfig::with_client_cert_resolver`]).
+pub trait ResolvesClientCert: Send + Sync {
+    /// Certificate for the authorities named by the server (DER `Name`,
+    /// possibly none) and the schemes it requests; `None`: no certificate
+    /// (an empty `Certificate` is sent, the server decides).
+    fn resolve(
+        &self,
+        authorities: &[&[u8]],
+        schemes: &[SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>>;
+}
+
+/// Candidate client certificates: those of the configuration, otherwise
+/// the resolver's answer.
+pub(crate) fn client_candidates(
+    config: &crate::config::ClientConfig,
+    authorities: &[&[u8]],
+    schemes: &[SignatureScheme],
+) -> Vec<Arc<CertifiedKey>> {
+    if !config.client_auth.is_empty() {
+        return config.client_auth.clone();
+    }
+    config
+        .client_cert_resolver
+        .as_ref()
+        .and_then(|r| r.resolve(authorities, schemes))
+        .into_iter()
+        .collect()
+}
+
+/// Choice of the server certificate.
+pub trait ResolvesServerCert: Send + Sync {
+    /// Certificate for the name `server_name` (SNI) and the schemes accepted
+    /// by the client; `None`: handshake failure.
+    fn resolve(
+        &self,
+        server_name: Option<&str>,
+        schemes: &[SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>>;
+
+    /// Like [`Self::resolve`], with the error (and hence the alert) to
+    /// return on failure: `handshake_failure` by default; a
+    /// resolver can refuse an unknown name with `unrecognized_name`
+    /// (`libssl`'s SNI callback).
+    ///
+    /// # Errors
+    ///
+    /// No certificate for this client.
+    fn resolve_checked(
+        &self,
+        server_name: Option<&str>,
+        schemes: &[SignatureScheme],
+    ) -> Result<Arc<CertifiedKey>, Error> {
+        self.resolve(server_name, schemes).ok_or(Error::protocol(
+            crate::alert::AlertDescription::HandshakeFailure,
+            "no certificate for this client",
+        ))
+    }
+}
+
+/// Always the same certificate.
+#[derive(Debug, Clone)]
+pub struct SingleCert(pub Arc<CertifiedKey>);
+
+impl ResolvesServerCert for SingleCert {
+    fn resolve(
+        &self,
+        _server_name: Option<&str>,
+        schemes: &[SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>> {
+        self.0.choose_scheme(schemes).map(|_| Arc::clone(&self.0))
+    }
+}
+
+/// Client certificate for a `CertificateRequest`: among `certs`, those for
+/// which `usable` gives a scheme; the first issued by one of the
+/// `authorities`, otherwise the first usable one.
+pub(crate) fn choose_client_cert(
+    certs: &[Arc<CertifiedKey>],
+    authorities: &[&[u8]],
+    usable: impl Fn(&CertifiedKey) -> Option<SignatureScheme>,
+) -> Option<(Arc<CertifiedKey>, SignatureScheme)> {
+    let mut fallback = None;
+    for c in certs {
+        let Some(s) = usable(c) else {
+            continue;
+        };
+        if authorities.is_empty() || c.issued_by_any(authorities) {
+            return Some((Arc::clone(c), s));
+        }
+        fallback.get_or_insert_with(|| (Arc::clone(c), s));
+    }
+    fallback
+}

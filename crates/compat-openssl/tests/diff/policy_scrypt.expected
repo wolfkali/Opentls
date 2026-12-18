@@ -1,0 +1,3 @@
+check=0 {error:0308010C:digital envelope routines::unsupported|scrypt (scrypt / specialised KDF) is prohibited by the OpenTLS security policy: key derivation function removed from OpenTLS (out of scope); use HKDF, Argon2id or PBKDF2-HMAC-SHA-256}
+derive=0 {error:0308010C:digital envelope routines::unsupported|scrypt (scrypt / specialised KDF) is prohibited by the OpenTLS security policy: key derivation function removed from OpenTLS (out of scope); use HKDF, Argon2id or PBKDF2-HMAC-SHA-256}
+output untouched: yes

@@ -1,0 +1,14 @@
+KEM 0011: 0
+[new_config] error:0A080106:SSL routines::passed invalid argument (OpenTLS: HPKE KEM not supported for ECH (X25519 or P-256 only))
+KEM 0012: 0
+[new_config] error:0A080106:SSL routines::passed invalid argument (OpenTLS: HPKE KEM not supported for ECH (X25519 or P-256 only))
+KEM 0021: 0
+[new_config] error:0A080106:SSL routines::passed invalid argument (OpenTLS: HPKE KEM not supported for ECH (X25519 or P-256 only))
+imposed outer name 0
+[outer] error:0A080106:SSL routines::passed invalid argument (OpenTLS: the ClientHelloOuter carries the public name of the ECH configuration)
+absent outer name 0
+[outer] error:0A080106:SSL routines::passed invalid argument (OpenTLS: the ClientHelloOuter carries the public name of the ECH configuration)
+inner and outer names 0
+[names] error:0A080106:SSL routines::passed invalid argument (OpenTLS: the ClientHelloOuter carries the public name of the ECH configuration)
+outer ALPN 0 empty 1
+[alpn] error:0A080106:SSL routines::passed invalid argument (OpenTLS: no distinct ALPN in the ECH ClientHelloOuter)

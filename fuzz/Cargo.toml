@@ -1,0 +1,310 @@
+# Fuzz targets (cargo-fuzz, libFuzzer): test tooling, outside the workspace
+# and never shipped (decisions.md §1.3). Run with scripts/fuzz.sh (nightly
+# required).
+[package]
+name = "opentls-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+crypto-core = { path = "../crates/crypto-core", features = ["fuzzing-rng"] }
+formats-store = { path = "../crates/formats-store" }
+pki-x509 = { path = "../crates/pki-x509" }
+tls-proto = { path = "../crates/tls-proto" }
+compat-openssl = { path = "../crates/compat-openssl" }
+
+# Own workspace (the crate is not part of the project's workspace).
+[workspace]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "tls-client"
+path = "fuzz_targets/tls_client.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tls-session"
+path = "fuzz_targets/tls_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tls-server"
+path = "fuzz_targets/tls_server.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session-der"
+path = "fuzz_targets/session_der.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "crypto-aead"
+path = "fuzz_targets/crypto_aead.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "crypto-keywrap"
+path = "fuzz_targets/crypto_keywrap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "crypto-pubkey"
+path = "fuzz_targets/crypto_pubkey.rs"
+test = false
+doc = false
+bench = false
+
+# Initial corpus (real in-memory exchanges): not a fuzz target.
+
+[[bin]]
+name = "gen-seeds"
+path = "src/gen_seeds.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "crypto-privkey"
+path = "fuzz_targets/crypto_privkey.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "crypto-hpke"
+path = "fuzz_targets/crypto_hpke.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "crypto-paseto"
+path = "fuzz_targets/crypto_paseto.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fs-der"
+path = "fuzz_targets/fs_der.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fs-pem"
+path = "fuzz_targets/fs_pem.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fs-private-key"
+path = "fuzz_targets/fs_private_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fs-public-key"
+path = "fuzz_targets/fs_public_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fs-pkcs12"
+path = "fuzz_targets/fs_pkcs12.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fs-decoder"
+path = "fuzz_targets/fs_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fs-paseto"
+path = "fuzz_targets/fs_paseto.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fs-password"
+path = "fuzz_targets/fs_password.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "x509-cert"
+path = "fuzz_targets/x509_cert.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "x509-csr"
+path = "fuzz_targets/x509_csr.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "x509-crl"
+path = "fuzz_targets/x509_crl.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ocsp"
+path = "fuzz_targets/ocsp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "x509-text"
+path = "fuzz_targets/x509_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "x509-verify"
+path = "fuzz_targets/x509_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dtls-client"
+path = "fuzz_targets/dtls_client.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dtls-server"
+path = "fuzz_targets/dtls_server.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dtls-hello-version"
+path = "fuzz_targets/dtls_hello_version.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ech-config"
+path = "fuzz_targets/ech_config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "quic-tls"
+path = "fuzz_targets/quic_tls.rs"
+test = false
+doc = false
+bench = false
+
+# Initial corpus (real in-memory exchanges): not a fuzz target.
+
+[[bin]]
+name = "compat-d2i-x509"
+path = "fuzz_targets/compat_d2i_x509.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "compat-pem"
+path = "fuzz_targets/compat_pem.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "compat-d2i-key"
+path = "fuzz_targets/compat_d2i_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "compat-d2i-ssl-session"
+path = "fuzz_targets/compat_d2i_ssl_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "compat-text"
+path = "fuzz_targets/compat_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "compat-ossl-param"
+path = "fuzz_targets/compat_ossl_param.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "compat-ech-config"
+path = "fuzz_targets/compat_ech_config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "compat-crl"
+path = "fuzz_targets/compat_crl.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "compat-ocsp"
+path = "fuzz_targets/compat_ocsp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "compat-pkcs12"
+path = "fuzz_targets/compat_pkcs12.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,22 @@
+== TLS 1.3
+client full: handshake 1, reused 0
+client same store: handshake 1, reused 1
+client add_cert 1
+client store changed: handshake 1, reused 0
+client new session: handshake 1, reused 1
+server full: handshake 1, reused 0
+server same store: handshake 1, reused 1
+server add_cert 1
+server store changed: handshake 1, reused 0
+server new session: handshake 1, reused 1
+== TLS 1.2
+client full: handshake 1, reused 0
+client same store: handshake 1, reused 1
+client add_cert 1
+client store changed: handshake 1, reused 0
+client new session: handshake 1, reused 1
+server full: handshake 1, reused 0
+server same store: handshake 1, reused 1
+server add_cert 1
+server store changed: handshake 1, reused 0
+server new session: handshake 1, reused 1

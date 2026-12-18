@@ -1,0 +1,1010 @@
+# x86_64 performance — hardware acceleration of `crypto-core`
+
+Report on the x86_64 acceleration batches (`core::arch` intrinsics, `asm!`
+only where the compiler is not enough; `docs/specs/crypto-core.md`
+§3–§4). Each accelerated path has a portable twin in safe Rust, which remains
+the reference and the fallback, and bit-for-bit equality tests.
+
+## Measurement conditions
+
+| Item | Value |
+|---|---|
+| CPU | Intel Core i7-11390H (Tiger Lake), 4 cores / 8 threads |
+| Extensions used | AES-NI, PCLMULQDQ, VAES, VPCLMULQDQ, AVX2, AVX-512F/BW/VL/IFMA, BMI1/BMI2, SHA-NI, SSSE3, SSE4.1 |
+| Compiler | rustc 1.96.1, `release` profile, **without** `target-cpu=native` (runtime detection) |
+| Reference | OpenSSL 4.0.3 (`openssl speed -evp`), accelerated and with `OPENSSL_ia32cap=0` |
+| Tool | `python3 -I scripts/bench_vs_openssl.py [filter]` (16 KiB buffers, one thread; op/s for asymmetric) |
+
+Throughput varies by a few percent from one run to the next (turbo,
+temperature); only orders of magnitude and ratios are meaningful.
+
+## Batch 1 — AES, AES-GCM, GHASH/POLYVAL (2026-11-30)
+
+### Results (MB/s, higher = better)
+
+| Algorithm | Op. | OpenTLS before (portable) | OpenTLS after | OpenSSL accelerated | Ratio OpenTLS / OpenSSL | Gain |
+|---|---|---:|---:|---:|---:|---:|
+| aes-128-gcm | encryption | 132 | **9 867** | 11 650 | 0.85 | × 75 |
+| aes-256-gcm | encryption | 109 | **8 349** | 10 273 | 0.81 | × 77 |
+| aes-128-cbc | encryption | 46 | **2 054** | 2 155 | 0.95 | × 45 |
+| aes-128-cbc | decryption | 161 | **6 164** | 12 477 | 0.49 | × 38 |
+| aes-256-cbc | encryption | 36 | **1 482** | 1 582 | 0.94 | × 41 |
+| aes-256-cbc | decryption | 123 | **5 499** | 9 057 | 0.61 | × 45 |
+
+For comparison, OpenSSL without acceleration: 142 (aes-128-gcm), 107
+(aes-256-gcm), ≈ 440 / 320 (CBC) MB/s; OpenTLS's fixsliced portable core,
+in constant time, is on par with unaccelerated OpenSSL for GCM.
+
+Throughput of the components alone (AES-128, internal measurement, 16 KiB):
+
+| Component | MB/s |
+|---|---:|
+| Raw AES, VAES 16 blocks | ≈ 25 500 |
+| VAES CTR32 stream (counters in registers) | ≈ 26 000 |
+| VPCLMULQDQ GHASH (16 aggregated blocks) | ≈ 11 400 |
+
+GCM chains two passes (CTR then GHASH): `1 / (1/26 000 + 1/11 400)`
+≈ 7 900 MB/s, consistent with the end-to-end measurement.
+
+### What was implemented
+
+- `arch/x86_64/aes_ni.rs`:
+  - AES-NI with 8 interleaved blocks (the `AESENC` latency, 3–4 cycles, is
+    hidden by 8 independent streams); AVX-512 VAES, 4 `zmm` registers,
+    i.e. 16 blocks per iteration, keys broadcast across the 4 lanes;
+  - decryption keys in "equivalent form" (`AESIMC`, FIPS 197
+    §5.3.5), computed on the first decryption;
+  - GCM CTR32 stream with counters incremented **in registers**
+    (`VPADDD` on the byte-reversed big-endian word), without going through
+    memory: this path takes GCM from ≈ 3 000 to ≈ 9 800 MB/s;
+  - CBC encryption with the round keys kept in registers (the mode
+    is sequential: the `AESENC` latency bounds throughput, as in OpenSSL).
+- `arch/x86_64/polyval_clmul.rs`:
+  - 128 × 128-bit product in 4 `PCLMULQDQ`; **aggregation** of 8
+    (PCLMULQDQ) or 16 (VPCLMULQDQ, 4 blocks per register) blocks with the
+    powers `H₁ … H₁₆`, 256-bit products summed without reduction;
+  - Montgomery reduction in registers (2 `PCLMULQDQ` by the constant
+    `0xC2…01`); the accumulator never leaves the vector registers;
+  - a single code path for GHASH (blocks reversed by `PSHUFB`) and POLYVAL
+    (AES-GCM-SIV).
+- Single selection per process (`arch::aes_impl`, `arch::clmul_impl`,
+  `OnceLock`): VAES-512 › AES-NI › portable; VPCLMULQDQ-512 › PCLMULQDQ
+  › portable.
+- `Gcm` precomputes the powers of `H` once per key (otherwise each
+  message paid for 15 portable multiplications); counter batches raised from
+  4 to 32 blocks; CBC decryption batches raised from 4 to 32 blocks.
+- MSRV raised from 1.88 to 1.89 (stabilisation of the AVX-512 intrinsics).
+
+### Security
+
+- `unsafe` limited to unaligned loads / stores (pointers derived
+  from exact-size references) and to calls of `#[target_feature]`
+  functions, each justified by `// SAFETY:`; none in the
+  rest of the crate.
+- AES-NI, VAES, PCLMULQDQ and VPCLMULQDQ run in constant time
+  (no table in memory); no branch or indexing depending on a
+  secret; the choice of implementation depends only on the (public) CPU
+  features.
+- Hardware round keys and powers of `H` wiped on `Drop`.
+- *dudect* audit (`cargo run --release --example ct_audit -- aes|ghash`):
+  AES-128 fixed/random block |t| = 0.81, fixed/random key |t| = 1.73,
+  AES-GCM/GHASH fixed/random key |t| = 1.48 — no leak detected
+  (threshold 4.5).
+
+### Validation
+
+- `cipher::aes::batch_tests::hardware_matches_portable_bit_for_bit`: AES-NI
+  and VAES against the portable core, 3 key sizes, batches of 0 to 100 blocks,
+  encryption / decryption, CTR32 with counter wrap-around modulo 2³²
+  and lengths not multiple of 16, CBC.
+- `mac::polyval::tests::hardware_matches_portable_bit_for_bit`: PCLMULQDQ
+  and VPCLMULQDQ against the portable version, POLYVAL and GHASH, lengths
+  covering groups of 16, of 8 and remainder, in successive calls.
+- FIPS 197 / SP 800-38D / RFC 8452 vectors and existing differential tests
+  against OpenSSL (`tests/aes_aead.rs`, `tests/aes_modes.rs`);
+  `scripts/check.sh`: 526 tests, 0 failures (534 after batches 2 to 4, 536
+  after pass 2).
+
+### Remaining deviation and leads
+
+- **GCM (0.81–0.85)**: OpenSSL "stitches" CTR and GHASH into a single loop
+  (a single memory pass, the AES and PCLMUL units working in
+  parallel). Lead: stitched VAES + VPCLMULQDQ loop, GHASH of the blocks
+  encrypted in the previous iteration.
+- **CBC decryption (0.49–0.61)**: backup copy of the ciphertexts and
+  generic XOR around one call per batch. Lead: dedicated in-register CBC
+  decryption. Low priority: CBC is exposed only for PBES2
+  (`decisions.md` §1.12), on small data.
+
+## Batch 2 — ChaCha20-Poly1305 (2026-11-30)
+
+| Measurement | Before | After | OpenSSL accelerated | Ratio |
+|---|---:|---:|---:|---:|
+| chacha20-poly1305 (MB/s) | 560 | **3 822 – 4 024** | 4 518 – 4 661 | 0.85 – 0.87 |
+| ChaCha20 alone (internal measurement, MB/s) | ≈ 600 | ≈ 7 200 | 6 854 (`speed -evp chacha20`) | 1.05 |
+| Poly1305 alone (internal measurement, MB/s) | 2 931 | ≈ 12 000 | — | — |
+
+- `arch/x86_64/chacha20_simd.rs`: word-sliced representation (one block per
+  32-bit lane), **16 blocks** per iteration with AVX-512 (native
+  `VPROLD`), **8** with AVX2 (16/8 rotations via `VPSHUFB`); transposition
+  in registers (`VPUNPCK*`, `VSHUFI32X4`, `VPERM2I128`), the stream never
+  goes through memory. The 32-bit counter never overflows in
+  the vector path (blocks beyond go to the portable version, which
+  propagates the carry into word 13 as OpenSSL does).
+- `arch/x86_64/poly1305_ifma.rs`: **AVX-512 IFMA**, 8 Horner lanes in
+  `r⁸` recombined by `r⁸ … r¹`, in the 44/44/42-bit representation of
+  the portable version (which fits in IFMA's 52-bit inputs);
+  used from 32 blocks upwards.
+- Remaining deviation: two passes (ChaCha20 then Poly1305) instead of a
+  stitched loop.
+- Constant time: *dudect* on 2 KiB (vector paths and scalar
+  remainder): fixed/random key |t| = 0.68, open with wrong tag at
+  the start/at the end |t| = 1.72.
+- Validation: `cipher::chacha20::tests::simd_matches_portable_bit_for_bit`
+  (counter overflow included), `mac::poly1305::tests::ifma_matches_portable_bit_for_bit`
+  (including maximal `r` and `s`).
+
+## Batch 3 — SHA-2 / SHA-3 (2026-11-30)
+
+| Algorithm | Before | After | OpenSSL accelerated | Ratio |
+|---|---:|---:|---:|---:|
+| sha256 (SHA-NI, already present) | 1 660 | 1 636 | 1 621 | 1.01 |
+| sha512 | 492 | **556 – 574** | 734 – 740 | 0.75 – 0.78 |
+| sha384 | 502 | **550 – 588** | 716 – 759 | 0.75 – 0.78 |
+| sha3-256 (unchanged) | 374 | 377 | 444 | 0.85 |
+
+- `arch/x86_64/sha512_avx2.rs`: vectorised message schedule (2 words
+  per register, `PALIGNR` for `W[t−15]` / `W[t−7]`), `Wₜ + Kₜ` precomputed,
+  scalar rounds with `RORX` (BMI2). This processor does not have SHA512-NI
+  (Arrow Lake and later).
+- Remaining deviation: OpenSSL interleaves the schedule computation with the rounds
+  (and processes that of two blocks at a time); SHA-3: scalar Keccak
+  (OpenSSL too), a single-state or multi-state AVX-512 version (for
+  ML-KEM / ML-DSA / SLH-DSA-SHAKE) is the next lead.
+- Validation: `arch::tests::sha512_avx2_matches_portable_bit_for_bit`.
+
+## Batch 4 (RSA part) — AVX-512 IFMA modular exponentiation (2026-11-30)
+
+| Operation (op/s) | Before | After | OpenSSL accelerated | Ratio |
+|---|---:|---:|---:|---:|
+| rsa2048 sign | 1 044 | **2 782 – 2 825** | 3 416 – 3 454 | 0.81 – 0.82 |
+| rsa2048 verify | 34 118 | **49 136 – 50 042** | 62 513 – 63 401 | 0.79 |
+| rsa3072 sign | 332 | **1 195 – 1 206** | 1 179 – 1 190 | 1.00 – 1.02 |
+| rsa3072 verify | 14 403 | **24 246 – 24 392** | 29 459 – 30 119 | 0.81 – 0.83 |
+| rsa4096 sign | 148 | **561 – 577** | 572 – 573 | 0.98 – 1.01 |
+| rsa4096 verify | 8 508 | **15 422 – 15 429** | 16 799 – 17 575 | 0.88 – 0.92 |
+
+- `arch/x86_64/modexp_ifma.rs`: "almost reduced" Montgomery
+  multiplication (AMM, Gueron–Krasnov) in radix 2⁵², `VPMADD52LUQ/HUQ`, lanes in
+  redundant form normalised once per product, no conditional
+  subtraction between products (`4n < R`); moduli from 1 024 to 4 096 bits
+  (20 to 80 lanes, number of registers fixed at compile time).
+- Fixed-window exponentiation, table scanned in full (constant
+  time); the two CRT exponentiations are **interleaved** in the same
+  loop (the `T₀ → m → N·m` latency of one is covered by the other).
+  Public-exponent version (verification, anti-fault check of the
+  signature) using square-and-multiply.
+- Also benefits the Miller-Rabin tests of RSA key generation.
+- OpenTLS signing remains more expensive by security choice
+  (blinding, verification of the produced signature against CRT
+  faults, stack wiping) — decision 1.1.
+- Constant time: *dudect* RSA-2048 OAEP valid/invalid |t| = 1.01,
+  PKCS#1 v1.5 signature fixed/random digest |t| = 1.61.
+- Validation: `bigint::tests::ifma_pow_matches_portable` (1 024 to 4 096
+  bits, bases 0, 1, n − 1, modulus `2^(64L) − 1`, short and long exponents,
+  one and two instances, public-exponent version); RSA differential tests
+  against OpenSSL.
+
+## Pass 2 — complementary optimisations (2026-11-30)
+
+Each remaining optimisation from batches 1 to 4 was implemented, tested bit for
+bit against the portable version, then **measured**: those that win are
+kept, the others are removed from the code and recorded below
+(decision 1.7: "discarded, measured"). The removed attempts are described here
+so that they are not redone without a new reason (another microarchitecture).
+
+### End-to-end results after pass 2
+
+| Algorithm | Before pass 2 | After pass 2 | OpenSSL accelerated | Ratio |
+|---|---:|---:|---:|---:|
+| aes-128-cbc decryption (MB/s) | 6 133 | **21 770 – 21 828** | 12 101 – 12 114 | **1.80** |
+| aes-256-cbc decryption (MB/s) | 5 850 | **15 592 – 16 062** | 8 808 – 8 904 | **1.75 – 1.82** |
+| sha512 (MB/s) | 556 – 574 | **658 – 681** | 737 – 762 | 0.88 – 0.90 |
+| sha384 (MB/s) | 550 – 588 | **663 – 678** | 750 – 753 | 0.88 – 0.90 |
+| rsa2048 sign (op/s) | 2 782 – 2 825 | **3 121 – 3 122** | 3 481 – 3 483 | 0.90 |
+| rsa2048 verify (op/s) | 49 136 – 50 042 | **97 902 – 101 198** | 63 356 – 64 690 | **1.55** |
+| rsa3072 sign / verify (op/s) | 1 206 / 24 392 | **1 273 – 1 288 / 53 900 – 55 459** | 1 199 – 1 212 / 30 234 – 30 911 | **1.05 / 1.74** |
+| rsa4096 sign / verify (op/s) | 577 / 15 422 | **597 – 617 / 36 714 – 38 238** | 569 – 581 / 17 498 – 17 891 | **1.05 / 2.05** |
+| aes-128-gcm, chacha20-poly1305 (MB/s) | 9 296 – 9 867 / 3 822 – 4 024 | 9 502 / 3 849 (unchanged, see discarded) | 11 347 / 4 581 | 0.84 / 0.84 |
+
+RSA verification exceeds OpenSSL because the latter does not use IFMA
+for the public exponent (generic path), whereas OpenTLS does; the
+signature remains more expensive by security choice (blinding,
+anti-fault verification, stack wiping).
+
+### Optimisations kept
+
+| Optimisation | Measurement | Detail |
+|---|---|---|
+| **In-register CBC decryption** (AES-NI 8 blocks, VAES-512 16 blocks, VAES-256 16 blocks) | aes-128-cbc dec 6 133 → 21 800 MB/s (× 3.6) | All the ciphertexts of the group are loaded before any store (no backup copy); previous ciphertext of each lane rebuilt in registers (`VALIGNQ` in 512 bits, `VPERM2I128` in 256 bits). `cipher::aes::batch_tests` (0 to 100 blocks). *dudect* audit 33 blocks: \|t\| = 2.8 – 3.0 (A/A control: 1.7 – 1.9; fixed non-zero: 1.9 – 2.5) — no leak detected. |
+| **256-bit VAES** (AVX2, without AVX-512: Alder Lake, Raptor Lake, Zen 3) | CTR32 9 917 → 19 807 MB/s; CBC dec 10 587 → 19 586 MB/s (forced on i7-11390H, against AES-NI) | 16 blocks per iteration in 8 `ymm`; new implementation `AesImpl::Vaes256`, chosen when VAES exists without AVX-512. Tested bit for bit (forced path). |
+| **R² cached per modulus** (`Monty::hw_rr`, `OnceLock`) | rsa2048 verify 50 042 → 99 125 op/s; sign 2 825 → 2 981 | `2^(104·L) mod n` is no longer recomputed on each exponentiation. |
+| **Vector IFMA normalisation with carry lookahead** | rsa2048 sign 2 981 → 3 122 op/s (+ 5 %) | Two vector carry passes (`VALIGNQ`), then propagation of the 0/1 carries via masks: lanes to increment `((G ≪ 1) + P) ⊕ P` (128-bit integer addition) instead of a scalar chain of `L` carries. Constant time. Targeted test `arch::x86_64::modexp_ifma::tests::normalize_matches_scalar_carries` (runs of 2⁵² − 1 lanes across 10 registers). |
+| **SHA-512: schedule/round interleaving + OpenSSL's Maj** | 556 → 640 MB/s (+ 15 %) | Next schedule pair computed every 2 rounds; `Maj = ((a ⊕ b) ∧ (b ⊕ c)) ⊕ b` with `a ⊕ b` reused in the next round. Measured separately: Maj alone + 3 % (575), interleaving alone ± 0 — it is the combination that wins (the latency freed by Maj leaves room for the interleaved vector instructions). |
+| **SHA-512: schedule of two blocks at a time** | 631 → 670 MB/s on average (+ 6 %, 3 + 3 measurements) | One 128-bit lane per block in a `ymm` (`VPALIGNR` and shifts operate lane by lane); the second block rereads its `Wₜ + Kₜ`. Measured bound "rounds only, free schedule": ≈ 795 MB/s. |
+| **ChaCha20: vector path for message tails** (4 to 8 blocks) | AEAD 256 B: 364 → 386 MB/s; 448 B: 434 → 583 MB/s (+ 34 %) | Stream of 8 blocks through the AVX2 kernel into a wiped buffer, unused bytes kept for the next call. Measured threshold: 2 blocks lose (219 versus 267 MB/s), 3 blocks lose slightly (308 versus 327), hence 4 blocks. |
+
+### Discarded optimisations (measured)
+
+| Attempt | Measurement | Reason |
+|---|---|---|
+| **Stitched AES-GCM** (VAES + VPCLMULQDQ in one loop, GHASH of the previous group during the AES rounds of the current group) | 9 400 – 9 800 → 7 900 – 8 000 MB/s (− 17 %) | On Tiger Lake, `VAESENC zmm` and `VPCLMULQDQ zmm` both go through port 0 only: no overlap possible, and the common loop spills registers (735 stack accesses). The two separate passes (26 and 18 GB/s) are already at the limit of that port. Opening cannot be stitched anyway: the tag is verified before decryption (no unauthenticated data written). To retry on a microarchitecture where AES and CLMUL have distinct ports (Zen 4/5). |
+| **Karatsuba GHASH** (3 `PCLMULQDQ` per product instead of 4, cross term corrected once per group) | PCLMUL 14 163 versus 14 180 MB/s; VPCLMUL 18 659 versus 18 244 MB/s | Equal within measurement precision: the added `XOR` and `PSHUFD` offset the saved product (`PCLMULQDQ` throughput of one per cycle). Direct form kept, simpler. |
+| **256-bit VPCLMULQDQ** for GHASH (without AVX-512) | 11 570 (groups of 8) / 12 167 (groups of 16) versus 13 706 – 14 210 MB/s with 128-bit PCLMULQDQ | Slower than 128-bit on this processor; without AVX-512, GHASH stays on PCLMULQDQ. |
+| **Stitched ChaCha20-Poly1305** (one 8-block IFMA Poly1305 step after each of the first 8 ChaCha20 double rounds of the next group) | 3 904 – 3 938 versus 3 822 – 4 024 MB/s | No gain: `VPMADD52*` (port 0) and the 512-bit ARX operations (ports 0 and 5) compete for port 0, and the loop spills registers (72 `zmm` stack accesses versus 26). |
+| **ChaCha20-Poly1305 in slices** (one pass per slice of 1 to 4 KiB, data in L1 cache) | 2 850 (1 KiB), 3 292 (2 KiB), 3 578 – 3 728 (4 KiB) versus 3 822 – 4 024 MB/s | Each Poly1305 call recomputes `r⁵ … r⁸` and recombines its 8 lanes: the fixed cost dominates; 16 KiB already fit in cache. |
+| **AVX2 Poly1305** (radix 2²⁶, 4 lanes, then 2 accumulators of 4 lanes and carries in two parallel chains) | 2 796 / 2 840 versus 2 989 – 3 016 MB/s (portable) | AVX2 has only 16 `ymm` registers: accumulators (5 or 10), `r` and `5r` (10) and temporaries spill (264 stack accesses). OpenSSL achieves the gain in assembly with manual register allocation; that is the lead (`asm!`) if processors without IFMA become a priority. The first attempt also revealed a trap: the value of a 44/44/42 integer (< 2¹³¹) does not fit in a `u128` — direct conversion of the limbs. |
+| **Lazy reduction in IFMA Poly1305** | — (analysis) | Not applicable: the `VPMADD52*` inputs must stay < 2⁵²; full carry propagation after each product is therefore mandatory (the last carry `5c` can reach 2⁵⁴). |
+| **Dedicated IFMA squaring** (at round `i`, only the terms `j ≥ i`, `2·a_i mod 2⁵²` and carry correction by mask, registers below the diagonal skipped) | rsa2048 sign 3 122 → 1 436 op/s (÷ 2.2) | Correct (tests), but the variable starting point of the loop (`i/8`) and the diagonal branch prevent full unrolling and register allocation; the ≈ 13 % of products saved are more than lost. A kernel unrolled per size (generator) would be needed. |
+| **Montgomery MULX / ADCX / ADOX** in `asm!` (processors without IFMA; two carry chains CF/OF, sliding window without shift) | 16 words: 496 versus 424 ns; 24: 1 004 versus 828 ns; 32: 2 138 versus 1 374 ns (product-scanning portable kernel) | Correct on the first attempt (1 to 64 words), but the loop rereads and rewrites `T` in memory on each row. OpenSSL keeps `T` in registers with fully unrolled kernels generated per size; the portable kernel with two interleaved accumulators remains better. |
+| **SHA512-NI** | — | Not implemented: absent from the i7-11390H (Arrow Lake / Lunar Lake and later) and no Intel SDE emulator on the machine; no path is added without an executed test. |
+
+The sources of the removed attempts are kept outside the repository (session
+working directory); they are not needed to reproduce the
+measurements, the description above is sufficient.
+
+## Batch 5 — elliptic curves, Keccak and PQC (2026-12-01)
+
+### Results (op/s or MB/s, ratio OpenTLS / OpenSSL accelerated)
+
+| Operation | Before | After | OpenSSL | Ratio before → after |
+|---|---:|---:|---:|---:|
+| P-256 ECDSA signature | 26 065 | **37 785** | 53 673 | 0.49 → **0.70** |
+| P-256 ECDSA verification | 9 074 | **15 276** | 17 161 | 0.52 → **0.89** |
+| P-256 ECDH | 8 396 | **14 704** | 22 510 | 0.37 → **0.65** |
+| SecP256r1MLKEM768 encaps / decaps | 5 489 / 6 518 | **8 060 / 10 132** | 10 430 / 10 319 | 0.52 / 0.63 → **0.77 / 0.98** |
+| X25519 | 23 203 | **30 717** | 34 654 | 0.67 → **0.89** |
+| X25519MLKEM768 encaps / decaps | 10 241 / 13 006 | **13 446 / 15 716** | 10 798 / 13 358 | 0.95 / 0.98 → **1.25 / 1.18** |
+| SHA3-256 (MB/s) | 374 – 378 | **478 – 484** | 446 – 457 | 0.85 → **1.05 – 1.09** |
+| SLH-DSA-SHAKE-128f signature / verification | 64.5 / 397 | **78.1 / 506** | 27.7 / 459 | 2.35 / 0.87 → **2.82 / 1.10** |
+| ML-KEM-768 key generation | 23 242 | **29 273** | 24 202 | 0.93 → **1.21** |
+| ML-KEM-1024 key generation | 15 950 | **21 804** | 16 173 | 1.00 → **1.35** |
+| ML-DSA-65 key generation | 1 595 | **1 943** | 5 938 | 0.27 → 0.33 |
+
+### What was implemented
+
+- **P-256, `arch/x86_64/p256_adx.rs`** (`asm!`, targeted where the compiler
+  cannot do it):
+  - fully unrolled MULX/ADCX/ADOX Montgomery product, two carry
+    chains, reduction specific to the prime (`m = T₀`,
+    `m·p = m·2⁹⁶ + m·p₃·2¹⁹² − m`: a single reduction `MULX` per word),
+    window of 6 registers that rotates without `MOV`;
+  - dedicated squaring (10 + 4 `MULX`, reduction of the low half then addition of
+    the high half by linearity);
+  - addition and subtraction modulo `p` with operands in registers
+    (`ADC`/`SBB`, `CMOVC` or mask);
+  - Montgomery product for an **arbitrary** 4-word modulus (order
+    `n` of P-256: operations on the ECDSA scalars).
+- **Decisive point**: an `asm!` block does not need `#[target_feature]`
+  to emit MULX/ADX; the kernels are inlinable `unsafe fn`s,
+  chosen once in `Field::new` (`Kind::P256Adx`, `Kind::Any4Adx`).
+  With `#[target_feature]`, they were not inlined into the point
+  formulas (calls, operands in memory, `OnceLock` test on every product):
+  Jacobian doubling 947 → 725 ns just by removing this brake.
+- **P-256 inversion by addition chain** (`p − 2 = 1³² 0³¹ 1 0⁹⁶ 1⁹⁴ 0 1`,
+  255 squarings + 12 products, BoringSSL / fiat-crypto chain): 6.4 µs
+  (binary GCD) → 3.4 µs. For the order `n`, the GCD remains better
+  (6.4 versus 6.5 µs by Fermat).
+- **AVX2 table lookups** (`arch/x86_64/ct_select.rs`): entries
+  read in full, `VPCMPEQQ` masks, `AND`/`OR` accumulation, without a scalar
+  barrier; Booth tables (16 projective points) and row of the fixed
+  generator table (32 affine points).
+- **X25519 in 4 × 64 bits** (`arch/x86_64/fe25519_adx.rs`, technique from
+  OpenSSL's `x25519-x86_64`): product (16 + 4 `MULX`, `2²⁵⁶ ≡ 38`), dedicated
+  squaring (10 + 4 `MULX`), addition / subtraction with ×38 fold by mask,
+  product by 121 666, inversion by the ref10 chain; full Montgomery
+  ladder in `arch` (rule: `unsafe` only in `arch/`),
+  with an `Adx` capability token created once by a justified `unsafe`.
+- **Keccak**:
+  - **BMI1/BMI2** variant of the same source code (`ANDN` for χ, `RORX`):
+    + 27 % on SHA-3/SHAKE, across all uses;
+  - **8 permutations in parallel with AVX-512** (`arch/x86_64/keccak_x8.rs`:
+    25 `zmm` registers, θ via two `VPTERNLOGQ`, χ via one `VPTERNLOGQ`,
+    `VPROLQ`) and **batched** SHAKE sponge (`digest::sha3::shake_batch`):
+    the first blocks of 8 XOFs are squeezed together, the rest by the
+    continued sponge — bytes identical to separate XOFs; used
+    for the ML-KEM matrix Â (3 blocks ahead) and ML-DSA ExpandA
+    (5 blocks).
+
+### Discarded (measured) in this batch
+
+| Attempt | Measurement | Reason |
+|---|---|---|
+| Specialised P-256 reduction in pure Rust (without `asm!`) | 18.7 → 18.3 ns | The compiler keeps a single serial carry chain. |
+| P-256 addition in `asm!` with operands in memory | ECDH unchanged, isolated addition 4.7 → 9 ns | Operands forced into memory on every call; replaced by the version with operands in registers. |
+| Inversion by Fermat for the P-256 order `n` | 6.52 versus 6.37 µs (GCD) | Sequence of squarings limited by latency. |
+
+### Remaining
+
+| Primitive | Ratio | Reason / lead |
+|---|---:|---|
+| Ed25519 signature | 0.37 | Each signature is **verified** before being returned (fault countermeasure, decision 1.1); verification alone is at 1.33. Lead: Edwards arithmetic in 4 × 64 bits (base point table, NAF), like X25519. |
+| Ed448 signature / verification, X448 | 0.62 / 0.78 / 0.97 | Field `2⁴⁴⁸ − 2²²⁴ − 1` in MULX/ADX (7 words); same verification after signing for Ed448. |
+| P-256 signature / ECDH | 0.70 / 0.65 | Whole point formulas in assembly (values kept in registers between operations); stack wiping and projective randomisation intended. |
+| ML-DSA key generation | 0.33 | Cost dominated by the sign + verify consistency test (FIPS 140-3 IG 10.3.A), intended. |
+| P-384 ECDH | 0.84 | 6-word MULX/ADX kernel. |
+
+## Batch 6 — Ed25519, P-384, Curve448 (2026-12-01)
+
+### Results (op/s, ratio OpenTLS / OpenSSL accelerated, 2 measurements)
+
+| Operation | Before | After | OpenSSL | Ratio before → after |
+|---|---:|---:|---:|---|
+| Ed25519 signature | 10 666 – 11 149 | **16 843 – 17 385** | 29 565 – 30 056 | 0.37 → **0.56 – 0.59** |
+| Ed25519 verification | 13 883 – 14 633 | **21 808 – 22 406** | 10 373 – 10 674 | 1.33 → **2.04 – 2.16** |
+| P-384 ECDH | 2 664 – 2 691 | **3 476 – 3 635** | 3 162 – 3 360 | 0.83 → **1.07 – 1.09** |
+| P-384 ECDSA verification | 2 589 – 2 603 | **3 444 – 3 616** | 2 284 – 2 343 | 1.12 → **1.50 – 1.56** |
+| P-384 ECDSA signature | 9 802 – 10 180 | **11 860 – 12 492** | 5 053 – 5 238 | 1.90 → **2.26 – 2.41** |
+| Ed448 signature / verification, X448 | 3 201 / 4 084 / 5 518 | unchanged | 5 381 / 5 573 / 5 693 | 0.59 / 0.73 / 0.97 (see "discarded") |
+
+### What was implemented
+
+- **Ed25519 in 4 × 64 bits**: the Edwards formulas (`Ge`, `Niels`,
+  unified addition, mixed addition, doubling, verification NAF,
+  encoding) are generic over the field arithmetic (`Arith` trait):
+  portable 5 × 51 bits or the MULX/ADX token of `fe25519_adx` (product, squaring
+  and inversion already written for X25519). Chosen once per public call
+  (`with_arith!`), monomorphisation: no dispatch per operation.
+  Fixed table of `B` converted once to 4 × 64 bits; row lookups
+  in AVX2 (`ct_lookup4`, 3 coordinates). Decoding (square root) left
+  portable, the point is converted afterwards. Projective randomisation,
+  opaque masks, wiping and verification after signing unchanged.
+- **P-384, `arch/x86_64/mont6_adx.rs`**: fully unrolled 6-word CIOS
+  MULX/ADCX/ADOX Montgomery product (generated), window of 8
+  registers, two carry chains; for lack of registers (13 free,
+  `rbx`/`rbp` reserved), operands read through a single pointer to
+  `[a, b, n₀, n]`, final subtraction of `n` masked by the borrow (since
+  `AND` clobbers CF, masked `n` is prepared in the freed registers
+  before the `ADC` chain). Used for `p` **and** `n` (`Kind::Any6Adx`).
+- Validation: `ec::field::tests::adx_kernels_match_portable` (new:
+  `p` and `n` of P-256 and P-384, values 0, 1, `m − 1`, saturated words,
+  300 pseudo-random values; product, squaring, addition, subtraction),
+  `curve25519::tests::edwards64_matches_portable` (new: `ENC(k·B)`
+  with AVX2 lookup, `ENC([k](−A) + [S]B)`, X25519 `u`, decoding,
+  scalars 0, 1, `2²⁵⁵ − 1`, `L − 1`); RFC 8032 vectors and differential
+  tests against OpenSSL.
+- Constant time (*dudect*, threshold 4.5): Ed25519 `k·B` |t| = 0.62,
+  X25519 0.98 / 1.13; P-384 ECDH 1.39, `d·G` 2.68, ECDSA signature 1.41;
+  P-256 unchanged (1.15 to 2.35) — no leak detected.
+
+### Discarded (measured) in this batch
+
+| Attempt | Measurement | Reason |
+|---|---|---|
+| **448 field in 7 × 64-bit MULX/ADX** (product 49 `MULX`, dedicated squaring 28 `MULX` with doubling `ADCX x, x` + diagonal `ADOX`, product-free reduction via `2⁴⁴⁸ ≡ 2²²⁴ + 1`, X448 and Ed448 made generic) | product 32.9 versus 38.9 ns; squaring 34.5 versus 28.7 ns (23.5 on the first attempt, unstable); addition + subtraction 7.7 versus 4.4 ns; end to end Ed448 3 031 / 3 935 versus 3 201 / 4 084 op/s, X448 5 348 versus 5 518 | Hamburg's 8 × 56-bit representation (OpenSSL, libdecaf) keeps 8 bits of headroom per word: additions without carry propagation, "golden" Karatsuba with 48 products. In full 64 bits, each addition propagates and folds its carry twice, and the gain on the product does not compensate. Code removed (zero or negative net result). |
+| **Dedicated P-384 Montgomery squaring** (15 doubled cross products + 6 diagonal = 21 `MULX` instead of 36, then `REDC(T_low) + T_high`) | ECDH 3 534 – 3 635 (without) versus 3 326 – 3 384 op/s (with); verification 3 510 – 3 616 versus 3 338 – 3 356 | Correct (tests), but the 12 words of the square go through memory before the reduction (only 13 registers): the round trips cost more than the 15 saved `MULX`. Removed. |
+
+## Batch 7 — stitched AES-GCM, key schedule (2026-12-01)
+
+### Results
+
+| Measurement | Before | After | OpenSSL accelerated | Ratio before → after |
+|---|---:|---:|---:|---|
+| aes-128-gcm encryption (MB/s, 16 KiB) | 9 122 – 9 633 | **11 031 – 11 102** | 11 413 – 11 429 | 0.81 – 0.85 → **0.97** |
+| aes-256-gcm encryption (MB/s, 16 KiB) | 7 866 – 8 067 | **9 768 – 9 809** | 9 982 – 10 139 | 0.77 – 0.80 → **0.97 – 0.98** |
+| `Aes::new` 128 / 256 bits (ns) | 695 / 778 | **132 – 139 / 142 – 143** | — | × 5.2 |
+| `Gcm::new` AES-128 (ns) | 1 390 | **306 – 327** | — | × 4.4 |
+| fresh key + encryption of 64 bytes (ns) | 1 717 | **450 – 473** | — | × 3.7 |
+
+Alternating A/B measurement (same binary, stitched path forced or not, 4 rounds):
+aes-128-gcm 10 031 – 10 794 versus 9 123 – 9 632 MB/s, aes-256-gcm
+9 163 – 9 533 versus 7 867 – 8 067. By message size (AES-128,
+encryption): 16 KiB 11 221 – 12 022 versus 8 951 – 9 558 MB/s, 1 MiB
+10 767 – 12 007 versus 8 951 – 9 042, 4 MiB 10 643 – 12 071 versus
+9 238 – 9 364.
+
+### Port analysis (micro-measurements, i7-11390H)
+
+Throughput of 12 independent chains per instruction:
+
+| Instruction | Throughput | Mix with AES |
+|---|---|---|
+| `VAESENC` xmm / ymm | 2 per cycle (ports 0 and 1) | — |
+| `VAESENC` zmm | 1 per cycle (port 0) | — |
+| `PCLMULQDQ` xmm | 1 per cycle (port 5) | almost complete overlap with `VAESENC` ymm or zmm |
+| `VPCLMULQDQ` ymm | 1 every 2 to 2.2 cycles | overlap with `VAESENC` ymm |
+| `VPCLMULQDQ` zmm | 1 every 2 cycles | **conflict** with `VAESENC` zmm and ymm (cause of the batch 2 failure) |
+
+But the limit of a real loop is not a unit: it is the **total number
+of vector operations**, 3 ports (0, 1, 5), and only 2
+when a 512-bit operation is in flight (vector port 1 disabled).
+Proof: AES-128 alone (16 blocks) takes 43 cycles; with 72 independent `VPXOR`
+added, 62 cycles, exactly `(113 + 72) / 3`. A loop
+where AES and CLMUL do not get in each other's way remains slow if it has too many
+operations around them (byte reversals, accumulation `XOR`s, folding).
+
+### What was implemented
+
+- **Stitched loop in `asm!`** (`arch/x86_64/gcm_stitched.rs`, generated):
+  CTR32 of group `g` (4 × `VAESENC` zmm, 16 blocks) and GHASH of group
+  `g − 1` (reread from the buffer) in the same loop body, round
+  keys in `zmm16–30`, **Karatsuba** GHASH with `VPCLMULQDQ` zmm
+  (3 products per block; `hᵢ_low ⊕ hᵢ_high` precomputed, `x_low ⊕ x_high`
+  via `VPSHUFD`), `VPTERNLOGQ` for the cross term, one reduction per
+  group. Block 0 (the only one depending on the previous group's accumulator)
+  is processed last; the GHASH instructions are spread
+  evenly between the AES rounds. About 105 vector operations
+  per group, versus about 200 for the 128/256-bit variants.
+  Group 0 and the last GHASH group by the existing kernels; remainder
+  (< 256 bytes) in two passes. Encryption only: opening
+  verifies the tag before decrypting. Enabled if AVX-512F/BW/VL, VAES and
+  VPCLMULQDQ (`has_gcm_stitched`).
+- **`AESKEYGENASSIST` key schedule** (`aes_ni::expand_key`, 128 and
+  256 bits; AES-192 stays portable): the portable constant-time
+  key schedule (table-free S-box) cost 0.7 µs, i.e. 90 % of a small
+  message with a fresh key.
+- **Powers `H₁₆ … H₁` via PCLMULQDQ** (`polyval_clmul::powers`) instead
+  of 16 portable products.
+- Validation: `aead::gcm::tests::stitched_matches_two_pass` (new:
+  128/192/256 keys, 11 lengths around the 256-byte groups, IV of 12
+  and 7 bytes, 32-bit counter overflowing mid-message, ciphertext
+  and tag against the portable path, then opening),
+  `cipher::aes::batch_tests::hardware_key_schedule_matches_portable`
+  (new: 400 keys including 0 and `0xff…`, against FIPS 197 §5.2 reimplemented),
+  `mac::polyval::tests::hardware_matches_portable_bit_for_bit` (powers
+  now in hardware); `scripts/check.sh` without errors.
+- Constant time (*dudect*, threshold 4.5): stitched AES-GCM 1 KiB fixed /
+  random key |t| = 1.08, fixed / random data (AES-256) 1.54; GHASH
+  0.98; AES-128 fixed / random key (`AESKEYGENASSIST` key schedule)
+  1.47; AES-128 block 1.66; CBC 3.11 — no leak detected.
+
+### Packet size (lead examined)
+
+There is no parameter left to tune: the hardware path did not split
+the message (the 512-byte packets only concern the portable
+fallback), encryption is now a single pass, and opening must
+stay in two full passes (GHASH of the whole ciphertext, then
+decryption) so as never to write unauthenticated plaintext. Measured
+cost of this rule on large messages (opening with a copy of the
+buffer): 9 286 – 9 376 MB/s at 16 KiB, 6 027 – 6 568 at 1 MiB, 4 881 –
+5 025 at 4 MiB (the buffer no longer fits in the L2 cache).
+
+### Discarded (measured) in this batch
+
+Cost of a group of 16 AES-128 blocks in the isolated kernel (ns, same
+conditions); AES alone 9.4 – 10.2, GHASH alone depending on the variant.
+
+| Attempt | Measurement | Reason |
+|---|---|---|
+| **Stitched AES ymm + GHASH `PCLMULQDQ` xmm** (distinct ports according to the micro-measurements) | kernel 22.3 ns; end to end 8 303 – 8 763 versus 9 097 – 9 396 MB/s (two passes) | 9 vector operations per GHASH block (load, reversal, 4 products, 4 `XOR`): about 270 per group, i.e. 90 cycles on 3 ports. |
+| Same loop, block 0 last / GHASH of group `g − 2` | 8 089 – 8 584 / 7 686 – 7 800 MB/s | The accumulator chain and rereading the just-written ciphertext were not the limit (also checked: reading another area and removing the writes had no effect). |
+| **Stitched AES ymm + GHASH `VPCLMULQDQ` ymm** (schoolbook, then Karatsuba) | kernel 19.9 then 19.2 – 21.4 ns (Karatsuba: GHASH alone 13.5 ns) | Fewer operations, but `VPCLMULQDQ` ymm costs 2.2 cycles of port 5 and port assignment at allocation is imperfect; the 512-bit variant does better (17.4 – 18.6 ns). |
+| Body schedulings (GHASH before, after, in the middle of the AES rounds) | 22.5 – 26.4 ns versus 19.2 ns (spread) | Overlap depends on the execution window: the even spread is kept. |
+
+## Batch 8 — ChaCha20-Poly1305, GHASH fusions (2026-12-01)
+
+### Results
+
+| Measurement | Before | After | OpenSSL accelerated | Ratio before → after |
+|---|---:|---:|---:|---|
+| chacha20-poly1305 (MB/s, 16 KiB) | 3 872 – 3 924 | **3 993 – 4 116** | 4 539 – 4 610 | 0.84 – 0.87 → **0.87 – 0.90** |
+| Poly1305 alone (internal measurement, MB/s) | 11 647 – 12 482 | **13 946 – 15 346** | ≈ 14 800 (inferred) | — |
+| ChaCha20 alone (internal measurement, MB/s) | 5 909 – 6 292 | unchanged | 6 841 | 0.86 – 0.92 |
+
+Breakdown: the AEAD is exactly the sum of the two passes
+(`1 / (1/6.1 + 1/12.1)` ≈ 4.05 GB/s, measured 4.07 – 4.12); the deviation from
+OpenSSL therefore comes from both kernels, about 10 % each.
+
+### What was implemented
+
+- **IFMA Poly1305 with two Horner chains** (`poly1305_ifma::blocks`):
+  even and odd groups of 8 blocks in two independent accumulators
+  multiplied by `r¹⁶`, merged by `A·r⁸ + B`, then a single chain in
+  `r⁸` for a remaining group. The single chain waited on each group for
+  the `VPMADD52*` products and the carry propagation of the previous one.
+  `r¹⁶ = r⁸·r⁸` is computed with the other powers (`powers8`).
+- Validation: `mac::poly1305::tests::ifma_matches_portable_bit_for_bit`
+  extended (a single call of 3 to 9 groups: two chains with and without
+  a remaining group); `scripts/check.sh` without errors. Constant time:
+  ChaCha20-Poly1305 / Poly1305 fixed / random key |t| = 1.09.
+
+### Discarded (measured) in this batch
+
+| Attempt | Measurement | Reason |
+|---|---|---|
+| **Stitched ChaCha20-Poly1305 in `asm!`** (16 ChaCha20 blocks in zmm, unrolled rounds, and 8 IFMA Poly1305 steps of the previous kilobyte spread between the rounds; accumulator in `zmm16–18`, `r⁸` as broadcast `{1to8}` operands; bit-for-bit identical) | 4 091 – 4 244 versus 4 044 – 4 211 MB/s (two passes, two-chain Poly1305); without spreading the Poly1305 instructions: 3 775 – 3 838 | Tie. Unlike AES-GCM (AES and PCLMULQDQ on distinct ports), ChaCha20 (`VPROLD` port 0, `VPADDD` / `VPXORD` ports 0 and 5) and Poly1305 (`VPMADD52*` port 0) compete for the same two ports as soon as 512-bit work is in flight: stitching creates no parallelism, only the total number of operations counts. A 256-bit version (3 ports) doubles that number. Code removed. |
+| **16- and 8-bit rotations via `VPSHUFB`** (port 5) instead of `VPROLD` (port 0), alone or together | ChaCha20 alone 5 587 – 6 437 MB/s depending on the combination, versus 5 712 – 6 236 | Tie within noise: the processor's port balancing is already sufficient. |
+| **`VPTERNLOGQ` for the GHASH accumulations** (products of two quadruplets merged, Karatsuba cross term merged), with reduction over the 4 `zmm` lanes then a single fold, or fold then reduction in `xmm` (the reduction was already deferred: only one per group of 16 blocks) | kernel: 111 instructions instead of 128; AES-128 16.1 – 17.0 versus 16.9 – 18.1 ns (8 rounds), AES-256 tie; end to end aes-128-gcm 10 730 – 11 148 versus 10 912 – 11 057 MB/s, aes-256-gcm 9 733 – 9 957 versus 9 720 – 9 843 (4 alternating rounds) | Tie: the limit of the stitched loop is no longer the total number of operations but port 0, occupied by the 40 `VAESENC` zmm and the `VPCLMULQDQ` zmm (2 cycles each); removing `XOR`s (ports 0 and 5) does not unload it. Not kept. |
+
+## Batch 9 — ML-DSA, Ed25519, Ed448 (2026-12-01)
+
+### Results (op/s, ratio OpenTLS / OpenSSL accelerated)
+
+| Operation | Before | After | OpenSSL | Ratio before → after |
+|---|---:|---:|---:|---|
+| ML-DSA-44 key generation (with consistency test) | 3 114 | **6 101** | 10 207 | 0.30 → **0.60** |
+| ML-DSA-44 signature / verification | 5 005 / 41 247 | **11 606 / 81 606** | 1 909 / 9 618 | 2.57 / 4.28 → **6.08 / 8.48** |
+| ML-DSA-65 key generation (with consistency test) | 1 921 | **4 112** | 5 895 | 0.32 → **0.70** |
+| ML-DSA-65 signature / verification | 3 284 / 30 272 | **8 337 / 64 658** | 1 172 / 6 203 | 2.83 / 4.89 → **7.11 / 10.42** |
+| ML-DSA-87 key generation (with consistency test) | 1 566 | **3 565** | 4 042 | 0.38 → **0.88** |
+| ML-DSA-87 signature / verification | 3 100 / 22 802 | **7 731 / 48 659** | 978 / 3 915 | 3.06 / 5.84 → **7.90 / 12.43** |
+| Ed25519 signature / verification | 18 398 / 23 375 | **21 099 – 21 410 / 27 204 – 27 567** | 29 450 – 29 822 / 10 307 – 10 825 | 0.63 / 2.25 → **0.72 / 2.55 – 2.64** |
+| Ed448 signature / verification | 3 302 / 4 158 | **3 679 – 3 681 / 4 535 – 4 561** | 5 084 – 5 174 / 4 928 – 5 339 | 0.65 / 0.81 → **0.71 – 0.72 / 0.85 – 0.92** |
+
+Internal measurements (ML-DSA-65, µs): NTT 1.00 → 0.236, inverse NTT
+1.13 → 0.27; dot product of 5 polynomials 0.60 → 0.19; pointwise
+product 0.21 → 0.13; decomposition of 256 coefficients 0.50 → 0.056;
+signature 316 → 124; verification 33.5 → 15.4; key generation with
+consistency test 518 → 245. Ed448 (µs): verification 256 → 224,
+signature 314 → 268.
+
+### ML-DSA: what was implemented
+
+- **AVX-512 NTT and inverse NTT** (`arch/x86_64/mldsa_ntt.rs`): same
+  formulas as the portable version (lazy Shoup, Harvey's deferred
+  reductions, identical final reduction), hence bit-for-bit identical;
+  levels `len ≥ 16` on whole registers, levels 8 to 1 by grouping
+  butterfly pairs (`VPERMT2D`) over 32 coefficients, permutation
+  tables computed at compile time (generic parameter `L`; a
+  first version that built them at runtime, divisions included,
+  brought nothing: 1.00 µs).
+- **AVX-512 NTT-domain products** (`Σ aⱼ∘bⱼ mod q`, `A·y`, `c·s₁`…):
+  32 × 32 → 64-bit products, 64-bit sum, then **exact** reduction
+  via `2²³ ≡ 2¹³ − 1 (mod q)` (three folds and a masked subtraction):
+  canonical remainder, identical to the portable `% q`.
+- **Division-free decomposition** (`decompose`, FIPS 204 algorithm 36):
+  the old version computed `r mod 2γ₂` with a 64-bit division by a
+  variable divisor, hence with the `DIV` instruction, on `w = A·y` and
+  `w − c·s₂`, values derived from secrets during signing (same
+  pattern as KyberSlash: data-dependent division time). It
+  is replaced by the method of the Dilithium reference
+  implementation (quotient by product and shift, masked correction), 9 times
+  faster, **verified equal to the FIPS 204 definition for every
+  `r < q` and both values of `γ₂`**. Machine code inspection: no
+  division on secret data remains in signing (what remains is
+  `div_ceil` and `chunks_exact` on public lengths).
+- **Batched ExpandMask (`y`) and sampling of `s₁, s₂`**: the `l`
+  (resp. `k + l`) SHAKE256 XOFs in one batch (8-lane Keccak), same bytes
+  as separate XOFs; the input block of `shake_batch`, now secret,
+  is wiped.
+- **Caches primed by KeyGen**: `Â`, `tr`, `NTT(t₁·2ᵈ)` and `ŝ₁, ŝ₂, t̂₀`
+  computed during generation are no longer recomputed by the consistency
+  test (IG 10.3.A, kept) nor by subsequent signatures;
+  `SimpleBitUnpack` with 64-bit reads.
+- Validation: `pqc::mldsa::tests::ntt_hw_matches_portable` (300 + 300
+  polynomials and extremes, round trips), `products_hw_match_portable` (1 to
+  8 terms), `decompose_matches_fips204` (exhaustive), deterministic
+  signatures identical to OpenSSL 4.0.3 (`tests/pqc_mldsa.rs`).
+
+### Ed25519 and Ed448: what was implemented
+
+- **Straus's method** for verification: `[S]B − [k]A` in a single
+  loop of shared doublings, width-8 NAF for `S` (fixed table of
+  64 odd multiples of `B`, variable time: `S` is public) and 5 for `k`
+  (odd multiples of `−A`); the old computation did `[S]B` with the constant-time
+  table (useless for public data) then `[k]A` separately.
+- **Doublings without `T`** when no addition follows, additions with
+  `−A` in "cached" form `(Y + X, Y − X, 2dT, 2Z)`: 8 products instead
+  of 9.
+- **Ed448 verified on the twisted curve** (`a = −1`) in extended
+  coordinates: `[S]φ(B) − [k]φ(A) − φ(R) = O` replaces
+  `[4]([S]B − [k]A − R) = O`. Equivalence: `φ` (degree-4 isogeny) is
+  a morphism whose kernel is exactly the rational 4-torsion
+  (`(0, ±1)`, `(±1, 0)`); if the projective form of `φ(A)` or `φ(R)`
+  is not defined (zero denominator, impossible on the prime-order
+  subgroup), fall back to the direct computation on edwards448. Twisted
+  doubling rewritten with 6 additions instead of 8 (opposite factors, same projective
+  point): 274 → 263 ns.
+- **`A` kept decoded with the private key**: the check verification of
+  each signature (fault countermeasure, kept) no longer redecodes
+  the public key; `R` is still decoded from the produced signature. The
+  affine form is derived from `s·B` by inverting the encoding, without
+  a branch (a first version that redecoded `A` exposed, in
+  the *dudect* audit of key creation, the public branch of the square
+  root: |t| up to 4.94).
+- Validation: `curve448::iso_tests::twisted_verification_matches_direct`
+  (valid signatures, `R` shifted by 4-torsion points, `A` with a
+  torsion component, arbitrary `R`, scalars 0 and `L − 1`),
+  `curve25519::tests::edwards64_matches_portable` extended (Straus, both
+  arithmetics, against the old computation), `ec::recode` (width-8 NAF);
+  RFC 8032 vectors, verification rules and signatures identical to
+  OpenSSL. Constant time: Ed25519 `k·B` |t| = 1.18 to 1.98 (5 measurements),
+  Ed448 0.91, X25519 0.58 / 1.53, X448 1.25.
+
+### Not done, with the reason
+
+| Lead | Reason |
+|---|---|
+| Batch verification (Ed25519, Ed448) | A batch equation with random coefficients is not equivalent to OpenSSL's strict verification (small-torsion components, signatures that cancel out): already discarded (§1.1, §1.2). |
+| Ed25519 in AVX-512 IFMA | The field is already in 4 × 64-bit MULX/ADX; an IFMA version would require vectorising independent operations (4 lanes) in the point formulas, with no guaranteed gain given the vector-operation limit measured in batches 7 and 8. |
+| Lazy additions in the 448 field (without a carry pass) | Estimated gain ≈ 10 % on doublings, but requires a proof of the bounds of each product (`u128`); not undertaken without that proof. |
+| ML-DSA NTT in AVX2 only (without AVX-512) | AVX-512 path only; AVX2 processors keep the portable NTT. |
+
+## Batch 10 — AVX-512 ML-KEM, P-256 (2026-12-01)
+
+### Results (op/s, ratio OpenTLS / OpenSSL accelerated)
+
+| Operation | Before | After | OpenSSL | Ratio before → after |
+|---|---:|---:|---:|---|
+| ML-KEM-512 encapsulation / decapsulation | 87 804 / 55 683 | **121 251 – 121 361 / 71 208 – 71 873** | 49 632 – 50 476 / 31 673 – 32 291 | 1.75 / 1.78 → **2.40 – 2.44 / 2.23 – 2.25** |
+| ML-KEM-768 generation / encapsulation / decapsulation | 28 804 / 68 694 / 43 287 | **29 900 – 30 215 / 93 905 – 94 084 / 54 026 – 54 429** | 23 735 – 23 777 / 36 624 – 37 030 / 23 233 – 23 602 | 1.22 / 1.89 / 1.86 → **1.26 – 1.27 / 2.54 – 2.56 / 2.31 – 2.33** |
+| ML-KEM-1024 encapsulation / decapsulation | 53 260 / 33 568 | **68 697 – 70 244 / 40 341 – 40 748** | 27 078 – 27 177 / 17 470 – 17 529 | 1.97 / 1.94 → **2.53 – 2.59 / 2.30 – 2.33** |
+| X25519MLKEM768 encapsulation / decapsulation | 14 258 / 15 191 | **15 467 / 16 153** | 10 752 / 13 424 | 1.33 / 1.14 → **1.44 / 1.20** |
+| SecP256r1MLKEM768 encapsulation / decapsulation | 8 827 / 10 166 | 8 653 / 10 303 | 10 270 / 10 018 | 0.85 / 0.99 → 0.84 / 1.03 (P-256: ≈ 85 % of the time) |
+| P-256 ECDH / signature / verification | 14 882 / 40 342 / 15 189 | unchanged | 22 590 / 54 254 / 17 459 | 0.66 / 0.74 / 0.87 |
+
+### What was implemented
+
+- **ML-KEM NTT and inverse NTT in AVX-512BW** (`arch/x86_64/mlkem_ntt.rs`):
+  32 16-bit coefficients per register, Seiler's "high halves" Montgomery
+  product with `ζ·q⁻¹ mod 2¹⁶` precomputed (same `t` as the
+  scalar code), 16-bit Barrett; levels `len ≥ 32` on whole registers,
+  levels 16 to 2 by `VPERMT2W` grouping over 64 coefficients, per-lane
+  roots and permutations computed at compile time. Inverse NTT
+  0.80 µs and NTT 0.30 µs in scalar code (automatic SSE2 vectorisation);
+  bit-for-bit identical (`pqc::mlkem::tests::ntt_hw_matches_portable`,
+  400 polynomials and extremes).
+- **Batched SamplePolyCBD** (`sample_cbd_batch`): the `2k` (generation)
+  or `2k + 1` (encryption) SHAKE256 PRFs in one 8-lane Keccak batch;
+  7 polynomials 3 657 → 2 858 ns; seeds and streams wiped; equality with
+  separate XOFs (`cbd_batch_matches_single`), encapsulations and keys
+  identical to OpenSSL (`tests/pqc_mlkem.rs`, `tests/pqc_hybrid.rs`).
+- Constant time: ML-KEM-768 decapsulation valid / implicit rejection
+  |t| = 1.48.
+
+### P-256: analysis and discarded attempts
+
+Profile (ns): field product 11.2 in throughput but **16.7 in latency**
+(chain), squaring 9.0, Jacobian doubling 127, complete addition 273;
+ECDH 56 800 = 52 windows × (5 doublings 736 + addition 273 + lookup
+41): **70 % in doublings**, chains of dependent products. The CIOS
+MULX/ADCX/ADOX product has ≈ 80 cycles of latency (carry chains
+of about 16 to 18 cycles per row), the `asm!` kernel alone as well as
+through `Field::mul` (17.4 versus 16.2 ns per chained product): the latency
+is in the kernel, not in the Rust wrapper.
+
+| Attempt | Measurement | Reason |
+|---|---|---|
+| **`n` Jacobian doublings in a single `asm!` block** (product and squaring sequences reused as is, stack work area wiped on exit; bit-for-bit identical) | 5 doublings 720 → 713 ns; ECDH 56.8 → 58.3 µs | No gain: the copies and the dispatch between operations cost almost nothing; the limit is the product's own latency. Removed. |
+| **Inverse modulo `n` by Fermat** (`a^(n−2)`, sliding window, generic MULX/ADX kernel) instead of the binary GCD | 6 589 – 6 909 ns versus 6 362 – 6 589 (k⁻¹ in ECDSA); signature and verification unchanged | 256 chained squarings, limited by the same latency. Removed. |
+
+Catching up with `ecp_nistz256` would require a different organisation of the product
+(short-latency scheduling, values passed in registers from one
+operation to the next like OpenSSL's subroutines); not undertaken
+in this batch.
+
+### X25519, Ed25519, X448
+
+- X25519 (0.86): 4 × 64-bit MULX/ADX ladder (batch 5), same product
+  latency limit; lead: 4 independent products per ladder
+  step in AVX-512 IFMA ("4-lane" vectorisation), a separate project.
+- Ed25519 signature (0.72): bounded by the verification after signing
+  (fault countermeasure, intended); verification alone is at 2.6.
+- X448 (0.96 – 0.99): on par with OpenSSL; 8 × 56-bit representation
+  kept (7 × 64 discarded in batch 6).
+
+## Batch 11 — RSA: critical chain of the IFMA AMM (2026-12-02)
+
+### Results (op/s, ratio OpenTLS / OpenSSL accelerated, 2 measurements)
+
+| Operation | Before | After | OpenSSL | Ratio before → after |
+|---|---:|---:|---:|---|
+| RSA-2048 signature | 3 121 – 3 122 | **3 637 – 3 648** | 3 479 – 3 550 | 0.90 → **1.02 – 1.05** |
+| RSA-2048 verification | 97 902 – 101 198 | **117 733 – 120 377** | 63 197 – 64 532 | 1.55 → **1.86 – 1.87** |
+| RSA-3072 signature / verification | 1 273 – 1 288 / 53 900 – 55 459 | **1 376 – 1 385 / 62 588 – 63 514** | 1 169 – 1 194 / 30 357 – 30 374 | 1.05 / 1.74 → **1.15 – 1.19 / 2.06 – 2.09** |
+| RSA-4096 signature / verification | 597 – 617 / 36 714 – 38 238 | **622 – 648 / 38 171 – 38 880** | 579 – 597 / 17 432 – 17 746 | 1.05 / 2.05 → **1.04 – 1.12 / 2.15 – 2.23** |
+
+Internal measurements (µs): RSA-2048 CRT pair (2 × 1 024 bits)
+293 → 248, 1 024-bit exponentiation alone 245 → 194; RSA-3072
+pairs 714 → 682, RSA-4096 pairs 1 521 → 1 473; complete private
+operation (blinding, CRT, verification with `e`) 326 → 283 at 2 048 bits.
+
+### Analysis
+
+Profile of a signature: the CRT exponentiation takes 92 to 97 % of the time
+(blinding, Garner and verification with the public exponent: the rest).
+Already in place before this batch: CRT and Garner, Montgomery, fixed 5-bit
+window with full table scan, cached blinding
+(`r ← r²`), verification with `e` against faults, IFMA AMM, the two
+CRT halves interleaved (like `rsaz-2k-avx512`).
+
+AMM machine code (1 024-bit pair): loop without any stack
+access, 24 `VPMADD52` per limb, everything in `zmm` registers; measured
+throughput 1 `VPMADD52` zmm per cycle (2 in ymm, i.e. the same number of lanes)
+and a latency of 4 cycles. A single exponentiation cost ≈ 44 cycles per
+limb: the limit was the **latency chain** `T₀ → vmovq → imul →
+vpbroadcastq → madd(N·m) → valignq → madd hi → madd hi → next limb`,
+not the number of instructions.
+
+### What was implemented
+
+- **Short-chain AMM** (`arch/x86_64/modexp_ifma.rs`): `m` computed in
+  scalar code from lane 0 of `T` and `lo₅₂(a₀·bᵢ)` (an independent
+  `IMUL`), without waiting for the vector product `A·bᵢ`; high parts
+  `hi₅₂(A·bᵢ) + hi₅₂(N·m)` and carry accumulated in a separate register,
+  added in a single addition after the shift. Same sums in a
+  different order: same values (`bigint::tests::ifma_pow_matches_portable`,
+  1 024 to 4 096 bits, single instance, CRT pair and variable time, extreme
+  bases; RSA differential tests against OpenSSL).
+- Number of limbs as a constant generic parameter (loop bound known
+  at compile time).
+- Constant time (*dudect*): RSA-2048 OAEP valid / invalid |t| = 1.63,
+  PKCS#1 v1.5 signature 1.32.
+
+### Discarded or not done
+
+| Lead | Measurement or reason |
+|---|---|
+| Full unrolling (constant bound `L`) alone | 1 024-bit pair 301 → 294 µs (noise): the loop was already entirely in registers; it was latency, not loop management, that was the limit. |
+| High parts added to `T` after the shift for 3 072 / 4 096 bits (fewer registers) | 682 → 684 µs and 1 473 → 1 436 µs, within noise: single variant kept. |
+| Dedicated squaring (symmetry `aᵢaⱼ = aⱼaᵢ`) | At 2 048 bits the loop is limited by the latency of computing `m`, which a squaring does not shorten; it can only win at 3 072 and 4 096 bits (`VPMADD52` throughput limit, ≈ 15 % fewer products at best). Non-unrolled version discarded in batch 4 (÷ 2.2); a version generated per size remains to be done. |
+| `VPMADD52` in ymm (like `rsaz-*-ifma256`) | Same lane throughput as zmm on this processor (measured); twice as many instructions and registers. |
+
+## Batch 12 — X25519 in AVX-512 IFMA, lazy additions for Curve448 (2026-12-02)
+
+### Results (op/s, ratio OpenTLS / OpenSSL accelerated, 2 measurements)
+
+| Operation | Before | After | OpenSSL | Ratio before → after |
+|---|---:|---:|---:|---|
+| X25519 | 28 719 | **47 417 – 49 493** | 33 787 – 34 207 | 0.86 → **1.39 – 1.46** |
+| X25519MLKEM768 encapsulation / decapsulation | 15 467 / 16 153 | **20 029 – 20 052 / 21 241 – 21 554** | 10 948 – 10 982 / 13 281 – 13 413 | 1.44 / 1.20 → **1.82 – 1.83 / 1.58 – 1.62** |
+
+Ladder alone (µs): MULX/ADX 4 × 64 bits 33.5; IFMA, first version
+(52-bit limbs, sequential carries) 32.5; **IFMA, 51-bit
+limbs and parallel carries 18.1**; with the final division 20.1.
+
+### What was implemented
+
+- **4-lane IFMA X25519 ladder** (`arch/x86_64/x25519_ifma.rs`): state
+  `[x₂, z₂, x₃, z₃]` in the 4 lanes of one `ymm` per limb; three layers
+  of products per step (`[a², b², d·a, c·b]`, then
+  `[(da + cb)², (da − cb)², aa·bb, e·(bb + 121666e)]`, then
+  `x₁·(da − cb)²`), sums and differences via lane permutations,
+  conditional swap by mask.
+- Representation in **5 limbs of 51 bits**: the `VPMADD52` inputs
+  must have limbs `< 2⁵²` (beyond that, the product is wrong without
+  any error); one bit of headroom allows **a single carry pass, in
+  parallel** over the five limbs, instead of two sequential chains.
+  The first version (52-bit limbs, strict invariant, two sequential
+  passes per operation, columns accumulated serially) was no
+  faster than MULX/ADX: carry chains ≈ 33 cycles, columns of
+  9 dependent `madd` ≈ 36 cycles. Low and high parts of the products
+  accumulated separately (`zₖ = Lₖ + 2Hₖ₋₁`), fold `2²⁵⁵ ≡ 19` at a
+  limb boundary. Bounds detailed in the module documentation.
+- Choice: IFMA if AVX-512F/VL/IFMA, otherwise MULX/ADX, otherwise portable;
+  final division `x₂/z₂` by the existing arithmetic.
+- Validation: `curve25519::tests::ladder_ifma_matches_portable` (306 `u`
+  including `u ≥ p`, bit 255, small-order points, `u = 9`; random
+  scalars and all bits set), RFC 7748 vectors, tests against OpenSSL.
+  Constant time: X25519 fixed / random scalar |t| = 0.64 to 1.31
+  (3 measurements).
+
+### Discarded (measured): lazy additions for Curve448
+
+`add_lazy` / `sub_lazy` (sum without a carry pass, value passed
+directly to a product) were written with their bounds proof:
+reduced value ≤ 2⁵⁶ + 2⁴ per word; sum ≤ 2⁵⁷ + 2⁵, difference
+`a + 2p − b` < 2⁵⁷·⁶; golden product with coefficients ≤ 40B² ≈ 2¹²⁰·⁵ < 2¹²⁸
+and final carry ≤ 16B²/2⁵⁶ ≈ 2⁶³·² < 2⁶⁴; a single lazy
+operation before each product. Test at the bounds (`extreme + extreme`,
+`extreme − 0`) against the reference on canonical forms, passed in
+*release* and in *debug* (checking every arithmetic overflow).
+
+| Attempt | Measurement (A/B, same binary, 3 rounds) | Decision |
+|---|---|---|
+| X448 ladder, the 8 lazy sums and differences | 4 948 – 4 991 versus 5 304 – 5 332 op/s (−6 to −7 %) | Discarded |
+| Ed448 twisted doubling, 3 lazy operations | verification 4 515 – 4 551 versus 4 585 – 4 656 op/s (−1.5 to −2 %) | Discarded |
+
+Fewer instructions but slower on this processor, cause not elucidated
+(scheduling of the compiled code, most likely); code removed, diff kept
+outside the repository.
+
+## Batch 13 — AVX-512 SHA-512, AVX-512VL Keccak, SHA-256 review (2026-12-04)
+
+### Results (MB/s or op/s, ratio OpenTLS / OpenSSL accelerated)
+
+| Algorithm | Before | After | OpenSSL | Ratio before → after |
+|---|---:|---:|---:|---|
+| sha512 | 640 – 642 | **690 – 717** | 724 – 750 | 0.86 → **0.93 – 0.97** |
+| sha384 | 640 | **699 – 727** | 717 – 740 | 0.85 → **0.95 – 1.00** |
+| sha3-256 | 454 – 461 | **654 – 660** | 440 – 454 | 1.02 → **1.44 – 1.49** |
+| sha256 (unchanged) | 1 713 | 1 713 – 1 768 | 1 639 – 1 662 | 1.03 – 1.08 |
+| slh-dsa-shake-128f signature / verification | 79 – 80 / 493 – 516 | **111 / 658** | 26.7 / 460 | 2.95 / 1.13 → **4.15 / 1.43** |
+| ml-kem-768 generation / decapsulation | 29 428 / 51 791 | **32 004 / 56 592** | 24 182 / 23 625 | 1.24 / 2.22 → **1.32 / 2.40** |
+| ml-dsa-65 signature / verification | 8 294 / 66 068 | **8 456 / 69 798** | 1 144 / 6 258 | 7.2 / 10.9 → **7.4 / 11.2** |
+
+ML-KEM, ML-DSA and SLH-DSA: same binary, AVX-512VL Keccak versus BMI
+(`if false &&` toggle), one measurement each.
+
+### What was implemented
+
+- **SHA-512 / SHA-384** (`arch/x86_64/sha512_avx512.rs`, chosen if
+  AVX-512F/BW and BMI2, otherwise the AVX2 kernel from batch 3):
+  - schedule of **four blocks** in `zmm` registers (one 128-bit lane
+    per block; `VPALIGNR` acts lane by lane), σ₀ and σ₁ via
+    `VPRORQ` + `VPTERNLOGQ` (4 instructions instead of 9), `Wₜ + Kₜ`
+    stored as 64-byte rows in a single write;
+  - 80 rounds per block in an unrolled `asm!`, state in `r8`–`r15`
+    renamed on every round, imposed order (`h + Wₜ + Kₜ + Ch` formed during
+    Σ₁(e)), OpenSSL's `Maj`; remainder of 1 to 3 blocks padded by
+    repeating the last one for the schedule.
+  - Validation: `arch::tests::sha512_avx512_matches_portable_bit_for_bit`
+    (0 to 40 blocks, 255, 1 024), KAT.
+- **Single-state Keccak-f[1600]** (`arch/x86_64/keccak_avx512.rs`, chosen if
+  AVX-512F/VL, otherwise BMI1/BMI2): one lane per `xmm` register (32
+  registers with AVX-512VL: neither copies nor spills), π = renaming,
+  θ and χ via `VPTERNLOGQ`, ρ via `VPROLQ`; ≈ 95 logical operations per
+  round on the three vector ports. 929 cycles per permutation versus
+  1 309 with BMI (−29 %). Serves SHA3, non-batched SHAKE (ML-KEM, ML-DSA,
+  SLH-DSA), HMAC-SHA3. Validation:
+  `arch::tests::keccak_avx512_matches_portable` (200 chained states), KAT.
+
+### SHA-512 analysis
+
+Cycle probe (frequency measured by a chain of dependent
+additions): rounds alone cost **8.4 cycles per round** for
+24 micro-operations (≈ 2.9 µop/cycle), far from the theoretical bounds
+(critical chain 5 cycles, ports 6 cycles). Every µop added to the round costs
+roughly proportionally: the practical limit is µop throughput,
+not latency nor the front end (loops of 8 and 16 rounds fitting in the
+µop cache: same speed). OpenSSL's round (`bodyx_00_15`: Σ₀
+deferred to the next round, `Ch` via `ANDN` + additions via `LEA`) measures
+**9.2 cycles** in the same probe: our rounds are faster than
+its own, the remaining deviation is the cost of the schedule (rounds alone 766 MB/s;
+schedule alone, 4 blocks, 5 500 MB/s; the two passes do not overlap:
+1/(1/766 + 1/5 500) ≈ 672). OpenSSL is at ≈ 9.6 cycles per round
+schedule included.
+
+### Discarded (measured) in this batch
+
+| Attempt | Measurement (A/B, same binary) | Decision |
+|---|---|---|
+| SHA-512: 80 rounds in `asm!` with fixed registers, AVX2 schedule in a separate pass | 639 – 647 versus 636 – 651 MB/s | Discarded (tie) |
+| SHA-512: one `asm!` per round (registers chosen by LLVM) in the interleaved AVX2 kernel | 625 – 641 versus 627 – 648 | Discarded |
+| SHA-512: AVX-512VL σ₀/σ₁ in the AVX2 kernel (2 blocks) | 640 – 656 versus 652 – 662 | Discarded |
+| SHA-512: `e → e′` chain shortened to 4 cycles (+2 additions); additive Maj `(a ∧ (b ⊕ c)) + (b ∧ c)` | 8.8 and 10.0 – 10.3 versus 8.4 cycles/round | Discarded |
+| SHA-512: OpenSSL's round (deferred Σ₀, `ANDN`, `LEA`) | 9.1 – 9.3 versus 8.4 – 8.6 cycles/round | Discarded |
+| SHA-512: schedule of the next group interleaved in Rust between 8-round `asm!` blocks | 541 – 558 versus 690 – 709 MB/s (state saved on the stack at each `asm!` block) | Discarded |
+| SHA-512: same interleaving **inside** the `asm!` (8 pairs per block, `zmm16`–`23`, addresses in `xmm15`) | 696 – 718 versus 693 – 709 MB/s | Discarded (≤ 2 %, within noise, a lot more `unsafe`) |
+| Keccak: one state row per `zmm` (θ and χ lane by lane, π via `VPERMQ` + transposition in 12 `VPERMT2Q`) | 969 cycles/permutation, SHA3-256 604 – 623 versus 654 – 660 MB/s | Discarded: 19 permutations per round, all on port 5, serialised level by level (≈ 40 cycles/round, model verified by removing the stages one by one) |
+
+### SHA-256: no change
+
+SHA-NI at 1.03 – 1.08: both implementations are bounded by
+`SHA256RNDS2` on the state chain (a single chain per message).
+Multi-buffer (8 or 16 messages per register) only helps batched uses;
+SLH-DSA-SHA2 already signs 2.5 times faster than OpenSSL.
+
+### Not done, with the reason
+
+- SHA512-NI (`VSHA512RNDS2`, Arrow Lake / Lunar Lake): absent from this
+  processor; path not added without an executed test (Intel SDE required).
+- ARMv8.2 SHA3 (`EOR3`, `RAX1`, `XAR`, `BCAX`) and ARMv8.2 SHA-512: no
+  ARM hardware to run the tests; not written.
+
+## Batch 14 — Ed25519 in AVX-512 IFMA, AVX2 fallbacks for ML-DSA and Keccak (2026-12-05)
+
+### Results (op/s, three measurements)
+
+| Algorithm | Before | After | OpenSSL | Ratio before → after |
+|---|---:|---:|---:|---|
+| Ed25519 signature (anti-fault verification included) | 21 330 – 21 490 | **26 750 – 27 120** | 30 117 | 0.71 → **0.89 – 0.90** |
+| Ed25519 verification | 25 800 – 26 370 | **29 430 – 32 820** | 10 555 | 2.4 – 2.5 → **2.8 – 3.1** |
+
+Detail per step (averages over 20 000 calls): `k·B` 7.8 → 5.0 µs, Straus
+(verification) 28.5 → 22.4 µs; decoding of `A` (3.9 µs) and encoding
+(3.0 µs) unchanged.
+
+Fallbacks **without AVX-512** (measured on the same machine by disabling the
+AVX-512 paths, `if false &&` toggle):
+
+| Algorithm | Portable (BMI Keccak) | AVX2 NTT | NTT + AVX2 Keccak x4 | AVX-512 (reference) |
+|---|---:|---:|---:|---:|
+| ml-dsa-44 generation / signature / verification | 3 057 / 5 322 / 46 214 | — | **4 995 / 8 999 / 80 218** | 6 138 / 11 969 / 87 582 |
+| ml-dsa-65 generation / signature / verification | 2 165 / 3 533 / 36 662 | 2 832 / 5 767 / 61 278 | **3 380 / 6 480 / 61 682** | 4 182 / 8 293 / 68 351 |
+| ml-dsa-87 generation / signature / verification | 1 846 / 3 661 / 25 995 | — | **2 975 / 6 126 / 45 894** | 3 597 / 7 870 / 51 801 |
+| ml-kem-768 generation / encapsulation / decapsulation (AVX-512 NTT) | 22 531 / 75 581 / 49 441 (BMI Keccak) | — | **26 624 / 85 009 / 54 560** (AVX2 Keccak x4) | — |
+
+### What was implemented
+
+- **Ed25519, 4-lane Edwards formulas** (`arch/x86_64/ed25519_ifma.rs`,
+  chosen if AVX-512F/VL/IFMA): `(X, Y, Z, T)` in the four lanes of a
+  `ymm`, field from batch 12 (5 × 51 bits, parallel carries). Addition
+  with a cached point `[Y − X, Y + X, 2Z, 2dT]` and doubling in **two
+  vector products** each (Hisil–Wong–Carter–Dawson §3.1/§3.3,
+  curve25519-dalek approach); the Niels points of the fixed table
+  are stored as cached points with `Z = 1` (`[y − x, y + x, 2,
+  2dxy]`, the product by 2 is free in its lane). Serves `k·B`
+  (signing, key generation, X25519 public key: full read
+  of each row by masks, negation by mask, masked neutral element
+  `(0 : λ : λ : 0)`) and Straus (verification, variable time). Same
+  tables, same recoding, identical encodings. Validation:
+  `curve25519::tests::edwards_ifma_matches_portable` (85 scalars including
+  extremes, Straus on 86 points), RFC 8032 vectors and comparison with
+  OpenSSL. *dudect* audit: `k·B` |t| = 1.95, X25519 public key |t| =
+  1.58 (threshold 4.5).
+- **ML-DSA, AVX2 NTT and products** (`arch/x86_64/mldsa_ntt_avx2.rs`,
+  chosen without AVX-512F): 8 coefficients per register, same formulas
+  as the portable and AVX-512 versions; levels `len ≥ 8` on whole
+  registers, `len ∈ {4, 2, 1}` in packets of 16 with two `VPERMD` and a
+  blend (no `VPERMT2D` in AVX2); final subtraction of the products
+  via `VPCMPGTQ` (no `VPSRAQ`). Validation:
+  `pqc::mldsa::tests::ntt_avx2_matches_portable`.
+- **Keccak, four AVX2 states** (`arch/x86_64/keccak_x4_avx2.rs`):
+  the eight-state interface calls the kernel on each half, without
+  copying; rotations via two shifts and an OR, χ via `VPANDN`.
+  Validation: `digest::sha3::batch_tests::batched_shake_avx2_matches_scalar`.
+
+### Discarded (measured) in this batch
+
+| Attempt | Measurement | Decision |
+|---|---|---|
+| Ed25519 IFMA: dedicated vector squaring in the doubling (30 `VPMADD52` instead of 50) | Straus 23.9 versus 22.4 µs | Discarded (tie: the products are not the bottleneck; ≈ 400 vector instructions per addition, of which ≈ 100 are products) |
+| Ed25519 IFMA: operands assembled via `VPERMT2Q` (one per limb instead of permutation + blend) | 23.3 versus 22.4 µs | Discarded (tie) |
+| Ed25519 IFMA: two sets of accumulators in the product (chains of 3 `VPMADD52` instead of 5) | 24.3 versus 22.4 µs | Discarded (tie): the addition → product → carry chain remains serial from one point operation to the next |
+| Ed25519: batch verification | not written | Batching is only fast with the cofactored equation, which accepts signatures that OpenSSL's strict verification refuses (order-8 component); strict batch = proof that `A` and `R` have no torsion, at least as expensive as individual verification. Decision upheld (`curve25519` header, §1.1/§1.2) |
+
+### Not done, with the reason
+
+- aarch64 (`MUL`/`UMULH`, NEON): no ARM hardware or emulator
+  to run the tests; not written.
+- ML-KEM NTT in AVX2: outside this batch (requested: ML-DSA and Keccak).
+
+## Batch 15 — AES-SIV, AES-KW, Argon2, AES-192 key schedule (2026-12-05)
+
+Primitives added to the base the same day (decisions.md §1.17) and still
+little or not accelerated.
+
+### Results
+
+| Measurement | Before | After | OpenSSL |
+|---|---:|---:|---:|
+| AES-SIV-128, 16 KiB (MB/s) | 319 | **1 724** | 1 560 |
+| AES-SIV-256, 16 KiB (MB/s) | 307 | **1 321** | 1 190 |
+| AES-SIV-128, 64 bytes (MB/s) | — | **181** | 49 |
+| AES-128-WRAP / WRAP-INV, 32-byte key (ns) | 481 / 460 | **188 / 180** | — |
+| AES-256-WRAP / WRAP-INV, 32-byte key (ns) | 559 / 535 | **248 / 249** | — |
+| Argon2d / 2i / 2id, m = 64 MiB, t = 3, p = 1 (ms) | 157 / 158 / 154 | **97 / 94 / 94** | 140 / 130 / 130 |
+| `Aes::new` AES-192 (ns) | 554 | **218** | — |
+
+### What was implemented
+
+- **AES-SIV**: encryption via the GCM CTR32 stream (AES-NI / VAES),
+  exact for any message of fewer than 2³¹ blocks since RFC 5297 clears
+  bits 31 and 63 of the counter (§2.5); beyond that, generic 128-bit
+  CTR. CMAC: CBC-MAC chain with round keys loaded once
+  (`BlockCipher::cbc_mac`, `aes_ni::cbc_mac`).
+- **AES-KW / KWP, forward and inverse**: whole W / W⁻¹ loop in
+  AES-NI (`aes_ni::kw_wrap` / `kw_unwrap`), keys and `A` in registers;
+  ≈ 35 cycles per step, the latency of one AES encryption (each step depends
+  on the previous one).
+- **Argon2**: `G` compression in AVX2 (`arch/x86_64/argon2_avx2.rs`),
+  layout of the authors' optimised code (two rows or two columns
+  per pass, `VPERM2I128` for the columns).
+- **AES-192**: key schedule via `AESKEYGENASSIST` (`SubWord` / `RotWord`
+  by the instruction, words XORed).
+- Validation: `cipher::aes::batch_tests::cmac_and_keywrap_hardware_match_portable`,
+  `hardware_key_schedule_matches_portable` (192 bits included),
+  `kdf::argon2::tests::fill_block_avx2_matches_portable`, RFC 5297,
+  RFC 3394 / 5649, RFC 9106 vectors and comparisons with OpenSSL.
+
+### Discarded (measured)
+
+| Attempt | Measurement | Decision |
+|---|---|---|
+| Argon2: AVX-512VL variant (`VPRORQ` rotations instead of `VPSHUFB`) | 92.5 – 95.2 versus 93.6 – 97.2 ms | Discarded (≤ 2 %): the computation is memory-bound |
+| AES-KW: first kernel with byte-by-byte copies of `A ‖ R` at each step | 406 ns | Replaced by `A` in a register (188 ns) |
+
+## Remaining (next batches)
+
+| Primitive | Current ratio | Lead |
+|---|---:|---|
+| Ed25519 signature | 0.89 – 0.90 | 4-lane IFMA formulas (batch 14); still bounded by the verification after signing, intended (decision 1.1); verification alone is at 2.8 – 3.1 |
+| Ed448 signature / verification | 0.72 / 0.85 – 0.92 | Straus and twisted curve done (batch 9); lazy additions proven but slower (batch 12); verification after signing intended |
+| P-256 signature / ECDH / verification | 0.74 / 0.66 / 0.87 | merged formulas in assembly tried without gain (batch 10): the limit is the latency of the MULX/ADX product |
+| AES-GCM | 0.97 – 0.98 | stitched in batch 7; opening in two passes (security rule) |
+| ChaCha20-Poly1305 | 0.87 – 0.90 | stitched `asm!` loop discarded (batch 8: same ports); what remains is the deviation of the ChaCha20 (0.86 – 0.92) and Poly1305 kernels |
+| SHA-512 / SHA-384 | 0.93 – 1.00 | rounds already faster than OpenSSL's (batch 13); what remains is the cost of the schedule; SHA512-NI (Arrow Lake and later) to test under Intel SDE |
+| ML-DSA key generation | 0.60 – 0.88 | sign + verify consistency test (FIPS 140-3 IG 10.3.A) kept; signing and verification 6 to 12 times faster than OpenSSL |
+| SecP256r1MLKEM768 encapsulation | 0.84 | latency of the P-256 product (`ecp_nistz256` organisation), frozen |
+| X25519 (1.4 – 1.5), X25519MLKEM768 (1.6 – 1.8), ML-KEM (2.3 – 2.6), ML-DSA signature/verification, SLH-DSA, SHA3-256 (1.44 – 1.49), SHA-256 (1.03 – 1.08), RSA (signature 1.02 – 1.19, verification 1.9 – 2.2) | 1.02 – 12 | already faster than OpenSSL |

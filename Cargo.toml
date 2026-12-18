@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/crypto-core",
+    "crates/formats-store",
+    "crates/pki-x509",
+    "crates/tls-proto",
+    "crates/compat-openssl",
+    "crates/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+repository = ""
+authors = ["OpenTLS contributors"]
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+# "Zero panic" policy (CLAUDE.md §0.1).
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+# `unsafe` policy (decisions.md §1.4).
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+# Complete documentation for reviewers (decisions.md §1.8).
+missing_docs_in_private_items = "warn"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+debug = "line-tables-only"
+
+[profile.bench]
+inherits = "release"

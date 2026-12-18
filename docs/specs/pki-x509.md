@@ -1,0 +1,79 @@
+# Specification — `pki-x509` (v1 active)
+
+`pki-x509` handles parsing, building, serialisation and validation of X.509 v3 certificates, certificate signing requests (CSRs), certification chains, extensions and revocation status (CRL / OCSP).
+
+- **Dependencies**: builds on `crypto-core` (signatures, hashes, keys) and `formats-store` (strict DER, PEM, SPKI, `display`); depends on neither `tls-proto`, `compat-openssl` nor `cli`.
+- **Safety & performance**: `#![forbid(unsafe_code)]` mandatory; no `unwrap`/`expect`/`panic!`/`slice[i]` in production; *zero-copy* parsing over `&[u8]` slices; immutable `Send + Sync` structures allowing parallel validation without a global lock; no blocking network call on the hot path.
+
+---
+
+## 1. X.509 v3 certificates & PKCS#10 CSRs
+
+### 1.1 X.509 v3 certificates (*RFC 5280*)
+- **Version & encoding**: **strict DER** (non-canonical BER forms or trailing bytes rejected). Issuance emits version `v3` (`2` in ASN.1 encoding) unless `v1` is requested explicitly without extensions; reading accepts v1–v3 like OpenSSL (legacy v1 trust anchors): in path validation a v1 certificate can only be a self-signed anchor or a leaf (see §7).
+- **Mandatory fields**: `version`, `serialNumber` (positive, non-zero integer **at issuance**; read and validated as encoded, see §7), `signature` (consistency between the `signatureAlgorithm` inside `TBSCertificate` and the outer envelope), `issuer`, `validity` (`notBefore` / `notAfter`), `subject`, `subjectPublicKeyInfo`, and v3 `extensions`.
+- **Allowed algorithms**: strictly reject any certificate or intermediate signature using `MD5` or `SHA-1`, or an RSA key `< 2048` bits. Accept only keys/signatures from the active scope (`P-256/384`, `Ed25519/Ed448`, `RSA-PSS` / `RSASSA-PKCS1-v1_5` with SHA-2 $\ge 2048$ bits, `ML-DSA`, `SLH-DSA`).
+
+### 1.2 Certificate signing requests — CSR (*RFC 2986*)
+- Parsing and generation of `CertificationRequest` in strict DER / PEM (`CERTIFICATE REQUEST`).
+- Systematic verification of the CSR's cryptographic signature with the public key it contains (`subjectPublicKeyInfo`) before any use.
+
+---
+
+## 2. X.509 v3 extensions & *fail-closed* rules
+
+- **`critical` flag**: any unknown or unsupported extension marked `critical` must fail validation (`fail-closed`).
+- **`Basic Constraints`**:
+  - Every certificate used as a certification authority (CA) must carry `BasicConstraints` with `cA = true`. Exception kept for OpenSSL compatibility (§7): outside `x509_strict`, a trust anchor (or the top certificate of the chain) without `BasicConstraints` is accepted as a CA if it is a v1 self-signed root or carries `keyUsage` with `keyCertSign` (or Netscape CA bits).
+  - An end-entity (*leaf*) certificate must not be treated as a CA (`cA` absent or `false`).
+  - Strictly enforce `pathLenConstraint` on subordinate intermediate CAs.
+- **`Key Usage`**: check consistency with the required usage (`keyCertSign` to sign certificates, `cRLSign` to sign CRLs, `digitalSignature` for TLS authentication/signing).
+- **`Extended Key Usage` (`EKU`)**: filter by expected usage (`serverAuth`, `clientAuth`, `codeSigning`, `OCSPSigning`, etc.); `anyExtendedKeyUsage` has a **fixed behaviour**, identical to OpenSSL 4.0 (which has no flag for it): it satisfies no specific purpose (`xku_reject`), and a `codesign` leaf carrying it is refused; there is no configuration knob (see §7).
+- **`Subject Alternative Name` (`SAN`)**:
+  - Apply strict verification per **RFC 9525** (`dNSName` with strict *wildcard* rules, IPv4/IPv6 `iPAddress`).
+  - **No fallback to the `CommonName` (`CN`)** for host/service identity.
+- **`Name Constraints`**: apply `permittedSubtrees` and `excludedSubtrees` (DNS, IP, email, DN) to certificates issued by a constrained CA.
+- **Key identifiers (`SKI` / `AKI`)**: check `AKI` / `SKI` matching when present.
+
+---
+
+## 3. Chain validation & trust stores
+
+- **Path building and verification**:
+  - Validate from explicit trust anchors (*Trust Anchors* / *Root CAs*) and the supplied intermediate certificates.
+  - Support multiple paths (e.g. *cross-signing* or intermediate certificate renewal) and reject if no valid path is found.
+  - Check `notBefore` and `notAfter` against the supplied/system reference time.
+- **Trust stores**: loading of PEM bundles (`CAfile`) and directories (`CApath` / subject hash); no automatic network download (`AIA` `caIssuers`) in the validation core.
+
+---
+
+## 4. Revocation (CRL & OCSP — *RFC 5280* / *RFC 6960*)
+
+- **CRL v2** (v1 CRLs without extensions are also read and used, like OpenSSL, see §7): check the DER encoding, the signature of the authorised issuer (with `cRLSign` if applicable), the time window (`thisUpdate` / `nextUpdate`) and whether the certificate's serial number is among the revoked entries.
+- **OCSP**: parsing and generation of OCSP requests/responses, verification of the responder signature (`OCSPSigning` or issuer), freshness check (`thisUpdate` / `nextUpdate`) and support for *nonce* / *stapled* response supplied by the caller.
+- **Network decoupling**: `pki-x509` evaluates CRLs/OCSP responses supplied in memory or locally; any HTTP/LDAP retrieval belongs to a higher layer or to the CLI/application.
+
+---
+
+## 5. `display` module & tests
+
+- **Shared display**: text printing functions for certificates/CSRs/CRLs (`X509_print_ex` and equivalents shared between `cli` and `compat-openssl`) live in a `display` submodule of `pki-x509`.
+- **Tests & fuzzing**: test expired/future certificates, cyclic or truncated chains, exceeded `pathLen`, unknown critical extensions, invalid `SAN`s, revoked or badly signed CRL/OCSP, with differential comparison against `openssl` and under *fuzzing* (`fuzz/`).
+
+## 6. Advanced requirements (bounded building, RFC 9525, diagnostics & determinism)
+
+- **Bounded chain building & anti-explosion**: frame path resolution with strict limits on depth and explored candidates (notably with multiple intermediate certificates or *cross-signing*), reject any cycle, check consistency of signature cryptographic parameters and require an explicit validation time to guarantee reproducible results.
+- **Strengthened identity and constraint rules**: apply `RFC 9525` (`SAN` mandatory, no `CN` fallback, strict *wildcard* rules and IPv4/IPv6 normalisation), check `EKU` consistency along the chain (including targeted usages such as `RFC 9336`), apply `NameConstraints` (`permittedSubtrees` / `excludedSubtrees`). `SCT`s (*Certificate Transparency*) stay deferred (CLAUDE.md §0.4): only the `X509_V_ERR_NO_VALID_SCTS` error code exists, for the ABI.
+- **Precise error diagnostics & `fail-closed`**: expose typed, unambiguous error reasons (expiry, validity window, `pathLen`, unhandled critical extension, `SAN`/`EKU`/`NameConstraints` violation, invalid signature, CRL/OCSP status), never relaxing the policy in case of ambiguity or missing revocation evidence when the policy requires it.
+
+## 7. Implemented behaviour & documented deviations from OpenSSL
+
+- **Key security floor (always on)**: every key of the chain must decode and be allowed by the key policy (RSA ≥ 2048 bits, P-256 / P-384, X25519 / X448, Ed25519 / Ed448, ML-DSA, SLH-DSA, ML-KEM). Otherwise the leaf fails with `X509_V_ERR_EE_KEY_TOO_SMALL` (depth 0, before chain building) and an issuer or anchor with `X509_V_ERR_CA_KEY_TOO_SMALL`. OpenSSL applies this check only with `-auth_level` ≥ 1; the RSA results match `openssl verify -auth_level 2`, removed curves (P-224, P-521, secp256k1, Brainpool) are refused whatever the level.
+- **Serial numbers**: the certificate builder refuses to emit a zero or negative serial (`Error::InvalidSerialNumber`); OpenSSL emits them. Reading and path validation accept them, even with `x509_strict`, like OpenSSL 4.0 (which has no verification code for them).
+- **Explicit validation time**: `VerifyParams::time` drives every time check of a verification — certificate dates, CRL windows, OCSP response freshness and the OCSP responder chain. `None` keeps OpenSSL's default (system clock, read once per verification) for compatibility; callers needing reproducible results set it. OpenSSL checks OCSP responses against the system clock even with `-attime` (deviation).
+- **RFC 9336 `id-kp-documentSigning`**: exposed as `extension::oids::DOCUMENT_SIGNING` and read like any extended usage. OpenSSL 4.0 has no name and no `X509_PURPOSE` for it, so it is displayed in dotted form, refused by name in `-addext`, and satisfies no verification purpose (a leaf restricted to it fails `sslserver` / `sslclient`, passes `any`), exactly as OpenSSL; applications needing document signing check the EKU themselves.
+- **`anyExtendedKeyUsage`**: never accepted in place of a specific usage (fixed, OpenSSL `xku_reject` semantics); no `VerifyParams` option, since OpenSSL offers none.
+- **Bounded chain building & cycles**: depth limited by `VerifyParams::depth` (100 by default, `X509_V_ERR_CERT_CHAIN_TOO_LONG`); at most 4096 issuer candidates examined per verification (same code when exhausted; OpenSSL has no such bound); a trusted issuer already in the chain stops building with `X509_V_ERR_PATH_LOOP`, where OpenSSL walks the cycle to the depth limit (`CERT_CHAIN_TOO_LONG` at depth 101). Untrusted certificates are used at most once, as in OpenSSL, so they cannot loop.
+- **Issuance key check**: `CertBuilder::sign` refuses a subject SPKI that does not decode into an allowed key (malformed, unknown algorithm, RSA < 2048 bits, removed curve); OpenSSL certifies such keys.
+- **Anchors without `BasicConstraints`** (deliberate deviation from §2, mirroring OpenSSL): outside `x509_strict`, `X509_check_ca`'s "probable CA" values (v1 self-signed root, `keyUsage keyCertSign` without `basicConstraints`, `nsCertType` CA bits) are accepted for the top of the chain; intermediates always need `cA = TRUE`. With `x509_strict` every CA needs `cA = TRUE` (`X509_V_ERR_INVALID_CA`).
+- **CRL versions**: v1 CRLs (no extensions) are read and applied, as in OpenSSL; extensions require v2.

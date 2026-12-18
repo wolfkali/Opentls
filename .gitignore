@@ -1,0 +1,60 @@
+# Build output (also holds target/opentls/libcrypto.so.4 and libssl.so.4)
+/target/
+**/*.rs.bk
+
+# Fuzzing (see also fuzz/.gitignore)
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
+/fuzz/coverage/
+
+# Profiling, coverage and crash output
+*.profraw
+*.profdata
+perf.data
+perf.data.old
+flamegraph.svg
+core
+core.[0-9]*
+vgcore.*
+
+# Python helpers (scripts/, tools/)
+__pycache__/
+*.py[cod]
+
+# Compiled differential tests built outside target/
+*.o
+*.so
+*.so.*
+*.a
+
+# Keys, certificates and containers: never commit real secrets (CLAUDE.md §1).
+# Test vectors live as text under tests/; add an explicit exception if a
+# binary fixture is ever needed.
+*.pem
+*.key
+*.der
+*.crt
+*.cer
+*.csr
+*.p12
+*.pfx
+*.p8
+*.jks
+SSLKEYLOGFILE
+*.keylog
+
+# Local environment
+.env
+.env.*
+.claude/settings.local.json
+.claude/worktrees/
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+

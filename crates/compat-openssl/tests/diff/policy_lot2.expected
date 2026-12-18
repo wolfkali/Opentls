@@ -1,0 +1,256 @@
+== refused fetch
+fetch(AES-128-CBC)=non-NULL [fetch]
+byname(AES-128-CBC)=non-NULL [byname]
+fetch(des-ede3-cbc)=NULL [fetch] {error:0308010C:digital envelope routines::unsupported|des-ede3-cbc (DES / 3DES) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+byname(des-ede3-cbc)=NULL [byname] {error:0308010C:digital envelope routines::unsupported|des-ede3-cbc (DES / 3DES) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+fetch(RC4)=NULL [fetch] {error:0308010C:digital envelope routines::unsupported|RC4 is prohibited by the OpenTLS security policy: broken stream cipher (keystream biases); use an AEAD}
+byname(RC4)=NULL [byname] {error:0308010C:digital envelope routines::unsupported|RC4 is prohibited by the OpenTLS security policy: broken stream cipher (keystream biases); use an AEAD}
+fetch(aes-256-ecb)=NULL [fetch] {error:0308010C:digital envelope routines::unsupported|aes-256-ecb (ECB mode) is prohibited by the OpenTLS security policy: ECB leaks plaintext patterns; use an AEAD}
+byname(aes-256-ecb)=NULL [byname] {error:0308010C:digital envelope routines::unsupported|aes-256-ecb (ECB mode) is prohibited by the OpenTLS security policy: ECB leaks plaintext patterns; use an AEAD}
+fetch(ChaCha20)=NULL [fetch] {error:0308010C:digital envelope routines::unsupported|ChaCha20 (raw ChaCha20 / AES-CBC-HMAC (MAC-then-encrypt)) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+byname(ChaCha20)=NULL [byname] {error:0308010C:digital envelope routines::unsupported|ChaCha20 (raw ChaCha20 / AES-CBC-HMAC (MAC-then-encrypt)) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+fetch(AES-128-CTR)=NULL [fetch] {error:0308010C:digital envelope routines::unsupported|AES-128-CTR (unauthenticated cipher mode (CBC, CTS, CTR, CFB, OFB, XTS)) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+byname(AES-128-CTR)=NULL [byname] {error:0308010C:digital envelope routines::unsupported|AES-128-CTR (unauthenticated cipher mode (CBC, CTS, CTR, CFB, OFB, XTS)) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+fetch(aes-128-ccm)=NULL [fetch] {error:0308010C:digital envelope routines::unsupported|aes-128-ccm (CCM / OCB) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+byname(aes-128-ccm)=NULL [byname] {error:0308010C:digital envelope routines::unsupported|aes-128-ccm (CCM / OCB) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+fetch(AES-256-OCB)=NULL [fetch] {error:0308010C:digital envelope routines::unsupported|AES-256-OCB (CCM / OCB) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+byname(AES-256-OCB)=NULL [byname] {error:0308010C:digital envelope routines::unsupported|AES-256-OCB (CCM / OCB) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+fetch(aes-128-xts)=NULL [fetch] {error:0308010C:digital envelope routines::unsupported|aes-128-xts (unauthenticated cipher mode (CBC, CTS, CTR, CFB, OFB, XTS)) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+byname(aes-128-xts)=NULL [byname] {error:0308010C:digital envelope routines::unsupported|aes-128-xts (unauthenticated cipher mode (CBC, CTS, CTR, CFB, OFB, XTS)) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+fetch(BF-CBC)=NULL [fetch] {error:0308010C:digital envelope routines::unsupported|BF-CBC (Blowfish) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+byname(BF-CBC)=NULL [byname] {error:0308010C:digital envelope routines::unsupported|BF-CBC (Blowfish) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+fetch(CAMELLIA-256-CBC)=NULL [fetch] {error:0308010C:digital envelope routines::unsupported|CAMELLIA-256-CBC (Camellia) is prohibited by the OpenTLS security policy: block cipher removed from OpenTLS (out of scope); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+byname(CAMELLIA-256-CBC)=NULL [byname] {error:0308010C:digital envelope routines::unsupported|CAMELLIA-256-CBC (Camellia) is prohibited by the OpenTLS security policy: block cipher removed from OpenTLS (out of scope); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+fetch(ARIA-128-GCM)=NULL [fetch] {error:0308010C:digital envelope routines::unsupported|ARIA-128-GCM (ARIA) is prohibited by the OpenTLS security policy: block cipher removed from OpenTLS (out of scope); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+byname(ARIA-128-GCM)=NULL [byname] {error:0308010C:digital envelope routines::unsupported|ARIA-128-GCM (ARIA) is prohibited by the OpenTLS security policy: block cipher removed from OpenTLS (out of scope); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+fetch(SM4-GCM)=NULL [fetch] {error:0308010C:digital envelope routines::unsupported|SM4-GCM (SM4) is prohibited by the OpenTLS security policy: block cipher removed from OpenTLS (out of scope); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+byname(SM4-GCM)=NULL [byname] {error:0308010C:digital envelope routines::unsupported|SM4-GCM (SM4) is prohibited by the OpenTLS security policy: block cipher removed from OpenTLS (out of scope); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+fetch(SEED-CBC)=NULL [fetch] {error:0308010C:digital envelope routines::unsupported|SEED-CBC (SEED) is prohibited by the OpenTLS security policy: block cipher removed from OpenTLS (out of scope); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+byname(SEED-CBC)=NULL [byname] {error:0308010C:digital envelope routines::unsupported|SEED-CBC (SEED) is prohibited by the OpenTLS security policy: block cipher removed from OpenTLS (out of scope); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+fetch(IDEA-CBC)=NULL [fetch] {error:0308010C:digital envelope routines::unsupported|IDEA-CBC (IDEA) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+byname(IDEA-CBC)=NULL [byname] {error:0308010C:digital envelope routines::unsupported|IDEA-CBC (IDEA) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+fetch(CAST5-CBC)=NULL [fetch] {error:0308010C:digital envelope routines::unsupported|CAST5-CBC (CAST5 (CAST-128)) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+byname(CAST5-CBC)=NULL [byname] {error:0308010C:digital envelope routines::unsupported|CAST5-CBC (CAST5 (CAST-128)) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+fetch(RC2-CBC)=NULL [fetch] {error:0308010C:digital envelope routines::unsupported|RC2-CBC (RC2) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+byname(RC2-CBC)=NULL [byname] {error:0308010C:digital envelope routines::unsupported|RC2-CBC (RC2) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+fetch(RC5-CBC)=NULL [fetch] {error:0308010C:digital envelope routines::unsupported|RC5-CBC (RC5) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+byname(RC5-CBC)=NULL [byname] {error:0308010C:digital envelope routines::unsupported|RC5-CBC (RC5) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+fetch(AES-128-CBC-HMAC-SHA256)=NULL [fetch] {error:0308010C:digital envelope routines::unsupported|AES-128-CBC-HMAC-SHA256 (raw ChaCha20 / AES-CBC-HMAC (MAC-then-encrypt)) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+byname(AES-128-CBC-HMAC-SHA256)=NULL [byname] {error:0308010C:digital envelope routines::unsupported|AES-128-CBC-HMAC-SHA256 (raw ChaCha20 / AES-CBC-HMAC (MAC-then-encrypt)) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+fetch(NULL)=NULL [fetch] {error:0308010C:digital envelope routines::unsupported|NULL is not provided by OpenTLS (outside the supported algorithm set)}
+byname(NULL)=NULL [byname] {error:0308010C:digital envelope routines::unsupported|NULL is not provided by OpenTLS (outside the supported algorithm set)}
+== refused constructors
+EVP_aes_128_cbc()=non-NULL [EVP_aes_128_cbc]
+  init=0 [init] {error:0308010C:digital envelope routines::unsupported|AES-128-CBC (unauthenticated cipher mode (CBC, CTS, CTR, CFB, OFB, XTS)) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+EVP_aes_256_ecb()=non-NULL [EVP_aes_256_ecb] {error:0308010C:digital envelope routines::unsupported|AES-256-ECB (ECB mode) is prohibited by the OpenTLS security policy: ECB leaks plaintext patterns; use an AEAD}
+  init=0 [init] {error:0308010C:digital envelope routines::unsupported|AES-256-ECB (ECB mode) is prohibited by the OpenTLS security policy: ECB leaks plaintext patterns; use an AEAD}
+EVP_aes_128_ctr()=non-NULL [EVP_aes_128_ctr] {error:0308010C:digital envelope routines::unsupported|AES-128-CTR (unauthenticated cipher mode (CBC, CTS, CTR, CFB, OFB, XTS)) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+  init=0 [init] {error:0308010C:digital envelope routines::unsupported|AES-128-CTR (unauthenticated cipher mode (CBC, CTS, CTR, CFB, OFB, XTS)) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+EVP_aes_256_cfb128()=non-NULL [EVP_aes_256_cfb128] {error:0308010C:digital envelope routines::unsupported|AES-256-CFB (unauthenticated cipher mode (CBC, CTS, CTR, CFB, OFB, XTS)) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+  init=0 [init] {error:0308010C:digital envelope routines::unsupported|AES-256-CFB (unauthenticated cipher mode (CBC, CTS, CTR, CFB, OFB, XTS)) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+EVP_aes_128_ofb()=non-NULL [EVP_aes_128_ofb] {error:0308010C:digital envelope routines::unsupported|AES-128-OFB (unauthenticated cipher mode (CBC, CTS, CTR, CFB, OFB, XTS)) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+  init=0 [init] {error:0308010C:digital envelope routines::unsupported|AES-128-OFB (unauthenticated cipher mode (CBC, CTS, CTR, CFB, OFB, XTS)) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+EVP_aes_256_xts()=non-NULL [EVP_aes_256_xts] {error:0308010C:digital envelope routines::unsupported|AES-256-XTS (unauthenticated cipher mode (CBC, CTS, CTR, CFB, OFB, XTS)) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+  init=0 [init] {error:0308010C:digital envelope routines::unsupported|AES-256-XTS (unauthenticated cipher mode (CBC, CTS, CTR, CFB, OFB, XTS)) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+EVP_aes_128_ccm()=non-NULL [EVP_aes_128_ccm] {error:0308010C:digital envelope routines::unsupported|AES-128-CCM (CCM / OCB) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+  init=0 [init] {error:0308010C:digital envelope routines::unsupported|AES-128-CCM (CCM / OCB) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+EVP_aes_256_ocb()=non-NULL [EVP_aes_256_ocb] {error:0308010C:digital envelope routines::unsupported|AES-256-OCB (CCM / OCB) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+  init=0 [init] {error:0308010C:digital envelope routines::unsupported|AES-256-OCB (CCM / OCB) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+EVP_aes_128_cbc_hmac_sha1()=non-NULL [EVP_aes_128_cbc_hmac_sha1] {error:0308010C:digital envelope routines::unsupported|AES-128-CBC-HMAC-SHA1 (raw ChaCha20 / AES-CBC-HMAC (MAC-then-encrypt)) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+  init=0 [init] {error:0308010C:digital envelope routines::unsupported|AES-128-CBC-HMAC-SHA1 (raw ChaCha20 / AES-CBC-HMAC (MAC-then-encrypt)) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+EVP_aes_256_cbc_hmac_sha256()=non-NULL [EVP_aes_256_cbc_hmac_sha256] {error:0308010C:digital envelope routines::unsupported|AES-256-CBC-HMAC-SHA256 (raw ChaCha20 / AES-CBC-HMAC (MAC-then-encrypt)) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+  init=0 [init] {error:0308010C:digital envelope routines::unsupported|AES-256-CBC-HMAC-SHA256 (raw ChaCha20 / AES-CBC-HMAC (MAC-then-encrypt)) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+EVP_aria_256_gcm()=non-NULL [EVP_aria_256_gcm] {error:0308010C:digital envelope routines::unsupported|ARIA-256-GCM (ARIA) is prohibited by the OpenTLS security policy: block cipher removed from OpenTLS (out of scope); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+  init=0 [init] {error:0308010C:digital envelope routines::unsupported|ARIA-256-GCM (ARIA) is prohibited by the OpenTLS security policy: block cipher removed from OpenTLS (out of scope); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+EVP_bf_cbc()=non-NULL [EVP_bf_cbc] {error:0308010C:digital envelope routines::unsupported|BF-CBC (Blowfish) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+  init=0 [init] {error:0308010C:digital envelope routines::unsupported|BF-CBC (Blowfish) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+EVP_camellia_128_cbc()=non-NULL [EVP_camellia_128_cbc] {error:0308010C:digital envelope routines::unsupported|CAMELLIA-128-CBC (Camellia) is prohibited by the OpenTLS security policy: block cipher removed from OpenTLS (out of scope); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+  init=0 [init] {error:0308010C:digital envelope routines::unsupported|CAMELLIA-128-CBC (Camellia) is prohibited by the OpenTLS security policy: block cipher removed from OpenTLS (out of scope); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+EVP_cast5_cbc()=non-NULL [EVP_cast5_cbc] {error:0308010C:digital envelope routines::unsupported|CAST5-CBC (CAST5 (CAST-128)) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+  init=0 [init] {error:0308010C:digital envelope routines::unsupported|CAST5-CBC (CAST5 (CAST-128)) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+EVP_chacha20()=non-NULL [EVP_chacha20] {error:0308010C:digital envelope routines::unsupported|ChaCha20 (raw ChaCha20 / AES-CBC-HMAC (MAC-then-encrypt)) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+  init=0 [init] {error:0308010C:digital envelope routines::unsupported|ChaCha20 (raw ChaCha20 / AES-CBC-HMAC (MAC-then-encrypt)) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+EVP_des_cbc()=non-NULL [EVP_des_cbc] {error:0308010C:digital envelope routines::unsupported|DES-CBC (DES / 3DES) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+  init=0 [init] {error:0308010C:digital envelope routines::unsupported|DES-CBC (DES / 3DES) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+EVP_des_ede3_cbc()=non-NULL [EVP_des_ede3_cbc] {error:0308010C:digital envelope routines::unsupported|DES-EDE3-CBC (DES / 3DES) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+  init=0 [init] {error:0308010C:digital envelope routines::unsupported|DES-EDE3-CBC (DES / 3DES) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+EVP_des_ede3_wrap()=non-NULL [EVP_des_ede3_wrap] {error:0308010C:digital envelope routines::unsupported|DES3-WRAP (DES / 3DES) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+  init=0 [init] {error:0308010C:digital envelope routines::unsupported|DES3-WRAP (DES / 3DES) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+EVP_desx_cbc()=non-NULL [EVP_desx_cbc] {error:0308010C:digital envelope routines::unsupported|DESX-CBC (DES / 3DES) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+  init=0 [init] {error:0308010C:digital envelope routines::unsupported|DESX-CBC (DES / 3DES) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+EVP_enc_null()=non-NULL [EVP_enc_null] {error:0308010C:digital envelope routines::unsupported|NULL is not provided by OpenTLS (outside the supported algorithm set)}
+  init=0 [init] {error:0308010C:digital envelope routines::unsupported|NULL is not provided by OpenTLS (outside the supported algorithm set)}
+EVP_idea_cbc()=non-NULL [EVP_idea_cbc] {error:0308010C:digital envelope routines::unsupported|IDEA-CBC (IDEA) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+  init=0 [init] {error:0308010C:digital envelope routines::unsupported|IDEA-CBC (IDEA) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+EVP_rc2_cbc()=non-NULL [EVP_rc2_cbc] {error:0308010C:digital envelope routines::unsupported|RC2-CBC (RC2) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+  init=0 [init] {error:0308010C:digital envelope routines::unsupported|RC2-CBC (RC2) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+EVP_rc4()=non-NULL [EVP_rc4] {error:0308010C:digital envelope routines::unsupported|RC4 is prohibited by the OpenTLS security policy: broken stream cipher (keystream biases); use an AEAD}
+  init=0 [init] {error:0308010C:digital envelope routines::unsupported|RC4 is prohibited by the OpenTLS security policy: broken stream cipher (keystream biases); use an AEAD}
+EVP_rc4_hmac_md5()=non-NULL [EVP_rc4_hmac_md5] {error:0308010C:digital envelope routines::unsupported|RC4-HMAC-MD5 (RC4) is prohibited by the OpenTLS security policy: broken stream cipher (keystream biases); use an AEAD}
+  init=0 [init] {error:0308010C:digital envelope routines::unsupported|RC4-HMAC-MD5 (RC4) is prohibited by the OpenTLS security policy: broken stream cipher (keystream biases); use an AEAD}
+EVP_rc5_32_12_16_cbc()=non-NULL [EVP_rc5_32_12_16_cbc] {error:0308010C:digital envelope routines::unsupported|RC5-CBC (RC5) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+  init=0 [init] {error:0308010C:digital envelope routines::unsupported|RC5-CBC (RC5) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+EVP_seed_cbc()=non-NULL [EVP_seed_cbc] {error:0308010C:digital envelope routines::unsupported|SEED-CBC (SEED) is prohibited by the OpenTLS security policy: block cipher removed from OpenTLS (out of scope); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+  init=0 [init] {error:0308010C:digital envelope routines::unsupported|SEED-CBC (SEED) is prohibited by the OpenTLS security policy: block cipher removed from OpenTLS (out of scope); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+== decrypt rule
+-- AES-128-GCM
+[seal]
+seal=1
+ct=05eddcd1f68a5b84cfb2948ad7ba67cc4eb04a6afe0e45aa61487c9e4b26125155e301cb980c7d7f
+tag=de4961412f6deedd15702d0d5cd71ca0
+open upd=1 ol=40 same=1 final=1
+[open]
+tag after data: upd=0 ol=0 untouched=1
+[late tag] {error:1C800077:Provider routines::tag not set|set the expected tag (EVP_CTRL_AEAD_SET_TAG) before the ciphertext: OpenTLS never releases unauthenticated plaintext}
+chunked: first=0 ol=0 second=0 ol=0 final=0
+[chunked] {error:1C800066:Provider routines::cipher operation failed|authentication failed (wrong tag, AAD or ciphertext; OpenTLS verifies the whole message in a single EVP_DecryptUpdate call): no plaintext released} {error:1C8000F0:Provider routines::update call out of order|OpenTLS decrypts an AEAD message in a single EVP_DecryptUpdate call: the tag is verified before any plaintext is released}
+bad tag: upd=0 ol=0 untouched=1 final=0
+[bad tag] {error:1C800066:Provider routines::cipher operation failed|authentication failed (wrong tag, AAD or ciphertext; OpenTLS verifies the whole message in a single EVP_DecryptUpdate call): no plaintext released}
+bad aad: upd=0 ol=0
+[bad aad] {error:1C800066:Provider routines::cipher operation failed|authentication failed (wrong tag, AAD or ciphertext; OpenTLS verifies the whole message in a single EVP_DecryptUpdate call): no plaintext released}
+[seal]
+empty: final=1 bad=0
+[empty] {error:1C800066:Provider routines::cipher operation failed|authentication failed (wrong tag, AAD or ciphertext; OpenTLS verifies the whole message in a single EVP_DecryptUpdate call): no plaintext released}
+settag(4)=0 [short] {error:1C800076:Provider routines::invalid tag length|4-byte tags are refused by OpenTLS: AES-128-GCM requires at least 12 bytes to authenticate the message}
+settag(8)=0 [short] {error:1C800076:Provider routines::invalid tag length|8-byte tags are refused by OpenTLS: AES-128-GCM requires at least 12 bytes to authenticate the message}
+settag(12)=1 [short]
+settag(16)=1 [short]
+no key: upd=0 [nokey] {error:1C800072:Provider routines::no key set|no key set: OpenTLS refuses to process data without a key}
+no iv: upd=0 final=0 [noiv] {error:1C800066:Provider routines::cipher operation failed|no IV set: OpenTLS refuses to process data with an implicit IV} {error:1C800066:Provider routines::cipher operation failed|no IV set: OpenTLS refuses to process data with an implicit IV}
+tag before final=0 [early tag] {error:1C80006E:Provider routines::invalid tag|}
+copy mid-stream=0 [copy] {error:03000094:digital envelope routines::invalid operation|OpenTLS cannot copy a cipher context in the middle of a streaming encryption}
+-- AES-256-GCM
+[seal]
+seal=1
+ct=7970053d75b315b19893f4a0e4cdd3fe58f7555d57a9e984d2746392e25e64e33bdeff19b57a4847
+tag=e23fa4e78890082c433c790c83fcab0d
+open upd=1 ol=40 same=1 final=1
+[open]
+tag after data: upd=0 ol=0 untouched=1
+[late tag] {error:1C800077:Provider routines::tag not set|set the expected tag (EVP_CTRL_AEAD_SET_TAG) before the ciphertext: OpenTLS never releases unauthenticated plaintext}
+chunked: first=0 ol=0 second=0 ol=0 final=0
+[chunked] {error:1C800066:Provider routines::cipher operation failed|authentication failed (wrong tag, AAD or ciphertext; OpenTLS verifies the whole message in a single EVP_DecryptUpdate call): no plaintext released} {error:1C8000F0:Provider routines::update call out of order|OpenTLS decrypts an AEAD message in a single EVP_DecryptUpdate call: the tag is verified before any plaintext is released}
+bad tag: upd=0 ol=0 untouched=1 final=0
+[bad tag] {error:1C800066:Provider routines::cipher operation failed|authentication failed (wrong tag, AAD or ciphertext; OpenTLS verifies the whole message in a single EVP_DecryptUpdate call): no plaintext released}
+bad aad: upd=0 ol=0
+[bad aad] {error:1C800066:Provider routines::cipher operation failed|authentication failed (wrong tag, AAD or ciphertext; OpenTLS verifies the whole message in a single EVP_DecryptUpdate call): no plaintext released}
+[seal]
+empty: final=1 bad=0
+[empty] {error:1C800066:Provider routines::cipher operation failed|authentication failed (wrong tag, AAD or ciphertext; OpenTLS verifies the whole message in a single EVP_DecryptUpdate call): no plaintext released}
+settag(4)=0 [short] {error:1C800076:Provider routines::invalid tag length|4-byte tags are refused by OpenTLS: AES-256-GCM requires at least 12 bytes to authenticate the message}
+settag(8)=0 [short] {error:1C800076:Provider routines::invalid tag length|8-byte tags are refused by OpenTLS: AES-256-GCM requires at least 12 bytes to authenticate the message}
+settag(12)=1 [short]
+settag(16)=1 [short]
+no key: upd=0 [nokey] {error:1C800072:Provider routines::no key set|no key set: OpenTLS refuses to process data without a key}
+no iv: upd=0 final=0 [noiv] {error:1C800066:Provider routines::cipher operation failed|no IV set: OpenTLS refuses to process data with an implicit IV} {error:1C800066:Provider routines::cipher operation failed|no IV set: OpenTLS refuses to process data with an implicit IV}
+tag before final=0 [early tag] {error:1C80006E:Provider routines::invalid tag|}
+copy mid-stream=0 [copy] {error:03000094:digital envelope routines::invalid operation|OpenTLS cannot copy a cipher context in the middle of a streaming encryption}
+-- ChaCha20-Poly1305
+[seal]
+seal=1
+ct=0d1dd5f6a2faa495528f2fa81fa73999d149faade223f666003bbb521568d849fec0734ba1327d92
+tag=744324a558bbfabeedc6a48450eb2da1
+open upd=1 ol=40 same=1 final=1
+[open]
+tag after data: upd=0 ol=0 untouched=1
+[late tag] {error:1C800077:Provider routines::tag not set|set the expected tag (EVP_CTRL_AEAD_SET_TAG) before the ciphertext: OpenTLS never releases unauthenticated plaintext}
+chunked: first=0 ol=0 second=0 ol=0 final=0
+[chunked] {error:1C800066:Provider routines::cipher operation failed|authentication failed (wrong tag, AAD or ciphertext; OpenTLS verifies the whole message in a single EVP_DecryptUpdate call): no plaintext released} {error:1C8000F0:Provider routines::update call out of order|OpenTLS decrypts an AEAD message in a single EVP_DecryptUpdate call: the tag is verified before any plaintext is released}
+bad tag: upd=0 ol=0 untouched=1 final=0
+[bad tag] {error:1C800066:Provider routines::cipher operation failed|authentication failed (wrong tag, AAD or ciphertext; OpenTLS verifies the whole message in a single EVP_DecryptUpdate call): no plaintext released}
+bad aad: upd=0 ol=0
+[bad aad] {error:1C800066:Provider routines::cipher operation failed|authentication failed (wrong tag, AAD or ciphertext; OpenTLS verifies the whole message in a single EVP_DecryptUpdate call): no plaintext released}
+[seal]
+empty: final=1 bad=0
+[empty] {error:1C800066:Provider routines::cipher operation failed|authentication failed (wrong tag, AAD or ciphertext; OpenTLS verifies the whole message in a single EVP_DecryptUpdate call): no plaintext released}
+settag(4)=0 [short] {error:1C800076:Provider routines::invalid tag length|4-byte tags are refused by OpenTLS: ChaCha20-Poly1305 requires at least 16 bytes to authenticate the message}
+settag(8)=0 [short] {error:1C800076:Provider routines::invalid tag length|8-byte tags are refused by OpenTLS: ChaCha20-Poly1305 requires at least 16 bytes to authenticate the message}
+settag(12)=0 [short] {error:1C800076:Provider routines::invalid tag length|12-byte tags are refused by OpenTLS: ChaCha20-Poly1305 requires at least 16 bytes to authenticate the message}
+settag(16)=1 [short]
+no key: upd=0 [nokey] {error:1C800072:Provider routines::no key set|no key set: OpenTLS refuses to process data without a key}
+no iv: upd=0 final=0 [noiv] {error:1C800066:Provider routines::cipher operation failed|no IV set: OpenTLS refuses to process data with an implicit IV} {error:1C800066:Provider routines::cipher operation failed|no IV set: OpenTLS refuses to process data with an implicit IV}
+tag before final=0 [early tag] {error:1C80006E:Provider routines::invalid tag|}
+copy mid-stream=0 [copy] {error:03000094:digital envelope routines::invalid operation|OpenTLS cannot copy a cipher context in the middle of a streaming encryption}
+-- AES-128-GCM-SIV
+[seal]
+seal=1
+ct=eb1b4448369b4b7fa247dee7fb457b2d0a78edd6c67af1e9973a4aa4cef195afbdb8f37717cf36e4
+tag=d567c91cc17d95691a6ea49d10860cf1
+open upd=1 ol=40 same=1 final=1
+[open]
+tag after data: upd=0 ol=0 untouched=1
+[late tag] {error:1C800077:Provider routines::tag not set|set the expected tag (EVP_CTRL_AEAD_SET_TAG) before the ciphertext: OpenTLS never releases unauthenticated plaintext}
+chunked: first=0 ol=0 second=0 ol=0 final=0
+[chunked] {error:1C800066:Provider routines::cipher operation failed|authentication failed (wrong tag, AAD or ciphertext; OpenTLS verifies the whole message in a single EVP_DecryptUpdate call): no plaintext released} {error:1C8000F0:Provider routines::update call out of order|OpenTLS decrypts an AEAD message in a single EVP_DecryptUpdate call: the tag is verified before any plaintext is released}
+bad tag: upd=0 ol=0 untouched=1 final=0
+[bad tag] {error:1C800066:Provider routines::cipher operation failed|authentication failed (wrong tag, AAD or ciphertext; OpenTLS verifies the whole message in a single EVP_DecryptUpdate call): no plaintext released}
+bad aad: upd=0 ol=0
+[bad aad] {error:1C800066:Provider routines::cipher operation failed|authentication failed (wrong tag, AAD or ciphertext; OpenTLS verifies the whole message in a single EVP_DecryptUpdate call): no plaintext released}
+[seal]
+empty: final=1 bad=0
+[empty] {error:1C800066:Provider routines::cipher operation failed|authentication failed (wrong tag, AAD or ciphertext; OpenTLS verifies the whole message in a single EVP_DecryptUpdate call): no plaintext released}
+settag(4)=0 [short] {error:1C800076:Provider routines::invalid tag length|4-byte tags are refused by OpenTLS: AES-128-GCM-SIV requires at least 16 bytes to authenticate the message}
+settag(8)=0 [short] {error:1C800076:Provider routines::invalid tag length|8-byte tags are refused by OpenTLS: AES-128-GCM-SIV requires at least 16 bytes to authenticate the message}
+settag(12)=0 [short] {error:1C800076:Provider routines::invalid tag length|12-byte tags are refused by OpenTLS: AES-128-GCM-SIV requires at least 16 bytes to authenticate the message}
+settag(16)=1 [short]
+no key: upd=0 [nokey] {error:1C800072:Provider routines::no key set|no key set: OpenTLS refuses to process data without a key}
+no iv: upd=0 final=0 [noiv] {error:1C800066:Provider routines::cipher operation failed|no IV set: OpenTLS refuses to process data with an implicit IV} {error:1C800066:Provider routines::cipher operation failed|no IV set: OpenTLS refuses to process data with an implicit IV}
+tag before final=0 [early tag] {error:1C80006E:Provider routines::invalid tag|}
+copy mid-stream=1 [copy]
+-- AES-192-GCM-SIV
+[seal]
+seal=1
+ct=4a715d67eefa71a04c2afa1e81d4de4e67055ddf35ede2987f069c26ed3ce9c2ea953f43a6eb049a
+tag=b70104b1cba772af6ca4192969ee7b74
+open upd=1 ol=40 same=1 final=1
+[open]
+tag after data: upd=0 ol=0 untouched=1
+[late tag] {error:1C800077:Provider routines::tag not set|set the expected tag (EVP_CTRL_AEAD_SET_TAG) before the ciphertext: OpenTLS never releases unauthenticated plaintext}
+chunked: first=0 ol=0 second=0 ol=0 final=0
+[chunked] {error:1C800066:Provider routines::cipher operation failed|authentication failed (wrong tag, AAD or ciphertext; OpenTLS verifies the whole message in a single EVP_DecryptUpdate call): no plaintext released} {error:1C8000F0:Provider routines::update call out of order|OpenTLS decrypts an AEAD message in a single EVP_DecryptUpdate call: the tag is verified before any plaintext is released}
+bad tag: upd=0 ol=0 untouched=1 final=0
+[bad tag] {error:1C800066:Provider routines::cipher operation failed|authentication failed (wrong tag, AAD or ciphertext; OpenTLS verifies the whole message in a single EVP_DecryptUpdate call): no plaintext released}
+bad aad: upd=0 ol=0
+[bad aad] {error:1C800066:Provider routines::cipher operation failed|authentication failed (wrong tag, AAD or ciphertext; OpenTLS verifies the whole message in a single EVP_DecryptUpdate call): no plaintext released}
+[seal]
+empty: final=1 bad=0
+[empty] {error:1C800066:Provider routines::cipher operation failed|authentication failed (wrong tag, AAD or ciphertext; OpenTLS verifies the whole message in a single EVP_DecryptUpdate call): no plaintext released}
+settag(4)=0 [short] {error:1C800076:Provider routines::invalid tag length|4-byte tags are refused by OpenTLS: AES-192-GCM-SIV requires at least 16 bytes to authenticate the message}
+settag(8)=0 [short] {error:1C800076:Provider routines::invalid tag length|8-byte tags are refused by OpenTLS: AES-192-GCM-SIV requires at least 16 bytes to authenticate the message}
+settag(12)=0 [short] {error:1C800076:Provider routines::invalid tag length|12-byte tags are refused by OpenTLS: AES-192-GCM-SIV requires at least 16 bytes to authenticate the message}
+settag(16)=1 [short]
+no key: upd=0 [nokey] {error:1C800072:Provider routines::no key set|no key set: OpenTLS refuses to process data without a key}
+no iv: upd=0 final=0 [noiv] {error:1C800066:Provider routines::cipher operation failed|no IV set: OpenTLS refuses to process data with an implicit IV} {error:1C800066:Provider routines::cipher operation failed|no IV set: OpenTLS refuses to process data with an implicit IV}
+tag before final=0 [early tag] {error:1C80006E:Provider routines::invalid tag|}
+copy mid-stream=1 [copy]
+-- AES-256-GCM-SIV
+[seal]
+seal=1
+ct=8a88dae9e45d9c2e89677085e26462aaf94d3a1a48169add95f98b236de60aa544721b48a423693f
+tag=1479b74d5a046ce3891de81331723301
+open upd=1 ol=40 same=1 final=1
+[open]
+tag after data: upd=0 ol=0 untouched=1
+[late tag] {error:1C800077:Provider routines::tag not set|set the expected tag (EVP_CTRL_AEAD_SET_TAG) before the ciphertext: OpenTLS never releases unauthenticated plaintext}
+chunked: first=0 ol=0 second=0 ol=0 final=0
+[chunked] {error:1C800066:Provider routines::cipher operation failed|authentication failed (wrong tag, AAD or ciphertext; OpenTLS verifies the whole message in a single EVP_DecryptUpdate call): no plaintext released} {error:1C8000F0:Provider routines::update call out of order|OpenTLS decrypts an AEAD message in a single EVP_DecryptUpdate call: the tag is verified before any plaintext is released}
+bad tag: upd=0 ol=0 untouched=1 final=0
+[bad tag] {error:1C800066:Provider routines::cipher operation failed|authentication failed (wrong tag, AAD or ciphertext; OpenTLS verifies the whole message in a single EVP_DecryptUpdate call): no plaintext released}
+bad aad: upd=0 ol=0
+[bad aad] {error:1C800066:Provider routines::cipher operation failed|authentication failed (wrong tag, AAD or ciphertext; OpenTLS verifies the whole message in a single EVP_DecryptUpdate call): no plaintext released}
+[seal]
+empty: final=1 bad=0
+[empty] {error:1C800066:Provider routines::cipher operation failed|authentication failed (wrong tag, AAD or ciphertext; OpenTLS verifies the whole message in a single EVP_DecryptUpdate call): no plaintext released}
+settag(4)=0 [short] {error:1C800076:Provider routines::invalid tag length|4-byte tags are refused by OpenTLS: AES-256-GCM-SIV requires at least 16 bytes to authenticate the message}
+settag(8)=0 [short] {error:1C800076:Provider routines::invalid tag length|8-byte tags are refused by OpenTLS: AES-256-GCM-SIV requires at least 16 bytes to authenticate the message}
+settag(12)=0 [short] {error:1C800076:Provider routines::invalid tag length|12-byte tags are refused by OpenTLS: AES-256-GCM-SIV requires at least 16 bytes to authenticate the message}
+settag(16)=1 [short]
+no key: upd=0 [nokey] {error:1C800072:Provider routines::no key set|no key set: OpenTLS refuses to process data without a key}
+no iv: upd=0 final=0 [noiv] {error:1C800066:Provider routines::cipher operation failed|no IV set: OpenTLS refuses to process data with an implicit IV} {error:1C800066:Provider routines::cipher operation failed|no IV set: OpenTLS refuses to process data with an implicit IV}
+tag before final=0 [early tag] {error:1C80006E:Provider routines::invalid tag|}
+copy mid-stream=1 [copy]
+== misc
+wrap custom iv=0 [wrap iv] {error:0308010C:digital envelope routines::unsupported|a custom AES key-wrap IV is not provided by OpenTLS (default RFC 3394/5649 IV only)}
+gcm TLS1_AAD=0 [tls] {error:03000085:digital envelope routines::ctrl operation not implemented|TLS record helpers (fixed/invocation IV, TLS 1.2 AAD) are not provided by OpenTLS: TLS 1.2 is prohibited}
+gcm SET_IV_FIXED=0 [tls] {error:03000085:digital envelope routines::ctrl operation not implemented|TLS record helpers (fixed/invocation IV, TLS 1.2 AAD) are not provided by OpenTLS: TLS 1.2 is prohibited}
+siv setivlen(16)=0 [siv iv] {error:1C80006D:Provider routines::invalid iv length|OpenTLS supports AES-GCM-SIV with 12-byte nonces only}

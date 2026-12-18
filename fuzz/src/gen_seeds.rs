@@ -1,0 +1,320 @@
+//! Initial corpus for the fuzz targets, taken from real in-memory exchanges
+//! (TLS 1.3 and 1.2 ClientHello, server's first flight, saved session).
+//! Usage: `gen-seeds <corpus directory>`.
+
+#[path = "../../crates/tls-proto/tests/common/mod.rs"]
+#[allow(unreachable_pub, unused_imports, dead_code)]
+mod pki;
+
+use std::path::Path;
+use std::sync::Arc;
+use tls_proto::client::ClientConnection;
+use tls_proto::config::{ClientConfig, ServerConfig};
+use tls_proto::server::ServerConnection;
+use tls_proto::sign::SingleCert;
+use tls_proto::suites::ProtocolVersion;
+use tls_proto::ticket::AeadTicketer;
+use tls_proto::verify::WebPkiVerifier;
+
+fn write(root: &Path, target: &str, name: &str, data: &[u8]) {
+    let d = root.join(target);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join(name), data).unwrap();
+}
+
+fn with_sel(sel: u8, data: &[u8]) -> Vec<u8> {
+    let mut v = vec![sel];
+    v.extend_from_slice(data);
+    v
+}
+
+fn main() {
+    let root = std::env::args().nth(1).unwrap_or_else(|| "corpus".into());
+    let root = Path::new(&root);
+    let ca = pki::Ca::new("AC fuzz");
+    let cert = ca.certified(pki::Kind::P256, "DNS:serveur.example", "serverAuth");
+    let ticketer = Arc::new(AeadTicketer::new(3600).unwrap());
+    let sc = ServerConfig::new(Arc::new(SingleCert(cert)))
+        .with_alpn(&[b"h3"])
+        .unwrap()
+        .with_session_tickets(ticketer, 1)
+        .unwrap();
+    let cc = ClientConfig::new(Arc::new(WebPkiVerifier::new(ca.store())))
+        .with_alpn(&[b"h3"])
+        .unwrap();
+    for (sel, versions) in [
+        (0u8, vec![ProtocolVersion::Tls13]),
+        (1u8, vec![ProtocolVersion::Tls13, ProtocolVersion::Tls12]),
+    ] {
+        let cc = Arc::new(cc.clone().with_protocol_versions(&versions).unwrap());
+        let sc = Arc::new(sc.clone().with_protocol_versions(&versions).unwrap());
+        let mut c = ClientConnection::new(cc, "serveur.example").unwrap();
+        let ch = c.take_tls();
+        write(
+            root,
+            "tls-server",
+            &format!("clienthello-{sel}"),
+            &with_sel(sel, &ch),
+        );
+        let mut s = ServerConnection::new(sc);
+        s.read_tls(&ch);
+        s.process().unwrap();
+        let flight = s.take_tls();
+        write(
+            root,
+            "tls-client",
+            &format!("flight-{sel}"),
+            &with_sel(sel, &flight),
+        );
+        // End of the handshake, then saved session.
+        c.read_tls(&flight);
+        c.process().unwrap();
+        let (rc, rs) = pki::pump(&mut c, &mut s);
+        rc.unwrap();
+        rs.unwrap();
+        // Application exchange: the server's ticket is processed then.
+        c.send(b"ping").unwrap();
+        s.send(b"pong").unwrap();
+        let (rc, rs) = pki::pump(&mut c, &mut s);
+        rc.unwrap();
+        rs.unwrap();
+        let mut b = [0u8; 8];
+        let _ = c.recv(&mut b);
+        for (i, sess) in c.take_sessions().into_iter().enumerate() {
+            let der = sess.to_der(0).unwrap();
+            write(
+                root,
+                "session-der",
+                &format!("session-{sel}-{i}"),
+                der.expose_secret(),
+            );
+        }
+    }
+    // tls-session: scripts (selector, then steps) that complete the
+    // handshake and exercise application data, KeyUpdate and close_notify.
+    // Step byte: 0x00 client -> server, 0x80 server -> client, 0x40 / 0xC0
+    // client / server action (op % 4: data, KeyUpdate, KeyUpdate requested,
+    // close).
+    let handshake = [0x00u8, 0x80, 0x00, 0x80, 0x00, 0x80];
+    let post = [
+        0x40u8, 0x00, 0xC0, 0x80, 0x41, 0x00, 0x80, 0xC2, 0x80, 0x00, 0x43, 0x00, 0xC3, 0x80,
+    ];
+    for sel in 0..4u8 {
+        let mut s = vec![sel];
+        s.extend_from_slice(&handshake);
+        write(root, "tls-session", &format!("handshake-{sel}"), &s);
+        s.extend_from_slice(&post);
+        write(root, "tls-session", &format!("post-handshake-{sel}"), &s);
+    }
+    revocation_and_pkcs12(root, &ca);
+    println!("corpus written to {}", root.display());
+}
+
+/// DER element `tag` around `content`.
+fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut v = vec![tag];
+    let n = content.len();
+    if n < 0x80 {
+        v.push(n as u8);
+    } else {
+        let b = n.to_be_bytes();
+        let skip = b.iter().take_while(|&&x| x == 0).count();
+        v.push(0x80 | (b.len() - skip) as u8);
+        v.extend_from_slice(&b[skip..]);
+    }
+    v.extend_from_slice(content);
+    v
+}
+
+/// UTCTime DER of a Unix time.
+fn utc(t: i64) -> Vec<u8> {
+    let t = formats_store::der::Time::from_unix(t).unwrap();
+    formats_store::der::to_vec(&t.utc_time().unwrap()).unwrap()
+}
+
+/// Extension `oid` (content octets) with the DER `value`.
+fn extension(oid: &[u8], critical: bool, value: &[u8]) -> Vec<u8> {
+    let mut e = tlv(0x06, oid);
+    if critical {
+        e.extend_from_slice(&[0x01, 0x01, 0xFF]);
+    }
+    e.extend_from_slice(&tlv(0x04, value));
+    tlv(0x30, &e)
+}
+
+/// v2 CRL issued and signed by `ca`, revoking `serials` (reason code
+/// `serial % 11`, 7 skipped, reason absent for 0).
+fn crl(ca: &pki::Ca, serials: &[u8], next_update: bool) -> Vec<u8> {
+    use formats_store::signature::SignatureAlgorithm;
+    let now = formats_store::der::Time::now().unwrap().unix();
+    let alg = SignatureAlgorithm::default_for(&ca.key.public_key()).unwrap();
+    let alg_der = alg.to_der().unwrap();
+    let mut tbs = vec![0x02, 0x01, 0x01];
+    tbs.extend_from_slice(&alg_der);
+    tbs.extend_from_slice(ca.cert.cert().unwrap().subject.raw);
+    tbs.extend_from_slice(&utc(now - 3600));
+    if next_update {
+        tbs.extend_from_slice(&utc(now + 86_400));
+    }
+    if !serials.is_empty() {
+        let mut list = Vec::new();
+        for &s in serials {
+            let mut e = tlv(0x02, &[s]);
+            e.extend_from_slice(&utc(now - 7200));
+            let reason = s % 11;
+            if reason != 0 && reason != 7 {
+                // reasonCode (2.5.29.21).
+                let ext = extension(&[0x55, 0x1D, 0x15], false, &tlv(0x0A, &[reason]));
+                e.extend_from_slice(&tlv(0x30, &ext));
+            }
+            list.extend_from_slice(&tlv(0x30, &e));
+        }
+        tbs.extend_from_slice(&tlv(0x30, &list));
+    }
+    // cRLNumber (2.5.29.20).
+    let number = extension(&[0x55, 0x1D, 0x14], false, &tlv(0x02, &[0x2A]));
+    tbs.extend_from_slice(&tlv(0xA0, &tlv(0x30, &number)));
+    let tbs = tlv(0x30, &tbs);
+    let sig = ca.key.sign(&alg, &tbs).unwrap();
+    let mut bits = vec![0];
+    bits.extend_from_slice(&sig);
+    let mut body = tbs;
+    body.extend_from_slice(&alg_der);
+    body.extend_from_slice(&tlv(0x03, &bits));
+    tlv(0x30, &body)
+}
+
+/// Seeds of `compat-crl`, `compat-ocsp` and `compat-pkcs12`: CRLs and OCSP
+/// responses signed by `ca` (inputs start with the public certificates the
+/// targets use), PKCS#12 files of a key generated here (low PBKDF2
+/// iteration counts, so that fuzzing stays fast). The corpus is not
+/// committed (`.gitignore`).
+fn revocation_and_pkcs12(root: &Path, ca: &pki::Ca) {
+    use crypto_core::digest::DigestAlgorithm;
+    use formats_store::der::Time;
+    use formats_store::pkcs5::{Cipher, Kdf, Pbes2Params, Prf};
+    use formats_store::pkcs12::{ExportParams, MacParams};
+    use pki_x509::ocsp::{CertId, CertIdHash, CertStatus, ResponseBuilder, SingleResponseSpec};
+
+    let ca_der = ca.cert.der().to_vec();
+    let (leaf, leaf_key) = ca.issue(
+        pki::Kind::P256,
+        "DNS:leaf.example",
+        "serverAuth",
+        (-60, 86_400),
+    );
+    let leaf_der = leaf.der().to_vec();
+    let cat = |parts: &[&[u8]]| parts.concat();
+
+    // CRLs: entries (the leaf has serial 2), empty list, no nextUpdate.
+    for (name, serials, next) in [
+        ("revoked", &[2u8, 3, 4, 8, 0x55][..], true),
+        ("empty", &[][..], true),
+        ("no-next-update", &[2u8][..], false),
+    ] {
+        let l = crl(ca, serials, next);
+        write(
+            root,
+            "compat-crl",
+            &format!("{name}-with-issuer"),
+            &cat(&[&ca_der, &l]),
+        );
+        write(root, "compat-crl", name, &l);
+    }
+
+    // OCSP: SHA-1 and SHA-256 CertIDs, every status, responder by name and
+    // by key; an unsuccessful response.
+    let now = Time::now().unwrap().unix();
+    let at = |d: i64| Time::from_unix(now + d).unwrap();
+    let (lc, cc) = (leaf.cert().unwrap(), ca.cert.cert().unwrap());
+    for (name, hash) in [
+        ("sha1", CertIdHash::Sha1),
+        ("sha256", CertIdHash::Digest(DigestAlgorithm::Sha256)),
+    ] {
+        let id = CertId::new(hash, &lc, &cc).unwrap();
+        for (status_name, status, by_key) in [
+            ("good", CertStatus::Good, false),
+            (
+                "revoked",
+                CertStatus::Revoked {
+                    time: at(-7200),
+                    reason: Some(1),
+                },
+                true,
+            ),
+            ("unknown", CertStatus::Unknown, false),
+        ] {
+            let b = ResponseBuilder {
+                responses: vec![SingleResponseSpec {
+                    cert_id: id.clone(),
+                    status,
+                    this_update: at(-60),
+                    next_update: Some(at(3600)),
+                    extensions: Vec::new(),
+                }],
+                by_key,
+                produced_at: Some(at(-30)),
+                ..ResponseBuilder::default()
+            };
+            let r = b.sign(&ca.key, &ca.cert, None).unwrap();
+            write(
+                root,
+                "compat-ocsp",
+                &format!("{name}-{status_name}"),
+                &cat(&[&ca_der, &leaf_der, r.der()]),
+            );
+        }
+    }
+    write(
+        root,
+        "compat-ocsp",
+        "malformed-request",
+        &cat(&[&ca_der, &[0x30, 0x03, 0x0A, 0x01, 0x01]]),
+    );
+
+    // PKCS#12 (password "pw"): PBMAC1 + PBES2, no MAC, plaintext bags.
+    let pbe = Some(Pbes2Params {
+        kdf: Kdf::Pbkdf2 {
+            prf: Prf::HmacSha256,
+            iterations: 2,
+        },
+        cipher: Cipher::Aes128Cbc,
+        salt_len: 8,
+    });
+    let mac = Some(MacParams::Pbmac1 {
+        prf: Prf::HmacSha256,
+        iterations: 2,
+        salt_len: 8,
+    });
+    for (name, key_pbe, cert_pbe, mac) in [
+        ("pbmac1-pbes2", pbe, pbe, mac),
+        ("pbmac1-plain", None, None, mac),
+        ("nomac-pbes2", pbe, pbe, None),
+        ("nomac-plain", None, None, None),
+    ] {
+        let params = ExportParams {
+            key_pbe,
+            cert_pbe,
+            mac,
+        };
+        let der = formats_store::pkcs12::export(
+            Some(&leaf_key),
+            Some(&leaf_der),
+            &[&ca_der],
+            Some("fuzz"),
+            b"pw",
+            &params,
+        )
+        .unwrap();
+        write(root, "compat-pkcs12", name, der.expose_secret());
+    }
+    let params = ExportParams {
+        key_pbe: None,
+        cert_pbe: pbe,
+        mac,
+    };
+    let der =
+        formats_store::pkcs12::export(None, None, &[&ca_der, &leaf_der], None, b"pw", &params)
+            .unwrap();
+    write(root, "compat-pkcs12", "certs-only", der.expose_secret());
+}

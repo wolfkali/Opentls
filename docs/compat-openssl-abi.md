@@ -1,0 +1,1128 @@
+# libcrypto and libssl C ABI (`crates/compat-openssl`): status and deviations
+
+`compat-openssl` provides `libcrypto.so.4`, the OpenSSL 4.0 C ABI (symbol node
+`OPENSSL_4.0.0`, soname `libcrypto.so.4`) translated to `crypto-core`
+(specification: `docs/specs/compat-openssl.md`, contract: decisions.md §1.2), and
+`libssl.so.4` on top of `tls-proto` ("libssl" sections).
+
+- Build: `scripts/build-libcrypto.sh` → `target/opentls/libcrypto.so.4`;
+  `scripts/build-libssl.sh` → `target/opentls/libssl.so.4`.
+- Differential tests: `scripts/compat-openssl-diff.sh`, called by `scripts/check.sh`.
+- Error tables: `scripts/gen-err-strings.sh` → `src/err/strings.rs`.
+- Object table: `scripts/gen-obj-table.sh` → `src/obj/table.rs`.
+
+## Verification method
+
+Each program in `crates/compat-openssl/tests/diff/` is **compiled and linked
+once against OpenSSL 4.0.3** (system headers and library), then run twice:
+
+1. with the system libcrypto;
+2. with OpenTLS's, via `LD_LIBRARY_PATH`.
+
+Both outputs must be byte-identical. `LD_BIND_NOW=1` resolves every symbol at
+load time, so a missing symbol fails the test. The test therefore checks the real
+binary ABI: an executable built for OpenSSL runs unchanged with OpenTLS.
+
+Excluded from the comparison (decisions.md §1.2):
+- the thread id;
+- for errors raised *inside* the library: the internal file, line and function;
+- the `ERR_TXT_MALLOCED` flag alone (see "Deviations").
+
+`policy_*.c` checks the security-policy rejections. It runs only against OpenTLS
+and its output is compared with a `.expected` file.
+
+| Lot | Program | Lines compared | Result |
+|---|---|---:|---|
+| 1 | `libcrypto_lot1.c` | 5,031 | identical |
+| 1 | `policy_lot1.c` | 100 lines (rejections and intended deviations) | as expected |
+| 2 | `libcrypto_lot2.c` | 2,158 | identical |
+| 2 | `policy_lot2.c` | 232 lines (rejections and intended deviations) | as expected |
+| 2 (overlap) | `libcrypto_inplace.c` | 76 | identical |
+| 2 (overlap) | `policy_overlap.c` | 20 lines (rejections and intended deviations) | as expected |
+| 2–3 (§1.17) | `libcrypto_s117.c` | 120 | identical |
+| 3 | `libcrypto_lot3.c` | 607 | identical |
+| 3 | `policy_lot3.c` | 73 lines (rejections and intended deviations) | as expected |
+| 4a | `libcrypto_lot4a.c` | 290 | identical |
+| 4a | `policy_lot4a.c` | 21 lines (rejections and intended deviations) | as expected |
+| 4b | `libcrypto_lot4b.c` | 171 | identical |
+| 4b | `policy_lot4b.c` | 27 lines (rejections and intended deviations) | as expected |
+| 4c | `libcrypto_lot4c.c` | 141 | identical |
+| 4c | `policy_lot4c.c` | 12 lines (rejections and intended deviations) | as expected |
+| 4d | `libcrypto_lot4d.c` | 251 | identical |
+| 5 | `libcrypto_lot5.c` | 742 | identical |
+| 5 | `policy_lot5.c` | 31 lines (rejections and intended deviations) | as expected |
+| 6a | `libcrypto_lot6a.c` | 286 | identical |
+| 6a | `policy_lot6a.c` | 26 lines (rejections and intended deviations) | as expected |
+| 6b | `libcrypto_lot6b.c` | 1,749 (all 1,493 objects, text forms, DER) | identical |
+| 7a | `libcrypto_lot7a.c` | 517 (including full `X509_print`) | identical |
+| 7a | `policy_lot7a.c` | 9 lines (rejections and intended deviations) | as expected |
+| 7b | `libcrypto_lot7b.c` | 161 | identical |
+| 8a | `libcrypto_lot8a.c` | 729 (including byte-identical signed certificates) | identical |
+| 8a | `policy_lot8a.c` | 18 lines (rejections and intended deviations) | as expected |
+| 8b | `libcrypto_lot8b.c` | 301 (including byte-identical signed requests) | identical |
+| 8b | `policy_lot8b.c` | 6 lines (rejections and intended deviations) | as expected |
+| 8c | `libcrypto_lot8c.c` | 139 | identical |
+| system integration | `libcrypto_provided.c` | 10 (`EVP_MD_do_all_provided`, `EVP_default_properties_is_fips_enabled`) | identical |
+| system integration | `policy_scrypt.c` | 3 lines (rejections) | as expected |
+| misc | `libcrypto_misc.c` | 64 (stacks, ex_data, extensions, `*_ex` readers, contexts, `ERR_peek_*`) | identical |
+| 8c | `policy_lot8c.c` | 10 lines (rejections and intended deviations) | as expected |
+| libssl 6a | `libssl_lot6a.c` | 124 | identical |
+| libssl 6a | `policy_libssl_lot6a.c` | 14 lines (rejections and intended deviations) | as expected |
+| libssl 6b | `libssl_lot6b.c` | 47 | identical |
+| libssl 6c | `libssl_lot6c.c` | 61 | identical |
+| libssl 6e | `libssl_early_data.c` | 77 | identical |
+| libssl 6f | `libssl_psk.c` | 49 | identical |
+| libssl 6f | `policy_libssl_psk.c` | 17 lines (rejections and intended deviations) | as expected |
+| libssl 6g | `libssl_ech.c` | 83 | identical |
+| libssl 6g | `policy_libssl_ech.c` | 14 lines (rejections and intended deviations) | as expected |
+| libssl 6h | `libssl_dtls.c` | 28 | identical |
+| libssl 6h | `policy_libssl_dtls.c` | 10 lines (rejections and intended deviations) | as expected |
+| libssl 6i | `libssl_conf.c` | 88 | identical |
+| libssl 6i | `policy_libssl_conf.c` | 17 lines (rejections and intended deviations) | as expected |
+| libssl 6j | `libssl_sigalgs.c` | 24 | identical |
+| libssl 6j | `libssl_status.c` | 57 | identical |
+| libssl 6j | `policy_libssl_status.c` | 57 lines (rejections and intended deviations) | as expected |
+| libssl 6k | `libssl_dtls_udp.c` | 26 | identical |
+| libssl API | `libssl_conn_api.c` | 44 | identical |
+| libssl QUIC | `libssl_quic_tls.c` | 82 | identical |
+| libssl export | `policy_libssl_export.c` | 12 lines (rejections and intended deviations) | as expected |
+| libssl mTLS | `libssl_mtls.c` | 38 | identical |
+| libssl | `scripts/libssl-interop.sh` (against `s_server` / `s_client`, TLS 1.3 and 1.2; sessions, key log, mTLS) | every case | identical |
+
+Sanitizers (ASan/UBSan) and valgrind are not installed on the development
+machine: run them on the same programs once they are
+(`dnf install libasan libubsan valgrind`).
+
+## Lot 1 — libcrypto base (146 symbols)
+
+| Family | Functions |
+|---|---|
+| Error stack | `ERR_get_error*`, `ERR_peek_error*`, `ERR_peek_last_error*`, `ERR_clear_error`, `ERR_error_string(_n)`, `ERR_lib/func/reason_error_string`, `ERR_print_errors_cb/_fp`, `ERR_new`, `ERR_set_debug`, `ERR_set_error`, `ERR_vset_error`, `ERR_add_error_data/_vdata`, `ERR_set_mark`, `ERR_pop_to_mark`, `ERR_clear_last_mark`, `ERR_count_to_mark`, `ERR_pop` |
+| Memory | `CRYPTO_malloc/zalloc/realloc/free`, `CRYPTO_clear_free/clear_realloc`, `CRYPTO_strdup/strndup/memdup`, `OPENSSL_cleanse`, `CRYPTO_memcmp` |
+| Version | `OPENSSL_init_crypto`, `OPENSSL_cleanup`, `OpenSSL_version(_num)`, `OPENSSL_version_major/minor/patch/pre_release/build_metadata` |
+| Randomness | `RAND_bytes(_ex)`, `RAND_priv_bytes(_ex)`, `RAND_status`, `RAND_poll`, `RAND_seed`, `RAND_add` |
+| Digests | `EVP_MD_fetch/free/up_ref`, `EVP_get_digestbyname`, `EVP_sha256/384/512`, `EVP_sha3_256/384/512`, `EVP_shake128/256`, `EVP_MD_get_size/block_size/type/pkey_type/flags/0_name/0_description`, `EVP_MD_xof`, `EVP_MD_is_a`, `EVP_MD_names_do_all`, `EVP_MD_CTX_new/free/reset/copy(_ex)/dup/md/get0_md/get1_md/get_size_ex/set_flags/clear_flags/test_flags`, `EVP_DigestInit(_ex/_ex2)`, `EVP_DigestUpdate`, `EVP_DigestFinal(_ex)`, `EVP_DigestFinalXOF`, `EVP_Digest`, `EVP_Q_digest` |
+| HMAC | `HMAC`, `HMAC_CTX_new/free/reset/copy/get_md/set_flags`, `HMAC_Init(_ex)`, `HMAC_Update`, `HMAC_Final`, `HMAC_size` |
+| KDF | `PKCS5_PBKDF2_HMAC` |
+| Parameters | `OSSL_PARAM_construct_int/uint/long/ulong/int32/uint32/int64/uint64/size_t/utf8_string/octet_string/end` |
+| Explicit rejections | `EVP_md4`, `EVP_md5`, `EVP_md5_sha1`, `EVP_sha1`, `EVP_sha224`, `EVP_sha512_224`, `EVP_sha512_256`, `EVP_sha3_224`, `EVP_ripemd160`, `EVP_blake2b512`, `EVP_blake2s256`, `EVP_whirlpool`, `EVP_md_null`, `PKCS5_PBKDF2_HMAC_SHA1` |
+
+OpenSSL 4.0 behaviours reproduced (found by probing, then checked by the
+differential test):
+- the 16-slot ring keeps 15 errors;
+- marks work as in OpenSSL: `ERR_set_mark` on an empty stack returns 0, and
+  `ERR_pop_to_mark` without a mark empties the stack;
+- `ERR_error_string_n` switches to the short form `err:%lx:%lx:0:%lx` when the
+  buffer is exactly full;
+- an error text longer than 1,023 bytes becomes empty, as with OpenSSL's
+  `BIO_vsnprintf`;
+- SHAKE has no default length: `EVP_DigestFinal_ex` and `EVP_Digest` fail
+  without an error unless `xoflen` is set;
+- `EVP_DigestFinalXOF` remembers the output length;
+- legacy objects (`EVP_sha256()`) and `EVP_MD_fetch` objects differ in name
+  (`SHA256` / `SHA2-256`), key type, and size for SHAKE;
+- `HMAC` with a negative key length reports `malloc failure`;
+- `PKCS5_PBKDF2_HMAC` reports `invalid iteration count` for 0 and
+  `param unsigned integer negative value unsupported` for a negative count;
+- `RAND_bytes_ex` with a strength above 256 raises two errors;
+- `CRYPTO_memcmp` returns 0 or 1.
+
+## Lot 2 — symmetric ciphers `EVP_CIPHER` (199 more symbols, 345 total)
+
+| Family | Functions |
+|---|---|
+| Algorithms | `EVP_CIPHER_fetch/free/up_ref`, `EVP_get_cipherbyname`, `EVP_aes_128/192/256_gcm`, `EVP_chacha20_poly1305`, `EVP_aes_128/192/256_wrap(_pad)`, `EVP_CIPHER_get_nid/type/block_size/key_length/iv_length/flags/mode/0_name/0_description`, `EVP_CIPHER_is_a`, `EVP_CIPHER_names_do_all`; AES-128/192/256-GCM-SIV (AES-192 since 2026-12-16), AES-128/192/256-WRAP-INV and -WRAP-PAD-INV, AES-128/192/256-SIV via `EVP_CIPHER_fetch` (no constructor, as in OpenSSL; added 2026-12-15, decisions.md §1.17, `libcrypto_s117.c`) |
+| Context | `EVP_CIPHER_CTX_new/free/reset/copy/dup`, `EVP_CIPHER_CTX_get0_cipher/get1_cipher/cipher`, `EVP_CIPHER_CTX_get_nid/block_size/key_length/iv_length/tag_length`, `EVP_CIPHER_CTX_is_encrypting`, `EVP_CIPHER_CTX_set_key_length/set_padding`, `EVP_CIPHER_CTX_ctrl`, `EVP_CIPHER_CTX_get_params/set_params`, `EVP_CIPHER_CTX_set/clear/test_flags`, `EVP_CIPHER_CTX_get/set_app_data` |
+| Operations | `EVP_EncryptInit(_ex/_ex2)`, `EVP_DecryptInit(_ex/_ex2)`, `EVP_CipherInit(_ex/_ex2)`, `EVP_EncryptUpdate`, `EVP_DecryptUpdate`, `EVP_CipherUpdate`, `EVP_EncryptFinal(_ex)`, `EVP_DecryptFinal(_ex)`, `EVP_CipherFinal(_ex)` |
+| Explicit rejections | the 132 other OpenSSL 4.0 constructors (`EVP_aes_*_cbc/ecb/ctr/cfb*/ofb/xts/ccm/ocb`, `EVP_aes_*_cbc_hmac_*`, ARIA, Blowfish, Camellia, CAST5, bare ChaCha20, DES/3DES/DESX, `EVP_enc_null`, IDEA, RC2, RC4, RC5, SEED) |
+
+OpenSSL 4.0 behaviours reproduced, then checked by the differential test:
+- legacy objects (`EVP_aes_128_gcm()`, name `id-aes128-GCM`) differ from `fetch` objects (`AES-128-GCM`) in name and flags. A context initialised with a legacy object returns the `fetch` object;
+- `EVP_get_cipherbyname("AES-128-GCM-SIV")` returns `NULL` without an error;
+- GCM IVs range from 1 to 128 bytes and beyond; ChaCha20-Poly1305 accepts only 12 bytes;
+- tags can be read truncated to 1–16 bytes after `Final`;
+- `EVP_CTRL_GET_IVLEN` is not implemented (error `ctrl operation not implemented`), whereas `EVP_CTRL_RAND_KEY` is;
+- ChaCha20-Poly1305 reports a tag length of 0 until it is set, and fails without an error on late associated data;
+- AES-KW / KWP: a single `Update`, `NULL` output to query the size, and the same length errors (`invalid input length`, `cipher operation failed`).
+- AES-SIV: no IV, 16-byte tag; every `Update` with a `NULL` output adds one associated data component (S2V, at most 126); the data go in a single `Update`, which on decryption checks the tag set beforehand (even for an empty message) and refuses with no plaintext otherwise.
+
+Intended deviations of this lot (decisions.md §1.16), checked by `policy_lot2.c`:
+
+| Point | OpenSSL 4.0.3 | OpenTLS |
+|---|---|---|
+| AEAD decryption | plaintext returned by `Update`, tag checked in `Final` | tag set before the ciphertext; a single `Update` checks, then writes; otherwise nothing is written and an explicit rejection is raised |
+| Short expected tag | GCM and ChaCha20-Poly1305: 1 to 16 bytes | GCM: at least 12 bytes; ChaCha20-Poly1305 and GCM-SIV: 16 bytes |
+| Encrypting without key or IV | accepted depending on the algorithm | refused (`no key set`, `no IV set`) |
+| ChaCha20-Poly1305 tag before `Final` | value returned | refused (`invalid tag`) |
+| GCM-SIV | plaintext returned even with a wrong tag; encryption tag unreadable | common AEAD rule; tag readable after `Final` |
+| Custom AES-KW IV | accepted | refused (not provided) |
+| GCM TLS 1.2 helpers (`TLS1_AAD`, `SET_IV_FIXED`, `SET_IV_INV`) | provided | refused: TLS 1.2 (hardened profile, decisions.md §1.18) is handled by `tls-proto`, not by the C ABI's `EVP_CIPHER` |
+| Copying a context mid-stream | accepted | refused |
+| `EVP_CIPHER_get_key_length(NULL)` and similar accessors | dereference `NULL` (crash) | 0 / `NULL` |
+| Partially overlapping `in` / `out` in `*Update` | processed silently by the providers (unspecified output) | refused with `EVP_R_PARTIALLY_OVERLAPPING` (`030000A2`, CLAUDE.md §0.3.2); exact in-place operation (`out == in`) is accepted and gives OpenSSL's output (`libcrypto_inplace.c`, `policy_overlap.c`, 2026-12-15) |
+
+## Lot 3 — `EVP_MAC` and `EVP_KDF` (36 more symbols, 381 total)
+
+| Family | Functions |
+|---|---|
+| MAC (HMAC) | `EVP_MAC_fetch/free/up_ref`, `EVP_MAC_get0_name/get0_description`, `EVP_MAC_is_a`, `EVP_MAC_names_do_all`, `EVP_MAC_CTX_new/free/dup/get0_mac/get_mac_size/get_block_size/set_params/get_params`, `EVP_MAC_init`, `EVP_MAC_update`, `EVP_MAC_final`, `EVP_MAC_finalXOF`, `EVP_Q_mac` |
+| KDF | `EVP_KDF_fetch/free/up_ref`, `EVP_KDF_get0_name/get0_description`, `EVP_KDF_is_a`, `EVP_KDF_names_do_all`, `EVP_KDF_CTX_new/free/dup/reset/kdf/get_kdf_size/set_params/get_params`, `EVP_KDF_derive`: `HKDF` (three modes), `HKDF-SHA256/384/512`, `TLS13-KDF`, `PBKDF2`, `ARGON2ID`, `ARGON2I`, `ARGON2D` (decisions.md §1.17, 2026-12-15) |
+| Explicit rejections | MAC: CMAC, GMAC, KMAC, SipHash, bare Poly1305, BLAKE2-MAC. KDF: scrypt, TLS1-PRF, SSHKDF, KBKDF, X963/X942KDF, SSKDF, KRB5KDF, SRTPKDF, SNMPKDF, PKCS12KDF, HMAC-DRBG-KDF |
+
+OpenSSL 4.0 behaviours reproduced, then checked by the differential test:
+- the HMAC size is known only after `EVP_MAC_init` (before: 0 and `message digest is null`);
+- `EVP_MAC_init` without a digest or key fails without an error; a null key reuses the previous one;
+- `EVP_MAC_final`: null `out` returns the size, a too-small buffer gives `buffer too small`, a second finalisation `final error`;
+- `EVP_Q_mac` allocates the result if `out` is null;
+- HKDF: errors `missing message digest`, then `missing key`, then `invalid key length`. Extract mode imposes the digest length (`wrong output buffer size`). `info` parameters of one call are concatenated. An XOF is refused (`xof digests not allowed`) but kept. Beyond 255 × the digest size, failure is silent;
+- `HKDF-SHA256/384/512`: changing the digest gives `param digest is unsupported`;
+- `TLS13-KDF`: extract with the "derived" step when a salt is given; `Expand-Label` with prefix, label and context. Mode 0 raises `invalid mode` twice;
+- `PBKDF2`: 2,048 iterations by default, no lower bound, `invalid iteration count` for 0, then `missing pass` and `missing salt`;
+- `ARGON2ID` (and `ARGON2I` / `ARGON2D`): same defaults (t = 3, m = 8 KiB, 1 lane). The checks `invalid salt length` (min. 8), `invalid memory size` (min. 8) and `invalid output length` (min. 4) are reproduced with their text, as is `invalid thread pool size` for more than one thread.
+
+Intended deviations of this lot, checked by `policy_lot3.c`:
+
+| Point | OpenSSL 4.0.3 | OpenTLS |
+|---|---|---|
+| HMAC / HKDF / TLS13-KDF / PBKDF2 with MD5, SHA-1, SHA-224, SHA-512/256, SHA3-224, RIPEMD-160, SM3 | accepted | refused at `set_params`, with the policy text |
+| HMAC with an XOF (SHAKE) | accepted at `set_params` | refused with an explicit text |
+| `PBKDF2` without `digest` | implicit HMAC-SHA1 | refused at derivation, with a text pointing to `digest=SHA256` |
+| `EVP_MAC_CTX_new(NULL)`, failed `EVP_MAC_final` | crash / undefined value in `outl` | `NULL` / 0 |
+
+## Lot 4a — `EVP_PKEY`: X25519, X448, Ed25519, Ed448 (49 more symbols, 430 total)
+
+`EVP_PKEY` is split into sub-lots: 4a (Montgomery and Edwards curves), 4b (EC P-256/P-384 and minimal `BIGNUM`), 4c (RSA-PSS/OAEP), 4d (ML-KEM, ML-DSA, SLH-DSA, hybrids). `RSA-PSS` keys (a separate, possibly restricted type) arrived in lot 6a.
+
+| Family | Functions |
+|---|---|
+| Keys | `EVP_PKEY_new/free/up_ref`, `EVP_PKEY_new_raw_private_key(_ex)`, `EVP_PKEY_new_raw_public_key(_ex)`, `EVP_PKEY_get_raw_private_key/public_key`, `EVP_PKEY_get_id/base_id/bits/security_bits/size`, `EVP_PKEY_get0_type_name/get0_description`, `EVP_PKEY_is_a`, `EVP_PKEY_eq`, `EVP_PKEY_get_octet_string_param` (`pub`, `priv`), `EVP_PKEY_get_int_param` (`bits`, `security-bits`, `max-size`), `EVP_PKEY_Q_keygen` |
+| Contexts | `EVP_PKEY_CTX_new/new_id/new_from_name/new_from_pkey/free/dup/get0_pkey/get0_peerkey`, `EVP_PKEY_keygen_init`, `EVP_PKEY_keygen`, `EVP_PKEY_generate`, `EVP_PKEY_fromdata_init`, `EVP_PKEY_fromdata` |
+| Key agreement | `EVP_PKEY_derive_init(_ex)`, `EVP_PKEY_derive_set_peer(_ex)`, `EVP_PKEY_derive` |
+| Signature | `EVP_DigestSignInit(_ex)`, `EVP_DigestSign`, `EVP_DigestVerifyInit(_ex)`, `EVP_DigestVerify`, `EVP_DigestSignUpdate/Final`, `EVP_DigestVerifyUpdate/Final` (refused for EdDSA, as in OpenSSL) |
+
+OpenSSL 4.0 behaviours reproduced, then checked by the differential test (including RFC 7748 and 8032 vectors):
+- sizes, bits and security bits. An empty key raises `unknown bits`, `unknown security bits` and `unknown max size`;
+- a wrong raw key length gives `key setup failed`;
+- a too-short buffer gives `too small buffer`, returning the required size;
+- `EVP_PKEY_eq` returns -1 and `different key types` for two different types;
+- uninitialised operations: -1 and `operation not initialized`, except `fromdata` (-2 and `operation not supported for this keytype`);
+- derivation: size first, then `output buffer too small`, `failed during derivation` (zero secret) and `internal error` if the peer has another type;
+- `EVP_DigestSign` and `EVP_DigestVerify` work once per initialisation (`final error`). An invalid signature gives `provider signature failure` ("`ED25519 digest_verify:`"). An explicit digest with EdDSA is refused (`Explicit digest not allowed with EdDSA operations`), as are the streaming functions;
+- Ed448 with context (`context-string`).
+
+Intended deviations of this sub-lot, checked by `policy_lot4a.c`:
+
+| Point | OpenSSL 4.0.3 | OpenTLS |
+|---|---|---|
+| `instance` = `Ed25519ph`, `Ed25519ctx`, `Ed448ph`, or Ed25519 with `context-string` | accepted | refused (§1.12) with the policy text |
+| DSA, DH, DHX, SM2 types | accepted | refused with the policy text |
+| `EVP_PKEY_keygen` / `fromdata` with non-null `*ppkey` | existing key completed | refused: OpenTLS keys are immutable ("pass a pointer to NULL") |
+| `EVP_PKEY_get_bits(NULL)`, `EVP_DigestSign` after a failed initialisation | crash | 0 with an error |
+
+## Lot 4b — `EVP_PKEY` EC: P-256, P-384, minimal `BIGNUM` (34 more symbols, 464 total)
+
+| Family | Functions |
+|---|---|
+| EC keys | `EVP_PKEY_CTX_new_id(EVP_PKEY_EC)`, `EVP_PKEY_CTX_new_from_name("EC")`, `EVP_PKEY_CTX_set_ec_paramgen_curve_nid`, `EVP_PKEY_CTX_set_group_name`, `EVP_PKEY_CTX_set_params` (`group`), `EVP_PKEY_Q_keygen(…, "EC", curve)`, `EVP_PKEY_fromdata` (`group`, `pub`, `priv` as `BIGNUM`), `EVP_PKEY_get_utf8_string_param` (`group`), `EVP_PKEY_get_bn_param` (`priv`, `qx`, `qy`), `EVP_PKEY_get_octet_string_param` (`pub`, `encoded-pub-key`) |
+| ECDSA | `EVP_DigestSignInit(_ex)` / `EVP_DigestVerifyInit(_ex)` with SHA-2 or SHA-3 (SHA-256 by default), `nonce-type` parameter (1: RFC 6979), `EVP_DigestSign/Verify`, `EVP_DigestSignUpdate/Final`, `EVP_DigestVerifyUpdate/Final`; `EVP_PKEY_sign_init/sign`, `EVP_PKEY_verify_init/verify`, `EVP_PKEY_CTX_set_signature_md` |
+| ECDH | `EVP_PKEY_derive` (peer on the same curve) |
+| `BIGNUM` | `BN_new/free/clear_free/clear/dup/copy`, `BN_num_bits`, `BN_is_zero/is_one`, `BN_cmp/ucmp`, `BN_set_word/get_word`, `BN_bn2bin/bn2binpad/bn2lebinpad/bn2nativepad`, `BN_bin2bn/lebin2bn/native2bn`, `BN_bn2hex/bn2dec/hex2bn`, `OSSL_PARAM_construct_BN` (container only: no arithmetic exposed) |
+
+OpenSSL 4.0 behaviours reproduced, then checked by the differential test:
+- byte-identical deterministic ECDSA signatures (RFC 6979, SHA-2 and SHA-3);
+- one-shot `EVP_DigestSign` / `EVP_DigestVerify` accumulate data in the context digest (a second call signs "message ‖ message");
+- `EVP_DigestSignFinal` can be called again;
+- malformed DER signature: -1 without an error; wrong signature: `provider signature failure` ("`ECDSA digest_verify_final:`");
+- ECDH truncates the secret to the buffer size. A peer on another curve gives `mismatching domain parameters`;
+- generation without a curve: `provider keymgmt failure`; invalid point on import: `point is not on curve`;
+- `EVP_PKEY_eq` is 0 for two different curves. The alias `secp256r1` is unknown, as in OpenSSL.
+
+Intended deviations, checked by `policy_lot4b.c`: curves P-224, P-521, secp256k1 and Brainpool are refused on every path (generation, `group`, NID, import) with the policy text. ECDSA with SHA-1, SHA-224 or MD5 is refused likewise.
+
+## Lot 4c — `EVP_PKEY` RSA (12 more symbols, 476 total)
+
+| Family | Functions |
+|---|---|
+| Keys | `EVP_PKEY_CTX_new_id(EVP_PKEY_RSA)`, `EVP_PKEY_CTX_set_rsa_keygen_bits`, `EVP_PKEY_CTX_set1_rsa_keygen_pubexp`, `EVP_PKEY_Q_keygen(…, "RSA", bits)`, `EVP_PKEY_fromdata` (`n`, `e`, `d`, factors, exponents, coefficient), `EVP_PKEY_get_bn_param` (same names) |
+| Signature | PKCS#1 v1.5 (default) and PSS via `EVP_DigestSign*` / `EVP_DigestVerify*` and `EVP_PKEY_sign` / `verify`; `EVP_PKEY_CTX_set_rsa_padding`, `EVP_PKEY_CTX_get_rsa_padding`, `EVP_PKEY_CTX_set_rsa_pss_saltlen`, `EVP_PKEY_CTX_set_rsa_mgf1_md` |
+| Encryption | RSA-OAEP: `EVP_PKEY_encrypt_init/encrypt`, `EVP_PKEY_decrypt_init/decrypt`, `EVP_PKEY_CTX_set_rsa_oaep_md`, `EVP_PKEY_CTX_set0_rsa_oaep_label` |
+
+Validated with the public test key `testRSA2048` from RFC 9500:
+- byte-identical PKCS#1 v1.5 signatures (SHA-2, SHA-3, with or without `EVP_PKEY_CTX_set_signature_md`);
+- PSS (salts -1 to -4, 0, 32, 48, distinct MGF1) and OAEP (SHA-256/384/512, label) checked by round trips between the two libraries;
+- errors reproduced: `invalid signature size`, `wrong signature length`, `PSS saltlen can only be specified if PSS padding has been specified first`, `OAEP padding not allowed for signing / verifying`, `invalid padding mode`, `data too large for key size`, `oaep decoding error`, `bad length`, `output buffer too small`.
+
+Unintended but accepted deviation: for a rejected RSA signature, OpenSSL reports the cause (`invalid padding`, `first octet invalid`, `salt length check failed`…). OpenTLS returns the same return code with `bad signature` then `RSA lib`, because `crypto-core` does not reveal the cause; this avoids a padding oracle.
+
+Intended deviations, checked by `policy_lot4c.c`:
+
+| Point | OpenSSL 4.0.3 | OpenTLS |
+|---|---|---|
+| Encryption without `EVP_PKEY_CTX_set_rsa_padding` | RSAES-PKCS1-v1_5 (default) | refused: `RSA_PKCS1_OAEP_PADDING` must be requested |
+| Explicit RSAES-PKCS1-v1_5 or `RSA_NO_PADDING` | accepted | refused (Bleichenbacher, raw RSA) |
+| OAEP without `EVP_PKEY_CTX_set_rsa_oaep_md` | OAEP-SHA-1 | refused: `EVP_PKEY_CTX_set_rsa_oaep_md(ctx, EVP_sha256())` must be called |
+| X9.31 padding | accepted | refused (not provided) |
+| Key < 2048 bits (generation, size, import) | accepted | refused (§0.2) |
+| Restricted `RSA-PSS` key type | provided | provided since lot 6a |
+
+## Lot 4d — post-quantum `EVP_PKEY` (4 more symbols, 480 total)
+
+| Family | Functions |
+|---|---|
+| Keys | ML-KEM-512/768/1024, ML-DSA-44/65/87, SLH-DSA (12 parameter sets), `X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, `X448MLKEM1024` via `EVP_PKEY_CTX_new_from_name`, `EVP_PKEY_Q_keygen`, deterministic generation (context `seed` parameter), `fromdata` import (`seed` for ML-KEM / ML-DSA, `priv`, `pub`) and raw import (`EVP_PKEY_new_raw_*_key_ex`), export (`pub`, `priv`, `seed`, `encoded-pub-key`) |
+| Signature | ML-DSA and SLH-DSA via `EVP_DigestSign` / `EVP_DigestVerify` (one-shot), `context-string` and `deterministic` parameters |
+| KEM | `EVP_PKEY_encapsulate_init/encapsulate`, `EVP_PKEY_decapsulate_init/decapsulate` (implicit rejection of a tampered ciphertext) |
+
+OpenSSL 4.0 behaviours reproduced, then checked by the differential test:
+- identical public keys from the same seeds, on import and on generation;
+- byte-identical deterministic ML-DSA and SLH-DSA signatures, with or without context;
+- `id` -1 and `base_id` 0, OpenSSL descriptions ("`X25519+ML-KEM-768 TLS hybrid implementation`"…);
+- no raw key for EC hybrids;
+- raw ML-DSA private key of seed size refused (`Invalid ML-DSA-65 private key length`);
+- `ciphertext buffer too small` / `shared-secret buffer too small`;
+- signature not replayable (`final error`), explicit digest refused (`Explicit digest not supported for ML-DSA operations`);
+- for SLH-DSA, the verification failure text includes the key description.
+
+## Lot 5 — `BIO`, PEM and DER keys (56 more symbols, 536 total)
+
+| Family | Functions |
+|---|---|
+| Memory BIO | `BIO_s_mem`, `BIO_s_secmem`, `BIO_new(_ex)`, `BIO_new_mem_buf` (read-only), read / write (`BIO_read(_ex)`, `BIO_write(_ex)`, `BIO_puts`, `BIO_gets`), `BIO_ctrl` and its macros (`BIO_reset`, `BIO_eof`, `BIO_get_mem_data`, `BIO_get_mem_ptr`, `BIO_set_mem_eof_return`, `BIO_seek`, `BIO_tell`, `BIO_set_close`…), `BIO_ctrl_pending/wpending`, flags (`BIO_should_retry`…), counters, `BIO_up_ref`, `BIO_free(_all)`, `BIO_vfree` |
+| File BIO | `BIO_s_file`, `BIO_new_file`, `BIO_new_fp`, `BIO_read_filename` / `BIO_write_filename` / `BIO_append_filename`, `BIO_get_fp`, on the libc `FILE *` as in OpenSSL |
+| Formatting | `BIO_printf`, `BIO_vprintf`, `BIO_snprintf`, `BIO_vsnprintf` (in C, `c/varargs.c`) |
+| PEM | `PEM_read_bio_PrivateKey(_ex)`, `PEM_read_bio_PUBKEY(_ex)`, `PEM_write_bio_PrivateKey(_ex)`, `PEM_write_bio_PKCS8PrivateKey`, `PEM_write_bio_PrivateKey_traditional`, `PEM_write_bio_PUBKEY(_ex)` |
+| DER | `i2d_PrivateKey`, `i2d_PUBKEY`, `d2i_PrivateKey(_ex)`, `d2i_AutoPrivateKey(_ex)`, `d2i_PUBKEY(_ex)`, `i2d_PrivateKey_bio`, `i2d_PUBKEY_bio`, `d2i_PrivateKey_bio`, `d2i_PUBKEY_bio`, `i2d_PKCS8PrivateKey_bio` |
+
+Formats (`formats-store`): PKCS#8 plaintext or PBES2-encrypted, SPKI, PKCS#1 and
+SEC 1 ("traditional" form of `i2d_PrivateKey` and
+`PEM_write_bio_PrivateKey_traditional` for RSA and EC), for every lot 4 family
+except hybrid KEMs (OpenSSL 4.0 has no encoder for them either).
+
+OpenSSL 4.0 behaviours reproduced, then checked by the differential test:
+- memory BIO: return values, retry flags (`eof_return` −1 by default, 0 for
+  `BIO_new_mem_buf`), `BIO_gets` (line with its `\n`), read-only
+  (`write to read only BIO`), `BIO_reset` that empties or rewinds,
+  `BIO_seek` / `BIO_tell`;
+- file BIO: system errors (`calling fopen(…)`, `no such file`, `system lib`),
+  reading a file opened for writing, `BIO_reset` returning 0 (`fseek`);
+- PEM: byte-identical PKCS#8 for every family (ML-KEM and ML-DSA: seed and
+  expanded key); blocks of another type skipped, unreadable block skipped in
+  favour of the next one; BIO position after a successful or failed read;
+  passwords via callback (`size` 1024, `rwflag`) or string `u`, callback taking
+  precedence over `kstr`, failing callback (`interrupted or cancelled`), empty
+  password (`empty password`), wrong password (`bad decrypt`);
+- DER: `*pp` advanced, buffer allocated if `*pp` is null, `*a` replaced,
+  trailing data ignored, structure named in the error (`PrivateKeyInfo` or
+  `type-specific`);
+- first errors for keys without a private part (family-specific), and for
+  empty, null or hybrid keys.
+
+Lot 5 deviations:
+
+| Point | OpenSSL 4.0.3 | OpenTLS |
+|---|---|---|
+| Key encryption (`enc`) | any block cipher (3DES, AES-WRAP…) | PBES2 with AES-128/192/256-CBC only; PBKDF2-HMAC-SHA256 at **600,000** iterations (decisions.md §1.10), readable by OpenSSL |
+| `EVP_aes_*_cbc()`, `fetch("AES-256-CBC")` | usable cipher | object reserved for PBES2 (§1.12): accepted as `enc`, refused by every `EVP_*Init*` |
+| Constructor of a refused cipher (`EVP_des_ede3_cbc()`…) | usable object | unusable object (never `NULL`), explicit error on the call and on every use: `NULL` would make `PEM_write_bio_PrivateKey(…, EVP_des_ede3_cbc(), …)` write the key **in plaintext** |
+| Legacy PEM encryption (`Proc-Type: 4,ENCRYPTED`), PBES1 | read, written by `PEM_write_bio_PrivateKey_traditional` | refused (`EVP_BytesToKey` with MD5, 3DES) |
+| Password with neither callback nor string | read from the terminal | refused (`problems getting password`, explicit text) |
+| Error stack of a failed decode | decoder error then internal ASN.1 errors (`nested asn1 error`…) | same first errors, without the internal ASN.1 errors |
+| Memory BIO buffer | wiped only for `BIO_s_secmem` | always wiped (free, reset, growth) |
+| `BIO_new_mem_buf` | references the caller's buffer | copies it (`BIO_get_mem_data` points to the copy) |
+| `BIO_puts(b, NULL)`, `BIO_gets(b, NULL, n)`, `BIO_new(NULL)` | crash | error (`passed a null parameter`, `unsupported method`) |
+| `BIO_printf` of exactly 512 bytes | last byte lost | full text |
+| RSA keys < 2048 bits, DSA, DH | read | refused (RSA-PSS: provided since lot 6a, except when restricted to SHA-1) |
+
+## Lot 6a — `RSA-PSS` keys (7 more symbols, 543 total)
+
+| Family | Functions |
+|---|---|
+| `RSA-PSS` type (`id-RSASSA-PSS`, NID 912) | `EVP_PKEY_CTX_new_from_name("RSA-PSS")`, `EVP_PKEY_CTX_new_id(EVP_PKEY_RSA_PSS)`, `fromdata` import (RSA components and `digest`, `mgf1-digest`, `saltlen` restrictions), generation, accessors (`digest`, `mgf1-digest`, `saltlen`), PEM / DER (SPKI and PKCS#8 with `RSASSA-PSS-params`) |
+| Restricted generation | `EVP_PKEY_CTX_set_rsa_pss_keygen_md(_name)`, `EVP_PKEY_CTX_set_rsa_pss_keygen_mgf1_md(_name)`, `EVP_PKEY_CTX_set_rsa_pss_keygen_saltlen`, `EVP_PKEY_CTX_set_params` parameters |
+| Default digest | `EVP_PKEY_get_default_digest_name`, `EVP_PKEY_get_default_digest_nid` (all types) |
+
+OpenSSL 4.0 behaviours reproduced, then checked by the differential test:
+- PSS padding enforced (`PKCS#1 padding not allowed with RSA-PSS`, `No
+  padding…`, `X.931 padding…`), encryption refused (`operation not
+  supported for this keytype`, `operation: 512` / `1024`);
+- restricted key: digest and MGF1 enforced (`digest not allowed`), default
+  digest is the restricted one (code 2: mandatory), default salt is the
+  minimum, a smaller salt refused when set (`pss saltlen too small`,
+  "`Should be more than 32, but would be set to 16`"), automatic salt refused
+  when signing (`Cannot use autodetected salt length`), accepted when verifying;
+- byte-identical encoding of the restrictions in SPKI and PKCS#8; no
+  traditional form; `EVP_PKEY_eq` between RSA and RSA-PSS: different types;
+- generation settings before `keygen_init` (`no operation set`, -1) or on an
+  RSA context (-2 without an error).
+
+Lot 6a deviations:
+
+| Point | OpenSSL 4.0.3 | OpenTLS |
+|---|---|---|
+| Restriction to SHA-1 (digest or MGF1, explicit or RFC 4055 default: empty parameters, salt only) | accepted | refused (§1.11), on import and on generation |
+| Restriction without an explicit MGF1 | MGF1-SHA-1 (RFC 4055 default), field absent from the encoding | MGF1 with the message digest, encoded explicitly; such a key written by OpenSSL is refused (SHA-1) |
+| Generation after a refused restriction setting | key generated without the restriction | generation refused (the key would lack the intended restriction) |
+| XOF digest requested as a restriction | `invalid digest` | `xof digests not allowed` |
+
+## Lot 6b — object identifiers `OBJ_*` (19 more symbols, 562 total)
+
+| Family | Functions |
+|---|---|
+| Table | `OBJ_nid2obj`, `OBJ_nid2sn`, `OBJ_nid2ln`, `OBJ_sn2nid`, `OBJ_ln2nid`, `OBJ_obj2nid`, `OBJ_txt2nid` |
+| Text | `OBJ_txt2obj`, `OBJ_obj2txt`, `i2t_ASN1_OBJECT` |
+| Objects | `OBJ_cmp`, `OBJ_dup`, `ASN1_OBJECT_free`, `OBJ_length`, `OBJ_get0_data`, `i2d_ASN1_OBJECT`, `d2i_ASN1_OBJECT` |
+| Signatures | `OBJ_find_sigid_algs`, `OBJ_find_sigid_by_algs` |
+
+The table (1,493 objects: NID, names, OID; 68 signature algorithms) is OpenSSL
+4.0.3's, generated by `scripts/gen-obj-table.sh` into `src/obj/table.rs`. These
+are identifiers only: a listed name (MD5, DES…) does not make the algorithm
+available. Text ⇄ DER conversions live in `formats_store::oid` (`openssl_a2d`,
+`openssl_obj2txt`), with OpenSSL's quirks: space separator (`1 2 3`), empty arc
+read as 0 (`1..2` = `1.0.2`), arcs of any size, same error reasons
+(`first num too large`, `missing second number`, `invalid digit`,
+`invalid separator`, `second number too large`).
+
+OpenSSL 4.0 behaviours reproduced, then checked by the differential test:
+- table object returned as is (same pointer) by `OBJ_nid2obj`, `OBJ_dup` and
+  `OBJ_txt2obj` of a known OID; nameless dynamic object for an unknown OID;
+- case-sensitive names; name shared by several NIDs (`NULL`): the NID OpenSSL
+  returns;
+- `OBJ_obj2txt`: length of the full text, truncation, object without OID (0);
+- `d2i_ASN1_OBJECT`: non-minimal or truncated encoding refused;
+- `OBJ_find_sigid_by_algs` does not find digest-less signatures (EdDSA,
+  ML-DSA, SLH-DSA).
+
+Deviations: no object creation (`OBJ_create`, `OBJ_add_object`,
+`OBJ_new_nid`, `ASN1_OBJECT_create`); null pointers dereferenced by OpenSSL
+(`OBJ_sn2nid(NULL)`, `OBJ_cmp(NULL, …)`): `NID_undef` / -1 without a crash.
+
+## Lot 7 — X.509 certificates (137 more symbols, 699 total)
+
+### 7a — certificate, names, strings, checks
+
+| Family | Functions |
+|---|---|
+| Certificate | `d2i_X509`, `i2d_X509`, `d2i_X509_bio`, `i2d_X509_bio`, `PEM_read_bio_X509(_AUX)`, `PEM_write_bio_X509`, `X509_free`, `X509_up_ref`, `X509_dup`, `X509_get_version`, `X509_get(0)_serialNumber`, `X509_get_subject_name`, `X509_get_issuer_name`, `X509_get0_notBefore/notAfter`, `X509_get(0)_pubkey`, `X509_get_signature_nid` |
+| Extensions | `X509_get_ext_count`, `X509_get_ext`, `X509_get_ext_by_NID`, `X509_EXTENSION_get_object/critical/data`, `X509_get_extension_flags`, `X509_get_key_usage`, `X509_get_extended_key_usage`, `X509_check_ca` |
+| Names | `X509_NAME_oneline`, `X509_NAME_print_ex`, `X509_NAME_entry_count`, `X509_NAME_get_entry`, `X509_NAME_ENTRY_get_object/data`, `X509_NAME_ENTRY_set`, `X509_NAME_get_index_by_NID`, `X509_NAME_get_text_by_NID`, `X509_NAME_cmp`, `X509_NAME_hash_ex`, `X509_NAME_dup/free`, `i2d/d2i_X509_NAME` |
+| ASN.1 strings | `ASN1_STRING_length/get0_data/type/to_UTF8`, `ASN1_INTEGER_get`, `ASN1_INTEGER_to_BN`, `ASN1_TIME_print`, `ASN1_TIME_to_tm`, `ASN1_TIME_diff`, `X509_cmp_time`, `X509_cmp_current_time` |
+| Checks | `X509_verify`, `X509_check_private_key`, `X509_check_issued`, `X509_self_signed`, `X509_cmp`, `X509_issuer_name_cmp`, `X509_subject_name_cmp`, `X509_digest`, `X509_pubkey_digest`, `X509_check_host`, `X509_check_email`, `X509_check_ip(_asc)` |
+| Printing | `X509_print`, `X509_print_ex` |
+
+Translated to `pki-x509` (strict parsing, names, extensions, printing); peer
+identity is in `pki_x509::hostname`. An `X509` is immutable: its sub-objects
+(names, serial number, dates, extensions, public key) live as long as it does,
+like OpenSSL's internal pointers.
+
+OpenSSL 4.0 behaviours reproduced, then checked by the differential test:
+byte-identical `X509_print`; names (`oneline` truncated at a whole attribute,
+`print_ex` in every format, multi-valued entries, UTF-8);
+`ASN1_STRING_to_UTF8` following the `tag2nbyte` table (dates as text, -1
+without an error for an integer); `ASN1_INTEGER_get` (-1 and `too large` beyond
+a `long`); `EXFLAG_*` flags, usages; `X509_check_issued` (name, AKID, key type,
+`keyCertSign`); `X509_verify` (-1 for an unsuitable key type); DNS alternative
+names, wildcard, addresses, IPv4 / IPv6.
+
+Lot 7 deviations:
+
+| Point | OpenSSL 4.0.3 | OpenTLS |
+|---|---|---|
+| `X509_check_host` / `X509_check_email` with no alternative name of the requested type | compares the subject `commonName` / `emailAddress` | never (RFC 9525 §6.3), even with `X509_CHECK_FLAG_ALWAYS_CHECK_SUBJECT` |
+| Partial (`f*.example.net`) or multi-label wildcard | accepted (without `NO_PARTIAL_WILDCARDS`, with `MULTI_LABEL_WILDCARDS`) | refused |
+
+### 7b — store and chain verification
+
+| Family | Functions |
+|---|---|
+| Store | `X509_STORE_new/free/up_ref`, `X509_STORE_add_cert`, `X509_STORE_load_file/path/locations`, `X509_STORE_set_flags/depth/purpose/verify_cb` |
+| Context | `X509_STORE_CTX_new/free/init/cleanup`, `X509_verify_cert`, `X509_STORE_CTX_get_error(_depth)`, `X509_STORE_CTX_set_error`, `X509_STORE_CTX_get_current_cert`, `X509_STORE_CTX_get0_cert/chain/store/param`, `X509_STORE_CTX_get1_chain`, `X509_STORE_CTX_set_verify_cb/flags/time/depth/purpose`, `X509_verify_cert_error_string` |
+| Parameters | `X509_VERIFY_PARAM_new/free`, `_set_flags/clear_flags/get_flags`, `_set_depth`, `_set_time`, `_set_purpose`, `_set1_host`, `_set_hostflags`, `_set1_email`, `_set1_ip_asc` |
+| Stacks | `OPENSSL_sk_*` (`sk_X509_*` macros and those of other types) |
+
+Verification by `pki_x509::verify` (chain, signatures, dates, constraints,
+usages, policies, CRL); same `verify_cb(ok, ctx)` callback on every anomaly and
+at every depth, same codes and texts; expected identity checked at the same
+point as OpenSSL (`check_id`, before the signatures). The store has its own lock
+(like OpenSSL's) and verification works on a copy, so a callback may add to it.
+
+## Lot 8 — building and signing certificates and requests (152 more symbols, 851 total)
+
+### 8a — ASN.1 strings, names, certificates, extensions, signing
+
+| Family | Functions |
+|---|---|
+| ASN.1 strings (`asn1.rs`) | `ASN1_STRING_new/type_new/free/set/dup/copy/cmp`, `ASN1_OCTET_STRING_new/free/set/dup/cmp`, `ASN1_INTEGER_new/free/dup/cmp/set/set_int64/set_uint64/get_int64/get_uint64`, `i2d_ASN1_INTEGER`, `BN_to_ASN1_INTEGER`, `ASN1_TIME_new/free/dup/set/adj/set_string/set_string_X509/check/compare/cmp_time_t`, `X509_time_adj(_ex)`, `X509_gmtime_adj`, `BN_zero_ex` |
+| Names | `X509_NAME_new`, `X509_NAME_add_entry(_by_txt/_by_NID/_by_OBJ)`, `X509_NAME_delete_entry`, `X509_NAME_ENTRY_create_by_txt/NID/OBJ`, `X509_NAME_ENTRY_set_data/set_object/dup/free` |
+| Certificate (`x509_set.rs`) | `X509_new`, `X509_set_version`, `X509_set_serialNumber`, `X509_set_subject_name/issuer_name`, `X509_getm_notBefore/notAfter`, `X509_set1_notBefore/notAfter`, `X509_set_pubkey`, `X509_add_ext`, `X509_delete_ext`, `X509_get_ext_by_OBJ/by_critical`, `X509_sign`, `X509_sign_ctx` |
+| Extensions | `X509_EXTENSION_new/dup/free/create_by_NID/create_by_OBJ/set_critical/set_data/set_object`; text (`x509v3.rs`): `X509V3_set_ctx`, `X509V3_set_issuer_pkey`, `X509V3_EXT_conf(_nid)`, `X509V3_EXT_nconf(_nid)` |
+
+The certificate fields are authoritative: the encoding is recomputed on every
+read, so a serial number or date modified in place (`X509_get_serialNumber`,
+`X509_getm_notBefore`) is taken into account. Extensions via
+`pki_x509::v3conf` (same bytes as OpenSSL); signing via the existing
+`EVP_DigestSignInit` context.
+
+OpenSSL 4.0 behaviours reproduced, then checked by the differential test:
+- `ASN1_INTEGER`: zero on one byte, negative type `0x102`, `too large` beyond
+  64 bits, `illegal negative value` for `get_uint64`;
+- dates: `ossl_asn1_time_to_tm` syntax (optional seconds, fractions, `+hhmm`
+  offset), `UTCTime` from 1950 to 2049, type kept by `X509_time_adj_ex` for a
+  caller-created date, RFC 5280 form enforced by `ASN1_TIME_set_string_X509`;
+- names: string type selection (`ASN1_STRING_set_by_NID`, `utf8only` mask),
+  `minsize` / `maxsize` bounds, `MBSTRING_ASC` / `UTF8` / `BMP` / `UNIV`,
+  multi-valued RDNs (`set` -1 / 0 / 1), renumbering after deletion, printed in
+  insertion order, DER sorted;
+- `X509_new`: version 0, empty serial number, untyped dates, `decode error` for
+  the key, `illegal zero content` on encoding;
+- `X509_sign`: v3 as soon as there are extensions, same `AlgorithmIdentifier`
+  in the TBS and the envelope, PSS with OpenSSL's salt (at most the default
+  digest size), errors for an explicit digest with EdDSA, a public-only key, a
+  missing key;
+- extension flags computed on first read then kept
+  (`EXFLAG_NO_FINGERPRINT` for an unfinished certificate, `EXFLAG_NSCERT`);
+  `X509_cmp` on two certificates modified since they were read returns 0;
+- extensions: detailed causes (`invalid boolean string`, `unknown bit string
+  argument`, `unsupported option`…), `error in extension` for by-name
+  variants, `no config database` for `certificatePolicies`,
+  `unknown extension (name)`.
+
+Intended deviations of this lot, checked by `policy_lot8a.c`:
+
+| Point | OpenSSL 4.0.3 | OpenTLS |
+|---|---|---|
+| `X509_sign` / `EVP_DigestSignInit` with `EVP_sha1()`, `EVP_md5()`… | signs | explicit rejection; refused constructors return an unusable object (never `NULL`, which would mean "default digest" and silently sign with SHA-256) |
+| `subjectKeyIdentifier = hash` | SHA-1 | RFC 7093 (truncated SHA-256, §1.11); `hash:sha1` gives OpenSSL's value |
+| `ASN1:` (generic value described for `asn1gen`) | accepted | refused (`asn1gen` removed, §1.12); `DER:` still accepted |
+| Described but unprovided extensions (`tlsfeature`, `sbgp-*`…) | provided | explicit rejection |
+| Sections (`@section`), `CONF` databases | read | refused (`conf` removed, §1.12) |
+| RSA-SHA3 | `NULL` parameters | absent parameters (RFC 9688) |
+| `X509_set_pubkey` | keeps the caller's key | keeps a public copy (`X509_get0_pubkey` does not return the same pointer) |
+| Failed signing (public-only key) | the certificate algorithm may already be replaced | certificate unchanged |
+
+### 8b — certificate requests `X509_REQ`
+
+| Family | Functions |
+|---|---|
+| Object | `X509_REQ_new/free/dup`, `X509_REQ_get/set_version`, `X509_REQ_get/set_subject_name`, `X509_REQ_get_pubkey/get0_pubkey/set_pubkey`, `X509_REQ_get_signature_nid`, `X509_to_X509_REQ` |
+| Requested extensions | `X509_REQ_add_extensions` (replaces an extension of the same type, as OpenSSL 4.0), `X509_REQ_get_extensions`; `X509V3_CTX` context on a request (`email:copy`, `subjectKeyIdentifier`) |
+| Signature | `X509_REQ_sign`, `X509_REQ_sign_ctx`, `X509_REQ_verify`, `X509_REQ_check_private_key` |
+| Encoding | `d2i/i2d_X509_REQ`, `d2i/i2d_X509_REQ_bio`, `PEM_read_bio_X509_REQ`, `PEM_write_bio_X509_REQ(_NEW)`, `X509_REQ_print(_ex)` |
+
+Strict parsing by `pki_x509::csr` (version 1 only). Attributes other than the
+extension request (PKCS#9, removed, §1.12) are kept as is and printed
+"uninterpreted"; an extension request is never copied into a certificate by
+default (§1.13). `policy_lot8b.c` checks the rejection of SHA-1 / MD5 for
+signing and the public copy of the key.
+
+### 8c — attributes, `ASN1_TYPE`, `X509_ALGOR`, raw signature (45 symbols)
+
+| Family | Functions |
+|---|---|
+| Request attributes (read) | `X509_REQ_get_attr_count`, `X509_REQ_get_attr_by_NID/OBJ`, `X509_REQ_get_attr`, `X509_REQ_delete_attr`; `X509_ATTRIBUTE_count/get0_object/get0_type/get0_data/dup/free`, `i2d_X509_ATTRIBUTE` |
+| Attribute writing | `X509_REQ_add1_attr`, `X509_REQ_add1_attr_by_OBJ/NID/txt`: refused (§1.13); `X509_REQ_add_extensions_nid` (`NID_ext_req` only), `X509_REQ_extension_nid`, `X509_REQ_get/set_extension_nids` |
+| Generic values | `ASN1_TYPE_new/free/get/set/set1/cmp` (OpenSSL's public struct reproduced) |
+| Algorithms | `X509_ALGOR_new/free/dup/get0/set0/set_md/cmp/copy`, `i2d/d2i_X509_ALGOR` |
+| Raw signature | `X509_REQ_get0_signature`, `X509_REQ_set0_signature`, `X509_REQ_set1_signature_algo`, `X509_get0_signature`, `X509_get0_tbs_sigalg` |
+| Miscellaneous | `X509_REQ_digest`, `X509_REQ_new_ex`, `X509_REQ_verify_ex`, `X509_REQ_to_X509` |
+
+OpenSSL behaviours reproduced: attribute lookup (`-2` for an unknown NID,
+negative `lastpos`), `passed invalid argument` out of bounds, `wrong type` from
+`X509_ATTRIBUTE_get0_data`, `SEQUENCE` / `SET` kept as full DER in an
+`ASN1_TYPE`, hand-set BIT STRING encoded without its trailing zeros,
+`ASN1_TYPE_get` returning 0 for an empty value, `X509_ALGOR` without parameters
+for digests (`X509_ALGOR_set_md`), empty version of a new request written as 0
+but refused on verification (`unsupported version`), errors for a wrong
+signature depending on key type (provider then `EVP lib`, also for
+`X509_verify`). `X509_REQ_to_X509` signs with MD5 as OpenSSL does: with EdDSA,
+OpenSSL already fails ("Explicit digest not allowed") and OpenTLS returns the
+same error.
+
+Intended deviations of this sub-lot, checked by `policy_lot8c.c`:
+
+| Point | OpenSSL 4.0.3 | OpenTLS |
+|---|---|---|
+| `X509_REQ_add1_attr*`, `X509_REQ_add_extensions_nid` other than `NID_ext_req` | writes the attribute | explicit rejection (decisions.md §1.13: a request built by OpenTLS carries only the extension request) |
+| `X509_REQ_to_X509` with an RSA or EC key | `md5WithRSAEncryption` certificate | explicit rejection (MD5 prohibited, §0.2) |
+| `X509_ALGOR_set_md(EVP_md5())` | writes the MD5 identifier | rejection |
+| `X509_REQ_set_extension_nids` | replaces the list process-wide | no effect (no mutable global state); `X509_REQ_get_extension_nids` returns a read-only array |
+
+Not exported: `X509_REQ_get0/set0_distinguishing_id` (SM2, removed, §1.12),
+`X509_REQ_get_X509_PUBKEY` (`X509_PUBKEY` family), `X509_REQ_print_fp`
+(`FILE *` variants).
+
+## Lot 9 — CRL, OCSP and PKCS#12 (2026-12-16)
+
+### 9a — certificate revocation lists `X509_CRL` (26 symbols)
+
+| Family | Functions |
+|---|---|
+| Reading and writing | `d2i_X509_CRL`, `i2d_X509_CRL`, `d2i_X509_CRL_bio`, `i2d_X509_CRL_bio`, `PEM_read_bio_X509_CRL`, `PEM_write_bio_X509_CRL`, `X509_CRL_free`, `X509_CRL_up_ref` |
+| Accessors | `X509_CRL_get_version`, `X509_CRL_get0_lastUpdate`, `X509_CRL_get0_nextUpdate`, `X509_CRL_get_issuer`, `X509_CRL_get_REVOKED`, `X509_CRL_get0_signature`, `X509_CRL_get_signature_nid`, `X509_CRL_get_ext_count`, `X509_CRL_get_ext`, `X509_CRL_get_ext_by_NID`; `X509_REVOKED_get0_serialNumber`, `X509_REVOKED_get0_revocationDate`, `X509_REVOKED_get_ext_count`, `X509_REVOKED_get_ext` |
+| Checks | `X509_CRL_verify`, `X509_CRL_get0_by_serial`, `X509_CRL_get0_by_cert` (2 for `removeFromCRL`), `X509_STORE_add_crl` (duplicates accepted, store trust generation renewed); `X509_V_FLAG_CRL_CHECK(_ALL)` in `X509_verify_cert` |
+
+Strict reading through `pki_x509::crl` (DER, v1 / v2); the DER read is
+re-emitted unchanged. Checked by `libcrypto_crl.c` (EC P-256 CA, revoked and
+valid leaves, v2 CRL with extensions; identical output). Read-only: building
+and signing (`X509_CRL_new`, `X509_CRL_set*`, `X509_CRL_sign`,
+`X509_REVOKED_new`…) not provided. Indirect CRLs: an entry's
+`certificateIssuer` is not used by `X509_CRL_get0_by_cert` (matched on the
+CRL issuer). A CRL signed with a prohibited digest (SHA-1, MD5) fails
+`X509_CRL_verify` with the policy text.
+
+### 9b — OCSP responses, local processing (21 symbols)
+
+| Family | Functions |
+|---|---|
+| Response | `d2i_OCSP_RESPONSE`, `i2d_OCSP_RESPONSE`, `OCSP_RESPONSE_free`, `OCSP_response_status`, `OCSP_response_get1_basic`, `OCSP_BASICRESP_free`, `OCSP_resp_get0_produced_at` |
+| Status | `OCSP_cert_to_id`, `OCSP_CERTID_free`, `OCSP_id_cmp`, `OCSP_id_issuer_cmp`, `OCSP_resp_count`, `OCSP_resp_get0`, `OCSP_resp_find`, `OCSP_resp_find_status`, `OCSP_single_get0_status`, `OCSP_check_validity` (first failure only, as OpenSSL 4.0) |
+| Verification | `OCSP_basic_verify` (`OCSP_NOINTERN`, `NOSIGS`, `NOCHAIN`, `NOVERIFY`, `NOEXPLICIT`, `NOCHECKS`, `TRUSTOTHER`, `PARTIAL_CHAIN`; signer chain against the `X509_STORE` and its parameters) |
+| Strings | `OCSP_response_status_str`, `OCSP_cert_status_str`, `OCSP_crl_reason_str` |
+
+Through `pki_x509::ocsp` (strict DER, no network transport, CLAUDE.md
+§0.4). Checked by `libcrypto_ocsp.c` (responses from `openssl ocsp` with
+SHA-1 and SHA-256 `CertID`s, with and without the signer certificate;
+identical output). `OCSP_cert_to_id(NULL, …)` gives a SHA-1 `CertID` as
+OpenSSL: it only serves to find a certificate in a received response, whose
+identifier the responder chose (decisions.md §1.11, case 3). Deviation,
+`policy_ocsp.c`: `OCSP_cert_to_id(EVP_sha1(), …)` is refused (pass `NULL`).
+Not provided: building requests and responses (`OCSP_REQUEST_*`,
+`OCSP_request_add0_id`, `OCSP_basic_sign`…), `OCSP_sendreq_*` (network).
+
+### 9c — PKCS#12 (9 symbols)
+
+`d2i_PKCS12`, `i2d_PKCS12`, `d2i_PKCS12_bio`, `i2d_PKCS12_bio`,
+`PKCS12_free`, `PKCS12_mac_present`, `PKCS12_verify_mac`, `PKCS12_parse`,
+`PKCS12_create`, through `formats_store::pkcs12` (PBES2 bags with PBKDF2 and
+AES-CBC, PBMAC1 MAC: decisions.md §1.10, §1.12, §1.14). `PKCS12_parse`
+gives the first private key, the certificate whose public key matches it,
+and appends the other certificates to `*ca` (created if needed), as
+OpenSSL does; a file without a MAC is read. The object keeps the DER in
+wiped memory. Checked by `libcrypto_pkcs12.c` (create, DER and BIO round
+trips, MAC, partial outputs, wrong password, no MAC or encryption,
+mismatched key; same observable results; the bytes differ).
+
+Deviations (`policy_pkcs12.c`):
+
+- reading: a classic MAC (PKCS12KDF, what `openssl pkcs12 -export` writes
+  by default) and PKCS#12 PBE bags are refused with the policy text, then
+  `mac verify failure` (`PKCS12_parse`). Recreate the file with
+  `openssl pkcs12 -export -pbmac1_pbkdf2` or `opentls pkcs12 -export`;
+- `PKCS12_create` writes a PBMAC1 MAC (PBKDF2-HMAC-SHA256, HMAC-SHA256)
+  instead of the classic one. `nid_key` / `nid_cert` accept 0 (AES-256-CBC),
+  `NID_aes_{128,192,256}_cbc` and -1 (no encryption); the PKCS#12 PBEs
+  (3DES, RC2, RC4) are refused with the policy text. An iteration count of
+  0 means 600,000 (decisions.md §1.10; OpenSSL: 2048). `keytype` is
+  ignored.
+
+Not provided: the low-level bag API (`PKCS12_SAFEBAG_*`,
+`PKCS12_add_*`, `PKCS12_pack_*`), `PKCS12_set_mac`, `PKCS12_newpass`,
+public-key integrity mode.
+
+## libssl, lot 6a — TLS connections (117 symbols)
+
+**Build.** The libssl code lives in `libcrypto.so.4` (`ssl` module of
+`compat-openssl`) under private names `opentls_libssl_<name>` (node
+`OPENTLS_LIBSSL_PRIVATE`). `libssl.so.4` (soname `libssl.so.4`, node
+`OPENSSL_4.0.0`, depends on `libcrypto.so.4`) contains only `<name>` →
+`opentls_libssl_<name>` trampolines generated by `scripts/build-libssl.sh`. The
+error stack and the `X509`, `EVP_PKEY`, `BIO` and `X509_STORE` objects are
+therefore shared with libcrypto, as in OpenSSL; every exported name is checked
+against the system libssl. `scripts/gen-err-strings.sh` also reads the
+`SSL routines` reasons.
+
+**Provided.** `TLS_method` / `TLS_client_method` / `TLS_server_method`,
+`OPENSSL_init_ssl`; `SSL_CTX_new(_ex)` / `free` / `up_ref`, `SSL_CTX_ctrl`
+(min/max versions, groups, mode, session cache, extra chain), options,
+verification (`set_verify`, depth, store, `load_verify_*`,
+`set_default_verify_paths`), certificate and key (objects and PEM/DER files, PEM
+chain, `check_private_key`), ALPN (list and selection callback,
+`SSL_select_next_proto`), suites (`set_ciphersuites`, `set_cipher_list`),
+tickets; `SSL_new` / `free`, `set_fd` / `rfd` / `wfd`, `set_bio`,
+`get_rbio` / `wbio`, `connect` / `accept` / `do_handshake`, `read(_ex)` /
+`peek(_ex)` / `write(_ex)`, `pending` / `has_pending`, `shutdown`, `get_error`,
+`want`, `SSL_ctrl` (SNI, negotiated group), expected identity
+(`SSL_set1_dnsname`, `SSL_set1_ipaddr`, `SSL_set1_host`), negotiated
+information (version, suite, group, ALPN, SNI, peer certificates and chain,
+verification result, resumption), sessions (`SSL_get1_session`,
+`SSL_set_session`, `SSL_SESSION_*`), `SSL_export_keying_material`,
+`SSL_key_update`, `SSL_CIPHER_*`.
+
+**Behaviours taken from OpenSSL.** The peer is always verified with the
+context's `X509_STORE`, the `SSL_CTX_set_verify` callback and the
+`SSL_set1_dnsname` identity (no name check without it); the result is in
+`SSL_get_verify_result`. Verification aborts the handshake only in
+`SSL_VERIFY_PEER` mode (alert per OpenSSL's `x509table`, error
+`certificate verify failed`). Received alert: reason `1000 + code`
+("tlsv1 alert …"). `SSL_ERROR_WANT_READ` / `WANT_WRITE` on a non-blocking
+transport; an interrupted `SSL_write` completes on repeated calls
+(`bad write retry` if the length shrinks). End of stream without
+`close_notify`: `unexpected eof while reading` (unless
+`SSL_OP_IGNORE_UNEXPECTED_EOF`). Default orders of suites (TLS 1.3:
+AES-256-GCM, ChaCha20, AES-128-GCM) and groups (`X25519MLKEM768`, `x25519`,
+`secp256r1`, `x448`, `secp384r1`; key shares `X25519MLKEM768` + `x25519`)
+match OpenSSL 4.0, within the supported set.
+
+**Intended deviations.**
+- TLS 1.3 only by default; TLS 1.2 only if the application asks for it (min or
+  max at `TLS1_2_VERSION`); `SSLv3`, `TLSv1`, `TLSv1.1` as bounds: refused
+  (`unsupported protocol` + explicit text), where OpenSSL accepts them
+  (decisions.md §1.18).
+- Suite, group and scheme lists limited to the supported set; other names are
+  ignored (`no cipher match` if nothing remains).
+- Server side: resumption by tickets only (no session-id cache);
+  `SSL_CTX_set_session_id_context` accepted with no effect.
+- Error texts for local handshake failures: closest OpenSSL reason followed by
+  the exact `tls-proto` text.
+
+## libssl, lot 6b — callbacks and application data (128 symbols)
+
+- Server name callback (`SSL_CTX_set_tlsext_servername_callback` / `_arg` via
+  `SSL_CTX_callback_ctrl` / `SSL_CTX_ctrl`), called with the received name (or
+  none) before the certificate is chosen; `SSL_set_SSL_CTX` changes the served
+  certificate (virtual hosting); `SSL_TLSEXT_ERR_ALERT_FATAL` sends the chosen
+  alert (`unrecognized_name` by default) and raises `callback failed`, as
+  OpenSSL does.
+- Application data: `CRYPTO_get_ex_new_index`, `CRYPTO_set_ex_data` /
+  `get_ex_data`, `CRYPTO_new_ex_data` / `free_ex_data`, `CRYPTO_free_ex_index`
+  (libcrypto, `ex_data` module: lock-free registry, 64 indices per class, index
+  0 reserved, `new` / `free` callbacks) and `SSL_*`, `SSL_CTX_*`,
+  `SSL_SESSION_*`, `X509_STORE_CTX_*` `set_ex_data` / `get_ex_data`;
+  `SSL_get_ex_data_X509_STORE_CTX_idx` (the verify callback finds the `SSL *`).
+- Info callback (`SSL_CTX_set_info_callback` / `get`): `SSL_CB_HANDSHAKE_START`
+  before any processing and `SSL_CB_HANDSHAKE_DONE`, taken from the current
+  context (after `SSL_set_SSL_CTX`, the new context's, as in OpenSSL). Other
+  events (`SSL_CB_LOOP`, alerts, tickets received after the handshake) are not
+  emitted.
+- Reentrancy: an `SSL`'s state is split between operations (`RefCell`) and what
+  callbacks read or modify (server name, context, application data, role), so a
+  callback can call back into the API without concurrent access. During a
+  callback, the operation-state accessors return their default value.
+- Deviation: on session resumption (TLS 1.3 via PSK, TLS 1.2 via ticket), the
+  server name callback is not called (OpenSSL calls it); the name remains
+  available via `SSL_get_servername`.
+
+## libssl, lot 6c — socket BIO, stored sessions, key log (140 symbols; 10 more in libcrypto, 869 total)
+
+- Descriptor BIO (libcrypto): `BIO_s_socket`, `BIO_new_socket`, `BIO_s_fd`,
+  `BIO_new_fd`, `BIO_set_fd` / `BIO_get_fd` (via `BIO_int_ctrl` / `BIO_ctrl`),
+  `BIO_sock_should_retry`, `BIO_fd_should_retry`, `BIO_sock_non_fatal_error`,
+  `BIO_fd_non_fatal_error`, `BIO_socket_nbio`. Same retry and end-of-stream
+  flags as OpenSSL (`errno` reset before each system call), line-by-line
+  `BIO_gets` on `BIO_s_fd` and `unsupported method` (−2) on `BIO_s_socket`,
+  `BIO_CLOSE` closes the descriptor. No `BIO_s_connect` / `BIO_s_accept`
+  (blocking resolution and connection, CLAUDE.md §0.1), no kTLS; PEM reading
+  from a descriptor BIO is not supported.
+- `SSL_set_fd`, `SSL_set_rfd`, `SSL_set_wfd` install a `BIO_NOCLOSE` socket BIO
+  (returned by `SSL_get_rbio`), reused across directions for the same
+  descriptor; `SSL_get_fd` reads the BIO's descriptor.
+- Sessions: `i2d_SSL_SESSION`, `d2i_SSL_SESSION`,
+  `PEM_write(_bio)_SSL_SESSION`, `PEM_read(_bio)_SSL_SESSION` in OpenSSL's
+  `SSL_SESSION` format (`tls_proto::ticket`, `der` module): a session written by
+  `openssl s_client -sess_out` is resumed by OpenTLS and vice versa
+  (`scripts/libssl-interop.sh`); byte-identical re-encoding.
+  `SSL_SESSION_get_time`, `_get_timeout`, `_get_ticket_lifetime_hint`,
+  `_has_ticket`. The server verification result is stored and restored by
+  `SSL_get_verify_result` after resumption; a session whose connection is freed
+  without sending `close_notify` is no longer offered
+  (`SSL_SESSION_is_resumable` = 0, like `ssl_clear_bad_session`); after a
+  resumption without a new ticket, the resumed session stays current.
+- Key log: `SSL_CTX_set_keylog_callback` / `get` (`SSLKEYLOGFILE` lines:
+  `CLIENT_RANDOM` in TLS 1.2, five secrets in TLS 1.3), disabled until the
+  application sets a callback; the line is wiped after the call. Lines are
+  identical to `s_server -keylogfile`'s.
+- Intended deviations: `i2d_SSL_SESSION` of a session without a ticket fails
+  (nothing to resume: no session-id cache); a decoded session without a ticket,
+  with a suite outside the supported set, or TLS 1.2 without *Extended Master
+  Secret* is refused (`d2i` returns `NULL`, reason `bad data` or
+  `unsupported protocol` with explicit text); only the server certificate is
+  kept (as in OpenSSL).
+
+## libssl — TLS interface for an external QUIC stack (145 symbols)
+
+Decision: decisions.md §1.21 (option "A", 2026-12-06).
+
+- `SSL_set_quic_tls_cbs` (six required `OSSL_FUNC_SSL_QUIC_TLS_*` callbacks,
+  before the handshake; minimum version set to TLS 1.3),
+  `SSL_set_quic_tls_transport_params` (copied, at most 4096 bytes, usable in
+  `got_transport_params`), `SSL_set_quic_tls_early_data_enabled` (server:
+  tickets at 0xffffffff, anti-replay registry per `SSL_CTX`; client: only with
+  an installed session that allows it, as in OpenSSL),
+  `SSL_get_early_data_status`, `SSL_SESSION_get_max_early_data`. Built on the
+  `tls-proto` QUIC mode.
+- `SSL_do_handshake` and `SSL_read*` (post-handshake messages, never
+  application data) call the callbacks **outside any borrow of the state**: the
+  QUIC stack can call back into the API during `yield_secret`
+  (`SSL_get_current_cipher`…). Guaranteed order: CRYPTO data of a level after
+  that level's send secret and before the next one; server parameters before
+  the client's 1-RTT secrets; received record copied and released immediately
+  (`crypto_release_rcd`); partial send resumed, `SSL_ERROR_WANT_WRITE` if
+  nothing is taken; fatal error alert delivered via `alert`. `SSL_write`
+  refused.
+- Differential (`libssl_quic_tls.c`, in-memory QUIC stack): order of secrets
+  per direction, parameters before 1-RTT, level of received data, matching
+  secrets, chunked sending, parameters set in `got_transport_params`, ALPN
+  rejection (alert 120) and certificate rejection (alert 48), resumption and
+  accepted 0-RTT.
+- Intended deviations: the interleaving of receive and send secrets is not
+  contractual (OpenSSL changes it depending on 0-RTT); a server accepting 0-RTT
+  completes its handshake only at the client's `Finished` (OpenSSL returns 1
+  after its flight and finishes in `SSL_read`); a refused 0-RTT still lets
+  resumption proceed (RFC 8446 §4.2.10; OpenSSL redoes a full handshake).
+  **Limitation**: packet protection stays with the QUIC stack;
+  `libngtcp2_crypto_ossl` requires AES-ECB and bare ChaCha20 from libcrypto
+  (header protection), which are refused (CLAUDE.md §0.2).
+
+## libssl, lot 6e — TLS 1.3 early data (155 symbols)
+
+- `SSL_write_early_data` (client), `SSL_read_early_data` (server,
+  `SSL_READ_EARLY_DATA_SUCCESS` / `FINISH` / `ERROR`),
+  `SSL_CTX_set_max_early_data` / `get`, `SSL_CTX_set_recv_max_early_data` /
+  `get`, `SSL_set_max_early_data` / `get`, `SSL_set_recv_max_early_data` /
+  `get`; `SSL_get_early_data_status`, `SSL_SESSION_get_max_early_data` (QUIC
+  lot) also apply to TLS. Module `ssl/conn/early.rs`.
+- As in OpenSSL, 0-RTT exists only on explicit application request, per
+  connection: the client offers early data only via `SSL_write_early_data`
+  before the handshake, with a session whose ticket allows it
+  (`ERR_R_SHOULD_NOT_HAVE_BEEN_CALLED` otherwise, `too much early data` beyond
+  the ticket limit, nothing sent); the server advertises 0-RTT in its tickets
+  as soon as `max_early_data` is non-zero (0 by default) but accepts it only on
+  a connection opened by `SSL_read_early_data`: a server calling `SSL_accept`
+  directly skips the data and the client sees it refused
+  (`ServerConfig::with_early_data_refused` in `tls-proto`). A ticket serves
+  0-RTT only once (`SSL_CTX` anti-replay registry).
+- Differential (`libssl_early_data.c`): settings and inheritance, calls outside
+  the expected state, 0-RTT accepted and read, replayed ticket (refused),
+  server without `SSL_read_early_data` (refused), limit exceeded, server
+  without 0-RTT.
+- Intended deviations: no server sending before the client's `Finished`
+  (`SSL_write_early_data` on the server, "0.5-RTT" to an unauthenticated
+  client: explicit rejection); tickets advertise
+  `min(max_early_data, recv_max_early_data)`; `SSL_READ_EARLY_DATA_FINISH` is
+  returned at the end of the handshake (OpenSSL: at `EndOfEarlyData`, sent
+  with the `Finished`); a replayed ticket keeps resumption without 0-RTT
+  (OpenSSL redoes a full handshake).
+- `SSL_CTX_set_allow_early_data_cb` / `SSL_set_allow_early_data_cb`
+  (2026-12-15): asked once every other 0-RTT condition holds (ticket, suite,
+  ALPN, freshness), as in OpenSSL; a veto keeps the resumption without 0-RTT
+  (`libssl_early_data.c`).
+
+## libssl, lot 6f — TLS 1.3 external PSKs (173 symbols)
+
+- Session callbacks: `SSL_CTX_set_psk_use_session_callback` (client),
+  `SSL_CTX_set_psk_find_session_callback` (server), and their `SSL_set_*`
+  variants; application-built sessions: `SSL_SESSION_new`,
+  `SSL_SESSION_set1_master_key`, `SSL_SESSION_set_cipher`,
+  `SSL_SESSION_set_protocol_version`, `SSL_SESSION_set_max_early_data`,
+  `SSL_CIPHER_find`. Legacy callbacks: `SSL_CTX_set_psk_client_callback`,
+  `SSL_CTX_set_psk_server_callback` (and `SSL_set_*`), with SHA-256 as OpenSSL
+  does in TLS 1.3. `SSL_get_psk_identity`, `SSL_get_psk_identity_hint`,
+  `SSL_CTX_use_psk_identity_hint`, `SSL_use_psk_identity_hint`. Module
+  `ssl/conn/psk.rs`, on `tls-proto` external PSKs (decisions.md §1.22:
+  `psk_dhe_ke` only, so always with an ephemeral key exchange).
+- Server without a certificate allowed if it has a PSK callback (fails if the
+  client offers none); PSK selected: neither certificate nor
+  `CertificateRequest`.
+- Boundary: the session returned by a callback is taken over by the library
+  and freed after reading; identity copied immediately and bounded (1024 bytes;
+  256 for the legacy interface, no interior NUL); legacy-interface key in a
+  wiped buffer, a returned length beyond the buffer is refused; session key
+  under a per-session lock (sessions shared across threads). Server callbacks
+  are called only once per identity and per handshake.
+- Differential (`libssl_psk.c`, 39 lines): `SSL_CIPHER_find`, PSK session,
+  hints, certificate-less server with SHA-256 and SHA-384, unknown identity,
+  wrong key, server with a certificate that selects the PSK or falls back to
+  the certificate, legacy callbacks, callback call counts. Policy
+  (`policy_libssl_psk.c`): rejections below, returned identity, 0.5-RTT
+  refused.
+- Intended deviations: key outside 16–256 bytes, TLS 1.2 suite or version,
+  0-RTT on an external PSK: rejection with explicit text
+  (`passed invalid argument` on the session, `bad psk` during the handshake;
+  OpenSSL accepts them); the server picks a suite compatible with the PSK
+  (OpenSSL picks without looking, then discards it); `SSL_get_psk_identity`
+  returns the selected identity in TLS 1.3 (OpenSSL: `NULL`); client callback
+  called once (null `md`), PSK dropped without a new call after a
+  `HelloRetryRequest` with another hash function; a server callback returning
+  0 means unknown identity (OpenSSL: fatal error); the identity hint (TLS 1.2)
+  is checked (at most 128 bytes) then ignored.
+
+## libssl, lot 6g — ECH (198 symbols)
+
+- `OSSL_ECHSTORE` store (`ssl/ech.rs`): `new`, `free`, `new_config` (server
+  key, chosen HPKE suite, maximum name length), `write_pem` / `read_pem`
+  (`openssl ech` format), `set1_key_and_read_pem` (X25519 or P-256 key from an
+  `EVP_PKEY`), `read_echconfiglist` (binary or Base64 without whitespace),
+  `get1_info` (OpenSSL-format description), `downselect`, `num_entries`,
+  `num_keys`, `flush_keys`; `SSL_CTX_set1_echstore` / `get1`,
+  `SSL_set1_echstore` / `get1` (copies, shared keys).
+- Connection (`ssl/conn/ech.rs`): `SSL_set1_ech_config_list`,
+  `SSL_ech_set1_server_names`, `SSL_ech_set1_outer_server_name`,
+  `SSL_ech_set1_outer_alpn_protos` and `SSL_CTX_ech_set1_outer_alpn_protos`,
+  `SSL_ech_get1_status` (statuses and inner / outer names on both sides),
+  `SSL_ech_get1_retry_config`, `SSL_ech_set1_grease_suite`,
+  `SSL_ech_set_grease_type`; `SSL_OP_ECH_GREASE`. ECH rejected by the server:
+  `ech required` (424) on the client.
+- Security: retry configurations returned only if the public-name certificate
+  is verified; inputs bounded (64 KiB); keys wiped on the last reference.
+- Differential (`libssl_ech.c`, 79 lines; identifier and public key masked):
+  store, PEM, lists, selection, flush, contexts, ECH accepted, client without
+  ECH, wrong configuration with retry, GREASE. Policy: `policy_libssl_ech.c`.
+- Intended deviations: P-384, P-521 and X448 KEMs refused (bounded HPKE,
+  decisions.md §1.20); forced or absent outer name and distinct outer ALPN
+  refused (the `ClientHelloOuter` carries the configuration's public name and
+  the connection's ALPN); GREASE client: retry configurations ignored as the
+  RFC requires (§6.2; OpenSSL keeps them, status `GREASE_ECH`); GREASE suite
+  and type have no effect; no `SSL_ech_set_callback` (`tls-proto` reports
+  the ECH outcome only through the connection status, read by
+  `SSL_ech_get1_status`; a callback would need a server-side hook in
+  `tls-proto`).
+
+## libssl, lot 6h — DTLS (204 symbols; 2 more in libcrypto, 871 total)
+
+- `DTLS_method`, `DTLS_client_method`, `DTLS_server_method`, `SSL_is_dtls`,
+  `DTLS_get_data_mtu`, `DTLS_set_timer_cb` (no effect); `SSL_ctrl`:
+  `DTLSv1_get_timeout`, `DTLSv1_handle_timeout`, `SSL_set_mtu`,
+  `DTLS_set_link_mtu`, `DTLS_get_link_min_mtu`. libcrypto: `BIO_s_dgram_pair`,
+  `BIO_new_bio_dgram_pair` (in-memory datagram pair, queue bounded to 1 MiB per
+  direction). Module `ssl/conn/dtls.rs`, on `tls_proto::dtls`.
+- Versions: DTLS 1.3 by default; hardened DTLS 1.2 only on explicit request
+  (`DTLS1_2_VERSION` bound); DTLS 1.0 and TLS versions refused as bounds of a
+  DTLS context (and vice versa), with explicit text. A server allowing both
+  versions creates its connection on the first datagram, in the `ClientHello`
+  version (`tls_proto::dtls::client_hello_version`).
+- Same verification as TLS (`X509_STORE`, callback, expected name) via the
+  suspended operations of `DtlsConnection`; *cookie* always requested
+  (anti-amplification); an expired timeout is handled on the way through
+  `SSL_read` / `SSL_do_handshake`.
+- Differential (`libssl_dtls.c`, 26 lines, DTLS 1.2): methods, bounds, verified
+  handshake, data (partial read, `peek`), timers, server's first flight lost
+  then retransmitted, ALPN, resumption, shutdown. Policy
+  (`policy_libssl_dtls.c`): DTLS 1.3 by default, 1.2 + 1.3 server, bound
+  rejections.
+- Intended deviations: client allowing both versions: DTLS 1.3 only (no
+  fallback); MTU from `SSL_set_mtu` (1200 by default), not queried from the
+  BIO; `DTLS_set_timer_cb` has no effect (1 s doubled up to 60 s); no 0-RTT,
+  ECH or renegotiation in DTLS; the datagram pair truncates a datagram too
+  long for the buffer (OpenSSL behaves differently here).
+
+## libssl, lot 6i — suite order, signatures, OCSP stapling (206 symbols)
+
+- Suite order: the client's by default, the server's with
+  `SSL_OP_CIPHER_SERVER_PREFERENCE`, as in OpenSSL
+  (`ServerConfig::with_client_suite_order` in `tls-proto`); an external PSK
+  always imposes its hash function.
+- Signatures: `SSL_get_peer_signature_type_nid`, `SSL_get_signature_type_nid`,
+  `SSL_get_peer_signature_nid` and `SSL_get_signature_nid` (`SSL_ctrl`);
+  schemes recorded by `tls-proto` (`peer_signature_scheme`,
+  `local_signature_scheme`).
+- OCSP stapling: `SSL_set_tlsext_status_type` / `get` (connection and context),
+  `SSL_CTX_set_tlsext_status_cb` / `arg` / `get`,
+  `SSL_set_tlsext_status_ocsp_resp`, `SSL_get_tlsext_status_ocsp_resp`.
+  Server: callback called only if the client requests stapling
+  (`OcspResponder` in `tls-proto`); `SSL_get_certificate` returns the served
+  certificate there. Client: callback called after chain verification,
+  **outside the state borrow** (it can read the peer certificate); 0 →
+  `invalid status response` (alert `bad_certificate_status_response`),
+  negative → `ocsp callback failure`. Response bounded to 64 KiB;
+  buffer handed over by the application is freed.
+- Differential (`libssl_status.c`, 57 lines, TLS 1.3 and 1.2): suite order,
+  signature NIDs, callbacks on both sides, `NOACK`, rejection and client
+  callback error. Policy (`policy_libssl_status.c`): stapled response read by
+  the client callback.
+- Intended deviation: the response set by the server callback is stapled as is
+  (uninterpreted, like `tls-proto`'s fixed response); OpenSSL 4.0 staples only
+  a response it can tie to the certificate.
+
+## libssl, lot 6j — `SSL_CONF` and signature scheme lists (219 symbols)
+
+- `SSL_CONF_CTX_new` / `free`, `set_flags` / `clear_flags`, `set1_prefix`,
+  `set_ssl_ctx` / `set_ssl`, `SSL_CONF_cmd`, `SSL_CONF_cmd_argv`,
+  `SSL_CONF_cmd_value_type`, `SSL_CONF_CTX_finish` (module `ssl/conf.rs`):
+  OpenSSL's tables (file and command-line commands, valueless options,
+  `Options`, `Protocol`, `VerifyMode`), same return codes, same restrictions by
+  role and by `SSL_CONF_FLAG_CERTIFICATE`, prefix, `SHOW_ERRORS`. Commands go
+  through the same paths as the dedicated functions (identical policy).
+- `SSL_CTX_set1_sigalgs_list` / `SSL_set1_sigalgs_list` (and the client
+  variant `SSL_CTX_set1_client_sigalgs_list`, since 2026-12-16 the schemes
+  of the server's `CertificateRequest`, failing that the general list, as in
+  OpenSSL; a client key without a listed scheme sends no certificate): IANA names or `ALGO+DIGEST`; schemes outside the supported
+  set ignored; applied to the schemes offered by the client and, since
+  2026-12-15, to the local signature (server `CertificateVerify`, client
+  authentication): a key without a listed scheme fails the handshake, as in
+  OpenSSL (`libssl_sigalgs.c`).
+- Differential (`libssl_conf.c`, 88 lines). Policy (`policy_libssl_conf.c`).
+- Intended deviations: `MinProtocol TLSv1` and other out-of-policy bounds
+  refused (0); `DHParameters`, `ServerInfoFile`, URI stores (`*CAStore`),
+  `SSL_config` / `SSL_CTX_config` (`conf` module removed) refused with text;
+  `RecordPadding`, `*CAPath` outside verification and CA names
+  (`RequestCAFile`, `ClientCAFile`, file checked) have no effect;
+  `ChainCAFile` adds the certificates to the sent chain; `VerifyCAFile` /
+  `VerifyCAPath` load the context store (context only); the scheme list does
+  not yet restrict those a server requests in its `CertificateRequest`
+  (`tls-proto` has no server-side scheme setting).
+
+## libssl, lot 6k — DTLS over UDP sockets (222 symbols; 14 more in libcrypto, 885 total)
+
+- libcrypto: `BIO_s_datagram`, `BIO_new_dgram` (`recvfrom` read that records
+  the peer, `sendto` write to it, or `send` once connected), controls
+  `BIO_ctrl_dgram_connect`, `BIO_ctrl_set_connected`, `BIO_dgram_set_peer` /
+  `get_peer` (only the relevant `struct sockaddr` is written),
+  `SO_RCVTIMEO` / `SO_SNDTIMEO` timeouts, set MTU, fallback MTU and overhead;
+  `BIO_dgram_non_fatal_error`; `BIO_ADDR_new` / `free` / `clear` / `family` /
+  `rawport` / `rawaddress` / `rawmake` / `copy` / `dup` / `hostname_string` /
+  `service_string` (module `bio_addr.rs`, IPv4 and IPv6, in `struct sockaddr`
+  layout like OpenSSL's union).
+- libssl: `DTLSv1_listen` (0 until a `ClientHello` with a valid *cookie*
+  arrives, 1 with the client address; stateless *cookie* via
+  `HelloVerifyRequest` in DTLS 1.2, `HelloRetryRequest` in DTLS 1.3;
+  `DtlsConnection::hello_accepted` in `tls-proto`),
+  `SSL_CTX_set_cookie_generate_cb` / `verify_cb`.
+- Differential (`libssl_dtls_udp.c`, 26 lines, DTLS 1.2 over loopback):
+  addresses, datagram BIO, listening with *cookie*, handshake, data.
+- Intended deviations: host strings always numeric (no blocking name
+  resolution, CLAUDE.md §0.1); *cookies* computed by `tls-proto` (HMAC-SHA-256
+  under a per-connection key), application callbacks accepted with no effect;
+  MTU not queried from the kernel (`BIO_dgram_query_mtu`: 0); in DTLS 1.3,
+  listening keeps the state of the first `ClientHello` until its second one
+  (an ordinary `HelloRetryRequest`), one client at a time.
+
+**Not provided: `SSL_CTX_set_tlsext_ticket_key_evp_cb`.** The callback
+initialises an `EVP_CIPHER_CTX` (in practice AES-256-CBC, refused outside
+PBES2 by decisions.md §1.12) and an HMAC context to protect tickets itself;
+OpenTLS seals tickets with the context's AEAD key (`tls-proto`
+`AeadTicketer`), and the `Ticketer` trait receives no connection to hand to
+the callback. Sharing ticket keys across processes would need an AEAD key
+import in `tls-proto` (`SSL_CTX_set_tlsext_ticket_keys`-like), to be decided.
+
+**Outside these lots (later).** `BIO_s_connect` (blocking connection,
+CLAUDE.md §0.1), info callback events other than start and done, QUIC transport
+(out of scope).
+
+## libssl — client authentication (mTLS) (232 symbols)
+
+**Provided (2026-12-15).** `SSL_CTX_set_client_cert_cb` / `get_client_cert_cb`,
+`SSL_CTX_set_default_passwd_cb(_userdata)` and their getters (encrypted PEM
+private keys in `SSL_CTX_use_PrivateKey_file`), `SSL_CTX_set_client_CA_list`
+/ `SSL_CTX_get_client_CA_list` / `SSL_get_client_CA_list`,
+`SSL_load_client_CA_file`. The server side (`SSL_VERIFY_PEER |
+SSL_VERIFY_FAIL_IF_NO_PEER_CERT`) existed since lot 6a. Checked by
+`libssl_mtls.c` (both ends in one process) and `scripts/libssl-interop.sh`
+(program client against `openssl s_server -Verify`, program server against
+`openssl s_client -cert`, with and without a client certificate, TLS 1.3
+and 1.2).
+
+**Intended deviations.**
+- The client certificate callback is called on the server's
+  `CertificateRequest`, as in OpenSSL (since 2026-12-16; it was called when
+  the connection started before), and `SSL_get_client_CA_list` already
+  returns the names received inside it. A negative return (suspend,
+  `SSL_ERROR_WANT_X509_LOOKUP`) means "no certificate": the handshake is not
+  suspended.
+- The client CA list is sent in the `CertificateRequest`
+  (`certificate_authorities` extension in TLS 1.3, field in TLS 1.2) when
+  the server requests a certificate; on the client side,
+  `SSL_get_client_CA_list` returns the names received (owned by the
+  connection), like OpenSSL (`libssl_mtls.c`, interop `mtls_server`).
+
+## System programs (`scripts/system-integration.sh`) (2026-12-18)
+
+Real system programs run against `target/opentls` (`LD_LIBRARY_PATH`,
+`LD_BIND_NOW=1`) on 127.0.0.1: curl, Python's `ssl` / `hashlib`, the
+`openssl` CLI as clients and servers against the system `openssl s_server` /
+`s_client`, curl and a Python HTTPS server; rsync, sqlcipher. `--lib system`
+runs the same cases with the system OpenSSL (baseline, all `ok`).
+
+Fedora links its programs with `BIND_NOW`: a program loads only if every
+OpenSSL symbol imported by it **and by its libraries** is exported. A program
+that does not load is reported `GAP` with the missing symbols (`--strict`
+makes it a failure). State on 2026-12-18:
+
+| Program | Loads | Missing exports (program / its libraries) |
+|---|---|---|
+| Python `_hashlib` (hashlib, hmac, pbkdf2) | yes (since 2026-12-18) | — |
+| rsync, sqlcipher | yes | — |
+| Python `_ssl` (`import ssl`, urllib HTTPS) | no | 51 (`GENERAL_NAME_*`, `X509_get_ext_d2i`, `SSL_CIPHER_get_*_nid`, post-handshake auth, `SSL_*_msg_callback`, `X509_OBJECT_*`, `X509_get_default_cert_*`…) |
+| curl, git-remote-https (libcurl) | no | libcurl 79, libldap 30, libssh 47, libfido2 37, libk5crypto 5 |
+| `openssl` CLI | no | 1,045 |
+| ldapsearch, coreutils `sha256sum` (`SHA256_Init`…) | no | 30, 3 |
+| wget2 / wget | no (libunbound: 12) | TLS is done with GnuTLS anyway |
+
+Added for this integration: `EVP_MD_do_all_provided` (lists the 8 provided
+digests of the active set), `EVP_default_properties_is_fips_enabled` (0: no
+FIPS provider) and `EVP_PBE_scrypt` (exported but refused, below).
+
+Behaviour observed with the programs that load:
+- Python `hashlib` / `hmac` / `pbkdf2_hmac`: SHA-2, SHA-3, SHAKE, HMAC and
+  PBKDF2-HMAC-SHA-256 values identical to the system OpenSSL. `_hashlib`
+  refuses MD5, SHA-1, SHA-224, SHA3-224 and BLAKE2 (policy); Python then uses
+  its own built-in implementations for them (outside OpenTLS's control).
+  `pbkdf2_hmac("sha1")` and `hashlib.scrypt` raise (policy).
+- sqlcipher: refused (`EVP_CipherInit_ex` with AES-256-CBC, reserved for
+  PBES2, see lot 5); the program reports "out of memory", its own mapping of
+  the failure. Nothing is written in clear.
+- rsync: works (default checksum xxHash; SHA-1 disappears from its checksum
+  list, MD4 / MD5 come from its built-in code).
+
+## Security-policy rejections
+
+A prohibited algorithm (CLAUDE.md §0.2, decisions.md §1.9, §1.11, §1.12) is
+**refused**: `NULL` or 0 depending on the function. The error raised is the one
+OpenSSL uses for an unavailable algorithm, so a caller that handles "algorithm
+absent" behaves correctly. It also carries an explicit text naming the
+requested algorithm, the rule family and the reason:
+
+```
+error:0308010C:digital envelope routines::unsupported
+  -> SHA3-224 (SHA-224 / truncated SHA-2 / SHA3-224 / Keccak / cSHAKE / BLAKE2) is prohibited
+     by the OpenTLS security policy: hash function removed from OpenTLS (out of scope);
+     use SHA-256/384/512, SHA3-256/384/512 or SHAKE128/256
+```
+
+`EVP_PBE_scrypt` (scrypt removed, §1.12) is exported so that programs
+referencing it load (Python's `_hashlib`), and refuses both the parameter
+check (`key` null) and the derivation with this policy text
+(`policy_scrypt.c`).
+
+An algorithm OpenSSL knows that is outside the supported set without being
+prohibited (`WHIRLPOOL`, `NULL`) gets the same code with the text
+"`… is not provided by OpenTLS (outside the supported algorithm set)`". A name
+unknown to both gets exactly OpenSSL's text
+("`Global default library context, Algorithm (FOO : 0), Properties (<null>)`").
+
+Constructors of refused algorithms (`EVP_md5`, …) remain exported, so a program
+that references them loads and then gets a readable error instead of failing at
+load time on a missing symbol. They return an unusable object rather than
+`NULL`: `NULL` means "no encryption" for PEM key writers (ciphers, lot 5), which
+would then write the key in plaintext, and "default digest" for
+`EVP_DigestSignInit`, `X509_sign`… (digests, lot 8a), which would then sign with
+SHA-256 without failing.
+
+## Intended deviations (non-contractual or safer)
+
+| Point | OpenSSL 4.0.3 | OpenTLS |
+|---|---|---|
+| `OpenSSL_version(OPENSSL_VERSION)` | `OpenSSL 4.0.3 29 Sep 2026` | `OpenTLS 0.1.0 (OpenSSL 4.0.3 compatible)`: logs do not confuse the two libraries; `OpenSSL_version_num()` is still `0x40000030` |
+| `ERR_TXT_MALLOCED` alone (reused ring slot, empty text) | depends on internal error traffic | same, with different internal traffic: only `ERR_TXT_STRING` is contractual |
+| Internal function shown by `ERR_print_errors` | `inner_evp_generic_fetch`, … | same names when known, otherwise the API name |
+| `EVP_MD_get_type(NULL)`, `EVP_MD_get0_name(NULL)` | dereferences `NULL` (crash) | 0 / `NULL`; a foreign `EVP_MD` pointer is refused without being read |
+| `ERR_error_string(e, NULL)`, `HMAC(…, md = NULL, …)` | global static buffer (not thread-safe) | thread-local buffer |
+| `RAND_seed`, `RAND_add` | mixed into the DRBG | no effect: the DRBG is fed by `getrandom` and reseeds itself, `fork` included |
+| `EVP_MD_free`, `EVP_MD_up_ref` | reference counter | no effect (static objects) |
+| Oversized XOF output | bounded by memory | refused beyond 256 MiB per call (`invalid length`) |
+| `SSL_export_keying_material` output in TLS 1.2 | any length | refused beyond 12,240 bytes (255 × 48, the TLS 1.3 HKDF bound that OpenSSL also applies in TLS 1.3) with OpenSSL's TLS 1.3 error (`internal error`); the temporary buffer is wiped (`policy_libssl_export.c`) |
+| Session resumption after the trust store changed (`X509_STORE_add_cert`, `X509_STORE_load_file` / `_path` / `_locations` on the context's store) | resumed | not resumed (full handshake): each store carries a trust generation, renewed on every change and recorded in the session; a session verified under another generation is not resumed, on the client side and on the server side with client authentication (decisions.md §1.22, `policy_libssl_trustgen.c`) |
+
+## Outside the scope of this lot (later lots)
+
+- `EVP_Cipher` (raw interface), `EVP_CIPHER_do_all*`, ASN.1 parameters
+  (`EVP_CIPHER_param_to_asn1`…), pipelines.
+- RFC 10073 composite signatures (no OpenSSL 4.0 equivalent);
+  `EVP_PKEY_CTX_get_rsa_pss_saltlen`; `OBJ_create` and `OBJ_NAME_*`.
+- X.509: `X509_get_ext_d2i` and `X509V3_EXT_i2d` (typed extension structures),
+  `X509_get0_extensions`, `X509_PUBKEY`, CRL and OCSP building and signing,
+  `X509_LOOKUP`, `X509_STORE_set_default_paths`.
+- BIO: filters (`BIO_f_base64`, `BIO_f_buffer`, `BIO_f_md`…), chains
+  (`BIO_push`), `BIO_s_connect` / `BIO_s_accept`, `BIO_meth_*`, `BUF_MEM_*`;
+  PEM / DER: `FILE *` variants (`PEM_read_PrivateKey`…), parameters
+  (`PEM_*_Parameters`), per-type functions (`PEM_read_bio_RSAPrivateKey`…),
+  `PKCS8_*`.
+- `libssl`: see the "libssl" sections (lot 6a done, the rest listed).

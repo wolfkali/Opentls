@@ -1,0 +1,57 @@
+Suite order
+Client preference (default)
+  established 1 server callbacks 0 (certificate -1) client 0
+  TLSv1.3 TLS_AES_128_GCM_SHA256
+  peer signature 1 1 type 408 digest 672; local 1 1 type 408 digest 672
+  response after -1
+Server preference
+  established 1 server callbacks 0 (certificate -1) client 0
+  TLSv1.3 TLS_AES_256_GCM_SHA384
+  peer signature 1 1 type 408 digest 672; local 1 1 type 408 digest 672
+  response after -1
+Callbacks
+  callback read back 1 1 context type -1
+Without a stapling request
+  established 1 server callbacks 0 (certificate -1) client 0
+  TLSv1.3 TLS_AES_128_GCM_SHA256
+  peer signature 1 1 type 408 digest 672; local 1 1 type 408 digest 672
+  response after -1
+TLS 1.3 stapling
+  status_type 1 read back 1
+  client callback argument client length 5 [30030a0106] peer 1
+  established 1 server callbacks 1 (certificate 1) client 1
+  TLSv1.3 TLS_AES_128_GCM_SHA256
+  peer signature 1 1 type 408 digest 672; local 1 1 type 408 digest 672
+  response after 5
+Server without a response (NOACK)
+  status_type 1 read back 1
+  client callback argument client length -1 [] peer 1
+  established 1 server callbacks 1 (certificate 1) client 1
+  TLSv1.3 TLS_AES_128_GCM_SHA256
+  peer signature 1 1 type 408 digest 672; local 1 1 type 408 digest 672
+  response after -1
+Client that refuses the response
+  status_type 1 read back 1
+  client callback argument client length 5 [30030a0106] peer 1
+  client failure 20/328
+  established 0 server callbacks 1 (certificate 1) client 1
+  response after 5
+Client callback in error
+  status_type 1 read back 1
+  client callback argument client length 5 [30030a0106] peer 1
+  client failure 20/305
+  established 0 server callbacks 1 (certificate 1) client 1
+  response after 5
+TLS 1.2 stapling
+  status_type 1 read back 1
+  client callback argument client length 5 [30030a0106] peer 1
+  established 1 server callbacks 1 (certificate 1) client 1
+  TLSv1.2 ECDHE-ECDSA-AES256-GCM-SHA384
+  peer signature 1 1 type 408 digest 672; local 1 1 type 408 digest 672
+  response after 5
+TLS 1.2 refusal
+  status_type 1 read back 1
+  client callback argument client length 5 [30030a0106] peer 1
+  client failure 20/328
+  established 0 server callbacks 1 (certificate 1) client 1
+  response after 5

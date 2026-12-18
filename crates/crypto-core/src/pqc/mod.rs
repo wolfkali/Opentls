@@ -1,0 +1,24 @@
+//! Post-quantum cryptography (`docs/specs/crypto-core.md` §1.5): ML-KEM (FIPS 203),
+//! ML-DSA (FIPS 204), SLH-DSA (FIPS 205), hybrid classical +
+//! ML-KEM KEMs (`X25519MLKEM768`…) and composite ML-DSA +
+//! classical signatures (RFC 10073, decisions.md §1.15).
+//!
+//! Validation: see `tests/pqc_mlkem.rs`, `tests/pqc_mldsa.rs`,
+//! `tests/pqc_slhdsa.rs`, `tests/pqc_hybrid.rs` (against OpenSSL 4.0) and
+//! `tests/pqc_composite.rs` (vectors of RFC 10073, which OpenSSL 4.0 does
+//! not know).
+
+pub mod composite;
+pub mod hybrid;
+pub mod mlkem;
+
+pub use composite::{CompositeMlDsaParams, CompositeMlDsaPrivateKey, CompositeMlDsaPublicKey};
+pub use hybrid::{HybridDecapsKey, HybridEncapsKey, HybridKemParams};
+
+pub use mlkem::{MlKemDecapsKey, MlKemEncapsKey, MlKemParams};
+pub mod mldsa;
+
+pub use mldsa::{MlDsaParams, MlDsaPrivateKey, MlDsaPublicKey};
+pub mod slhdsa;
+
+pub use slhdsa::{SlhDsaParams, SlhDsaPrivateKey, SlhDsaPublicKey};

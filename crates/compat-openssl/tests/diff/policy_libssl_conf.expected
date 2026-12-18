@@ -1,0 +1,17 @@
+MinProtocol TLSv1 -> 0
+    error:0A000102:SSL routines::unsupported protocol (TLSv1 is prohibited by the OpenTLS security policy: obsolete protocol version; use TLS 1.3 (or TLS 1.2 on explicit request))
+MaxProtocol SSLv3 -> 0
+    error:0A000102:SSL routines::unsupported protocol (SSLv3 is prohibited by the OpenTLS security policy: obsolete protocol version; use TLS 1.3 (or TLS 1.2 on explicit request))
+SignatureAlgorithms RSA+SHA256:rsa_pkcs1_sha1 -> 0
+DHParameters /etc/hosts -> 0
+    error:0A08010C:SSL routines::unsupported (OpenTLS: finite-field DH removed (decisions.md §1.12))
+ServerInfoFile /etc/hosts -> 0
+    error:0A08010C:SSL routines::unsupported (OpenTLS: ServerInfoFile not supported)
+VerifyCAStore file:/etc/hosts -> 0
+    error:0A08010C:SSL routines::unsupported (OpenTLS: stores by URI not supported)
+SSL_CTX_config 0
+    error:0A08010C:SSL routines::unsupported (OpenTLS: configuration through an openssl.cnf file not supported (conf module removed); use SSL_CONF_cmd)
+SSL_config 0
+    error:0A08010C:SSL routines::unsupported (OpenTLS: configuration through an openssl.cnf file not supported (conf module removed); use SSL_CONF_cmd)
+VerifyCAFile /etc/hosts -> 0
+    error:0A080106:SSL routines::passed invalid argument (OpenTLS: context verification store only)

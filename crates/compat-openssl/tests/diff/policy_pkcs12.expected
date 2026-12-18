@@ -1,0 +1,15 @@
+classic MAC: d2i 1 mac_present 1
+verify_mac 0
+  {error:0308010C:digital envelope routines::unsupported} scrypt / specialised KDF is prohibited by the OpenTLS security policy: key derivation function removed from OpenTLS (out of scope); use HKDF, Argon2id or PBKDF2-HMAC-SHA-256
+parse 0 certificates -1
+  {error:0308010C:digital envelope routines::unsupported} scrypt / specialised KDF is prohibited by the OpenTLS security policy: key derivation function removed from OpenTLS (out of scope); use HKDF, Argon2id or PBKDF2-HMAC-SHA-256
+  {error:11800071:PKCS12 routines::mac verify failure}
+PBMAC1: d2i 1 mac_present 1
+verify_mac 1
+parse 1 certificates 1
+create with PBE-SHA1-3DES: 0
+  {error:0308010C:digital envelope routines::unsupported} DES / 3DES is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305
+create with PBE-SHA1-RC2-40: 0
+  {error:0308010C:digital envelope routines::unsupported} RC2 is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305
+create with PBE-SHA1-RC4-128: 0
+  {error:0308010C:digital envelope routines::unsupported} RC4 is prohibited by the OpenTLS security policy: broken stream cipher (keystream biases); use an AEAD

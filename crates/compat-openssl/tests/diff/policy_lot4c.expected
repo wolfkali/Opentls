@@ -1,0 +1,12 @@
+== encryption padding
+encrypt default (PKCS#1 v1.5)=0 [default] {error:0308010C:digital envelope routines::unsupported|RSAES-PKCS1-v1_5 (OpenSSL's default RSA encryption padding) is prohibited by the OpenTLS security policy: vulnerable to Bleichenbacher padding-oracle attacks; call EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_OAEP_PADDING)}
+set PKCS1 padding=0 [pkcs1] {error:0308010C:digital envelope routines::unsupported|RSAES-PKCS1-v1_5 encryption is prohibited by the OpenTLS security policy: vulnerable to Bleichenbacher padding-oracle attacks; use RSA_PKCS1_OAEP_PADDING}
+set NO_PADDING=0 [nopad] {error:0308010C:digital envelope routines::unsupported|raw RSA (RSA_NO_PADDING) is prohibited by the OpenTLS security policy: unpadded RSA is malleable and leaks structure; use RSA_PKCS1_OAEP_PADDING}
+OAEP without md (SHA-1)=0 [oaepsha1] {error:0308010C:digital envelope routines::unsupported|RSA-OAEP with SHA-1 (OpenSSL's default OAEP digest) is prohibited by the OpenTLS security policy: SHA-1 is not allowed; call EVP_PKEY_CTX_set_rsa_oaep_md(ctx, EVP_sha256())}
+decrypt default (PKCS#1 v1.5)=0 [decdefault] {error:0308010C:digital envelope routines::unsupported|RSAES-PKCS1-v1_5 (OpenSSL's default RSA encryption padding) is prohibited by the OpenTLS security policy: vulnerable to Bleichenbacher padding-oracle attacks; call EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_OAEP_PADDING)}
+== signature padding
+X9.31=0 [x931] {error:0308010C:digital envelope routines::unsupported|X9.31 RSA padding is not provided by OpenTLS (use RSA_PKCS1_PSS_PADDING)}
+== key size
+Q_keygen(1024)=NULL [q1024] {error:0308010C:digital envelope routines::unsupported|RSA < 2048 bits is prohibited by the OpenTLS security policy: RSA keys shorter than 2048 bits are too weak}
+set_rsa_keygen_bits(1024)=0 [bits] {error:0308010C:digital envelope routines::unsupported|RSA < 2048 bits is prohibited by the OpenTLS security policy: RSA keys shorter than 2048 bits are too weak}
+fromdata 1024-bit=0 [fromdata] {error:0308010C:digital envelope routines::unsupported|RSA < 2048 bits is prohibited by the OpenTLS security policy: RSA keys shorter than 2048 bits are too weak}

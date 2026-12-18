@@ -1,0 +1,116 @@
+# Specification — `crypto-core` (v1 active)
+
+`crypto-core` provides OpenTLS's cryptographic primitives, random generation (CSPRNG), constant-time utilities and hardware/SIMD acceleration routines.
+
+- **Dependencies**: no external dependency (Rust + `std` only, see decision 1.3); no dependency on `formats-store`, `pki-x509`, `tls-proto`, `compat-openssl` or `cli`.
+- **Safety**: `#![deny(unsafe_code)]` at the crate root; `unsafe` allowed only via `#[allow(unsafe_code)]` in the submodules `arch/` (intrinsics/SIMD with a single, frozen runtime selection) and `sys/` (`getrandom(2)`, `pthread_atfork`, `write_volatile` + `compiler_fence`), with a mandatory `// SAFETY:` justification (decision 1.4). No `unwrap`/`expect`/`panic!`/`slice[i]` in production; `Secret*` / `ZeroizeOnDrop` on every secret or sensitive state (decision 1.1).
+
+---
+
+## 1. v1 active cryptographic scope
+
+### 1.1 Symmetric encryption, AEAD & key wrapping
+- **Block cipher**: `AES-128`, `AES-192`, `AES-256` (*FIPS 197*; AES-192 in the base since decision 1.17).
+- **AEAD**: `AES-128-GCM` and `AES-256-GCM` (*NIST SP 800-38D*), `ChaCha20-Poly1305` (*RFC 8439*), `AES-GCM-SIV` (*RFC 8452*), `AES-SIV` (*RFC 5297*, deterministic, CMAC internal to S2V; decision 1.17), and `XChaCha20-Poly1305` (code kept, no new development), each under its scheme's nonce rules. Reusing a `(key, nonce)` pair on short-nonce (96-bit) schemes is absolutely forbidden.
+- **Key wrapping**: `AES-KW` (*RFC 3394*) and `AES-KWP` (*RFC 5649*), and their inverse variants (`AES-*-WRAP-INV`, `AES-*-WRAP-PAD-INV`; decision 1.17).
+- **Internal building blocks (`pub(crate)` only)**: `CTR`, `GHASH` (`AES-GCM`), `POLYVAL` (`AES-GCM-SIV`), guarded raw blocks (`RawBlocks`).
+- **Bounded public exception**: `cipher::pbes2_cbc`, AES-CBC with PKCS#7 padding for `PBES2` (PKCS#8 / PKCS#12, decisions 1.9 and 1.12). The module is `pub` only because `formats-store` sits above `crypto-core`; its API is deliberately narrow (AES only, whole blocks, caller-supplied IV, no streaming, constant-time padding check indistinguishable from a wrong password) and its only caller is `formats_store` (`cbc`, `pkcs5`).
+
+### 1.2 Hashing, XOF & MAC
+- **SHA-2** (*FIPS 180-4*): `SHA-256`, `SHA-384`, `SHA-512`. The variants `SHA-224`, `SHA-512/224` and `SHA-512/256` are removed (decision 1.12) and refused with `Error::Prohibited`.
+- **SHA-3 & XOF** (*FIPS 202*, *SP 800-185*): `SHA3-256`, `SHA3-384`, `SHA3-512`, `SHAKE128`, `SHAKE256`.
+- **MAC**: `HMAC-SHA256`, `HMAC-SHA384`, `HMAC-SHA512` (*FIPS 198-1*, *RFC 2104*). `Poly1305` (*RFC 8439*) is reserved for the AEAD setting (`ChaCha20-Poly1305` / `XChaCha20-Poly1305`), not exposed as a standalone generic MAC.
+- **SHA-1 exception (decision 1.11)**: strictly limited to the dedicated identifier/index API (`Sha1Use`), never for signatures, MACs, KDFs or trust validation.
+
+### 1.3 Key derivation (KDF & password stretching)
+- **HKDF** (*RFC 5869*): `HKDF-Extract` and `HKDF-Expand` (SHA-256 / SHA-384), including TLS 1.3 session derivations.
+- **Passwords**: `Argon2id` (*RFC 9106*, preferred) and `PBKDF2-HMAC-SHA256 / SHA-512` (*RFC 8018*) with random salt and bounded parameters (decision 1.10; Argon2 memory cost capped at 4 GiB, `kdf::ARGON2_MAX_MEMORY_KIB`, with fallible allocation: an error, never an abort).
+
+### 1.4 Elliptic curves, signatures & classical key exchange
+- **Key exchange**: `X25519` and `X448` (*RFC 7748*), `ECDH` on `P-256` (`secp256r1`) and `P-384` (`secp384r1`) (*NIST SP 800-56A*).
+- **Classical signatures**: `Ed25519` and `Ed448` (*RFC 8032*, without the `ctx`/`ph` variants, removed by decision 1.12), deterministic `ECDSA` (*RFC 6979* / *FIPS 186-5*) on `P-256` and `P-384`, `RSA-PSS` (*RFC 8017*, keys $\ge 2048$ bits).
+- **Asymmetric encryption**: `RSA-OAEP` (*RFC 8017*, keys $\ge 2048$ bits); prime generation isolated internally (`pub(crate)`) for RSA.
+
+### 1.5 Post-quantum (PQC) & hybrids
+- **KEM**: `ML-KEM-512`, `ML-KEM-768`, `ML-KEM-1024` (*FIPS 203*).
+- **Signatures**: `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87` (*FIPS 204*) and `SLH-DSA` (*FIPS 205*).
+- **Hybrids**: classical + PQC hybrid combinations, notably `X25519MLKEM768`, and ML-DSA + classical composite signatures (RFC 10073, `pqc::composite`, decisions.md §1.15).
+
+### 1.6 Deferred or optional extensions
+- Building blocks not essential to the v1 base (`BLAKE3`, `SPAKE2` / `OPAQUE`, `VRF`, `HQC`, `McEliece`, `BLS12-381`) stay deferred or optional to keep v1 focused.
+
+### 1.7 CSPRNG
+- Generation fed by operating-system entropy (`getrandom`) with safe reseeding (*NIST SP 800-90A/B*), including `fork()` handling.
+
+### 1.8 Sealed data: secret containers and vault (`secret`, `vault`, decisions.md §1.1 and §1.23)
+
+*Sealed-data* function: confine secrets (symmetric keys, session secrets, seeds, private keys, passwords, derivation states) in memory. It is not a separate crate (decision 1.23): it lives in `crypto-core`, on two levels.
+
+**Goals**
+- **No accidental exposure**: no `Debug` or `Display` reveals a secret (only the length, which is public, is shown).
+- **Deterministic wiping**: bytes are overwritten on `Drop`, including on early error exit, by volatile writes and a compiler barrier (`sys/`) that the optimiser cannot remove.
+- **Explicit, bounded raw access**: never a silent copy; every plaintext access goes through a method that is easy to search for in review.
+- ***Fail-closed***: invalid, removed or wrong-kind handle, empty or consumed state: typed error, never a panic or partial data.
+- **No I/O**: no network, no logging.
+
+**Level 1: containers (`crypto_core::secret`)**, for internal code and any secret leaving `crypto-core`:
+- `SecretBytes` (size fixed at creation, never reallocated, hence never copied by a resize) and `SecretArray<N>` (constant size, no allocation); `SecretLimbs` (internal) for secret big integers.
+- No implicit `Clone`, no `Copy`, no `Deref`, no `Display`; explicit duplication (`duplicate()`); equality only in constant time (`ct_eq`); plaintext via `expose_secret()` / `expose_secret_mut()`.
+- **Protected memory** (`sys::locked`, Linux and Android) for `SecretBytes`: anonymous mapping flanked by two guard pages (`PROT_NONE`), locked region (`mlock`, kept out of *swap*) excluded from dumps (`MADV_DONTDUMP`, absent from `core` files), wiped then returned to the system on release. Locking is best effort, like OpenSSL's secure heap: if `RLIMIT_MEMLOCK` is reached, the region stays usable with its guards and dump exclusion, and `is_locked()` reports it; elsewhere, fallback to the ordinary heap, still wiped. Reserved for long-lived secrets (a few system calls and at least three pages per allocation).
+
+**Level 2: vault (`crypto_core::vault::SecretVault`)**, for API boundaries (CLI, PASETO, `compat-openssl`): the caller stores or has the vault generate a secret and receives only a handle; the vault performs the operations.
+- **Typed handles** `SecretId<Symmetric>`, `SecretId<Signing>`, `SecretId<Password>`: copyable, with no secret content; a signing key cannot be used as a symmetric key (checked at compile time by a sealed trait).
+- **Vault owned by its owner**: no global state, no shared lock (CLAUDE.md §0.1); random vault identifier, a handle from another vault is refused.
+- **No reuse**: a freed slot (`remove`) changes generation; the old handle is refused (`Error::InvalidInput`).
+- **Storage**: symmetric key of 1 to 1,024 bytes (`insert_symmetric`, `generate_symmetric`), password (`insert_password`), signing key stored or generated in the vault (`insert_signing`, `generate_signing`); at most 65,536 secrets (`MAX_ENTRIES`, anti-DoS).
+- **Operations inside the vault**: signing (`SigningAlgorithm`: Ed25519, Ed448, ECDSA P-256 / SHA-256 and P-384 / SHA-384 as `r ‖ s`, ML-DSA and SLH-DSA with empty context) and public key; HMAC and constant-time verification; HKDF into a new vault key; AEAD (`AeadAlgorithm`: AES-128/256-GCM, ChaCha20-Poly1305), `seal` (caller-supplied nonce, uniqueness is the caller's duty) and `seal_random` (fresh 12-byte DRBG nonce, returned) producing `ciphertext ‖ tag`, `open` returning the plaintext in protected memory; key sizes checked (AES-GCM: 16 or 32 bytes, ChaCha20-Poly1305: 32), plaintext copy wiped if sealing fails; constant-time comparison of a candidate (`ct_eq`).
+- **Bounded access** (`with_secret`): the reference to the bytes does not leave the closure; reserved for project constructions outside the vault (PASETO `v5.local`, PBKDF2 / Argon2 of a password).
+- **Explicit export** (`export`): refused (`Error::Unsupported`) except for a secret stored with `Export::Allowed`; `Export::Never` is the recommended default; passwords and derived keys are never exportable. The exported copy is itself a `SecretBytes`.
+- **Current use**: the CLI stores each password (`-pass`, `-passin`, `-passout`) and the `dgst -hmac` key in a vault as soon as they are read; `formats_store::paseto` accepts vault keys.
+
+**Known limits**
+- Rust may move a value by bitwise copy: only heap types (`SecretBytes`, `SecretLimbs`) move just their pointer, hence their use for any large or long-lived secret.
+- Without effective locking (`RLIMIT_MEMLOCK`) or outside Linux, *swap* and `core` dumps remain possible; it is up to the system to forbid them.
+- At the C boundary (`compat-openssl`), the caller's buffers remain its responsibility; `compat-openssl` must store sensitive inputs in a sealed type upon receipt and wipe its temporary buffers (specification `compat-openssl.md` §3).
+
+**Validation**: tests of the modules `secret` (redaction, constant time, locked region), `sys::locked` (wiping), `vault` (revocation, generation, foreign vault, types, each operation).
+
+### 1.9 PASETO (`paseto`, decisions.md §1.24)
+- PAE encoding (`pae`) and the complete authenticated `v5.local` construction (`v5_local_seal`, `v5_local_open`): 32-byte key, 32-byte nonce supplied by the caller; HKDF-SHA-384 with empty salt, `info` = label ‖ nonce (`paseto-encryption-key` → `Ek` (32 bytes) ‖ `n2` (16 bytes), `paseto-auth-key-for-aead` → `Ak` (48 bytes)), AES-256-CTR (first block `n2`, 128-bit big-endian counter modulo 2^128), 48-byte HMAC-SHA-384(`Ak`, PAE(header, nonce, ciphertext, footer, implicit assertion)) tag, checked in constant time **before** any decryption; plaintext returned in protected memory, derived keys as `SecretBytes`.
+- Bounded exception: CTR mode is used only inside this construction, never exposed. The token format is in `formats_store::paseto` (`formats-store.md` §1.5).
+
+---
+
+## 2. Security requirements
+
+- **Constant time**: every MAC, AEAD tag or signature comparison, and every branch/index depending on a secret, must be constant time and verified in CI (decision 1.1).
+- **Zeroization**: automatic wiping (`Secret*` / `Zeroize` / `ZeroizeOnDrop`) of private keys, seeds, derived keys and sensitive buffers; redacted `Debug` on every secret type (decision 1.1).
+- **Input validation**: explicit rejection with a typed error (`Error::Prohibited` for primitives forbidden by decision 1.9, dedicated validation errors for invalid sizes/nonces/points/bounds).
+
+### 2.1 Verification
+
+Three complementary axes; none is a machine-checked proof (no proof assistant in the toolchain), but each is reproducible and fails loudly.
+
+- **Mathematical verification** (`scripts/verify-math.sh`, modules `proofs` and `parameter_proofs`, release):
+  - exhaustive proofs over finite domains (ML-KEM / ML-DSA Barrett, Montgomery and Shoup over the whole input domain, Compress/Decompress, Power2Round, centred representative, AES-KWP length check);
+  - propagation of upper bounds in checked `u128` proving absence of overflow and closure of unreduced-limb representations (ML-KEM and ML-DSA NTT, Curve25519 and Curve448 fields, lazy forms included);
+  - identity with the definition (NTT = evaluation at the roots, product = negacyclic product);
+  - generic Montgomery fields and curve parameters checked against Python's exact integer arithmetic (primality by Miller–Rabin with 64 bases, generator on the curve and of exact order, cofactor via the Hasse bound, Edwards constants recomputed and equal to RFC 8032).
+- **Constant time** (`scripts/ct-audit.sh`): dudect (Welch's t-test, threshold 4.5) on the public API (`examples/ct_audit.rs`) and on internal steps over secrets (`ct_probes` modules), with a positive control (an early exit must be detected) and an A/A control. Audits contrast inputs whose difference is not public: valid / invalid only makes sense when the result is masked (ML-KEM implicit rejection, RSA); otherwise two failures are contrasted (wrong tag at the start / at the end, wrong padding / wrong prefix). Argon2id is data-dependent by design. Compiler transformations (masked selects turned into branches) were found this way; secret masks go through `core::hint::black_box`.
+- **Vectors and differential tests**: official vectors (FIPS, RFC, ACVP), comparison with `openssl` (tests in `tests/`, `selftest`), fuzzing (`fuzz/`). The `fuzzing-rng` feature (enabled only by the separate `fuzz/` workspace, never by a shipped build) adds `rand::fuzzing_reset(seed)`: the calling thread's process generators are then seeded from a deterministic stream, so a fuzz input replays the same keys (`tls-session` target).
+
+---
+
+## 3. Performance and hardware / SIMD acceleration
+
+- **Optimisation priorities**: `AES-128/256-GCM`, `ChaCha20-Poly1305`, hashing (`SHA-256`/`SHA-3`) and modular arithmetic for curves/fields/PQC, always subordinate to confidentiality and integrity/safety (decision 1.1).
+- **Target architectures**: `x86_64` and `aarch64` first (32-bit `arm` as a secondary target); other architectures (`riscv64`, `powerpc64`, `s390x`, `loongarch64`) deferred.
+- **Runtime detection & portable twin**: single selection at start-up (`OnceLock`) without requiring `target-cpu=native`; every accelerated routine (`AES-NI`, `PCLMULQDQ`, `VAES`, `AVX2`, `SHA-NI`, `NEON`, `asm!`) has a portable safe-Rust twin tested bit for bit, validated by KATs, differential tests against OpenSSL, `benches/` and `fuzz/` (decisions 1.4 and 1.5).
+
+## 4. Hardware acceleration, assembly and target architectures
+
+`crypto-core` favours pure, safe Rust first (`#![deny(unsafe_code)]` at the crate root, with `#[allow(unsafe_code)]` confined to the `arch/` and `sys/` modules), *zero-panic* and constant time, and resorts to intrinsics (`core::arch`) and inline assembly (`core::arch::asm!`) only where the hardware gain is decisive (notably to close the gap on `AES-128-GCM`, `ChaCha20-Poly1305` and modular arithmetic).
+
+- **Target architectures**: **`x86_64`** and **`aarch64`** first (with **32-bit `arm`** as a secondary target depending on deployment needs); other architectures (`riscv64`, `powerpc64`, `s390x`, `loongarch64`) stay deferred until an explicit need is accepted.
+- **Runtime detection & portable fallback**: generic packages must not require `target-cpu=native`; accelerated paths (`AES-NI`, `PCLMULQDQ`, `VAES`, `AVX2` on `x86_64`; `NEON`, `aes`, `pmull`, `sha2`/`sha3` on `aarch64` or `arm`) are selected dynamically at runtime (once, via `OnceLock`), with a safe generic fallback producing exactly the same result.
+- **Strict framing of assembly**: every `core::arch::asm!` block or `unsafe` intrinsic must be isolated in a dedicated, audited submodule, with a `// SAFETY:` comment (registers/clobbers, alignment, bounds and no secret leakage), with no secret-dependent branch or index, and validated by KATs, differential tests against OpenSSL, `benches/` and `fuzz/`.

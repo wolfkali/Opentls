@@ -1,0 +1,84 @@
+//! HKDF (RFC 5869 / NIST SP 800-56C), used notably by TLS 1.3.
+//!
+//! All three OpenSSL modes are covered: `EXTRACT_AND_EXPAND` ([`hkdf`]),
+//! `EXTRACT_ONLY` ([`hkdf_extract`]) and `EXPAND_ONLY` ([`hkdf_expand`]).
+//!
+//! Tests: `tests/mac_kdf.rs` (`hkdf_rfc5869_case1`, `hkdf_matches_openssl`,
+//! `kdf_parameter_errors`).
+
+use crate::Error;
+use crate::digest::{DigestAlgorithm, MAX_OUTPUT_LEN};
+use crate::mac::HmacAny;
+use crate::secret::Wiped;
+use crate::util::copy_at;
+
+/// HKDF-Extract: `PRK = HMAC(salt, IKM)`. Writes the PRK at the start of
+/// `prk` and returns its length (= digest size).
+///
+/// An empty salt equals an all-zero salt of digest size (HMAC property, per
+/// RFC 5869 §2.2).
+///
+/// # Errors
+///
+/// [`Error::OutputTooSmall`] if `prk` is too short; [`Error::Unsupported`]
+/// for an XOF.
+pub fn hkdf_extract(
+    alg: DigestAlgorithm,
+    salt: &[u8],
+    ikm: &[u8],
+    prk: &mut [u8],
+) -> Result<usize, Error> {
+    crate::selftest::gate(crate::selftest::Family::Kdf)?;
+    let mut mac = HmacAny::new(alg, salt)?;
+    mac.update(ikm);
+    mac.finalize_into(prk)
+}
+
+/// HKDF-Expand: fills all of `okm` from `prk` and `info`.
+///
+/// # Errors
+///
+/// [`Error::InvalidLength`] if `okm` is empty or exceeds `255 × HashLen`
+/// bytes; [`Error::Unsupported`] for an XOF.
+pub fn hkdf_expand(
+    alg: DigestAlgorithm,
+    prk: &[u8],
+    info: &[u8],
+    okm: &mut [u8],
+) -> Result<(), Error> {
+    crate::selftest::gate(crate::selftest::Family::Kdf)?;
+    let hash_len = alg.output_len();
+    if okm.is_empty() || hash_len == 0 || okm.len() > 255 * hash_len {
+        return Err(Error::InvalidLength);
+    }
+    let keyed = HmacAny::new(alg, prk)?;
+    let mut t = Wiped::new([0u8; MAX_OUTPUT_LEN]);
+    let mut t_len = 0usize;
+    for (i, chunk) in okm.chunks_mut(hash_len).enumerate() {
+        let mut mac = keyed.duplicate();
+        mac.update(t.get(..t_len).unwrap_or(&[]));
+        mac.update(info);
+        mac.update(&[(i as u8).wrapping_add(1)]);
+        t_len = mac.finalize_into(&mut t)?;
+        copy_at(chunk, 0, &t);
+    }
+    Ok(())
+}
+
+/// Full HKDF (extract then expand): fills `okm`.
+///
+/// # Errors
+///
+/// See [`hkdf_extract`] and [`hkdf_expand`].
+pub fn hkdf(
+    alg: DigestAlgorithm,
+    salt: &[u8],
+    ikm: &[u8],
+    info: &[u8],
+    okm: &mut [u8],
+) -> Result<(), Error> {
+    let mut prk = Wiped::new([0u8; MAX_OUTPUT_LEN]);
+
+    hkdf_extract(alg, salt, ikm, &mut prk)
+        .and_then(|n| hkdf_expand(alg, prk.get(..n).unwrap_or(&[]), info, okm))
+}

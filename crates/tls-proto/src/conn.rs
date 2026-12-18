@@ -1,0 +1,1423 @@
+//! Common core of client and server connections (I/O-free).
+//!
+//! - Bounded input buffer ([`Core::read_tls`] accepts only what fits),
+//!   records processed one by one; reassembled handshake messages
+//!   are handed to the state machine, which may change the read keys
+//!   before the next record is processed.
+//! - `change_cipher_spec` (compatibility, RFC 8446 §5): a `01` record
+//!   is ignored during the handshake, refused afterwards. In TLS 1.2
+//!   it enables the read keys prepared by the state machine
+//!   (never in the middle of a message), and only `Finished` may follow.
+//! - Alerts: `close_notify` ends reading, `user_canceled` is
+//!   ignored, any other is fatal; in TLS 1.3 a plaintext alert received
+//!   after the read keys are enabled is refused (`unexpected_message`).
+//! - Received application data kept until it is read; beyond
+//!   a threshold, the following records stay pending
+//!   (back-pressure, no unbounded growth).
+//! - `KeyUpdate` (RFC 8446 §4.6.3): update of the read keys,
+//!   response if the peer requests it; spontaneous update of the write
+//!   keys before the confidentiality limit. TLS 1.2 has no
+//!   update: an exhausted key ends the connection (fail-closed).
+//! - Any fatal error sends its alert (best effort) and makes the connection
+//!   permanently unusable.
+//! - 0-RTT (RFC 8446 §4.2.10, decisions.md §1.20): the client protects its
+//!   early data under the `c e traffic` keys within the ticket's limit;
+//!   the server that accepts it stores it separately ([`EarlyDataStatus`],
+//!   separate reading) up to `EndOfEarlyData`; beyond its limit:
+//!   `unexpected_message`. When refused, it is skipped (undecryptable
+//!   records, within a byte limit) until the first
+//!   authenticated record.
+//!
+//! Validation: `tests/handshake.rs`.
+
+use crate::Error;
+use crate::alert::{Alert, AlertDescription};
+use crate::handshake::HandshakeJoiner;
+use crate::handshake::msgs::encode_key_update;
+use crate::key_schedule::{Secret, TrafficKeys, next_traffic_secret};
+use crate::keylog::{self, KeyLog};
+use crate::quic::tls::{KeyChange, Level, QuicTls};
+use crate::record::{
+    ContentType, HEADER_LEN, LEGACY_RECORD_VERSION, MAX_CIPHERTEXT_LEN_TLS12,
+    MAX_CIPHERTEXT_LEN_TLS13, MAX_PLAINTEXT_LEN, RecordCipher, split_record, write_plaintext,
+};
+use crate::suites::{AeadAlgorithm, CipherSuite};
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+/// Maximum size of the input buffer (two protected records).
+const MAX_INCOMING: usize = 2 * (HEADER_LEN + MAX_CIPHERTEXT_LEN_TLS13);
+
+/// Threshold of unread application data beyond which decryption
+/// pauses.
+const MAX_RECEIVED: usize = 4 * MAX_PLAINTEXT_LEN;
+
+/// Maximum number of bytes of refused early records the server skips
+/// (RFC 8446 §4.2.10).
+pub(crate) const EARLY_SKIP_LIMIT: usize = 64 * 1024 + 4 * MAX_CIPHERTEXT_LEN_TLS13;
+
+/// Outcome of a connection's early data (0-RTT).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EarlyDataStatus {
+    /// No early data offered.
+    #[default]
+    NotOffered,
+    /// Client: offered, server response not received yet.
+    Offered,
+    /// Accepted by the server.
+    Accepted,
+    /// Refused by the server (the client must resend it in 1-RTT if it
+    /// cares about it).
+    Rejected,
+}
+
+/// Externally visible state of a TLS connection ([`crate::client::ClientConnection::state`],
+/// [`crate::server::ServerConnection::state`]).
+///
+/// No `KeyUpdatePending` state in TLS: a `KeyUpdate` switches the write
+/// keys at once (RFC 8446 §4.6.3); in DTLS 1.3, where it waits for its
+/// ACK, see [`crate::dtls::DtlsConnection::write_epoch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionState {
+    /// Handshake in progress (possibly suspended on a deferred
+    /// operation).
+    HandshakeInProgress,
+    /// Handshake finished, data flows in both directions.
+    Connected,
+    /// `close_notify` sent or received (half-closed or closed).
+    Closed,
+    /// Fatal error: the connection is unusable.
+    Error(Error),
+}
+
+/// Application keys for one direction, kept for `KeyUpdate`.
+struct AppKeys {
+    /// Current traffic secret.
+    secret: Secret,
+    /// AEAD algorithm.
+    aead: AeadAlgorithm,
+}
+
+/// Common state of a connection.
+pub(crate) struct Core {
+    /// Bytes received but not processed.
+    incoming: Vec<u8>,
+    /// Bytes to emit.
+    outgoing: Vec<u8>,
+    /// Received application data not yet read.
+    received: VecDeque<u8>,
+    /// Read protection.
+    read: Option<RecordCipher>,
+    /// Write protection.
+    write: Option<RecordCipher>,
+    /// Application read keys (after the handshake).
+    read_app: Option<AppKeys>,
+    /// Application write keys.
+    write_app: Option<AppKeys>,
+    /// Reassembly of handshake messages.
+    joiner: HandshakeJoiner,
+    /// Records in TLS 1.2 format.
+    tls12: bool,
+    /// TLS 1.2: read keys enabled by the next
+    /// `change_cipher_spec`.
+    pending_read: Option<RecordCipher>,
+    /// TLS 1.2: `change_cipher_spec` received, `Finished` expected.
+    ccs_received: bool,
+    /// Application data allowed for reading.
+    app_read: bool,
+    /// Application data allowed for writing.
+    app_write: bool,
+    /// `change_cipher_spec` still tolerated.
+    pub(crate) ccs_allowed: bool,
+    /// Maximum size of an emitted fragment.
+    pub(crate) max_fragment: usize,
+    /// Largest accepted plaintext of a protected record (our
+    /// `record_size_limit` once acknowledged by the peer, RFC 8449).
+    pub(crate) max_recv_plaintext: usize,
+    /// `close_notify` received.
+    peer_closed: bool,
+    /// `close_notify` sent.
+    local_closed: bool,
+    /// First fatal error.
+    failed: Option<Error>,
+    /// Secret log (disabled by default).
+    pub(crate) key_log: Option<Arc<dyn KeyLog>>,
+    /// Client random (secret log key).
+    pub(crate) client_random: [u8; 32],
+    /// QUIC mode (RFC 9001): no records, messages and secrets
+    /// exchanged per level with the QUIC layer.
+    pub(crate) quic: Option<Box<QuicTls>>,
+    /// Negotiated suite (QUIC mode: handed over with each secret).
+    pub(crate) quic_suite: Option<CipherSuite>,
+    /// Client: writing under the early keys, bytes still allowed.
+    pub(crate) early_write: Option<usize>,
+    /// Server: reading accepted early data, bytes still
+    /// allowed.
+    pub(crate) early_read: Option<usize>,
+    /// Server: received early data not yet read.
+    early_received: VecDeque<u8>,
+    /// Server: bytes of refused early records still to
+    /// skip.
+    pub(crate) skip_early: usize,
+}
+
+impl Core {
+    /// QUIC mode (and not DTLS)?
+    pub(crate) fn is_quic(&self) -> bool {
+        self.quic.as_ref().is_some_and(|q| !q.dtls)
+    }
+
+    /// DTLS mode (1.2 or 1.3)?
+    pub(crate) fn is_dtls(&self) -> bool {
+        self.quic.as_ref().is_some_and(|q| q.dtls)
+    }
+
+    /// DTLS 1.2 mode?
+    pub(crate) fn is_dtls12(&self) -> bool {
+        self.quic.as_ref().is_some_and(|q| q.dtls12.is_some())
+    }
+
+    /// DTLS 1.2: transcript numbering.
+    pub(crate) fn dtls12_seq(&self) -> Option<crate::tls12::DtlsSeq> {
+        self.quic
+            .as_ref()
+            .and_then(|q| q.dtls12)
+            .map(crate::tls12::DtlsSeq::new)
+    }
+
+    /// DTLS 1.2: the peer's `ChangeCipherSpec` received; returns the
+    /// epoch 1 receive protection (the `Finished` must follow).
+    pub(crate) fn dtls12_ccs_received(&mut self) -> Result<RecordCipher, Error> {
+        if !self.joiner.is_empty() {
+            return Err(Error::unexpected(
+                "handshake message split by change_cipher_spec",
+            ));
+        }
+        let q = self
+            .quic
+            .as_mut()
+            .filter(|q| q.dtls12.is_some())
+            .ok_or(Error::internal("mode DTLS 1.2"))?;
+        let c = q
+            .dtls12_read
+            .take()
+            .ok_or(Error::unexpected("unexpected change_cipher_spec"))?;
+        q.read_level = Some(Level::OneRtt);
+        self.ccs_received = true;
+        Ok(c)
+    }
+
+    /// Hands `secret` to the secret log, if there is one.
+    pub(crate) fn log_secret(&self, label: &'static str, secret: &[u8]) {
+        if let Some(k) = &self.key_log {
+            k.log(label, &self.client_random, secret);
+        }
+    }
+
+    /// Secret log of the TLS 1.3 application secrets.
+    pub(crate) fn log_app_secrets(&self, client: &Secret, server: &Secret, exporter: &Secret) {
+        if self.key_log.is_some() {
+            self.log_secret(keylog::CLIENT_TRAFFIC_SECRET_0, client.expose_secret());
+            self.log_secret(keylog::SERVER_TRAFFIC_SECRET_0, server.expose_secret());
+            self.log_secret(keylog::EXPORTER_SECRET, exporter.expose_secret());
+        }
+    }
+
+    /// Fresh connection; handshake messages of at most
+    /// `max_message_len` bytes.
+    pub(crate) fn new(max_message_len: usize) -> Self {
+        Self {
+            incoming: Vec::new(),
+            outgoing: Vec::new(),
+            received: VecDeque::new(),
+            read: None,
+            write: None,
+            read_app: None,
+            write_app: None,
+            joiner: HandshakeJoiner::new(max_message_len),
+            tls12: false,
+            pending_read: None,
+            ccs_received: false,
+            app_read: false,
+            app_write: false,
+            ccs_allowed: true,
+            max_fragment: MAX_PLAINTEXT_LEN,
+            max_recv_plaintext: MAX_PLAINTEXT_LEN,
+            key_log: None,
+            client_random: [0; 32],
+            quic: None,
+            quic_suite: None,
+            early_write: None,
+            early_read: None,
+            early_received: VecDeque::new(),
+            skip_early: 0,
+            peer_closed: false,
+            local_closed: false,
+            failed: None,
+        }
+    }
+
+    /// Accepts at most what fits in the input buffer; returns the
+    /// number of bytes taken.
+    pub(crate) fn read_tls(&mut self, data: &[u8]) -> usize {
+        let n = data
+            .len()
+            .min(MAX_INCOMING.saturating_sub(self.incoming.len()));
+        self.incoming
+            .extend_from_slice(data.get(..n).unwrap_or_default());
+        n
+    }
+
+    /// Fatal error already encountered.
+    pub(crate) const fn failure(&self) -> Option<Error> {
+        self.failed
+    }
+
+    /// Records the fatal error `e`, sends its alert and returns it.
+    pub(crate) fn fail(&mut self, e: Error) -> Error {
+        if self.failed.is_none() {
+            if let Some(a) = e.alert() {
+                // Best effort: a failure to emit the alert does not hide
+                // the original error.
+                let _ = self.send_alert(Alert::fatal(a));
+            }
+            self.failed = Some(e);
+        }
+        e
+    }
+
+    /// Next complete handshake message, processing the
+    /// available records.
+    pub(crate) fn next_handshake(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        loop {
+            if let Some(m) = self.joiner.next_message()? {
+                return Ok(Some(m));
+            }
+            if self.quic.is_some() {
+                return Ok(None);
+            }
+            if self.peer_closed || self.received.len() >= MAX_RECEIVED {
+                return Ok(None);
+            }
+            if !self.process_one_record()? {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Processes a complete record if there is one.
+    fn process_one_record(&mut self) -> Result<bool, Error> {
+        let max = match (&self.read, self.tls12) {
+            (None, _) => MAX_PLAINTEXT_LEN,
+            (Some(_), false) => MAX_CIPHERTEXT_LEN_TLS13,
+            (Some(_), true) => MAX_CIPHERTEXT_LEN_TLS12,
+        };
+        let Some((header, n)) = split_record(&self.incoming, max)? else {
+            return Ok(false);
+        };
+        let result = self.handle_record(header.content_type, n);
+        self.incoming.drain(..n);
+        result.map(|()| true)
+    }
+
+    /// Processes the record in the first `n` bytes of the input buffer.
+    fn handle_record(&mut self, outer: ContentType, n: usize) -> Result<(), Error> {
+        let record = self
+            .incoming
+            .get_mut(..n)
+            .ok_or(Error::internal("input buffer"))?;
+        let body = record.get(HEADER_LEN..).unwrap_or_default();
+        match outer {
+            ContentType::ChangeCipherSpec if self.tls12 => {
+                if body != [1] {
+                    return Err(Error::unexpected("invalid change_cipher_spec"));
+                }
+                if !self.joiner.is_empty() {
+                    return Err(Error::unexpected(
+                        "handshake message split by change_cipher_spec",
+                    ));
+                }
+                let next = self
+                    .pending_read
+                    .take()
+                    .ok_or(Error::unexpected("unexpected change_cipher_spec"))?;
+                self.read = Some(next);
+                self.ccs_received = true;
+                Ok(())
+            }
+            ContentType::ChangeCipherSpec => {
+                if self.ccs_allowed && body == [1] {
+                    Ok(())
+                } else {
+                    Err(Error::unexpected("unexpected change_cipher_spec"))
+                }
+            }
+            // Protected records: all of them in TLS 1.2 once the keys are
+            // active, outer `application_data` in TLS 1.3.
+            _ if self.read.is_some() && (self.tls12 || outer == ContentType::ApplicationData) => {
+                let cipher = self.read.as_mut().ok_or(Error::internal("read keys"))?;
+                let (inner, plain) = match cipher.open(record) {
+                    Ok(r) => r,
+                    // 0-RTT refused: early record skipped.
+                    Err(_) if self.skip_early >= n => {
+                        self.skip_early -= n;
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                };
+                self.skip_early = 0;
+                if plain.len() > self.max_recv_plaintext && self.early_read.is_none() {
+                    return Err(Error::protocol(
+                        AlertDescription::RecordOverflow,
+                        "record larger than the advertised record_size_limit",
+                    ));
+                }
+                match inner {
+                    ContentType::Handshake => self.joiner.push(plain),
+                    ContentType::Alert => {
+                        let alert = Alert::decode(plain)?;
+                        self.handle_alert(alert)
+                    }
+                    ContentType::ApplicationData if self.early_read.is_some() => {
+                        let left = self.early_read.unwrap_or(0);
+                        if plain.len() > left || !self.joiner.is_empty() {
+                            return Err(Error::unexpected(
+                                "early data beyond the advertised limit",
+                            ));
+                        }
+                        self.early_read = Some(left - plain.len());
+                        self.early_received.extend(plain.iter());
+                        Ok(())
+                    }
+                    ContentType::ApplicationData => {
+                        if !self.app_read || !self.joiner.is_empty() {
+                            return Err(Error::unexpected("premature application data"));
+                        }
+                        self.received.extend(plain.iter());
+                        Ok(())
+                    }
+                    ContentType::ChangeCipherSpec => {
+                        Err(Error::unexpected("protected change_cipher_spec"))
+                    }
+                }
+            }
+            // TLS 1.3: once the read keys are enabled, every record
+            // (alerts included) is protected (RFC 8446 §5, §6): a
+            // plaintext alert could be injected off-path to close the
+            // connection, so it is refused.
+            ContentType::Alert if self.read.is_some() => {
+                Err(Error::unexpected("plaintext alert after the key change"))
+            }
+            ContentType::Alert => {
+                let alert = Alert::decode(body)?;
+                self.handle_alert(alert)
+            }
+            ContentType::Handshake if self.read.is_none() => self.joiner.push(body),
+            // After a HelloRetryRequest: early data skipped.
+            ContentType::ApplicationData if self.skip_early >= n => {
+                self.skip_early -= n;
+                Ok(())
+            }
+            ContentType::ApplicationData => Err(Error::unexpected("protected data without keys")),
+            ContentType::Handshake => Err(Error::unexpected("plaintext handshake")),
+        }
+    }
+
+    /// Alert received.
+    fn handle_alert(&mut self, alert: Alert) -> Result<(), Error> {
+        match alert.description {
+            AlertDescription::CloseNotify => {
+                self.peer_closed = true;
+                Ok(())
+            }
+            AlertDescription::UserCanceled => Ok(()),
+            d => Err(Error::AlertReceived(d)),
+        }
+    }
+
+    /// Installs the TLS 1.3 handshake read secret:
+    /// record protection, or handover to QUIC.
+    pub(crate) fn install_read(
+        &mut self,
+        secret: &Secret,
+        suite: CipherSuite,
+    ) -> Result<(), Error> {
+        if self.quic.is_some() {
+            return self.quic_key(secret, suite, false);
+        }
+        self.set_read(&TrafficKeys::derive(secret, suite.aead())?)
+    }
+
+    /// Installs the TLS 1.3 handshake write secret.
+    pub(crate) fn install_write(
+        &mut self,
+        secret: &Secret,
+        suite: CipherSuite,
+    ) -> Result<(), Error> {
+        if self.quic.is_some() {
+            return self.quic_key(secret, suite, true);
+        }
+        self.set_write(&TrafficKeys::derive(secret, suite.aead())?)
+    }
+
+    /// QUIC mode: moves to the next level in one direction and hands over the secret.
+    fn quic_key(&mut self, secret: &Secret, suite: CipherSuite, write: bool) -> Result<(), Error> {
+        if !write && !self.joiner.is_empty() {
+            return Err(Error::unexpected(
+                "handshake message split by a level change",
+            ));
+        }
+        self.quic_suite = Some(suite);
+        let q = self.quic.as_mut().ok_or(Error::internal("mode QUIC"))?;
+        let slot = if write {
+            &mut q.write_level
+        } else {
+            &mut q.read_level
+        };
+        let level = slot.unwrap_or(Level::Initial).next();
+        *slot = Some(level);
+        q.keys.push_back(KeyChange {
+            level,
+            write,
+            suite,
+            secret: crypto_core::secret::SecretBytes::from_slice(secret.expose_secret()),
+        });
+        Ok(())
+    }
+
+    /// QUIC mode: handshake data received at level `level`
+    /// (RFC 9001 §4.1.3: the level must be the current receive
+    /// level).
+    pub(crate) fn quic_receive(&mut self, level: Level, data: &[u8]) -> Result<(), Error> {
+        let q = self
+            .quic
+            .as_ref()
+            .ok_or(Error::InvalidConfig("connection not in QUIC mode"))?;
+        if q.read_level != Some(level) {
+            return Err(Error::unexpected(
+                "handshake data at the wrong encryption level",
+            ));
+        }
+        self.joiner.push(data)
+    }
+
+    /// Installs the read protection (no message may straddle
+    /// the key change).
+    pub(crate) fn set_read(&mut self, keys: &TrafficKeys) -> Result<(), Error> {
+        if !self.joiner.is_empty() {
+            return Err(Error::unexpected("handshake message split by a key change"));
+        }
+        self.read = Some(RecordCipher::tls13(keys)?);
+        Ok(())
+    }
+
+    /// Installs the write protection.
+    pub(crate) fn set_write(&mut self, keys: &TrafficKeys) -> Result<(), Error> {
+        self.write = Some(RecordCipher::tls13(keys)?);
+        Ok(())
+    }
+
+    /// Switches to the application read keys `secret`.
+    pub(crate) fn set_read_app(
+        &mut self,
+        secret: Secret,
+        aead: AeadAlgorithm,
+    ) -> Result<(), Error> {
+        if self.quic.is_some() {
+            let suite = self.quic_suite.ok_or(Error::internal("suite QUIC"))?;
+            self.quic_key(&secret, suite, false)?;
+            self.app_read = true;
+            return Ok(());
+        }
+        self.set_read(&TrafficKeys::derive(&secret, aead)?)?;
+        self.read_app = Some(AppKeys { secret, aead });
+        self.app_read = true;
+        Ok(())
+    }
+
+    /// Switches to the application write keys `secret`.
+    pub(crate) fn set_write_app(
+        &mut self,
+        secret: Secret,
+        aead: AeadAlgorithm,
+    ) -> Result<(), Error> {
+        if self.quic.is_some() {
+            let suite = self.quic_suite.ok_or(Error::internal("suite QUIC"))?;
+            self.quic_key(&secret, suite, true)?;
+            self.app_write = true;
+            return Ok(());
+        }
+        self.set_write(&TrafficKeys::derive(&secret, aead)?)?;
+        self.write_app = Some(AppKeys { secret, aead });
+        self.app_write = true;
+        Ok(())
+    }
+
+    /// Switches to the TLS 1.2 record format (after a TLS 1.2
+    /// `ServerHello`).
+    pub(crate) fn enter_tls12(&mut self) {
+        self.tls12 = true;
+        self.ccs_allowed = false;
+    }
+
+    /// TLS 1.2: read keys to enable at the peer's next
+    /// `change_cipher_spec`.
+    pub(crate) fn set_pending_read(&mut self, cipher: RecordCipher) {
+        if let Some(q) = self.quic.as_mut().filter(|q| q.dtls12.is_some()) {
+            q.dtls12_read = Some(cipher);
+            return;
+        }
+        self.pending_read = Some(cipher);
+    }
+
+    /// TLS 1.2: emits `change_cipher_spec` then protects what follows with
+    /// `cipher`.
+    pub(crate) fn change_write_cipher(&mut self, cipher: RecordCipher) {
+        if let Some(q) = self.quic.as_mut().filter(|q| q.dtls12.is_some()) {
+            // DTLS 1.2: the DTLS layer emits the CCS and moves to epoch 1;
+            // the following messages are at the 1-RTT level.
+            q.dtls12_write = Some(cipher);
+            q.write_level = Some(Level::OneRtt);
+            return;
+        }
+        self.send_ccs();
+        self.write = Some(cipher);
+    }
+
+    /// TLS 1.2: `change_cipher_spec` received since the last call?
+    /// (`Finished` must follow it immediately.)
+    pub(crate) fn take_ccs(&mut self) -> bool {
+        core::mem::take(&mut self.ccs_received)
+    }
+
+    /// TLS 1.2: handshake finished, application data allowed.
+    pub(crate) fn enable_app_data(&mut self) {
+        self.app_read = true;
+        self.app_write = true;
+    }
+
+    /// Emits a handshake message (protected if write keys
+    /// are installed).
+    pub(crate) fn send_handshake(&mut self, msg: &[u8]) -> Result<(), Error> {
+        if let Some(q) = self.quic.as_mut() {
+            let level = q.write_level.unwrap_or(Level::Initial);
+            let out = q
+                .out
+                .get_mut(level.index())
+                .ok_or(Error::internal("niveau QUIC"))?;
+            out.extend_from_slice(msg);
+            return Ok(());
+        }
+        self.send(ContentType::Handshake, msg)
+    }
+
+    /// Emits the first `ClientHello` (`legacy_record_version` 0x0301).
+    pub(crate) fn send_initial_client_hello(&mut self, msg: &[u8]) -> Result<(), Error> {
+        if self.quic.is_some() {
+            return self.send_handshake(msg);
+        }
+        write_plaintext(ContentType::Handshake, 0x0301, msg, &mut self.outgoing)
+    }
+
+    /// Emits a compatibility `change_cipher_spec` (never in QUIC, RFC
+    /// 9001 §8.4).
+    pub(crate) fn send_ccs(&mut self) {
+        if self.quic.is_some() {
+            return;
+        }
+        let [v0, v1] = LEGACY_RECORD_VERSION.to_be_bytes();
+        self.outgoing.extend_from_slice(&[20, v0, v1, 0, 1, 1]);
+    }
+
+    /// Emits `payload` of type `typ`, fragmented.
+    fn send(&mut self, typ: ContentType, payload: &[u8]) -> Result<(), Error> {
+        match self.write.as_mut() {
+            Some(w) => {
+                for chunk in payload.chunks(self.max_fragment.max(1)) {
+                    w.seal(typ, chunk, 0, &mut self.outgoing)?;
+                }
+                Ok(())
+            }
+            // Write keys wiped after our close_notify: never in plaintext.
+            None if self.local_closed => Err(Error::ConnectionClosed),
+            None => write_plaintext(typ, LEGACY_RECORD_VERSION, payload, &mut self.outgoing),
+        }
+    }
+
+    /// Emits an alert (nothing once our `close_notify` is sent: the write
+    /// keys are wiped).
+    pub(crate) fn send_alert(&mut self, alert: Alert) -> Result<(), Error> {
+        if self.local_closed {
+            return Ok(());
+        }
+        if let Some(q) = self.quic.as_mut() {
+            // QUIC: the alert becomes a CRYPTO_ERROR code (RFC 9001 §4.8).
+            if alert.description != AlertDescription::CloseNotify {
+                q.alert.get_or_insert(alert.description);
+            }
+            return Ok(());
+        }
+        let mut p = Vec::with_capacity(2);
+        alert.encode(&mut crate::codec::Writer::new(&mut p));
+        self.send(ContentType::Alert, &p)
+    }
+
+    /// Emits application data (spontaneous update of the write keys
+    /// as they approach their limit).
+    pub(crate) fn send_app(&mut self, data: &[u8]) -> Result<(), Error> {
+        if self.local_closed {
+            return Err(Error::ConnectionClosed);
+        }
+        if self.quic.is_some() {
+            return Err(Error::InvalidConfig(
+                "QUIC: application data goes through the QUIC streams",
+            ));
+        }
+        if !self.app_write {
+            return Err(Error::InvalidConfig("handshake not finished"));
+        }
+        for chunk in data.chunks(self.max_fragment.max(1)) {
+            if !self.tls12
+                && self
+                    .write
+                    .as_ref()
+                    .is_some_and(RecordCipher::needs_key_update)
+            {
+                self.update_write_keys(false)?;
+            }
+            let w = self.write.as_mut().ok_or(Error::internal("write keys"))?;
+            w.seal(ContentType::ApplicationData, chunk, 0, &mut self.outgoing)?;
+        }
+        Ok(())
+    }
+
+    /// Sends a `KeyUpdate` then switches to the next write keys.
+    pub(crate) fn update_write_keys(&mut self, request_peer: bool) -> Result<(), Error> {
+        if self.local_closed {
+            return Err(Error::ConnectionClosed);
+        }
+        if self.tls12 {
+            return Err(Error::InvalidConfig("KeyUpdate does not exist in TLS 1.2"));
+        }
+        if self.quic.is_some() {
+            return Err(Error::InvalidConfig(
+                "QUIC: key update by the QUIC layer (RFC 9001 §6)",
+            ));
+        }
+        let mut msg = Vec::new();
+        encode_key_update(request_peer, &mut msg)?;
+        self.send_handshake(&msg)?;
+        let app = self
+            .write_app
+            .as_ref()
+            .ok_or(Error::internal("application keys absent"))?;
+        let next = next_traffic_secret(&app.secret)?;
+        let aead = app.aead;
+        self.set_write_app(next, aead)
+    }
+
+    /// `KeyUpdate` received: new read keys; response if requested.
+    pub(crate) fn key_update_received(&mut self, update_requested: bool) -> Result<(), Error> {
+        if self.quic.is_some() {
+            return Err(Error::unexpected("TLS KeyUpdate forbidden in QUIC"));
+        }
+        let app = self.read_app.as_ref().ok_or(Error::unexpected(
+            "KeyUpdate before the end of the handshake",
+        ))?;
+        let next = next_traffic_secret(&app.secret)?;
+        let aead = app.aead;
+        self.set_read_app(next, aead)?;
+        if update_requested && !self.local_closed {
+            self.update_write_keys(false)?;
+        }
+        Ok(())
+    }
+
+    /// Client: protects early data under the `c e traffic` keys
+    /// already installed, within the ticket's limit; returns the number of bytes
+    /// taken.
+    pub(crate) fn send_early(&mut self, data: &[u8]) -> Result<usize, Error> {
+        let Some(left) = self.early_write else {
+            return Err(Error::InvalidConfig("no early data in progress"));
+        };
+        if self.quic.is_some() {
+            return Err(Error::InvalidConfig(
+                "QUIC: early data goes through the QUIC streams",
+            ));
+        }
+        let take = data.len().min(left);
+        let w = self.write.as_mut().ok_or(Error::internal("early keys"))?;
+        for chunk in data
+            .get(..take)
+            .unwrap_or_default()
+            .chunks(self.max_fragment.max(1))
+        {
+            w.seal(ContentType::ApplicationData, chunk, 0, &mut self.outgoing)?;
+        }
+        self.early_write = Some(left - take);
+        Ok(take)
+    }
+
+    /// Client: early data abandoned (`HelloRetryRequest`): no more
+    /// write protection until the handshake keys.
+    pub(crate) fn abandon_early_write(&mut self) {
+        if self.early_write.take().is_some() {
+            self.write = None;
+        }
+    }
+
+    /// Server: reads received early data.
+    pub(crate) fn recv_early(&mut self, buf: &mut [u8]) -> usize {
+        let n = buf.len().min(self.early_received.len());
+        for (dst, src) in buf.iter_mut().zip(self.early_received.drain(..n)) {
+            *dst = src;
+        }
+        n
+    }
+
+    /// QUIC mode: hands the 0-RTT secret (`c e traffic`) to QUIC.
+    pub(crate) fn quic_zero_rtt_key(
+        &mut self,
+        secret: &Secret,
+        suite: CipherSuite,
+    ) -> Result<(), Error> {
+        let q = self.quic.as_mut().ok_or(Error::internal("mode QUIC"))?;
+        q.zero_rtt_key = Some((
+            suite,
+            crypto_core::secret::SecretBytes::from_slice(secret.expose_secret()),
+        ));
+        Ok(())
+    }
+
+    /// Reads received application data.
+    pub(crate) fn recv(&mut self, buf: &mut [u8]) -> usize {
+        let n = buf.len().min(self.received.len());
+        for (dst, src) in buf.iter_mut().zip(self.received.drain(..n)) {
+            *dst = src;
+        }
+        n
+    }
+
+    /// Bytes pending emission?
+    pub(crate) fn wants_write(&self) -> bool {
+        !self.outgoing.is_empty()
+    }
+
+    /// Removes and returns the bytes to emit.
+    pub(crate) fn take_tls(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.outgoing)
+    }
+
+    /// Copies at most `buf.len()` bytes to emit into `buf`.
+    pub(crate) fn write_tls(&mut self, buf: &mut [u8]) -> usize {
+        let n = buf.len().min(self.outgoing.len());
+        if let (Some(dst), Some(src)) = (buf.get_mut(..n), self.outgoing.get(..n)) {
+            dst.copy_from_slice(src);
+        }
+        self.outgoing.drain(..n);
+        n
+    }
+
+    /// Sends `close_notify` (only once).
+    pub(crate) fn close(&mut self) -> Result<(), Error> {
+        if self.quic.is_some() {
+            return Err(Error::InvalidConfig(
+                "QUIC: closure through the CONNECTION_CLOSE frame",
+            ));
+        }
+        if !self.local_closed && self.failed.is_none() {
+            self.send_alert(Alert::close_notify())?;
+            self.local_closed = true;
+        }
+        Ok(())
+    }
+
+    /// `close_notify` received?
+    pub(crate) const fn peer_closed(&self) -> bool {
+        self.peer_closed
+    }
+
+    /// `close_notify` sent?
+    pub(crate) const fn local_closed(&self) -> bool {
+        self.local_closed
+    }
+
+    /// Wipes the keys that can no longer be used (spec §3): write keys
+    /// once our `close_notify` is sent or after a fatal error (its alert
+    /// already emitted), read keys once both directions are closed.
+    /// Returns `true` if the connection is over (both directions closed
+    /// or failed): the caller then wipes its own secrets.
+    pub(crate) fn wipe_closed_secrets(&mut self) -> bool {
+        if self.local_closed || self.failed.is_some() {
+            self.write = None;
+            self.write_app = None;
+            self.early_write = None;
+        }
+        let over = self.failed.is_some() || (self.local_closed && self.peer_closed);
+        if over {
+            self.read = None;
+            self.read_app = None;
+            self.pending_read = None;
+        }
+        over
+    }
+
+    /// Received application data not yet read.
+    pub(crate) fn pending_plaintext(&self) -> usize {
+        self.received.len()
+    }
+}
+
+/// Public methods common to [`crate::client::ClientConnection`] and
+/// [`crate::server::ServerConnection`]; the type must have a
+/// `core: Core` field, an `info: Negotiated` field and the methods
+/// `handle(&mut self, Vec<u8>)`, `is_connected(&self)`,
+/// `is_suspended(&self)`, `pending_op(&self)` and
+/// `complete(&mut self, Completion)` (which changes nothing and returns
+/// [`Error::InvalidConfig`] if the operation does not match what is expected).
+macro_rules! connection_api {
+    ($t:ty) => {
+        impl $t {
+            /// Connection in QUIC mode?
+            #[must_use]
+            pub const fn is_quic(&self) -> bool {
+                self.core.quic.is_some()
+            }
+
+            /// QUIC: handshake data received in CRYPTO
+            /// frames at level `level` (in order, without gaps); to be
+            /// followed by [`Self::process`].
+            ///
+            /// # Errors
+            ///
+            /// Connection not in QUIC mode, level other than the current
+            /// receive level (`unexpected_message`), message too long.
+            pub fn quic_read_handshake(
+                &mut self,
+                level: crate::quic::tls::Level,
+                data: &[u8],
+            ) -> Result<(), Error> {
+                if let Some(e) = self.core.failure() {
+                    return Err(e);
+                }
+                self.core
+                    .quic_receive(level, data)
+                    .map_err(|e| self.core.fail(e))
+            }
+
+            /// QUIC: next handshake data to emit, with
+            /// its level (increasing levels).
+            pub fn quic_write_handshake(&mut self) -> Option<(crate::quic::tls::Level, Vec<u8>)> {
+                use crate::quic::tls::Level;
+                let q = self.core.quic.as_mut()?;
+                [Level::Initial, Level::Handshake, Level::OneRtt]
+                    .into_iter()
+                    .find_map(|l| {
+                        let out = q.out.get_mut(l.index())?;
+                        (!out.is_empty()).then(|| (l, core::mem::take(out)))
+                    })
+            }
+
+            /// QUIC: next traffic secret to install (in derivation
+            /// order).
+            pub fn quic_next_key(&mut self) -> Option<crate::quic::tls::KeyChange> {
+                self.core.quic.as_mut()?.keys.pop_front()
+            }
+
+            /// QUIC: the peer's transport parameters (extension 0x39), once
+            /// received.
+            #[must_use]
+            pub fn quic_peer_transport_parameters(&self) -> Option<&[u8]> {
+                self.core.quic.as_ref()?.peer_params.as_deref()
+            }
+
+            /// QUIC: alert of the fatal error, for the `CRYPTO_ERROR` code
+            /// of the `CONNECTION_CLOSE` frame
+            /// ([`crate::quic::tls::crypto_error_code`]).
+            #[must_use]
+            pub fn quic_alert(&self) -> Option<crate::alert::AlertDescription> {
+                self.core.quic.as_ref()?.alert
+            }
+
+            /// Passes bytes received from the network; returns the number of bytes
+            /// accepted (the rest must be passed again after
+            /// [`Self::process`]).
+            pub fn read_tls(&mut self, data: &[u8]) -> usize {
+                self.core.read_tls(data)
+            }
+
+            /// Processes the received bytes: advances the handshake, decrypts
+            /// application data, reacts to alerts.
+            ///
+            /// # Errors
+            ///
+            /// Fatal error (the corresponding alert is queued for
+            /// emission; the connection then stays unusable).
+            pub fn process(&mut self) -> Result<(), Error> {
+                if let Some(e) = self.core.failure() {
+                    return Err(e);
+                }
+                let r = match self.process_inner() {
+                    Ok(()) => Ok(()),
+                    Err(e) => Err(self.core.fail(e)),
+                };
+                self.wipe_closed_secrets();
+                r
+            }
+
+            /// Wipes the secrets of a finished connection (exporter,
+            /// resumption secret, traffic keys).
+            fn wipe_closed_secrets(&mut self) {
+                if self.core.wipe_closed_secrets() {
+                    self.info.exporter = None;
+                    self.info.resumption = None;
+                }
+            }
+
+            /// State of the connection.
+            #[must_use]
+            pub fn state(&self) -> crate::conn::ConnectionState {
+                use crate::conn::ConnectionState;
+                if let Some(e) = self.core.failure() {
+                    ConnectionState::Error(e)
+                } else if self.core.local_closed() || self.core.peer_closed() {
+                    ConnectionState::Closed
+                } else if self.is_connected() {
+                    ConnectionState::Connected
+                } else {
+                    ConnectionState::HandshakeInProgress
+                }
+            }
+
+            /// Handshake message processing loop
+            /// (interrupted while an operation is pending).
+            fn process_inner(&mut self) -> Result<(), Error> {
+                while !self.is_suspended() {
+                    let Some(msg) = self.core.next_handshake()? else {
+                        break;
+                    };
+                    self.handle(msg)?;
+                }
+                Ok(())
+            }
+
+            /// Expected deferred operation (module [`crate::step`]);
+            /// while there is one, the handshake does not advance.
+            #[must_use]
+            pub fn pending_operation(&self) -> Option<crate::step::PendingOperation<'_>> {
+                if self.core.failure().is_some() {
+                    return None;
+                }
+                self.pending_op()
+            }
+
+            /// Completes the deferred operation then resumes processing
+            /// the received bytes (like [`Self::process`]).
+            ///
+            /// # Errors
+            ///
+            /// [`Error::InvalidConfig`] if no operation of this type
+            /// is expected (nothing is changed); otherwise a fatal error
+            /// (failure of the operation or of the rest of the
+            /// handshake).
+            pub fn complete_operation(
+                &mut self,
+                completion: crate::step::Completion,
+            ) -> Result<(), Error> {
+                if let Some(e) = self.core.failure() {
+                    return Err(e);
+                }
+                match self.complete(completion) {
+                    Ok(()) => self.process(),
+                    Err(e @ Error::InvalidConfig(_)) => Err(e),
+                    Err(e) => Err(self.core.fail(e)),
+                }
+            }
+
+            /// Was the session resumed with a ticket (PSK)?
+            #[must_use]
+            pub const fn is_resumed(&self) -> bool {
+                self.info.resumed
+            }
+
+            /// Scheme of the peer's signature verified during the
+            /// handshake (`None`: no signature, resumption or PSK).
+            #[must_use]
+            pub const fn peer_signature_scheme(&self) -> Option<crate::sigs::SignatureScheme> {
+                self.info.peer_signature
+            }
+
+            /// Scheme of our signature during the handshake.
+            #[must_use]
+            pub const fn local_signature_scheme(&self) -> Option<crate::sigs::SignatureScheme> {
+                self.info.local_signature
+            }
+
+            /// Identity of the selected external PSK (module [`crate::psk`]):
+            /// the handshake took place without a certificate.
+            #[must_use]
+            pub fn external_psk_identity(&self) -> Option<&[u8]> {
+                self.info.external_psk.as_deref()
+            }
+
+            /// Early data (0-RTT) outcome.
+            #[must_use]
+            pub const fn early_data_status(&self) -> crate::conn::EarlyDataStatus {
+                self.info.early_data
+            }
+
+            /// QUIC: 0-RTT secret (`c e traffic`) and its suite, to install
+            /// once (client: sending; server: receiving).
+            pub fn quic_zero_rtt_key(
+                &mut self,
+            ) -> Option<(CipherSuite, crypto_core::secret::SecretBytes)> {
+                self.core.quic.as_mut()?.zero_rtt_key.take()
+            }
+
+            /// Are bytes waiting to be emitted?
+            #[must_use]
+            pub fn wants_write(&self) -> bool {
+                self.core.wants_write()
+            }
+
+            /// Removes the bytes to emit.
+            pub fn take_tls(&mut self) -> Vec<u8> {
+                self.core.take_tls()
+            }
+
+            /// Copies bytes to emit into `buf`; returns their number.
+            pub fn write_tls(&mut self, buf: &mut [u8]) -> usize {
+                self.core.write_tls(buf)
+            }
+
+            /// Is the handshake in progress?
+            #[must_use]
+            pub fn is_handshaking(&self) -> bool {
+                !self.is_connected()
+            }
+
+            /// Sends application data.
+            ///
+            /// # Errors
+            ///
+            /// Handshake not finished, connection closed or failed.
+            pub fn send(&mut self, data: &[u8]) -> Result<(), Error> {
+                if let Some(e) = self.core.failure() {
+                    return Err(e);
+                }
+                self.core.send_app(data).map_err(|e| match e {
+                    Error::InvalidConfig(_) | Error::ConnectionClosed => e,
+                    other => self.core.fail(other),
+                })
+            }
+
+            /// Reads received application data; returns their number.
+            pub fn recv(&mut self, buf: &mut [u8]) -> usize {
+                self.core.recv(buf)
+            }
+
+            /// Number of received application bytes not yet read.
+            #[must_use]
+            pub fn pending_plaintext(&self) -> usize {
+                self.core.pending_plaintext()
+            }
+
+            /// Has the peer closed the connection (`close_notify`)?
+            #[must_use]
+            pub fn peer_has_closed(&self) -> bool {
+                self.core.peer_closed()
+            }
+
+            /// Sends `close_notify`.
+            ///
+            /// # Errors
+            ///
+            /// Failure to protect the alert.
+            pub fn close(&mut self) -> Result<(), Error> {
+                let r = self.core.close();
+                self.wipe_closed_secrets();
+                r
+            }
+
+            /// Updates the write keys (`KeyUpdate`) and, if
+            /// `request_peer`, asks the peer to do the same.
+            ///
+            /// # Errors
+            ///
+            /// Handshake not finished or connection failed.
+            pub fn key_update(&mut self, request_peer: bool) -> Result<(), Error> {
+                if let Some(e) = self.core.failure() {
+                    return Err(e);
+                }
+                if !self.is_connected() {
+                    return Err(Error::InvalidConfig("handshake not finished"));
+                }
+                self.core
+                    .update_write_keys(request_peer)
+                    .map_err(|e| match e {
+                        Error::InvalidConfig(_) | Error::ConnectionClosed => e,
+                        other => self.core.fail(other),
+                    })
+            }
+
+            /// Negotiated protocol version.
+            #[must_use]
+            pub const fn protocol_version(&self) -> Option<crate::suites::ProtocolVersion> {
+                self.info.version
+            }
+
+            /// Negotiated suite.
+            #[must_use]
+            pub const fn cipher_suite(&self) -> Option<CipherSuite> {
+                self.info.suite
+            }
+
+            /// Negotiated key exchange group.
+            #[must_use]
+            pub const fn key_exchange_group(&self) -> Option<NamedGroup> {
+                self.info.group
+            }
+
+            /// Negotiated ALPN protocol.
+            #[must_use]
+            pub fn alpn_protocol(&self) -> Option<&[u8]> {
+                self.info.alpn.as_deref()
+            }
+
+            /// The peer's certificate chain (DER, end entity first).
+            #[must_use]
+            pub fn peer_certificates(&self) -> &[Vec<u8>] {
+                &self.info.peer_certs
+            }
+
+            /// Authorities (DER subject `Name`) named by the server in its
+            /// `CertificateRequest` (`certificate_authorities`); empty on
+            /// the server side, if no certificate was requested or if the
+            /// server named none.
+            #[must_use]
+            pub fn peer_ca_names(&self) -> &[Vec<u8>] {
+                &self.info.peer_ca_names
+            }
+
+            /// Keying material exporter (RFC 8446 §7.5; TLS 1.2:
+            /// RFC 5705 with the *Extended Master Secret*, RFC 7627 §5.4).
+            /// Absent and empty `context` differ only in TLS 1.2.
+            ///
+            /// # Errors
+            ///
+            /// Handshake not finished; reserved label or
+            /// parameters out of bounds.
+            pub fn export_keying_material(
+                &self,
+                label: &[u8],
+                context: Option<&[u8]>,
+                out: &mut [u8],
+            ) -> Result<(), Error> {
+                self.info
+                    .exporter
+                    .as_ref()
+                    .ok_or(Error::InvalidConfig("handshake not finished"))?
+                    .export(label, context, out)
+            }
+        }
+
+        impl crate::stream::Connection for $t {
+            fn read_tls(&mut self, data: &[u8]) -> usize {
+                Self::read_tls(self, data)
+            }
+            fn process(&mut self) -> Result<(), Error> {
+                Self::process(self)
+            }
+            fn wants_write(&self) -> bool {
+                Self::wants_write(self)
+            }
+            fn write_tls(&mut self, buf: &mut [u8]) -> usize {
+                Self::write_tls(self, buf)
+            }
+            fn send(&mut self, data: &[u8]) -> Result<(), Error> {
+                Self::send(self, data)
+            }
+            fn recv(&mut self, buf: &mut [u8]) -> usize {
+                Self::recv(self, buf)
+            }
+            fn is_handshaking(&self) -> bool {
+                Self::is_handshaking(self)
+            }
+            fn peer_has_closed(&self) -> bool {
+                Self::peer_has_closed(self)
+            }
+            fn close(&mut self) -> Result<(), Error> {
+                Self::close(self)
+            }
+            fn pending_operation(&self) -> Option<crate::step::PendingOperation<'_>> {
+                Self::pending_operation(self)
+            }
+            fn complete_operation(
+                &mut self,
+                completion: crate::step::Completion,
+            ) -> Result<(), Error> {
+                Self::complete_operation(self, completion)
+            }
+        }
+    };
+}
+
+pub(crate) use connection_api;
+
+/// Exporter secret (RFC 8446 §7.5, RFC 5705).
+pub(crate) enum Exporter {
+    /// TLS 1.3: `exporter_master_secret`.
+    Tls13(Secret),
+    /// TLS 1.2: master secret and `client ‖ server` randoms.
+    Tls12 {
+        /// Master secret (48 bytes).
+        master: crypto_core::secret::SecretBytes,
+        /// PRF hash function.
+        alg: crypto_core::digest::DigestAlgorithm,
+        /// `client_random ‖ server_random`.
+        randoms: [u8; 64],
+    },
+}
+
+impl core::fmt::Debug for Exporter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Exporter(redacted)")
+    }
+}
+
+/// Labels reserved by TLS 1.2 (RFC 5705 §4), refused like
+/// OpenSSL (prefix comparison).
+const RESERVED_LABELS: [&[u8]; 5] = [
+    b"client finished",
+    b"server finished",
+    b"master secret",
+    b"extended master secret",
+    b"key expansion",
+];
+
+impl Exporter {
+    /// Writes the exported material into `out`.
+    pub(crate) fn export(
+        &self,
+        label: &[u8],
+        context: Option<&[u8]>,
+        out: &mut [u8],
+    ) -> Result<(), Error> {
+        match self {
+            Self::Tls13(s) => crate::key_schedule::export_keying_material(
+                s,
+                label,
+                context.unwrap_or_default(),
+                out,
+            ),
+            Self::Tls12 {
+                master,
+                alg,
+                randoms,
+            } => {
+                if RESERVED_LABELS.iter().any(|r| label.starts_with(r)) {
+                    return Err(Error::InvalidConfig("reserved exporter label"));
+                }
+                let mut seed = randoms.to_vec();
+                if let Some(c) = context {
+                    let n = u16::try_from(c.len())
+                        .map_err(|_| Error::InvalidConfig("context too long"))?;
+                    seed.extend_from_slice(&n.to_be_bytes());
+                    seed.extend_from_slice(c);
+                }
+                crypto_core::kdf::tls12_prf(*alg, master.expose_secret(), label, &seed, out)?;
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Negotiated information, common to both sides.
+#[derive(Debug, Default)]
+pub(crate) struct Negotiated {
+    /// Generation of the trust anchors of our verifier at the start of the
+    /// handshake (stored with the sessions, §1.22).
+    pub(crate) trust_generation: u64,
+    /// Version.
+    pub(crate) version: Option<crate::suites::ProtocolVersion>,
+    /// Suite.
+    pub(crate) suite: Option<crate::suites::CipherSuite>,
+    /// Group.
+    pub(crate) group: Option<crate::kx::NamedGroup>,
+    /// ALPN protocol.
+    pub(crate) alpn: Option<Vec<u8>>,
+    /// The peer's certificates.
+    pub(crate) peer_certs: Vec<Vec<u8>>,
+    /// Authorities named by the server's `CertificateRequest` (DER `Name`,
+    /// client side; empty if none was named or no certificate requested).
+    pub(crate) peer_ca_names: Vec<Vec<u8>>,
+    /// Exporter secret.
+    pub(crate) exporter: Option<Exporter>,
+    /// Resumption master secret (tickets).
+    pub(crate) resumption: Option<Secret>,
+    /// Session resumed with a PSK.
+    pub(crate) resumed: bool,
+    /// Identity of the selected external PSK.
+    pub(crate) external_psk: Option<Vec<u8>>,
+    /// Early data outcome.
+    pub(crate) early_data: EarlyDataStatus,
+    /// Scheme of the peer's verified signature (`CertificateVerify`, or
+    /// `ServerKeyExchange` in TLS 1.2).
+    pub(crate) peer_signature: Option<crate::sigs::SignatureScheme>,
+    /// Scheme of our signature (`CertificateVerify`, `ServerKeyExchange`).
+    pub(crate) local_signature: Option<crate::sigs::SignatureScheme>,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use crypto_core::digest::DigestAlgorithm;
+
+    /// Writer and reader sharing the same TLS 1.3 application keys.
+    fn pair() -> (Core, Core) {
+        let secret = || Secret::from_slice(DigestAlgorithm::Sha256, &[7; 32]).unwrap();
+        let mut w = Core::new(1 << 16);
+        w.set_write_app(secret(), AeadAlgorithm::Aes128Gcm).unwrap();
+        let mut r = Core::new(1 << 16);
+        r.set_read_app(secret(), AeadAlgorithm::Aes128Gcm).unwrap();
+        (w, r)
+    }
+
+    /// Lengths of the records of `wire`.
+    fn record_lens(mut wire: &[u8]) -> Vec<usize> {
+        let mut out = Vec::new();
+        while wire.len() >= HEADER_LEN {
+            let n = usize::from(u16::from_be_bytes([wire[3], wire[4]]));
+            out.push(n);
+            wire = &wire[HEADER_LEN + n..];
+        }
+        out
+    }
+
+    /// RFC 8449: the peer's limit is honoured when sending (inner type
+    /// and tag on top of the fragment), and a record above our own limit
+    /// is refused with `record_overflow`.
+    #[test]
+    fn record_size_limit_both_ways() {
+        let (mut w, mut r) = pair();
+        w.max_fragment = 255;
+        w.send_app(&[0x5a; 1000]).unwrap();
+        let wire = w.take_tls();
+        assert!(record_lens(&wire).iter().all(|&n| n <= 255 + 1 + 16));
+        r.max_recv_plaintext = 255;
+        r.read_tls(&wire);
+        assert!(r.next_handshake().unwrap().is_none());
+        let mut buf = [0u8; 1000];
+        assert_eq!(r.recv(&mut buf), 1000);
+        // Peer ignoring our limit.
+        let (mut w, mut r) = pair();
+        w.send_app(&[0x5a; 300]).unwrap();
+        r.max_recv_plaintext = 255;
+        r.read_tls(&w.take_tls());
+        assert_eq!(
+            r.next_handshake().unwrap_err().alert(),
+            Some(AlertDescription::RecordOverflow)
+        );
+    }
+}

@@ -1,0 +1,283 @@
+# Settled technical decisions — OpenTLS
+
+This document collects OpenTLS's structural technical decisions. When a general rule conflicts with an explicitly bounded exception, the exception applies only within the scope it defines.
+
+## 1.1 Design priority order (2026-11-24)
+In case of conflict, this order decides, without exception:
+1. **Confidentiality**: protection of keys, secrets and sensitive data in memory, at rest and in transit.
+2. **Integrity & safety**: data authenticity, strict validation of inputs/formats, no panic or undefined behaviour (UB), especially at the C ABI boundary.
+3. **Performance**: data-oriented design (DOD), zero copy, parallelism and hardware acceleration (phase 2), always subordinate to points 1 and 2.
+
+Concrete consequences:
+- **Typed secrets**: every secret (key, password, hash/MAC state derived from a key, secret integer, KDF output) lives in a dedicated `crypto-core` type (`Secret*`): wiped on `Drop`, no implicit `Clone`, redacted `Debug`, constant-time comparison; plaintext export is explicit (`expose_secret()`). No public API returns a secret in a bare `Vec<u8>`.
+- **Wiping by construction, not by hand**: secret working buffers (big integers, blocks, states) are wiped by construction (`Drop`), not by scattered `zeroize` calls.
+- **Constant time verified**, not just intended: statistical test bench (*dudect*-style) and checking of branches on secret data in CI; no table indexed by a secret, even if faster.
+- **Anything that costs performance in favour of 1 or 2 is accepted by default** (wiping, blinding, verification of produced RSA signatures, public-key validation beyond OpenSSL when the difference prevents a vulnerability).
+- **C boundary**: every `extern "C"` function is wrapped (`catch_unwind`, pointer/length validation) and returns an OpenSSL error code; no panic crosses it. Checked arithmetic (explicit `checked_*` / `wrapping_*`) in parsers and the shim.
+- **Phase 2 (acceleration)**: allowed only if it keeps constant time, has a portable twin tested bit for bit, and does not copy secrets outside `Secret*` types.
+
+## 1.2 Reference and definition of "ABI compatibility"
+- **Terminology**: the project speaks of **ABI compatibility** with OpenSSL (C ABI of `libcrypto`/`libssl` and the CLI interface), no longer of "1:1". The contract covers **only observable behaviour** at these boundaries (symbols, types, return and error codes, bytes produced, formats); **the internal implementation is free** and must be the best available (see section 1.7).
+- **Reference: upstream OpenSSL 4.0** (not distribution-patched). The primary target ABI is `libcrypto.so.4` / `libssl.so.4` (symbol nodes `OPENSSL_3.0.0` … `OPENSSL_4.0.0`); the `.so.3` ABI (3.5 LTS) may follow, sharing the same business logic. An optional "system policy" mode may read `/etc/crypto-policies` (Fedora/RHEL behaviour), but it is not the test reference.
+- **ABI compatibility = same call, same observable result**, depending on the kind of operation:
+  - *Deterministic* (`dgst`, `-text`, PEM/DER conversions, Ed25519, RSA PKCS#1 v1.5, return codes): **identical bytes**.
+  - *Random by nature* (`rand`, key generation, ECDSA, RSA-PSS, salts/IVs, serial numbers): **equivalence** — same ASN.1 structure, same default algorithms and parameters, same lengths, interoperable with OpenSSL in both directions.
+  - *Time-dependent*: identical when the clock is frozen in tests.
+  - *Errors*: same exit code, same API error codes (`ERR_get_error`, `SSL_get_error`, `X509_V_ERR_*`) and same message format; the `file.c:line` part and the thread identifier are normalised in differential tests.
+  - *Historical quirks* are reproduced and documented, **except known vulnerabilities**, which are never reproduced.
+
+## 1.3 Dependency choices
+- **`crypto-core` is written from scratch, with no external dependency** (Rust + `std` only). Third-party libraries (RustCrypto, aws-lc-rs) remain a later option behind the trait facade, not a current dependency.
+- **Test oracles**: the system `openssl` binary and official vectors (NIST CAVP/ACVP, RFC appendices, Wycheproof) — never embedded in the shipped binary.
+- **Non-shipped verification tooling**: fuzzing (`fuzz/`, separate crate outside the workspace, `cargo-fuzz` + `libfuzzer-sys`, nightly toolchain) is the only third-party dependency allowed; it never enters the graph of shipped crates. Benchmarks (`benches/`) stay dependency-free (timing via `std::time`).
+- **TLS**: `tls-proto` is written **from scratch, without an external library** (no rustls), on the primitives of `crypto-core`, `formats-store` and `pki-x509`: decision of 2026-12-05, section 1.18 (replaces the initial choice of rustls).
+- **Project licence: Apache-2.0** (same as OpenSSL 3/4, which allows reuse of its test suite and public headers).
+
+## 1.4 `unsafe` policy in `crypto-core`
+- Crate root: `#![deny(unsafe_code)]`. `unsafe` is allowed (`#[allow(unsafe_code)]`) **only** in:
+  - `arch/`: CPU intrinsics (AES-NI, PCLMULQDQ, SHA-NI, AVX2/AVX-512, NEON) with runtime selection, done **once** and then frozen (`OnceLock`, read-only, no lock);
+  - `sys/`: guaranteed wiping of secrets (`write_volatile` + `compiler_fence`), system calls (`getrandom(2)`, `pthread_atfork`) declared directly as `extern "C"`.
+- Every `unsafe` block carries a `// SAFETY:` comment (bounds invariant, alignment, verified CPU feature) — enforced by `clippy::undocumented_unsafe_blocks`.
+- **Every accelerated implementation has a portable safe-Rust twin**, stored with its algorithm (e.g. `digest::sha2::sha256`, `digest::sha3::keccak`, `cipher::aes::portable`; the `portable/` directory was dissolved on 2026-12-05), which serves as the reference; tests check that both are bit-for-bit equal. Miri runs in CI on `unsafe` paths.
+
+## 1.5 Data-oriented programming in `crypto-core`
+- Zero allocation on the hot path (fixed arrays, const generics, reusable contexts); work **in place** on the caller's buffers.
+- Compression/encryption functions take **batches of blocks** (`&[[u8; 64]]`) rather than one block at a time, to amortise implementation selection and allow SIMD interleaving; batch APIs (multi-buffer, batch verification) where relevant.
+- Per-key precomputations stored contiguously and aligned (`#[repr(C, align(64))]`), hot state separated from cold metadata, algorithms represented by data (`enum`, function tables) rather than cascades of `Box<dyn Trait>`.
+- Parallelism without shared state: independent `Send` contexts, `std::thread::scope` over disjoint data.
+
+## 1.6 `crypto-core` implementation order
+1. SHA-224/256/384/512, SHA-512/224, SHA-512/256 (portable, then SHA-NI / AVX2 multi-buffer)
+2. HMAC, HKDF, PBKDF2
+3. Entropy (`getrandom`) + HMAC-DRBG (with `fork()` handling)
+4. ChaCha20-Poly1305
+5. AES (bitsliced, then AES-NI) + GCM/CTR
+6. X25519/Ed25519, constant-time big integers, RSA, NIST curves, then ML-KEM / ML-DSA / SLH-DSA
+
+## 1.7 Search for the best implementation (2026-11-24)
+OpenSSL is the reference for the **contract** (what is observable through the C ABI and the CLI), **never for the implementation**. For each algorithm, before writing code:
+1. **Start from the standard** (FIPS, RFC, NIST SP) for the mathematics, validated by official vectors (CAVP/ACVP, RFC appendices, Wycheproof).
+2. **Survey the state of the art** for the same standard, judged in the order of section 1.1 (confidentiality, then integrity/safety, then performance): reference publications and recognised implementations (BoringSSL, BearSSL, libsodium, fiat-crypto, HACL\*/EverCrypt, s2n, Go `crypto`, PQClean/mlkem-native…), known attacks (side channels, faults, malformed inputs), and proven or formally verified formulations where they exist (e.g. complete addition formulas, fiat-crypto-generated field arithmetic, *safegcd* for inversion).
+3. **Record the choice** at the top of the module: sources used, alternatives rejected and why, guaranteed properties (constant time, no allocation, bounds).
+4. **Port OpenSSL code only when it fixes an observable byte** of the ABI contract (e.g. synthetic message of RSA implicit rejection, KDF parameter bounds, `security_bits` rounding); such a port is then documented as such.
+5. **Deliberate deviation allowed** when it removes a vulnerability (stricter validation, constant time where OpenSSL is not), as long as no legitimate caller breaks; it is documented and tested.
+6. **Verify**: differential tests against `openssl` (contract), official vectors (standard), constant-time tests and performance measurements compared with OpenSSL.
+
+## 1.8 Code documentation rules (2026-11-24)
+All documentation and comments in OpenTLS Rust code follow these rules (priorities of section 1.1: confidentiality, then integrity and zero-panic safety, then performance).
+
+1. **Audience**: a technical reviewer or security auditor. Explain the **why**, invariants, assumptions and edge cases — never what the code already says line by line.
+2. **Structure**:
+  - `//!` at the top of a module: role, standards followed (RFC, FIPS, reference papers) and security guarantees (see section 1.7, point 3).
+  - `///` on public items, with the relevant sections: contract, possible errors (`# Errors`), constant-time / protected-memory guarantees, behaviour at the FFI boundary (zero panic).
+  - `//` inside code only for non-trivial algorithmic steps, countermeasures (e.g. scalar masking, memory wiping, optimisation barrier) and the mandatory `// SAFETY:` justifications before each `unsafe` block (section 1.4).
+3. **Traceability**: give exact normative references and the tests that validate the behaviour (official vectors, differential tests against OpenSSL, constant-time audit), **without** pasting raw terminal output or unstable benchmark figures into `.rs` files (such measurements go into commit messages or reports).
+4. **Style**: clear, concise, factual technical English, without filler. Changed 2026-12-14 at the user's request: code comments and documentation are written in English.
+5. **Scope**: a documentation task changes no code logic unless explicitly requested.
+6. **Automatic check**: `clippy::missing_docs_in_private_items` (every item, even internal, is documented) and warning-free `cargo doc --document-private-items` are checked by `scripts/check.sh`. Generated files get their documentation from their generator (`tools/`).
+
+## 1.9 Proscribed primitives: do not develop (2026-11-24)
+The primitives and protocols below are broken, outdated or dangerous. **No new development** is devoted to them (no implementation, variant, optimisation or phase-2 hardware acceleration).
+
+1. **Broken or outdated hashes**
+  - **MD2, MD4, MD5**: collision-broken (MD4/MD5 very weak even for integrity/fingerprinting against targeted attacks); banned for any cryptographic or certificate use.
+  - **SHA-0**: collision-broken, abandoned very early in favour of SHA-1.
+  - **SHA-1**: practically collision-broken (SHAttered, chosen-prefix collisions); proscribed for TLS, certificate/code signatures and any modern security.
+  - **RIPEMD-128** (and short/old variants): output too short (128 bits) for current standards.
+2. **Weak or dangerous symmetric ciphers and modes**
+  - **DES** (56 bits): key too short, broken long ago.
+  - **3DES / TDEA**: obsolete, removed or deprecated in modern protocols (*meet-in-the-middle*, Sweet32 on large volumes).
+  - **RC2, RC4, IDEA, Blowfish, CAST5** (64-bit blocks): RC4 is broken as a stream cipher and forbidden in TLS; Blowfish and 3DES, with 64-bit blocks, are exposed to birthday attacks (Sweet32) on large volumes.
+  - **ECB, and CBC without authentication (MAC/AEAD)**: ECB leaks patterns; bare CBC is exposed to *padding oracles* and MAC implementation mistakes.
+3. **Broken or deprecated asymmetric algorithms, key exchange and signatures**
+  - **Short RSA keys** (< 2048 bits: 512, 768, 1024): outdated given current computing power; avoid supporting new short-key generation or signatures.
+  - **RSA PKCS#1 v1.5 encryption**: historically subject to Bleichenbacher-style attacks; prefer RSA-OAEP or modern schemes.
+  - **DSA** (FIPS 186-4 and older variants): deprecated or removed from modern standards (FIPS 186-5 keeps it for verification only) in favour of ECDSA, EdDSA and post-quantum cryptography.
+  - **Diffie-Hellman** with small groups, unverified or *export*-grade parameters: vulnerable to discrete log over small primes and to downgrades (Logjam, FREAK).
+  - **Unvalidated, old or disputed elliptic curves**: avoid curves outside safe standards, without point / subgroup validation, or too weak.
+4. **Historical protocols and primitives**
+  - **SSLv2, SSLv3, TLS 1.0, TLS 1.1**: obsolete or broken (POODLE, BEAST, etc.); do not rewrite them in Rust to secure traffic.
+  - **Non-cryptographic pseudo-random generators** (classic `rand`/`srand`): never for keys, nonces or IVs.
+
+**Practical consequences (decision of 2026-11-24: removal)**
+- **Removed from `crypto-core`**: MD4, MD5, MD5-SHA1, DES/3DES (and CMAC-3DES, KRB5KDF-3DES, KEK `DES3-WRAP`), RC2, RC4, IDEA, Blowfish, CAST5 (64-bit blocks), RSA PKCS#1 v1.5 encryption (and implicit rejection), DSA, TLS 1.0/1.1 PRF, DH groups `modp_1536` and `dh_1024_160`.
+- **ECB**: the raw block primitive is no longer reachable outside the crate (`RawBlocks` token); only modes, AEADs, MACs and KDFs use it.
+- **CBC**: governed by section 1.12. `AES-CBC` now exists only internally, for `PBES2` (`PKCS#8` / `PKCS#12`).
+- **SHA-1**: governed by section 1.11. It remains allowed only as an identifier or index, in the bounded cases listed in section 1.11. **HMAC-SHA1 is no longer allowed.**
+- **RSA**: moduli below 2048 bits refused everywhere (generation, import, signing, verification, encryption).
+- **Finite-field DH**: moduli below 2048 bits refused (explicit parameters, named groups, generation).
+- **Error message**: every proscribed primitive yields `Error::Prohibited { algorithm, reason }` ("… is prohibited by the OpenTLS security policy: …"), including when requested by its OpenSSL name (`crypto_core::policy::check_name`), instead of a plain "unknown algorithm".
+- **Also removed**: RIPEMD-160 and PBKDF1 (OpenSSL names refused by `policy::check_name`).
+- **Crate-internal only** (`pub(crate)` at most, never public nor in the ABI): the raw unpadded RSA operation (`RSA_NO_PADDING`).
+- **What does not exist is not created**: MD2, SHA-0, RIPEMD-128, SSLv2/SSLv3/TLS 1.0/TLS 1.1, *export* suites, nor any similar algorithm (DES derivatives such as DESX or MDC-2, binary or old curves), even if OpenSSL still exposes them.
+- A compatibility request involving one of these primitives is first reported as a deviation from this section, and is handled only on explicit decision.
+
+## 1.10 Password-based encryption defaults (2026-11-25)
+- **PBKDF2: 600,000 iterations by default** (PBKDF2-HMAC-SHA256, AES-256-CBC, 16-byte salt; OWASP 2023 recommendation), instead of OpenSSL's 2048, for every key or encrypted container **created** by OpenTLS (encrypted PKCS#8, PKCS#12, CLI: `genpkey`, `pkcs8`, `pkey`, `pkcs12`…). Deliberate deviation from section 1.2 in favour of section 1.1 (confidentiality): each password guess costs an attacker about 300 times more, for a few tens of milliseconds at opening; the files remain readable by OpenSSL.
+- **PKCS#12: the MAC follows**, otherwise it would offer a cheap password test that cancels the gain: **PBMAC1** MAC (RFC 9579, PBKDF2-HMAC-SHA256, 600,000 iterations), read by OpenSSL ≥ 3.4. The classic MAC (PKCS12KDF) is not used by default: one iteration costs one digest versus two for PBKDF2-HMAC, so it would remain half as expensive to attack.
+- `-iter` (and equivalent options) takes precedence; the `openssl_default()` presets of `formats-store` reproduce OpenSSL exactly on request.
+- Reading: anti-DoS bounds in `formats_store::pkcs5::DecryptLimits` (PBKDF2 ≤ 10 million iterations), configurable. `scrypt` is removed (section 1.12).
+
+## 1.11 SHA-1 policy: general prohibition, bounded exception for identifiers (2026-11-30)
+This section replaces the SHA-1 rule of section 1.9.
+
+**Forbidden (refused with `Error::Prohibited`, for generation and verification alike):**
+- **Digital signatures**: RSA PKCS#1 v1.5 / PSS, ECDSA, or any other signature scheme using SHA-1.
+- **Certificates, CSRs, CRLs and OCSP responses** signed with SHA-1: refused at issuance and at validation.
+- **Modern cryptographic constructions**: HMAC-SHA1, SHA-1-based KDFs and PRFs (HKDF, PBKDF2, TLS PRF, PKCS12KDF, X9.63 ECDH KDF, MGF1 of OAEP/PSS…).
+- **Any new emission** where SHA-256 or stronger can be required: OpenTLS never emits SHA-1 by default, even if OpenSSL does.
+
+**Allowed only as a bounded, documented exception.** These uses are limited to identification or indexing. No security property relies on SHA-1's collision resistance:
+1. **`CApath` index / subject hash** (`X509_NAME_hash`, `x509 -hash`, `-subject_hash`, `c_rehash` links): the index only locates candidates. Trust comes from full path verification (SHA-2+ signature, constraints).
+2. **Existing SKI**: reading and `AKI`/`SKI` comparison of an identifier already present in a certificate. For new certificates, the SKI is computed by default with the truncated SHA-256 method (RFC 7093). The SHA-1 method (RFC 5280 §4.2.1.2) is used only on explicit compatibility request.
+3. **OCSP `CertID` when the peer or responder requires it**: requests use SHA-256 by default. SHA-1 is used only on explicit request or if the responder does not recognise the SHA-256 `CertID`. On verification, a SHA-1 `CertID` in a response is accepted, but the response **signature** must be SHA-2+.
+4. **Display and compatibility fingerprints** (`x509 -fingerprint -sha1`, `-text`, logs): informational output only, never used for a trust decision (pinning, identity comparison).
+
+**Framing of the exception:**
+- SHA-1 is reachable only through `crypto_core::sha1_id::sha1_identifier(usage, parts)` (introduced 2026-11-30). The use case is a mandatory parameter from the closed enum `Sha1Use` (`CapathIndex` = case 1, `SubjectKeyId` = case 2, `Ocsp` = case 3, `Fingerprint` = case 4), checked at compile time.
+- SHA-1 is **neither** a `DigestAlgorithm` variant **nor** a `Digest`: HMAC, KDF, PRF, DRBG, signatures, MGF1 and OAEP cannot use it (enforced by typing). Requested by name as a generic digest (`SHA1`, `SHA-1`, OID `1.3.14.3.2.26`, `sha1WithRSAEncryption`, `ecdsa-with-SHA1`), it is refused (`Prohibited`).
+- Current call sites: `x509 -hash` and `CApath` index (`pki-x509`: `display::name_hash`, `verify`), explicit `hash:sha1` option for SKI issuance (`pki-x509`), OCSP `CertID` (`ocsp::CertIdHash::Sha1`) and by-key `ResponderID` (RFC 6960), `fingerprint_sha1()` fingerprints of certificates and CRLs.
+- Consequences: automatic SKI computation uses the RFC 7093 method (SHA-256 truncated to 160 bits), `hash:sha1` uses OpenSSL's SHA-1 method; RSA-PSS parameters whose digest or MGF1 is SHA-1, including by default (RFC 4055, or a key from `openssl genpkey -algorithm RSA-PSS -pkeyopt rsa_pss_keygen_md:sha256` without `rsa_pss_keygen_mgf1_md`), are refused; RSA-OAEP over SHA-1 no longer exists.
+- Each call site cites this section (`// SHA-1: exception §1.11, case n`) and is covered by a test.
+- Any new use outside cases 1 to 4 requires an explicit decision added here.
+
+## 1.12 Removed primitives and formats, CBC exception (2026-11-30)
+Decision of 2026-11-30, complementing section 1.9: the items below are **deleted from the code**. As in section 1.9, a request by OpenSSL name (OID, digest or cipher name) yields `Error::Prohibited` instead of a plain "unknown", wherever the name is recognisable. No new development is devoted to them.
+
+- **Removed**: `SM2`, `SM3`, `SM4`, `Camellia`, `ARIA`, `SEED`, `scrypt`, `Ed25519ctx`, `Ed25519ph`, `Ed448ph`, `PKCS#9`, `conf`, `tls1_prf`, plus explicit *fail-closed* rejection of `TLS 1.2` (in addition to the obsolete versions `SSLv2`, `SSLv3`, `TLS 1.0` and `TLS 1.1` of section 1.9). **Changed 2026-12-05 (section 1.18)**: the TLS 1.2 PRF (`P_SHA256` / `P_SHA384`) is restored, and TLS 1.2 is allowed in the hardened profile only.
+- **`CBC` exception (`PBES2`)**: bare or unauthenticated `CBC` encryption remains forbidden for transport or general encryption; `AES-CBC` is kept only internally (`pub(crate)`) for `PBES2` (`PKCS#8` / `PKCS#12`), with random salt, bounded derivation and strict validation of padding/decoding.
+
+## 1.13 Extensions requested in a CSR: isolated reading, explicit filtered copy (2026-11-30)
+Complements section 1.12 (`PKCS#9` module removed), without restoring it.
+
+- **Isolated reading** (`pki-x509::csr`): CSR (`PKCS#10`) attributes are parsed only structurally (`SEQUENCE { type, SET OF value }`), to find `extensionRequest` (`PKCS#9`, `1.2.840.113549.1.9.14`) or, failing that, `msExtReq` (`1.3.6.1.4.1.311.2.1.14`), in OpenSSL's order. Other attributes (`challengePassword`, etc.) stay uninterpreted. An ambiguous list (duplicate attribute, empty set, several values, repeated or malformed extension) makes the CSR rejected.
+- **Inspection**: requested extensions are exposed (`CertificationRequest::extensions`) and shown by `req -text`, but **never copied automatically**.
+- **Explicit filtered copy** (`CertBuilder::apply_requested_extensions(requested, &RequestedExtensionPolicy)`):
+  - allow-list of types, **empty by default** (nothing is copied without a CA decision); no equivalent of `copy_extensions = copyall`;
+  - CA-reserved extensions are **never copied**, even if allow-listed: `SKI`, `AKI`, `nameConstraints`, `policyConstraints`, `policyMappings`, `inhibitAnyPolicy`;
+  - an extension already set by the CA takes precedence over the request;
+  - per-type checks: `basicConstraints` with `cA = TRUE` refused unless `allow_ca`; `keyUsage` bits outside `key_usage_mask` refused; `subjectAltName` decoded, non-empty, and each name subjected to the CA's `name_check`; any other type must be a single DER element;
+  - report (`RequestedExtensionsReport`) of copied and discarded extensions with their reason, for logging; fail-closed mode `reject_on_refusal`: a single discarded extension makes issuance fail (`Error::RequestedExtensionRefused`).
+- A CSR built by OpenTLS still has no attributes (writing `extensionRequest` is not restored).
+
+## 1.14 `PKCS#12` bag attributes: isolated reading and writing (2026-11-30)
+Complements section 1.12 (`PKCS#9` module removed), without restoring it.
+
+- **Isolated reading** (`formats_store::pkcs12`): `bagAttributes` is parsed only structurally (`SEQUENCE { type, SET OF value }`). Only `friendlyName` (`1.2.840.113549.1.9.20`, a single `BMPString`, Basic Multilingual Plane, at most 255 characters) and `localKeyID` (`1.2.840.113549.1.9.21`, a single `OCTET STRING`) are interpreted; other attributes are ignored, as in OpenSSL. Duplicate type, empty set, multiple or mistyped values: PFX rejected.
+- **Writing** (`pkcs12::export(key, cert, chain, friendly_name, password, params)`): optional `friendlyName` and `localKeyID` on the key and on its certificate; sorted `SET OF` (DER, X.690 §11.6); chain certificates without attributes.
+- **`localKeyID` = `SHA-256` of the certificate** (32 bytes), a deliberate deviation from OpenSSL (`SHA-1`): it is a matching tag compared for equality, with no security requirement, and `SHA-1` is not an allowed case of section 1.11. OpenSSL reads and matches these PFX files; a `SHA-1` `localKeyID` produced by OpenSSL is read as is (no `SHA-1` computation).
+- Unchanged: the classic MAC (`PKCS12KDF`) and `BER` remain removed (section 1.12); an OpenSSL PFX is readable only if produced with `-pbmac1_pbkdf2`.
+
+## 1.15 ML-DSA + classical composite signatures (RFC 10073) (2026-12-02)
+Decision of 2026-12-02, at the user's request. Hybrid signatures were deferred "until a chosen standard is settled" (`crypto-core.md` §1.6). That standard now exists: **RFC 10073** (*Composite ML-DSA for use in X.509 PKI*, Proposed Standard, November 2026, formerly `draft-ietf-lamps-pq-composite-sigs`). They therefore move into the active scope.
+
+- **Module**: `crypto_core::pqc::composite` (`CompositeMlDsaParams`, `CompositeMlDsaPrivateKey`, `CompositeMlDsaPublicKey`). No new primitive: `M' = Prefix ‖ Label ‖ len(ctx) ‖ ctx ‖ PH(M)`, then an ML-DSA signature (context = `Label`) and a classical signature over `M'`, concatenated. The signature is valid only if both components are.
+- **Variants kept**: the 15 RFC variants whose two components are in the base. The RSA PKCS#1 v1.5 variants (`.38`, `.42`, `.44`) use the existing RSASSA-PKCS1-v1_5 signature (needed for X.509, `socle-actif.md`): its use is limited to these composites and to X.509 verification. RSAES-PKCS1-v1_5 decryption remains forbidden (§0.2).
+- **Variants refused** (`Error::Prohibited`, `policy.rs`): `id-MLDSA65-ECDSA-brainpoolP256r1-SHA512` (`.47`), `id-MLDSA87-ECDSA-brainpoolP384r1-SHA512` (`.50`), `id-MLDSA87-ECDSA-P521-SHA512` (`.54`), because Brainpool and P-521 are removed (§1.12).
+- **Encoding** (RFC 10073 §4): public key `pkML ‖ pkTrad`, private key `ML-DSA seed (32 bytes) ‖ skTrad`, signature `sigML ‖ sigTrad`. Classical components in strict DER (`RSAPublicKey`, `RSAPrivateKey` version 0, `ECPrivateKey` without public key, `Ecdsa-Sig-Value`) or raw (EdDSA). Since `crypto-core` does not depend on `formats-store`, a minimal DER reader/writer limited to these four structures is internal to the module.
+- **Validation**: vectors from the RFC's appendix E (`tests/data/composite_mldsa_rfc10073.txt`, repository `lamps-wg/draft-composite-sigs`, commit `f0627ab`). OpenSSL 4.0 does not know these algorithms: no differential test.
+- **Outside this decision**: OIDs in `pki-x509` (certificates, CSRs), PKCS#8 in `formats-store`, `compat-openssl` ABI and CLI. Each will be a separate batch.
+
+## 1.16 AEAD decryption through the C ABI: a single `Update`, tag set first (2026-12-02)
+Decision of 2026-12-02, chosen by the user for the `EVP_CIPHER` batch of `compat-openssl`.
+
+OpenSSL returns plaintext from `EVP_DecryptUpdate` onwards and checks the tag only in `EVP_DecryptFinal_ex`, which contradicts OpenTLS's rule: never return unauthenticated plaintext. Holding the plaintext until `Final` is not safely possible: `EVP_DecryptFinal_ex` does not receive the output buffer size, and OpenSSL documents that it writes at most one block (0 bytes in GCM). A program decrypting piecewise into a small buffer would suffer a memory overflow.
+
+- **Rule**: for AES-GCM, ChaCha20-Poly1305 and AES-GCM-SIV, the expected tag must be set (`EVP_CTRL_AEAD_SET_TAG` or the `tag` parameter) **before** the ciphertext, and the whole ciphertext must be passed in **a single** `EVP_DecryptUpdate`. That call checks the tag and then writes the plaintext; otherwise it writes nothing and returns 0, and `EVP_DecryptFinal_ex` also returns 0.
+- **Explicit rejections**: ciphertext without a prior tag (`tag not set`), second data `Update` (`update call out of order`), wrong tag (`cipher operation failed`). Each carries a text explaining the rule.
+- **Consequence**: OpenSSL's example that sets the tag just before `Final` is rejected. Programs must set the tag before the ciphertext, which OpenSSL already allows.
+- **Encryption**: stays streaming, as in OpenSSL, since partial ciphertext reveals nothing. `crypto-core` provides `Gcm::sealer` and `ChaCha20Poly1305::sealer` for this. There is deliberately no decryption equivalent.
+- **Short tags**: on decryption, a GCM tag shorter than 12 bytes is refused (SP 800-38D appendix C). ChaCha20-Poly1305 and GCM-SIV require 16 bytes.
+- AES-KW / KWP wrapping is not affected: integrity is checked in the same call.
+
+## 1.17 Added to the base: AES-192, AES-SIV, Argon2d / Argon2i, inverse AES-KW wrapping (2026-12-05)
+Decision of 2026-12-05, taken by the user. These items were in the code, neither in the base nor in the removal list (`socle-actif.md` §9); they are **promoted** to the active base, as kept and maintained primitives:
+
+- **AES-192** (FIPS 197): same core as AES-128/256, used by existing files (PKCS#8 / PKCS#12 read, `enc`, AES-KW-192).
+- **AES-SIV** (RFC 5297): deterministic, nonce-misuse-resistant AEAD. **CMAC** stays an **internal** building block (S2V): CMAC, GMAC, KMAC as public MACs remain removed (§1.12).
+- **Argon2d and Argon2i** (RFC 9106): variants of the same function; **Argon2id remains the default** for any password-based encryption emitted by OpenTLS (§1.10). BLAKE2b stays internal to Argon2.
+- **Inverse AES-KW / KWP wrapping** (OpenSSL's `AES-*-WRAP-INV`, `AES-*-WRAP-PAD-INV`): same RFC 3394 / 5649 construction with the inverse block function; integrity is checked in the same call (§1.16 does not apply).
+
+Still pending: RSA PKCS#1 v1.5 signatures with SHA-2 (needed for X.509).
+
+## 1.18 Hardened TLS 1.2 and a TLS stack without external library (2026-12-05)
+Decision of 2026-12-05, taken by the user. It changes CLAUDE.md §0.2 and §0.4, and sections 1.3 (rustls dropped) and 1.12 (TLS 1.2 PRF and TLS 1.2 rejection). **Changed 2026-12-06 (sections 1.20 to 1.22)**: 0-RTT (opt-in), DTLS 1.3 and hardened DTLS 1.2, ECH and external PSKs are allowed; contrary statements below ("DTLS refused", "without 0-RTT", ECH deferred) are superseded by those sections.
+
+- **In-house stack**: `tls-proto` is written entirely within the project, without rustls or any other TLS library, on `crypto-core`, `formats-store` and `pki-x509`, as a state machine without network I/O (`docs/specs/tls-proto.md`).
+- **Versions**: **TLS 1.3 by default**. TLS 1.2 is negotiated only if the application explicitly allows it (lowered minimum version); downgrade protection (`ServerHello.random` sentinel values, RFC 8446 §4.1.3) stays active. SSLv2, SSLv3, TLS 1.0, TLS 1.1 and DTLS remain refused *fail-closed*.
+- **Hardened TLS 1.2 profile**, limited to the `crypto-core` base algorithms:
+  - **ECDHE-only** key exchange: `X25519`, `X448`, `secp256r1`, `secp384r1` (RFC 8422), with validation of received points; no RSA key exchange, no DHE, no static DH; no post-quantum hybrid (no standard for TLS 1.2);
+  - **AEAD-only** suites: `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256` (`0xC02B`), `TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384` (`0xC02C`), `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` (`0xC02F`), `TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384` (`0xC030`), `TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256` (`0xCCA9`), `TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256` (`0xCCA8`); no CBC, RC4, 3DES, NULL, export or SHA-1 suite;
+  - AES-GCM explicit nonce equal to the sequence number (never random), ChaCha20-Poly1305 per RFC 7905;
+  - **PRF** `P_SHA256` / `P_SHA384` (RFC 5246 §5), restored in `crypto-core` for this sole use; the C ABI `EVP_KDF` `TLS1-PRF` stays refused;
+  - handshake signatures: `rsa_pss_rsae_*` / `rsa_pss_pss_*` (SHA-256/384/512), `ecdsa_secp256r1_sha256`, `ecdsa_secp384r1_sha384`, `ed25519`, `ed448`; neither RSA PKCS#1 v1.5 nor SHA-1 in the handshake (PKCS#1 v1.5 stays accepted in certificate signatures, as in TLS 1.3);
+  - **Extended Master Secret** (RFC 7627) **mandatory**: without it, the handshake is refused;
+  - **renegotiation refused** (the RFC 5746 extension only signals it); no compression, *Heartbeat*, truncated HMAC or *Encrypt-then-MAC* (irrelevant without CBC);
+  - resumption via **tickets** (RFC 5077) bound to the *Extended Master Secret*; no server-side session IDs.
+- **TLS 1.3** unchanged: 1-RTT, `HelloRetryRequest`, `KeyUpdate`, PSK resumption in `psk_dhe_ke` mode only, without 0-RTT; hybrid groups `X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024` preferred; ML-DSA allowed in `signature_algorithms`.
+- **Common to both versions**: SNI, ALPN, `status_request` (OCSP stapling), `record_size_limit` (RFC 8449), optional client authentication; identity per RFC 9525 via `pki-x509`. Deferred: certificate compression (RFC 8879), ECH, SCT, composite signatures in TLS, `max_fragment_length`.
+- **Secret log** (`SSLKEYLOGFILE`): refused by default, only through an explicit API setting, never through an environment variable.
+- **Validation**: interoperability with `openssl s_client` / `s_server` in both versions, RFC 8448 traces, fuzzing of the record layer and messages.
+
+## 1.19 QUIC version 1 on the TLS 1.3 stack (2026-12-05)
+Decision of 2026-12-05, taken by the user. It changes CLAUDE.md §0.4: QUIC, absent from the v1 scope, is **promoted** into `tls-proto`. **Changed 2026-12-06 (section 1.21)**: only the TLS interface for an external QUIC stack remains; the transport (RFC 9000, 9002) is removed.
+
+- **Scope**: QUIC version 1 (RFC 9000), its TLS 1.3 security (RFC 9001) and loss detection and congestion control (RFC 9002), in `tls-proto` (module `quic`), as a state machine **without I/O** like TLS: the application supplies and collects UDP datagrams, and the clock. Deferred: QUIC v2 (RFC 9369), multipath, unreliable datagrams (RFC 9221), HTTP/3.
+- **TLS**: TLS 1.3 only (RFC 9001 §4.2), same suites, groups (post-quantum hybrids preferred) and signatures as TLS 1.3; ALPN **mandatory** (otherwise `no_application_protocol` alert); `quic_transport_parameters` extension; no `ChangeCipherSpec`, no TLS `KeyUpdate`, no `EndOfEarlyData`. **No 0-RTT** (as in TLS); ticket resumption in `psk_dhe_ke`.
+- **Packet protection** (RFC 9001 §5): base AEADs (AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305), nonce = IV ⊕ packet number, confidentiality and integrity limits of §6.6 enforced (key update or close). *Initial* keys derive from a public salt and the connection ID: they only protect against off-path tampering, not confidentiality, as the RFC intends.
+- **Bounded exception to ECB mode** (§1.9): header protection (RFC 9001 §5.4) encrypts **a single block** of ciphertext sample with AES (or draws 5 bytes of ChaCha20 keystream) to mask the first byte and the packet number. It is provided by a dedicated `crypto-core` construction (`aead::QuicHeaderProtection`), which returns only the 5-byte mask; raw block encryption stays unreachable outside the crate.
+- **Retry packet integrity** (RFC 9001 §5.8): AES-128-GCM under the public key and nonce fixed by the RFC; an integrity check against errors and off-path tampering, with no confidentiality value.
+- **Validation**: RFC 9001 appendix A vectors; interoperability with `openssl s_client -quic` and the OpenSSL 4.0 QUIC server (`SSL_new_listener`: `s_server` has no QUIC mode); mutated datagrams and truncated frames.
+
+
+## 1.20 0-RTT, DTLS, ECH, QUIC v2 and HTTP/3 (2026-12-06)
+Decision of 2026-12-06, taken by the user. It changes CLAUDE.md §0.4 and section 1.19: these five items, deferred until then, are **promoted** into `tls-proto`, still as state machines **without I/O**. **Changed the same day (section 1.21)**: QUIC version 2 and HTTP/3 are removed; 0-RTT, DTLS 1.3 / 1.2 and ECH remain.
+
+- **0-RTT** (RFC 8446 §2.3, §4.2.10, §8; RFC 9001 §4.6): TLS 1.3 and QUIC only, never TLS 1.2. **Disabled by default** on both sides; the server advertises it in its tickets (`max_early_data_size`) only on explicit request. Early data is neither *forward secret* nor replay-protected: the API delivers it separately (`early data`) so the application does not confuse it with 1-RTT data. Server-side anti-replay (§8): **single-use** ticket (bounded registry of consumed identifiers, kept until expiry) and a freshness window on the ticket age; any doubt **rejects the 0-RTT** (fallback to 1-RTT), never the connection. `EndOfEarlyData` in TLS; absent in QUIC.
+- **DTLS**: **DTLS 1.3** (RFC 9147) by default; **DTLS 1.2** (RFC 6347) only in the hardened profile on explicit request, with the same constraints as TLS 1.2 (section 1.18: ECDHE + AEAD, *Extended Master Secret* mandatory, no renegotiation). DTLS 1.0 remains forbidden (§0.2). *Cookie* exchange (`HelloRetryRequest` in 1.3, `HelloVerifyRequest` in 1.2), anti-replay window, retransmission driven by a caller-supplied timer, record number protection (RFC 9147 §4.2.3): the bounded ECB exception of section 1.19 (one-block mask, `aead::QuicHeaderProtection`) also applies to this mask, derived from `sn_key`. No 0-RTT, `KeyUpdate` or ECH in DTLS.
+- **ECH** (Encrypted Client Hello, draft-ietf-tls-esni-25, the profile implemented by OpenSSL 4.0): client and server, TLS 1.3 and QUIC, `retry_configs`, GREASE. **Bounded exception to section 1.12 for HPKE** (RFC 9180): *base* mode only, KEMs `DHKEM(X25519, HKDF-SHA256)` and `DHKEM(P-256, HKDF-SHA256)`, KDF HKDF-SHA256/384/512, base AEADs (AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305). It lives in `crypto-core` (module `hpke`) for ECH's sole use; the name "HPKE" stays refused (`Error::Prohibited`) in `compat-openssl` and `cli`, which do not expose it.
+- **QUIC version 2** (RFC 9369) and **compatible version negotiation** (RFC 9368, `version_information` parameter); version 1 stays the default initial version.
+- **HTTP/3** (RFC 9114) and **QPACK** (RFC 9204) over `quic::Connection`, module `h3` of `tls-proto`. QPACK without dynamic table (`SETTINGS_QPACK_MAX_TABLE_CAPACITY = 0`, compliant with RFC 9204 §3.2.3): static table, literals and Huffman decoding. No *server push* (the client never sends `MAX_PUSH_ID`), no extended CONNECT, no HTTP datagrams.
+- **Still deferred**: QUIC multipath, unreliable datagrams (RFC 9221), renegotiation.
+- **Validation**: interoperability with OpenSSL 4.0 (`-early_data`, `-ech_*`, `-dtls1_2`, QUIC) and `curl --http3` (ngtcp2/nghttp3) where an oracle exists; RFC vectors (HPKE appendix A, QUIC v2 appendix A, QPACK/Huffman); DTLS 1.3, QUIC v2 and QUIC 0-RTT, which have no system oracle, are validated in memory.
+
+## 1.21 Refocus on TLS / DTLS: QUIC transport and HTTP/3 removed (2026-12-06)
+Decision of 2026-12-06, taken by the user after an architecture discussion. It changes CLAUDE.md §0.4 and sections 1.19 and 1.20.
+
+- **Scope**: `tls-proto` is a TLS / DTLS library (with the associated PKI and ALPN negotiation), with no application protocol or transport. Still active: TLS 1.3, hardened TLS 1.2, DTLS 1.3, hardened DTLS 1.2, ticket resumption and 0-RTT (opt-in), `KeyUpdate`, post-quantum hybrids, OCSP *stapling*, mTLS, ALPN, ECH (bounded HPKE, §1.20), controlled exporter and *keylog*, anti-DoS caps. Coming within this scope: external PSKs, hot-swappable *trust store*.
+- **QUIC**: only the **TLS interface for an external QUIC stack** is kept (RFC 9001 §4, §8: QUIC-mode handshake, per-level secrets, transport parameters, 0-RTT secret and context), like BoringSSL: transport is left to applications and dedicated libraries (ngtcp2, quiche, web servers). The **QUIC transport** (packets, streams, loss, congestion, migration, endpoint, Retry, QUIC v2 and compatible version negotiation) is **removed from the code**, together with **batch 6d of `compat-openssl`** (`OSSL_QUIC_*_method`, streams, `SSL_new_listener`, `BIO_ADDR`), its tests, fuzz targets and measurements. Git history keeps them. **Note (2026-12-15)**: `BIO_ADDR_*` (with `BIO_s_datagram` and `BIO_dgram_*` controls) was reintroduced in batch 6k of `compat-openssl`, solely to carry DTLS over UDP sockets (`DTLSv1_listen`, peer addresses); no QUIC transport comes back with it.
+- **HTTP/3** and **QPACK**: out of scope (application protocols, the role of web servers and libraries such as nghttp3); never to be integrated into the repository.
+- **`aead::QuicHeaderProtection` construction** (ECB exception of section 1.19): kept, because DTLS 1.3 uses it to encrypt record numbers (RFC 9147 §4.2.3, §1.20).
+- **C ABI QUIC interface** (OpenSSL 3.5's `SSL_set_quic_tls_cbs`, used by ngtcp2): **exposed on 2026-12-06, by user decision** (option "A"): `SSL_set_quic_tls_cbs`, `SSL_set_quic_tls_transport_params`, `SSL_set_quic_tls_early_data_enabled` (with `SSL_get_early_data_status` and `SSL_SESSION_get_max_early_data`), **without relaxing the blacklist**. Packet protection stays with the QUIC stack: `libngtcp2_crypto_ossl` asks libcrypto for `EVP_aes_*_ecb` and raw ChaCha20 for header protection, which OpenTLS refuses (CLAUDE.md §0.2); so ngtcp2 end to end on OpenTLS's libcrypto does not work, while a stack that protects its packets with its own code or another library does. Exposing ECB in the ABI for this sole use (option "B") was rejected: nothing there would restrict ECB to QUIC callers. **Confirmed by the user on 2026-12-06**: no bounded AES-ECB / raw ChaCha20 exception in the libcrypto ABI, even limited to one block per call; the blacklist (CLAUDE.md §0.2) forbids it, the use is very rare and the compatibility risk low. The ngtcp2 limitation stays documented (`docs/compat-openssl-abi.md`, QUIC section); do not propose this exception again. On the `tls-proto` side, the server can choose its transport parameters upon receiving the client's (`TransportParametersResponder`, `ServerConnection::new_quic_responder`), like OpenSSL's `got_transport_params` callback.
+
+## 1.22 External PSKs, DTLS 1.3 `KeyUpdate`, hot-swappable trust store (2026-12-06)
+Decision of 2026-12-06, taken by the user ("go pour 1 2 3") on the three remaining items of section 1.21's scope.
+
+- **External PSKs** (RFC 8446 §4.2.11, RFC 9257): TLS 1.3 (and DTLS 1.3, same core) only, **`psk_dhe_ke` mode only** (ephemeral key exchange always present, forward secrecy); `psk_ke` (PSK only) never selected. Key of 16 to 256 bytes, hash function SHA-256 or SHA-384, identity of 1 to 1024 bytes. Client: `ClientConfig::with_external_psk`, offered after any ticket; if not selected, the handshake uses certificates, verified as usual. Server: `ServerConfig::with_external_psks` (trait `PskStore`); if selected, no certificate and no `CertificateRequest` (the PSK authenticates both peers, even if a client certificate is otherwise required), suite chosen from the PSK's hash function. No 0-RTT, no TLS 1.2 (TLS 1.2 PSK suites are outside the hardened profile), no RFC 9258 importer.
+- **`KeyUpdate` in DTLS 1.3** (RFC 9147 §8): sent in the current epoch; sending switches epoch only on its ACK, one in flight at most; receiving switches to the next epoch on receipt (two epochs kept); answered when the peer requests it; automatic update before the AES-GCM confidentiality limit. 16-bit epochs (at most 65,532 updates per connection). Not in DTLS 1.2 (absent from the protocol).
+- **Hot-swappable trust store**: `SharedTrustStore` replaceable as a whole (anchors and CRLs together, lock owned by the object, no global lock, CLAUDE.md §0.1); each verification takes the current store, already verified connections are not re-evaluated (ongoing sessions are not cut). A ticket records the trust generation under which the peer chain was verified (1 at creation, then one per replacement; `compat-openssl` derives it from the `X509_STORE` content, so equal stores in two processes share it) and is not resumed under another; generation 0 means unknown (session read from the OpenSSL DER format, which has no field for it) and is accepted, as OpenSSL does (2026-12-16).
+
+## 1.23 `c-shim` renamed `compat-openssl`; vault, PASETO and CLI in existing crates (2026-12-07)
+
+Decision of 2026-12-07, taken by the user.
+
+- **Rename**: the `c-shim` crate becomes `compat-openssl` (directory `crates/compat-openssl`, documents `docs/specs/compat-openssl.md` and `docs/compat-openssl-abi.md`, script `scripts/compat-openssl-diff.sh`). The name states the target: the OpenSSL 4.0 C ABI. Nothing changes for programs (`libcrypto.so.4`, `libssl.so.4`, exported names, Rust library `opentls_crypto`). Earlier sections of this file now use the new name.
+- **Long-term goal**: a BoringSSL-compatible variant, shipped separately and never installed alongside the OpenSSL variant. Deferred until a target program needs it; when created, the common code of `compat-openssl` will be extracted into an internal crate (`compat-core`). Until then, that code stays as modules of `compat-openssl`.
+- **Number of crates**: a crate exists only if the compiler must enforce a boundary there (`unsafe` rule, dependency direction, deliverable type, separate use). Consequently:
+  - the **secret vault** (`sealed-data` in working documents) is a module `crypto_core::vault`, built on `crypto_core::secret` (locked memory, wiping): per-context vault (no global lock), typed handles with a generation counter, operations performed inside the vault, explicit export refused by default;
+  - **PASETO** is a module `formats_store::paseto` (token format, depends only on `crypto-core`); versions and any exceptions: separate decision, before its batch;
+  - the **CLI** is the `cli` crate planned by CLAUDE.md (program `opentls`, specification `docs/specs/cli.md`); the key generation it needs lives in `formats_store::key::PrivateKey::generate`;
+  - neither the vault nor PASETO go into `compat-openssl` (CLAUDE.md §0.3: no cryptographic or parsing logic) or into the CLI (not reusable): those only use them.
+
+## 1.24 PASETO v5 and v6.public (2026-12-07)
+
+Decision of 2026-12-07, taken by the user. It promotes PASETO (signed or encrypted tokens) into `formats-store` (module `formats_store::paseto`, §1.23).
+
+- **Allowed versions** (specification `paseto-standard/paseto-spec`, merged 2026-12-04; vectors `paseto-standard/test-vectors` `v5.json`, `v6.json`):
+  - **`v5.local`**: AES-256-CTR + HMAC-SHA-384 (*encrypt-then-MAC*), keys derived by HKDF-SHA-384 with the 32-byte nonce in `info`, 48-byte tag checked in constant time **before** any decryption;
+  - **`v5.public`**: pure ML-DSA-87, empty context (public key 2592 bytes, signature 4627);
+  - **`v6.public`**: pure ML-DSA-44, empty context (public key 1312 bytes, signature 2420).
+- **Refused versions** (`Error::Prohibited`, explicit text): **PASETO v1 to v4** (v4 forbidden by user decision; v1 to v3 obsolete) and **`v6.local`** (XChaCha20 + BLAKE2b, removed: §1.12).
+- **Bounded AES-256-CTR exception**: CTR mode (unauthenticated, removed from the public API, §1.12) is allowed **only** inside `crypto_core::paseto`, which exposes only the complete authenticated `v5.local` construction (derivation, CTR, HMAC checked before decryption). Same principle as AES-CBC in PBES2 (§1.12) and HPKE for ECH (§1.20).
+- **Algorithm lucidity**: the algorithm is bound to the key, never to the token header (distinct key types per version and purpose); the `crypto_core::vault` vault can hold the keys.
+- **Out of scope**: PASERK (key serialisation and sealing), CBOR format (`v5c`), interpretation of JSON claims (the content is returned to the application as bytes).

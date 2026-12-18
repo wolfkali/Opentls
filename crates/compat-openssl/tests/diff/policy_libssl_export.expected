@@ -1,0 +1,12 @@
+use 1 1
+TLSv1.3 handshake 1  []
+  export 32: 1  []
+  export 12240: 1  []
+  export 12241: 0  [] {error:0A0C0103:SSL routines::internal error}
+  export 1073741824: 0  [] {error:0A0C0103:SSL routines::internal error}
+use 1 1
+TLSv1.2 handshake 1  []
+  export 32: 1  []
+  export 12240: 1  []
+  export 12241: 0  [] {error:0A0C0103:SSL routines::internal error}
+  export 1073741824: 0  [] {error:0A0C0103:SSL routines::internal error}

@@ -1,0 +1,26 @@
+== SHA-1 restrictions
+fromdata(md=SHA1 mgf1=SHA256 salt=20)=0 [fromdata] {error:0308010C:digital envelope routines::unsupported|SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger}
+fromdata(md=SHA256 mgf1=SHA1 salt=32)=0 [fromdata] {error:0308010C:digital envelope routines::unsupported|SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger}
+fromdata(md=- mgf1=- salt=20)=0 [fromdata] {error:0308010C:digital envelope routines::unsupported|RSA-PSS restriction without a digest (RFC 4055 default) (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger}
+fromdata(md=- mgf1=SHA256 salt=-1)=0 [fromdata] {error:0308010C:digital envelope routines::unsupported|RSA-PSS restriction without a digest (RFC 4055 default) (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger}
+spki sha1 (empty params)=NULL [spki sha1 (empty params)] {error:0308010C:digital envelope routines::unsupported|RSA-PSS key restriction (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger}
+spki mgf1 absent (sha1)=NULL [spki mgf1 absent (sha1)] {error:0308010C:digital envelope routines::unsupported|RSA-PSS key restriction (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger}
+== MGF1 not given: message digest
+fromdata(md=SHA256 mgf1=- salt=32)=1 [fromdata]
+mgf1 param=0 ()
+-----BEGIN PUBLIC KEY-----
+MIIBVjBBBgkqhkiG9w0BAQowNKAPMA0GCWCGSAFlAwQCAQUAoRwwGgYJKoZIhvcN
+AQEIMA0GCWCGSAFlAwQCAQUAogMCASADggEPADCCAQoCggEBALD56BlDp66Ykqre
+F8p8QPh0T+0vgUjmyOqie30AFUj7UZKrKLVsUGCxGMzRMeWUh0xsqYm1bCcpbwn7
+k6A03zLpfG/wmYz9jm9C3aWKzR+peYbxRPPRVNZ2UBdeaFSzqVIAO8Boh7hFWsKx
+n3svdlBOvJjslFVxsHiSFQ3canTKD7zTVJfOgVNNr5QYhEsTrqMfnVprlVe732Ge
+/U6Ify1CuN2LyYfq4b+Jyrhe4h41YwXfbAeog44+9BxZXczkPa/EkSPvTYq7qT05
+BeQCjXupFISidZbge0tu2ZLwd7Uk09z+fd1VSb58zo2gNc+gs/uPnkb3MrKoa0YB
+ZcCPUxMCAwEAAQ==
+-----END PUBLIC KEY-----
+== key generation
+keygen(md=SHA1 mgf1=- salt=-1): md=0 generate=0 [keygen] {error:0308010C:digital envelope routines::unsupported|SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger} {error:0308010C:digital envelope routines::unsupported|an RSA-PSS key restriction was refused earlier on this context; no key is generated}
+keygen(md=SHA256 mgf1=SHA1 salt=-1): md=1 mgf1=0 generate=0 [keygen] {error:0308010C:digital envelope routines::unsupported|SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger} {error:0308010C:digital envelope routines::unsupported|an RSA-PSS key restriction was refused earlier on this context; no key is generated}
+keygen(md=- mgf1=- salt=32): salt=1 generate=0 [keygen] {error:0308010C:digital envelope routines::unsupported|RSA-PSS restriction without a digest (RFC 4055 default) (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger}
+keygen(md=- mgf1=SHA256 salt=-1): mgf1=1 generate=0 [keygen] {error:0308010C:digital envelope routines::unsupported|RSA-PSS restriction without a digest (RFC 4055 default) (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger}
+keygen(md=SHAKE256 mgf1=- salt=-1): md=0 generate=0 [keygen] {error:1C8000B7:Provider routines::xof digests not allowed|} {error:0308010C:digital envelope routines::unsupported|an RSA-PSS key restriction was refused earlier on this context; no key is generated}

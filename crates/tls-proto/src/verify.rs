@@ -1,0 +1,428 @@
+//! Verification of the peer's certificates (RFC 8446 §4.4.2.4, RFC 9525).
+//!
+//! Traits replaceable by the application ([`ServerCertVerifier`],
+//! [`ClientCertVerifier`]); default implementation backed by
+//! `pki-x509` ([`WebPkiVerifier`]): RFC 5280 path validation against the
+//! trust store, `serverAuth` / `clientAuth` usage, stapled OCSP
+//! response if the peer supplies one, name matching through
+//! `subjectAltName` only (never the `commonName`, RFC 9525 §6.3).
+//!
+//! Hot-swappable trust store ([`SharedTrustStore`]):
+//! the application replaces the anchors and CRLs of a configuration in
+//! service ([`SharedTrustStore::replace`]) without recreating either the
+//! configuration or the connections; each verification takes the store
+//! current at the time it happens (already-verified connections are
+//! not called into question); a session verified under replaced anchors
+//! is not resumed (`trust_generation`). Lock private to the store, never held during
+//! a verification.
+//!
+//! Chain verifications can be deferred ([`Step::Deferred`],
+//! module [`step`](crate::step)); that of `WebPkiVerifier` is immediate
+//! and performs no network operation.
+//!
+//! Validation: `tests/handshake.rs` (valid chain, unknown CA, mismatched
+//! name, client certificate required), `tests/trust_reload.rs`
+//! (hot replacement on the client side and on the server side).
+
+use crate::Error;
+use crate::alert::AlertDescription;
+use crate::sigs::{SignatureScheme, verify_with_certificate, verify_with_certificate_tls12};
+use crate::step::Step;
+use pki_x509::X509;
+use pki_x509::verify::{Purpose, TrustStore, VerifyError, VerifyParams, verify};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+
+/// Shared, hot-swappable trust store.
+pub struct SharedTrustStore {
+    /// Current store.
+    current: RwLock<Arc<TrustStore>>,
+    /// Number of replacements.
+    generation: AtomicU64,
+}
+
+impl core::fmt::Debug for SharedTrustStore {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SharedTrustStore")
+            .field("generation", &self.generation())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SharedTrustStore {
+    /// Shared store initialised to `store`.
+    #[must_use]
+    pub fn new(store: TrustStore) -> Self {
+        Self {
+            current: RwLock::new(Arc::new(store)),
+            generation: AtomicU64::new(1),
+        }
+    }
+
+    /// Replaces the store (anchors and CRLs): applies to the subsequent
+    /// verifications of all connections that share it.
+    pub fn replace(&self, store: TrustStore) {
+        let new = Arc::new(store);
+        // A poisoned lock (panic in another thread) keeps a consistent
+        // value: an `Arc` replaced in one go.
+        let mut g = self
+            .current
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *g = new;
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// Current store (snapshot).
+    #[must_use]
+    pub fn snapshot(&self) -> Arc<TrustStore> {
+        Arc::clone(
+            &self
+                .current
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Trust generation: 1 at creation, plus the number of replacements
+    /// (never 0, the value of a session of unknown generation).
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+}
+
+/// Anchors of a [`WebPkiVerifier`].
+#[derive(Debug, Clone)]
+enum Anchors {
+    /// Store fixed at creation.
+    Fixed(Arc<TrustStore>),
+    /// Shared, hot-swappable store.
+    Shared(Arc<SharedTrustStore>),
+}
+
+/// Verification of a server's certificate, on the client side.
+pub trait ServerCertVerifier: Send + Sync {
+    /// Verifies the chain `end_entity` + `intermediates` (DER, in the order
+    /// received) for the name `server_name` (DNS name or textual IP address),
+    /// with the stapled OCSP response `ocsp_response`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Error carrying the alert to send (`bad_certificate`, `unknown_ca`,
+    /// `certificate_expired`, …).
+    fn verify_server_cert(
+        &self,
+        end_entity: &[u8],
+        intermediates: &[&[u8]],
+        server_name: &str,
+        ocsp_response: Option<&[u8]>,
+    ) -> Result<Step<()>, Error>;
+
+    /// Verifies the `CertificateVerify` signature with the certificate
+    /// `end_entity`.
+    ///
+    /// # Errors
+    ///
+    /// `decrypt_error` for a wrong signature.
+    fn verify_signature(
+        &self,
+        end_entity: &[u8],
+        scheme: SignatureScheme,
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<(), Error> {
+        verify_with_certificate(end_entity, scheme, message, signature)
+    }
+
+    /// Verifies a TLS 1.2 handshake signature
+    /// (`ServerKeyExchange` or `CertificateVerify`): ECDSA there holds for
+    /// any accepted curve.
+    ///
+    /// # Errors
+    ///
+    /// `decrypt_error` for a wrong signature.
+    fn verify_signature_tls12(
+        &self,
+        end_entity: &[u8],
+        scheme: SignatureScheme,
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<(), Error> {
+        verify_with_certificate_tls12(end_entity, scheme, message, signature)
+    }
+
+    /// Generation of the trust anchors used by the verification
+    /// (incremented on each replacement, [`SharedTrustStore::generation`]).
+    /// A session (ticket) whose peer chain was verified under another
+    /// generation is not resumed: §1.22, each verification uses the
+    /// current store. Default: 0 (fixed anchors).
+    fn trust_generation(&self) -> u64 {
+        0
+    }
+}
+
+/// Verification of a client's certificate, on the server side.
+pub trait ClientCertVerifier: Send + Sync {
+    /// Is a client certificate required? (Otherwise it is only
+    /// requested.)
+    fn mandatory(&self) -> bool;
+
+    /// Verifies the client's chain.
+    ///
+    /// # Errors
+    ///
+    /// Error carrying the alert to send.
+    fn verify_client_cert(
+        &self,
+        end_entity: &[u8],
+        intermediates: &[&[u8]],
+    ) -> Result<Step<()>, Error>;
+
+    /// Verifies the `CertificateVerify` signature.
+    ///
+    /// # Errors
+    ///
+    /// `decrypt_error` for a wrong signature.
+    fn verify_signature(
+        &self,
+        end_entity: &[u8],
+        scheme: SignatureScheme,
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<(), Error> {
+        verify_with_certificate(end_entity, scheme, message, signature)
+    }
+
+    /// Verifies a TLS 1.2 handshake signature
+    /// (`ServerKeyExchange` or `CertificateVerify`): ECDSA there holds for
+    /// any accepted curve.
+    ///
+    /// # Errors
+    ///
+    /// `decrypt_error` for a wrong signature.
+    fn verify_signature_tls12(
+        &self,
+        end_entity: &[u8],
+        scheme: SignatureScheme,
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<(), Error> {
+        verify_with_certificate_tls12(end_entity, scheme, message, signature)
+    }
+
+    /// Generation of the trust anchors used by the verification
+    /// (incremented on each replacement, [`SharedTrustStore::generation`]).
+    /// A session (ticket) whose peer chain was verified under another
+    /// generation is not resumed: §1.22, each verification uses the
+    /// current store. Default: 0 (fixed anchors).
+    fn trust_generation(&self) -> u64 {
+        0
+    }
+}
+
+/// Default verifier: `pki-x509` trust store.
+#[derive(Debug, Clone)]
+pub struct WebPkiVerifier {
+    /// Anchors and CRLs.
+    store: Anchors,
+    /// Parameters (date, depth, flags).
+    params: VerifyParams,
+    /// Client certificate required (server side).
+    mandatory: bool,
+}
+
+impl WebPkiVerifier {
+    /// Generation of the anchors (0 for a fixed store).
+    fn generation(&self) -> u64 {
+        match &self.store {
+            Anchors::Fixed(_) => 0,
+            Anchors::Shared(s) => s.generation(),
+        }
+    }
+
+    /// Verifier over the store `store`, at system time.
+    #[must_use]
+    pub fn new(store: TrustStore) -> Self {
+        Self {
+            store: Anchors::Fixed(Arc::new(store)),
+            params: VerifyParams::default(),
+            mandatory: true,
+        }
+    }
+
+    /// Verifier over the shared store `store`, hot-swappable
+    /// ([`SharedTrustStore::replace`]), at system time.
+    #[must_use]
+    pub fn with_shared_store(store: Arc<SharedTrustStore>) -> Self {
+        Self {
+            store: Anchors::Shared(store),
+            params: VerifyParams::default(),
+            mandatory: true,
+        }
+    }
+
+    /// Replaces the verification parameters (imposed date, CRLs, …).
+    #[must_use]
+    pub fn with_params(mut self, params: VerifyParams) -> Self {
+        self.params = params;
+        self
+    }
+
+    /// Server side: client certificate only requested, not required.
+    #[must_use]
+    pub const fn optional(mut self) -> Self {
+        self.mandatory = false;
+        self
+    }
+
+    /// Path validation for the usage `purpose`.
+    fn check_chain(
+        &self,
+        end_entity: &[u8],
+        intermediates: &[&[u8]],
+        purpose: Purpose,
+        ocsp: Option<&[u8]>,
+    ) -> Result<(), Error> {
+        let bad = |_| Error::protocol(AlertDescription::BadCertificate, "unreadable certificate");
+        let leaf = X509::from_der(end_entity.to_vec()).map_err(bad)?;
+        let untrusted = intermediates
+            .iter()
+            .map(|d| X509::from_der(d.to_vec()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(bad)?;
+        let mut params = self.params.clone();
+        params.purpose = Some(purpose);
+        if let Some(der) = ocsp {
+            let resp = pki_x509::ocsp::OcspResponse::from_der(der.to_vec()).map_err(|_| {
+                Error::protocol(
+                    AlertDescription::BadCertificateStatusResponse,
+                    "unreadable stapled OCSP response",
+                )
+            })?;
+            params.ocsp_responses = vec![Some(resp)];
+            params.flags.ocsp_resp_check = true;
+        }
+        let store = match &self.store {
+            Anchors::Fixed(s) => Arc::clone(s),
+            Anchors::Shared(s) => s.snapshot(),
+        };
+        let outcome = verify(&leaf, &untrusted, &store, &params);
+        if outcome.is_valid() {
+            return Ok(());
+        }
+        match ocsp {
+            // Stapled response refused by the revocation check: revoked
+            // leaf (alert choice only, the chain is refused either way) or
+            // unusable response (RFC 8446 §4.4.2.1, RFC 6066 §8).
+            Some(der) if outcome.error == VerifyError::OCSP_VERIFY_FAILED => {
+                if stapled_revoked(der, &leaf) {
+                    Err(Error::protocol(
+                        AlertDescription::CertificateRevoked,
+                        "certificate revoked (stapled OCSP response)",
+                    ))
+                } else {
+                    Err(Error::protocol(
+                        AlertDescription::BadCertificateStatusResponse,
+                        "stapled OCSP response unusable",
+                    ))
+                }
+            }
+            _ => Err(chain_error(outcome.error)),
+        }
+    }
+}
+
+/// Does the stapled response `der` declare `leaf` (by serial number)
+/// revoked? Used only to choose the alert of a refusal.
+fn stapled_revoked(der: &[u8], leaf: &X509) -> bool {
+    let (Ok(r), Ok(cert)) = (pki_x509::ocsp::Response::parse(der), leaf.cert()) else {
+        return false;
+    };
+    r.basic.as_ref().is_some_and(|b| {
+        b.responses.iter().any(|sr| {
+            sr.cert_id.serial == cert.serial
+                && matches!(sr.status, pki_x509::ocsp::CertStatus::Revoked { .. })
+        })
+    })
+}
+
+/// Alert associated with a path validation failure.
+fn chain_error(e: VerifyError) -> Error {
+    let (alert, reason) = match e {
+        VerifyError::CERT_HAS_EXPIRED | VerifyError::CERT_NOT_YET_VALID => (
+            AlertDescription::CertificateExpired,
+            "certificate expired or not yet valid",
+        ),
+        VerifyError::CERT_REVOKED => (AlertDescription::CertificateRevoked, "certificate revoked"),
+        VerifyError::UNABLE_TO_GET_ISSUER_CERT
+        | VerifyError::UNABLE_TO_GET_ISSUER_CERT_LOCALLY
+        | VerifyError::DEPTH_ZERO_SELF_SIGNED_CERT
+        | VerifyError::SELF_SIGNED_CERT_IN_CHAIN
+        | VerifyError::UNABLE_TO_VERIFY_LEAF_SIGNATURE => {
+            (AlertDescription::UnknownCa, "unknown certificate authority")
+        }
+        VerifyError::INVALID_PURPOSE => (
+            AlertDescription::UnsupportedCertificate,
+            "unsuitable certificate usage",
+        ),
+        _ => (
+            AlertDescription::BadCertificate,
+            "invalid certificate chain",
+        ),
+    };
+    Error::protocol(alert, reason)
+}
+
+/// Does the certificate `end_entity` carry the name `name` (DNS or IP)?
+fn name_matches(end_entity: &[u8], name: &str) -> Result<bool, Error> {
+    let cert = pki_x509::Certificate::parse(end_entity)
+        .map_err(|_| Error::protocol(AlertDescription::BadCertificate, "unreadable certificate"))?;
+    Ok(match pki_x509::hostname::parse_ip(name.as_bytes()) {
+        Some(ip) => pki_x509::hostname::check_ip(&cert, &ip),
+        None => pki_x509::hostname::check_dns(&cert, name.as_bytes(), 0).is_some(),
+    })
+}
+
+impl ServerCertVerifier for WebPkiVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &[u8],
+        intermediates: &[&[u8]],
+        server_name: &str,
+        ocsp_response: Option<&[u8]>,
+    ) -> Result<Step<()>, Error> {
+        self.check_chain(end_entity, intermediates, Purpose::SslServer, ocsp_response)?;
+        if name_matches(end_entity, server_name)? {
+            Ok(Step::Ready(()))
+        } else {
+            Err(Error::protocol(
+                AlertDescription::BadCertificate,
+                "the certificate does not match the server name",
+            ))
+        }
+    }
+
+    fn trust_generation(&self) -> u64 {
+        self.generation()
+    }
+}
+
+impl ClientCertVerifier for WebPkiVerifier {
+    fn mandatory(&self) -> bool {
+        self.mandatory
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &[u8],
+        intermediates: &[&[u8]],
+    ) -> Result<Step<()>, Error> {
+        self.check_chain(end_entity, intermediates, Purpose::SslClient, None)
+            .map(Step::Ready)
+    }
+
+    fn trust_generation(&self) -> u64 {
+        self.generation()
+    }
+}

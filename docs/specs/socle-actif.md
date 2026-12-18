@@ -1,0 +1,83 @@
+# Active base — primitives and formats to keep (2026-11-30)
+
+This document lists the OpenTLS algorithms, primitives and formats **to keep**: the v1 active base. It creates no new rule. It gathers what is already required by `CLAUDE.md` (§0.2 blacklist, §0.4 ACTIVE column), `docs/specs/decisions.md` (§1.9, §1.10, §1.11) and each crate's specification (`docs/specs/*.md`). **If they diverge, those texts take precedence.**
+
+**Removed** items are listed exhaustively in `decisions.md` §1.12 (refused with `Error::Prohibited`), broken primitives in §1.9. An item absent from both lists is neither promoted nor removed: it awaits an explicit decision (for example RSA PKCS#1 v1.5 signatures with SHA-2, needed for X.509 verification and accepted by `pki-x509.md`).
+
+---
+
+## 1. Hashing and XOF
+- `SHA-256`, `SHA-384`, `SHA-512` (FIPS 180-4).
+- `SHA3-256`, `SHA3-384`, `SHA3-512`, `SHAKE128`, `SHAKE256` (FIPS 202).
+
+## 2. Symmetric encryption and key wrapping
+- `AES-128`, `AES-192`, `AES-256` (FIPS 197); AES-192 added to the base on 2026-12-05 (`decisions.md` §1.17).
+- `AES-KW` (RFC 3394), `AES-KWP` (RFC 5649), and their **inverse variants** (OpenSSL's `AES-*-WRAP-INV`, `AES-*-WRAP-PAD-INV`: encryption with the inverse block function), added on 2026-12-05 (§1.17).
+- **Internal building blocks, `pub(crate)` only** (never in the public API, the C ABI or the CLI):
+  - raw `ChaCha20` and `HChaCha20`, reserved for building the AEADs;
+  - the raw block primitive (`ECB`), limited to the internal `RawBlocks` token: AEAD, key wrapping, DRBG (see `CLAUDE.md` §0.2, `decisions.md` §1.9);
+  - the CTR counter and GHASH (AES-GCM), POLYVAL (AES-GCM-SIV), CMAC and CTR (S2V and AES-SIV encryption), the CTR and derivation of `CTR_DRBG`;
+  - **bounded exception**: AES-CBC with PKCS#7 padding, usable only by PBES2 (`formats_store::pkcs5`) for PKCS#8 and PKCS#12 (`decisions.md` §1.12); exposed by the public but deliberately narrow module `crypto_core::cipher::pbes2_cbc` (public only because `formats-store` is a higher layer).
+
+## 3. AEAD (authenticated encryption)
+- `AES-128-GCM`, `AES-256-GCM` (SP 800-38D).
+- `ChaCha20-Poly1305` (RFC 8439).
+- `AES-128-GCM-SIV`, `AES-256-GCM-SIV` (RFC 8452), to withstand accidental nonce reuse; `AES-192-GCM-SIV` (same derivation with a 24-byte message key, as OpenSSL; 2026-12-16).
+- `AES-SIV` (RFC 5297, 256-, 384- or 512-bit keys), deterministic authenticated encryption; added on 2026-12-05 (§1.17). CMAC stays an internal building block: CMAC as a public MAC remains removed (§1.12).
+- **Optional, kept**: `XChaCha20-Poly1305` (`crypto-core.md` §1.6). The existing code is kept. Any new development (acceleration, ABI/CLI exposure) awaits its explicit promotion to the ACTIVE column of `CLAUDE.md` §0.4.
+
+## 4. MAC and KDF
+- `HMAC-SHA-256`, `HMAC-SHA-384`, `HMAC-SHA-512` (FIPS 198-1, RFC 2104).
+- `Poly1305`, within the AEAD.
+- `HKDF` (RFC 5869): `Extract`, `Expand`, plus `HKDF-Expand-Label` and the TLS 1.3 *key schedule* `Extract` (RFC 8446 §7.1).
+- TLS 1.2 PRF (RFC 5246 §5) with `P_SHA256` / `P_SHA384` only, reserved for the hardened TLS 1.2 profile (`decisions.md` §1.18, 2026-12-05).
+- `Argon2id` (RFC 9106), recommended for password-based encryption; `Argon2d` and `Argon2i` (same RFC) added on 2026-12-05 (§1.17), Argon2id remaining the default. BLAKE2b is an internal building block of Argon2 (BLAKE2 as a digest or MAC remains removed, §1.12).
+- `PBKDF2-HMAC` (RFC 8018), **with SHA-256 or stronger only**. Emission parameters per `decisions.md` §1.10: **600,000 iterations by default**, 16-byte salt. A lower value is possible only on explicit request (`-iter`, `openssl_default()` preset). On reading, anti-DoS caps from `DecryptLimits`.
+
+## 5. Elliptic curves, RSA and post-quantum
+- `P-256`, `P-384`: ECDH (SP 800-56A) and ECDSA (FIPS 186-5) with random or RFC 6979 deterministic nonce.
+- `X25519`, `X448` (RFC 7748).
+- `Ed25519`, `Ed448` (RFC 8032).
+- `RSA-PSS`, `RSA-OAEP` and `MGF1` (RFC 8017), keys **≥ 2048 bits**.
+- `ML-KEM-512/768/1024` (FIPS 203), `ML-DSA-44/65/87` (FIPS 204), `SLH-DSA` (FIPS 205, all 12 SHA2/SHAKE parameter sets).
+- Classical + ML-KEM hybrids (TLS 1.3 groups, draft-ietf-tls-ecdhe-mlkem):
+  - `X25519MLKEM768` (X25519 + ML-KEM-768), preferred hybrid;
+  - `SecP256r1MLKEM768` (P-256 + ML-KEM-768);
+  - `SecP384r1MLKEM1024` (P-384 + ML-KEM-1024);
+  - `X448MLKEM1024` (X448 + ML-KEM-1024).
+
+  The last three add no primitive: they concatenate two base components. The hybrid secret stays secure as long as either component does.
+- ML-DSA + classical composite signatures (RFC 10073, decisions.md §1.15), 15 variants: ML-DSA-44 with RSA-2048 (PSS or PKCS#1 v1.5), Ed25519 or ECDSA P-256; ML-DSA-65 with RSA-3072/4096 (PSS or PKCS#1 v1.5), ECDSA P-256/P-384 or Ed25519; ML-DSA-87 with ECDSA P-384, Ed448 or RSA-3072/4096 PSS. No new primitive: the signature is valid only if both components are.
+
+## 6. CSPRNG
+- SP 800-90A DRBGs: `CTR_DRBG`, `HMAC_DRBG`, `Hash_DRBG` (with SHA-256 or stronger).
+- Kernel entropy (`getrandom`), reseeding and `fork()` handling (`pthread_atfork`).
+
+## 7. Main formats
+- **Strict DER** (X.690 §10) and **PEM** (RFC 7468).
+- **SPKI** (`SubjectPublicKeyInfo`, RFC 5280 / RFC 8410 / PQC profiles) for the algorithms of §5.
+- **PKCS#8** (RFC 5958): `PrivateKeyInfo` and `EncryptedPrivateKeyInfo` in PBES2 (§4 for derivation, AES-256 for encryption, `decisions.md` §1.10).
+- **PKCS#12** (RFC 7292): emitted in PBES2 + AES, **PBMAC1** MAC (RFC 9579, PBKDF2-HMAC-SHA-256, 600,000 iterations) per `decisions.md` §1.10.
+
+## 8. Strictly bounded exception: SHA-1
+SHA-1 **is not a security use** of the base. It is kept only in an **API dedicated to identifiers and interoperability**, in the cases listed by `decisions.md` §1.11 (authoritative):
+1. `CApath` index / subject hash (`x509 -hash`);
+2. reading and comparing an **existing** SKI;
+3. OCSP `CertID` when the peer or responder requires it;
+4. display and compatibility fingerprints.
+
+Forbidden for: signatures, certificates, CSRs, CRLs, OCSP responses, HMAC/KDF/PRF, any new emission and any security decision.
+
+---
+
+## 9. Gaps between the code and this base (as of 2026-11-30)
+Resolved on 2026-11-30 (`decisions.md` §1.11 and §1.12):
+- SHA-1 is no longer a generic digest: only the `crypto_core::sha1_id` API (mandatory use case) gives access to it.
+- `ChaCha20`, `HChaCha20`, Poly1305, GHASH, POLYVAL, CMAC and CTR are `pub(crate)`.
+- HMAC-SHA1 is refused (`HmacAny` → `Prohibited`; `Hmac<D>` accepts only SHA-2/SHA-3 through a sealed trait), hence also PBKDF2, HKDF, `Hash_DRBG` and `HMAC_DRBG` over SHA-1.
+- PBES2 refuses PBKDF2-HMAC-SHA1, including the standard's default PRF.
+- PKCS#12: `friendlyName` / `localKeyID` attributes restored through isolated reading and writing, `localKeyID` as SHA-256 (`decisions.md` section 1.14).
+- CSR: requested extensions are read (isolated reading of `extensionRequest`) and are copied only through an explicit CA policy (`decisions.md` §1.13).
+
+Remaining:
+- Present in the code but neither in this base nor in the removal list (awaiting decision): RSA PKCS#1 v1.5 signatures with SHA-2 (needed for X.509). AES-192, AES-SIV (with internal CMAC), Argon2d / Argon2i and inverse AES-KW wrapping entered the base on 2026-12-05 (`decisions.md` §1.17).
