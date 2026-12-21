@@ -72,13 +72,13 @@ const V_ASN1_GENERALIZEDTIME: c_int = 24;
 /// `OCSP_RESPONSE`.
 pub struct OcspResp {
     /// DER read (re-emitted unchanged).
-    der: Vec<u8>,
+    pub(crate) der: Vec<u8>,
     /// `responseStatus`.
-    status: c_int,
+    pub(crate) status: c_int,
     /// Has a `responseBytes` of the basic type.
-    basic: bool,
+    pub(crate) basic: bool,
     /// Has a `responseBytes` field.
-    has_bytes: bool,
+    pub(crate) has_bytes: bool,
 }
 
 /// `OCSP_SINGLERESP` (owned by its basic response).
@@ -100,7 +100,7 @@ pub struct OcspSingle {
 /// `OCSP_BASICRESP`.
 pub struct OcspBasic {
     /// DER of the whole response (re-read for verification).
-    der: Vec<u8>,
+    pub(crate) der: Vec<u8>,
     /// `producedAt`.
     produced_at: AsnString,
     /// Responses (boxed: `OCSP_resp_get0` returns pointers).
@@ -111,10 +111,36 @@ pub struct OcspBasic {
 /// `OCSP_CERTID`.
 pub struct OcspCertId {
     /// Identifier.
-    id: CertId,
+    pub(crate) id: CertId,
+    /// `issuerNameHash` (`OCSP_id_get0_info`).
+    pub(crate) name_hash: AsnString,
+    /// `issuerKeyHash`.
+    pub(crate) key_hash: AsnString,
+    /// `serialNumber`.
+    pub(crate) serial: AsnString,
+    /// Hash algorithm object.
+    pub(crate) md: *mut crate::obj::AsnObject,
+}
+
+impl Drop for OcspCertId {
+    fn drop(&mut self) {
+        // SAFETY: object obtained by `obj::object_for`, freed once.
+        unsafe { crate::obj::ASN1_OBJECT_free(self.md) };
+    }
 }
 
 impl OcspCertId {
+    /// C object of an identifier.
+    pub(crate) fn new(id: CertId) -> Self {
+        Self {
+            name_hash: AsnString::new(asn1::V_ASN1_OCTET_STRING, &id.name_hash),
+            key_hash: AsnString::new(asn1::V_ASN1_OCTET_STRING, &id.key_hash),
+            serial: AsnString::integer(&id.serial),
+            md: crate::obj::object_for(&id.hash_oid),
+            id,
+        }
+    }
+
     /// Does `other` (a response's identifier) name the same certificate
     /// (`OCSP_id_cmp`)?
     fn matches(&self, other: &CertId) -> bool {
@@ -202,7 +228,7 @@ unsafe fn resp<'a>(p: *const OcspResp) -> Option<&'a OcspResp> {
 /// # Safety
 ///
 /// `p`: null or a live basic response of this library.
-unsafe fn basic<'a>(p: *const OcspBasic) -> Option<&'a OcspBasic> {
+pub(crate) unsafe fn basic<'a>(p: *const OcspBasic) -> Option<&'a OcspBasic> {
     // SAFETY: as for `resp`.
     unsafe { p.as_ref() }
 }
@@ -222,13 +248,13 @@ unsafe fn single<'a>(p: *const OcspSingle) -> Option<&'a OcspSingle> {
 /// # Safety
 ///
 /// `p`: null or a live identifier of this library.
-unsafe fn certid<'a>(p: *const OcspCertId) -> Option<&'a OcspCertId> {
+pub(crate) unsafe fn certid<'a>(p: *const OcspCertId) -> Option<&'a OcspCertId> {
     // SAFETY: as for `resp`.
     unsafe { p.as_ref() }
 }
 
 /// New response from a DER, or ASN.1 error recorded.
-fn resp_from_der(der: &[u8]) -> *mut OcspResp {
+pub(crate) fn resp_from_der(der: &[u8]) -> *mut OcspResp {
     let parsed = OcspResponse::from_der(der.to_vec());
     let Some(r) = parsed.as_ref().ok().and_then(|o| o.response().ok()) else {
         crate::x509::asn1_error(c"OCSP_RESPONSE");
@@ -247,7 +273,7 @@ fn resp_from_der(der: &[u8]) -> *mut OcspResp {
 /// # Safety
 ///
 /// `p`: null or response handed over.
-unsafe fn free_resp(p: *mut OcspResp) {
+pub(crate) unsafe fn free_resp(p: *mut OcspResp) {
     // SAFETY: (a)–(c) `p`: null or allocated by `ffi::into_raw` and handed
     // over (C contract).
     unsafe { ffi::free(p) };
@@ -632,7 +658,7 @@ pub unsafe extern "C" fn OCSP_cert_to_id(
         let Some(id) = cert_id(hash, subj.as_ref(), &iss) else {
             return core::ptr::null_mut();
         };
-        ffi::into_raw(OcspCertId { id })
+        ffi::into_raw(OcspCertId::new(id))
     })
 }
 

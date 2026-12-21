@@ -100,6 +100,32 @@ impl<'a> GeneralName<'a> {
     }
 }
 
+impl GeneralName<'_> {
+    /// DER encoding of the name (the element read by [`GeneralName::read`]).
+    ///
+    /// # Errors
+    ///
+    /// Encoding error (oversized content).
+    pub fn to_der(&self) -> Result<Vec<u8>, Error> {
+        let (tag, content): (u8, Vec<u8>) = match self {
+            Self::OtherName { oid, value } => {
+                let mut c = crate::encode_tlv(Tag::OID, oid.as_bytes())?;
+                c.extend_from_slice(&crate::encode_tlv(Tag::context(0, true), value.raw)?);
+                (0xA0, c)
+            }
+            Self::Rfc822(s) => (0x81, s.as_bytes().to_vec()),
+            Self::Dns(s) => (0x82, s.as_bytes().to_vec()),
+            Self::X400(v) => (0xA3, v.to_vec()),
+            Self::Directory(n) => (0xA4, n.raw.to_vec()),
+            Self::EdiParty(v) => (0xA5, v.to_vec()),
+            Self::Uri(s) => (0x86, s.as_bytes().to_vec()),
+            Self::Ip(v) => (0x87, v.to_vec()),
+            Self::RegisteredId(o) => (0x88, o.as_bytes().to_vec()),
+        };
+        crate::encode_tlv(Tag(tag), &content)
+    }
+}
+
 /// Reads a `GeneralNames` (SEQUENCE SIZE (1..MAX) OF GeneralName) from its
 /// full encoding.
 ///
@@ -156,5 +182,24 @@ mod tests {
         assert!(parse_general_names(&[0x30, 0x05, 0x82, 0x03, b'a', 0, b'b']).is_err());
         // Empty list.
         assert!(parse_general_names(&[0x30, 0x00]).is_err());
+    }
+
+    #[test]
+    fn to_der_round_trip() {
+        // SEQUENCE { [0] { 1.2.3, [0] UTF8 "u" }, [2] "a.b", [6] "h:x",
+        // [7] 10.0.0.1, [8] 1.2.3, [4] { Name CN=x } }
+        let der = [
+            0x30, 0x30, 0xA0, 0x0A, 0x06, 0x02, 0x2A, 0x03, 0xA0, 0x04, 0x0C, 0x02, b'u', b'v',
+            0x82, 0x03, b'a', b'.', b'b', 0x86, 0x03, b'h', b':', b'x', 0x87, 0x04, 10, 0, 0, 1,
+            0x88, 0x02, 0x2A, 0x03, 0xA4, 0x0E, 0x30, 0x0C, 0x31, 0x0A, 0x30, 0x08, 0x06, 0x03,
+            0x55, 0x04, 0x03, 0x0C, 0x01, b'x',
+        ];
+        let names = parse_general_names(&der).unwrap();
+        assert_eq!(names.len(), 6);
+        let mut body = Vec::new();
+        for n in &names {
+            body.extend_from_slice(&n.to_der().unwrap());
+        }
+        assert_eq!(body.as_slice(), &der[2..]);
     }
 }

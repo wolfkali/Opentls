@@ -615,6 +615,46 @@ pub fn is(oid: ObjectIdentifier<'_>, o: Oid) -> bool {
     oid == o
 }
 
+/// `TLS feature` extension (RFC 7633, `1.3.6.1.5.5.7.1.24`): `SEQUENCE OF
+/// INTEGER`, returned as the INTEGER contents (`5` = `status_request`,
+/// "must staple").
+///
+/// # Errors
+///
+/// [`Error::InvalidExtension`].
+pub fn tls_features(value: &[u8]) -> Result<Vec<&[u8]>, Error> {
+    let (r, t) = single(value, Tag::SEQUENCE)?;
+    let mut s = r.enter(&t)?;
+    let mut out = Vec::new();
+    while !s.is_empty() {
+        out.push(
+            s.read(Tag::INTEGER)
+                .map_err(|_| Error::InvalidExtension)?
+                .value,
+        );
+    }
+    Ok(out)
+}
+
+/// `DisplayText` (RFC 5280 §4.2.1.4: `IA5String`, `VisibleString`,
+/// `BMPString` or `UTF8String`) at the start of `der`: (universal tag,
+/// content, encoded length).
+///
+/// # Errors
+///
+/// [`Error::InvalidExtension`] (other type, invalid DER).
+pub fn display_text(der: &[u8]) -> Result<(u8, &[u8], usize), Error> {
+    let mut r = Reader::new(der);
+    let t = r.read_tlv().map_err(|_| Error::InvalidExtension)?;
+    if !matches!(t.tag.0, 0x16 | 0x1A | 0x1E | 0x0C) {
+        return Err(Error::InvalidExtension);
+    }
+    Ok((t.tag.0, t.value, t.raw.len()))
+}
+
+/// OID of the TLS feature extension.
+pub const TLS_FEATURE: Oid = Oid::from_dotted("1.3.6.1.5.5.7.1.24");
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -672,5 +712,15 @@ mod tests {
         assert!(!ku.has(KeyUsage::CRL_SIGN));
         // Trailing data.
         assert!(BasicConstraints::parse(&[0x30, 0x00, 0x00]).is_err());
+    }
+
+    #[test]
+    fn tls_features_and_display_text() {
+        let v = [0x30, 0x03, 0x02, 0x01, 0x05];
+        assert_eq!(super::tls_features(&v).unwrap(), vec![&[5u8][..]]);
+        assert!(super::tls_features(&[0x30, 0x03, 0x04, 0x01, 0x05]).is_err());
+        let d = [0x16, 0x02, b'h', b'i', 0xFF];
+        assert_eq!(super::display_text(&d).unwrap(), (0x16, &b"hi"[..], 4));
+        assert!(super::display_text(&[0x04, 0x00]).is_err());
     }
 }

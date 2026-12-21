@@ -1234,6 +1234,20 @@ fn ext_body(
             pad(out, ind);
             out.extend_from_slice(t.value);
         }
+    } else if oid_ == crate::extension::TLS_FEATURE {
+        // `i2v_TLS_FEATURE`: known names, otherwise the number.
+        let Ok(list) = crate::extension::tls_features(value) else {
+            return Ok(false);
+        };
+        let vals: Vec<ConfValue> = list
+            .iter()
+            .map(|c| match c {
+                [5] => (Some("status_request".to_owned()), None),
+                [17] => (Some("status_request_v2".to_owned()), None),
+                _ => (None, Some(integer_text(c).into_bytes())),
+            })
+            .collect();
+        val_prn(out, &vals, ind, false);
     } else if oid_ == ocsp_oids::NONCE {
         // `i2r_ocsp_nonce`: the whole value, in hex.
         pad(out, ind);
@@ -2066,9 +2080,122 @@ pub fn policies_print(res: Option<&crate::verify::policy::PolicyResult>) -> Resu
     Ok(out)
 }
 
+/// Outcome of [`ext_print`] (`X509V3_EXT_print`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtPrint {
+    /// Printed by its method.
+    Printed,
+    /// OpenSSL has a method for this extension but the value does not
+    /// decode (`<Parse Error>`).
+    ParseError,
+    /// No method (`<Not Supported>`).
+    NoMethod,
+}
+
+/// Does OpenSSL 4.0 have a print method (`X509V3_EXT_get`) for this
+/// extension (those printed by [`ext_print`])?
+fn has_print_method(o: ObjectIdentifier<'_>) -> bool {
+    [
+        oids::SUBJECT_KEY_ID,
+        oids::AUTHORITY_KEY_ID,
+        oids::SUBJECT_ALT_NAME,
+        oids::ISSUER_ALT_NAME,
+        oids::KEY_USAGE,
+        oids::EXT_KEY_USAGE,
+        oids::BASIC_CONSTRAINTS,
+        oids::AUTHORITY_INFO_ACCESS,
+        oids::SUBJECT_INFO_ACCESS,
+        oids::CRL_DISTRIBUTION_POINTS,
+        oids::FRESHEST_CRL,
+        oids::CERTIFICATE_POLICIES,
+        oids::POLICY_CONSTRAINTS,
+        oids::POLICY_MAPPINGS,
+        oids::INHIBIT_ANY_POLICY,
+        oids::NAME_CONSTRAINTS,
+        crl_oids::ISSUING_DISTRIBUTION_POINT,
+        crl_oids::CRL_NUMBER,
+        crl_oids::DELTA_CRL_INDICATOR,
+        crl_oids::REASON_CODE,
+        crl_oids::HOLD_INSTRUCTION,
+        crl_oids::INVALIDITY_DATE,
+        crl_oids::CERTIFICATE_ISSUER,
+        ocsp_oids::NONCE,
+        ocsp_oids::NOCHECK,
+        ocsp_oids::ARCHIVE_CUTOFF,
+        ocsp_oids::CRL_ID,
+        crate::extension::TLS_FEATURE,
+    ]
+    .iter()
+    .any(|x| o == *x)
+        || netscape_arc(o).is_some()
+}
+
+/// `X509V3_EXT_print` of one extension value at `indent`: body printed by
+/// the extension's method, as `X509_print_ex` does.
+///
+/// # Errors
+///
+/// Badly encoded directory name in the extension.
+pub fn ext_print(
+    out: &mut Vec<u8>,
+    o: ObjectIdentifier<'_>,
+    value: &[u8],
+    indent: usize,
+) -> Result<ExtPrint, Error> {
+    let mut body = Vec::new();
+    if ext_body(&mut body, o, value, indent)? {
+        out.extend_from_slice(&body);
+        return Ok(ExtPrint::Printed);
+    }
+    Ok(if has_print_method(o) {
+        ExtPrint::ParseError
+    } else {
+        ExtPrint::NoMethod
+    })
+}
+
+/// `ASN1_STRING_print`: bytes, `.` for non-printable ones.
+#[must_use]
+pub fn asn1_string_print(b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len());
+    string_print(&mut out, b);
+    out
+}
+
+/// `ASN1_STRING_print_ex` of a string of universal type `tag` (`V_ASN1_*`
+/// below 31) and content `content`, with `ASN1_STRFLGS_*` flags.
+///
+/// # Errors
+///
+/// Content not decodable at the type's character width.
+pub fn asn1_string_print_ex(tag: u8, content: &[u8], fl: u32) -> Result<Vec<u8>, Error> {
+    let raw = tlv(tag, content);
+    let mut r = formats_store::der::Reader::new(&raw);
+    let t = r.read_tlv().map_err(|_| Error::InvalidName)?;
+    let mut out = Vec::new();
+    print_value(&mut out, &t, fl)?;
+    Ok(out)
+}
+
+/// `ASN1_tag2str` of a universal tag.
+#[must_use]
+pub fn asn1_tag_name(tag: u8) -> &'static str {
+    tag_name(tag)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_feature_print() {
+        // SEQUENCE { INTEGER 5, INTEGER 17, INTEGER 9 }
+        let v = [0x30, 0x09, 0x02, 0x01, 5, 0x02, 0x01, 17, 0x02, 0x01, 9];
+        let mut out = Vec::new();
+        let r = ext_print(&mut out, crate::extension::TLS_FEATURE.as_oid(), &v, 2).unwrap();
+        assert!(matches!(r, ExtPrint::Printed));
+        assert_eq!(out, b"  status_request, status_request_v2, 9");
+    }
 
     /// Previous (allocation-heavy) `name_canonical`, kept as the reference
     /// for the optimised one.
