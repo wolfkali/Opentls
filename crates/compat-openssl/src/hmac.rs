@@ -50,7 +50,8 @@ pub unsafe extern "C" fn HMAC(
     md_len: *mut c_uint,
 ) -> *mut u8 {
     ffi::guard(core::ptr::null_mut(), || {
-        let Some(alg) = digest::algorithm(evp_md) else {
+        let Some(alg) = digest::algorithm_refusing_sha1(evp_md, c"HMAC", "HMAC-SHA1", "HMAC-SHA1")
+        else {
             raise!(lib::EVP, reason::EVP_NO_DIGEST_SET, c"HMAC");
             return core::ptr::null_mut();
         };
@@ -186,7 +187,9 @@ pub unsafe extern "C" fn HMAC_Init_ex(
         let new_md = if md.is_null() {
             None
         } else {
-            let Some(a) = digest::algorithm(md) else {
+            let Some(a) =
+                digest::algorithm_refusing_sha1(md, c"HMAC_Init_ex", "HMAC-SHA1", "HMAC-SHA1")
+            else {
                 return 0;
             };
             Some(a)

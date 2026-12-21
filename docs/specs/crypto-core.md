@@ -20,7 +20,7 @@
 - **SHA-2** (*FIPS 180-4*): `SHA-256`, `SHA-384`, `SHA-512`. The variants `SHA-224`, `SHA-512/224` and `SHA-512/256` are removed (decision 1.12) and refused with `Error::Prohibited`.
 - **SHA-3 & XOF** (*FIPS 202*, *SP 800-185*): `SHA3-256`, `SHA3-384`, `SHA3-512`, `SHAKE128`, `SHAKE256`.
 - **MAC**: `HMAC-SHA256`, `HMAC-SHA384`, `HMAC-SHA512` (*FIPS 198-1*, *RFC 2104*). `Poly1305` (*RFC 8439*) is reserved for the AEAD setting (`ChaCha20-Poly1305` / `XChaCha20-Poly1305`), not exposed as a standalone generic MAC.
-- **SHA-1 exception (decision 1.11)**: strictly limited to the dedicated identifier/index API (`Sha1Use`), never for signatures, MACs, KDFs or trust validation.
+- **SHA-1 exception (decision 1.11)**: strictly limited to the dedicated identifier/index API (`Sha1Use`, one-shot `sha1_identifier` or incremental `Sha1IdHasher`), never for signatures, MACs, KDFs or trust validation. Fifth case (decision 1.29): `Sha1Use::CAbiDigest`, the plain digest behind `EVP_sha1()` in the C ABI; SHA-1 is still not a `DigestAlgorithm`.
 
 ### 1.3 Key derivation (KDF & password stretching)
 - **HKDF** (*RFC 5869*): `HKDF-Extract` and `HKDF-Expand` (SHA-256 / SHA-384), including TLS 1.3 session derivations.

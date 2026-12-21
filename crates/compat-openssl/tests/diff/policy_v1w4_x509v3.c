@@ -2,9 +2,6 @@
  * Intended libcrypto deviations of the v1 targets (worker 4): run with
  * OpenTLS only, output compared with policy_v1w4_x509v3.expected.
  *
- * - X509_NAME_digest with SHA-1 refused (CLAUDE.md §0.2; decisions.md
- *   §1.11 keeps SHA-1 for identifiers computed by the library itself, such
- *   as the CApath hash and the OCSP CertID);
  * - OBJ_create of a new object refused (static object table);
  * - X509_get_ext_d2i gives NULL for extension types without a typed form
  *   (authority key identifier, certificate policies);
@@ -66,12 +63,7 @@ int main(void)
     BIO *b = BIO_new_mem_buf(LEAF_PEM, -1);
     X509 *x = PEM_read_bio_X509(b, NULL, NULL, NULL);
     BIO_free(b);
-    unsigned char md[EVP_MAX_MD_SIZE];
-    unsigned int len = 0;
 
-    printf("X509_NAME_digest sha1: %d", X509_NAME_digest(X509_get_subject_name(x), EVP_sha1(), md, &len));
-    printf(" len=%u\n", len);
-    errs();
     printf("OBJ_create new: %d\n", OBJ_create("1.3.6.1.4.1.99999.1", "w4Test", "W4 test object"));
     errs();
     printf("OBJ_sn2nid after: %d\n", OBJ_sn2nid("w4Test"));

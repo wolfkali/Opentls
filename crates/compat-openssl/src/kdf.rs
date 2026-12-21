@@ -34,8 +34,15 @@ pub unsafe extern "C" fn PKCS5_PBKDF2_HMAC(
     out: *mut u8,
 ) -> c_int {
     ffi::guard(0, || {
-        let Some(alg) = digest::algorithm(digest) else {
-            if let Err(e) = crypto_core::policy::check_name("HMAC-SHA1") {
+        let Some(alg) = digest::algorithm_refusing_sha1(
+            digest,
+            c"PKCS5_PBKDF2_HMAC",
+            "PBKDF2-HMAC-SHA1",
+            "HMAC-SHA1",
+        ) else {
+            if !digest::is_sha1(digest)
+                && let Err(e) = crypto_core::policy::check_name("HMAC-SHA1")
+            {
                 err::prohibited(c"PKCS5_PBKDF2_HMAC", "PBKDF2-HMAC-SHA1", &e);
             }
             return 0;

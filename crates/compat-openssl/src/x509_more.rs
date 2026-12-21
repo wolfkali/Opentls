@@ -6,10 +6,10 @@
 //! `X509_chain_up_ref`, `X509_add_cert`, `X509_get/set_ex_data`,
 //! `d2i_X509_AUX`.
 //!
-//! Deviations: `X509_NAME_digest` goes through `EVP_Digest`, so a refused
-//! digest (`EVP_sha1()`, `EVP_md5()`) fails with the policy text, as
-//! `X509_digest` does (decisions.md §1.11: a name digest is none of the
-//! four allowed SHA-1 cases). `d2i_X509_AUX` reads and skips the trust
+//! `X509_NAME_digest` goes through `EVP_Digest`, as `X509_digest`: SHA-1
+//! (`EVP_sha1()`) is accepted as a plain digest (decisions.md §1.29, fifth
+//! §1.11 exception), a refused digest (`EVP_md5()`) fails with the policy
+//! text. Deviations: `d2i_X509_AUX` reads and skips the trust
 //! settings (`X509_CERT_AUX`) after the certificate without keeping them.
 //! `X509_get_ex_new_index` `new_func` callbacks are not called when a
 //! certificate is created (`free_func` is, when it is freed).

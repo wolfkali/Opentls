@@ -92,10 +92,33 @@ fn sha1_identifier_vectors() {
             Sha1Use::CapathIndex,
             Sha1Use::SubjectKeyId,
             Sha1Use::Ocsp,
-            Sha1Use::Fingerprint
+            Sha1Use::Fingerprint,
+            Sha1Use::CAbiDigest
         ]
         .map(Sha1Use::case),
-        [1, 2, 3, 4]
+        [1, 2, 3, 4, 5]
+    );
+}
+
+#[test]
+fn sha1_incremental_hasher_matches_one_shot() {
+    use crypto_core::sha1_id::{Sha1IdHasher, Sha1Use, sha1_identifier};
+    let mut h = Sha1IdHasher::new(Sha1Use::CAbiDigest);
+    for chunk in MSG448.chunks(7) {
+        h.update(chunk);
+    }
+    let copy = h.clone();
+    assert_eq!(
+        h.finalize(),
+        sha1_identifier(Sha1Use::CAbiDigest, &[MSG448])
+    );
+    assert_eq!(
+        hex(&copy.finalize()),
+        "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+    );
+    assert_eq!(
+        hex(&Sha1IdHasher::new(Sha1Use::CAbiDigest).finalize()),
+        "da39a3ee5e6b4b0d3255bfef95601890afd80709"
     );
 }
 
