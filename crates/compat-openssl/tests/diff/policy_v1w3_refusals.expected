@@ -1,0 +1,18 @@
+load legacy -> 0 available 0
+    error:12800067:DSO support routines::could not load the shared library (filename(/usr/lib64/ossl-modules/legacy.so): /usr/lib64/ossl-modules/legacy.so: cannot open shared object file: No such file or directory)
+    error:12800067:DSO support routines::could not load the shared library
+    error:07880025:common libcrypto routines::reason(37) (name=legacy)
+load fips -> 0 available 0
+    error:12800067:DSO support routines::could not load the shared library (filename(/usr/lib64/ossl-modules/fips.so): /usr/lib64/ossl-modules/fips.so: cannot open shared object file: No such file or directory)
+    error:12800067:DSO support routines::could not load the shared library
+    error:07880025:common libcrypto routines::reason(37) (name=fips)
+PEM_read_bio_DHparams -> 0
+    error:0308010C:digital envelope routines::unsupported (DH (finite-field Diffie-Hellman) is prohibited by the OpenTLS security policy: finite-field Diffie-Hellman removed from OpenTLS; use X25519, X448, ECDH P-256/384 or a hybrid ML-KEM group)
+PEM_read_bio_Parameters DH -> 0
+    error:0308010C:digital envelope routines::unsupported (DH (finite-field Diffie-Hellman) is prohibited by the OpenTLS security policy: finite-field Diffie-Hellman removed from OpenTLS; use X25519, X448, ECDH P-256/384 or a hybrid ML-KEM group)
+PEM_read_bio_Parameters secp256k1 -> 0
+    error:0308010C:digital envelope routines::unsupported (P-224 / P-521 / secp256k1 / Brainpool / Ed25519ctx / Ed25519ph / Ed448ph is prohibited by the OpenTLS security policy: curve or signature variant removed from OpenTLS (out of scope); use P-256, P-384, X25519, X448, Ed25519 or Ed448)
+PEM_bytes_read_bio_secmem legacy -> 0
+    error:0308010C:digital envelope routines::unsupported (traditional PEM encryption (Proc-Type: 4,ENCRYPTED, EVP_BytesToKey) (MD5) is prohibited by the OpenTLS security policy: broken hash function (practical collisions); use SHA-256/384/512 or SHA3-256/384/512)
+PEM_X509_INFO_read_bio legacy -> 0
+    error:0308010C:digital envelope routines::unsupported (traditional PEM encryption (Proc-Type: 4,ENCRYPTED, EVP_BytesToKey) (MD5) is prohibited by the OpenTLS security policy: broken hash function (practical collisions); use SHA-256/384/512 or SHA3-256/384/512)

@@ -102,6 +102,7 @@ impl Drop for StoreInfo {
         // SAFETY: each object is owned by the information (one reference).
         match self.payload {
             Payload::Name(_) => {}
+            // SAFETY: as above.
             Payload::Pkey(k) => unsafe { crate::pkey::EVP_PKEY_free(k) },
             // SAFETY: as above.
             Payload::Cert(c) => unsafe { crate::x509::X509_free(c) },
@@ -175,7 +176,7 @@ fn stat_error(path: &str, e: &std::io::Error) {
 
 /// Resolves `uri`, recording OpenSSL's errors on failure.
 fn resolve(uri: &str) -> Target {
-    let scheme = uri.split_once(':').map(|(s, rest)| (s, rest));
+    let scheme = uri.split_once(':');
     if let Some((s, rest)) = scheme
         && s.eq_ignore_ascii_case("file")
     {
@@ -470,7 +471,11 @@ pub unsafe extern "C" fn OSSL_STORE_open_ex(
     ffi::guard(core::ptr::null_mut(), || {
         // SAFETY: bounded C string or null (contract).
         let Some(u) = (unsafe { ffi::cstr(uri) }) else {
-            raise!(LIB_STORE, reason::PASSED_NULL_PARAMETER, c"OSSL_STORE_open_ex");
+            raise!(
+                LIB_STORE,
+                reason::PASSED_NULL_PARAMETER,
+                c"OSSL_STORE_open_ex"
+            );
             return core::ptr::null_mut();
         };
         let u = String::from_utf8_lossy(u).into_owned();
@@ -545,7 +550,11 @@ pub unsafe extern "C" fn OSSL_STORE_expect(ctx: *mut StoreCtx, expected_type: c_
     ffi::guard(0, || {
         // SAFETY: contract.
         let Some(c) = (unsafe { store(ctx) }) else {
-            raise!(LIB_STORE, reason::PASSED_NULL_PARAMETER, c"OSSL_STORE_expect");
+            raise!(
+                LIB_STORE,
+                reason::PASSED_NULL_PARAMETER,
+                c"OSSL_STORE_expect"
+            );
             return 0;
         };
         if c.started {
@@ -553,7 +562,11 @@ pub unsafe extern "C" fn OSSL_STORE_expect(ctx: *mut StoreCtx, expected_type: c_
             return 0;
         }
         if !(0..=INFO_CRL).contains(&expected_type) {
-            raise!(LIB_STORE, reason::PASSED_INVALID_ARGUMENT, c"OSSL_STORE_expect");
+            raise!(
+                LIB_STORE,
+                reason::PASSED_INVALID_ARGUMENT,
+                c"OSSL_STORE_expect"
+            );
             return 0;
         }
         c.expect = expected_type;
@@ -570,8 +583,8 @@ pub unsafe extern "C" fn OSSL_STORE_expect(ctx: *mut StoreCtx, expected_type: c_
 pub unsafe extern "C" fn OSSL_STORE_load(ctx: *mut StoreCtx) -> *mut StoreInfo {
     ffi::guard(core::ptr::null_mut(), || {
         loop {
-            // SAFETY: contract; the borrow ends before the callback.
             let (info, post, data) = {
+                // SAFETY: contract; the borrow ends before the callback.
                 let Some(c) = (unsafe { store(ctx) }) else {
                     return core::ptr::null_mut();
                 };
@@ -603,8 +616,10 @@ pub unsafe extern "C" fn OSSL_STORE_load(ctx: *mut StoreCtx) -> *mut StoreInfo {
 /// `ctx`: null or a live store.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn OSSL_STORE_eof(ctx: *mut StoreCtx) -> c_int {
-    // SAFETY: contract.
-    ffi::guard(1, || unsafe { store(ctx) }.map_or(1, |c| c_int::from(c.eof)))
+    ffi::guard(1, || {
+        // SAFETY: contract.
+        unsafe { store(ctx) }.map_or(1, |c| c_int::from(c.eof))
+    })
 }
 
 /// `OSSL_STORE_close`.
@@ -685,7 +700,14 @@ unsafe fn get1_key(i: *const StoreInfo, kind: c_int, r: c_int, func: &CStr) -> *
 pub unsafe extern "C" fn OSSL_STORE_INFO_get1_PKEY(i: *const StoreInfo) -> *mut c_void {
     ffi::guard(core::ptr::null_mut(), || {
         // SAFETY: contract forwarded.
-        unsafe { get1_key(i, INFO_PKEY, R_NOT_A_PRIVATE_KEY, c"OSSL_STORE_INFO_get1_PKEY") }
+        unsafe {
+            get1_key(
+                i,
+                INFO_PKEY,
+                R_NOT_A_PRIVATE_KEY,
+                c"OSSL_STORE_INFO_get1_PKEY",
+            )
+        }
     })
 }
 
@@ -698,7 +720,14 @@ pub unsafe extern "C" fn OSSL_STORE_INFO_get1_PKEY(i: *const StoreInfo) -> *mut 
 pub unsafe extern "C" fn OSSL_STORE_INFO_get1_PUBKEY(i: *const StoreInfo) -> *mut c_void {
     ffi::guard(core::ptr::null_mut(), || {
         // SAFETY: contract forwarded.
-        unsafe { get1_key(i, INFO_PUBKEY, R_NOT_A_PUBLIC_KEY, c"OSSL_STORE_INFO_get1_PUBKEY") }
+        unsafe {
+            get1_key(
+                i,
+                INFO_PUBKEY,
+                R_NOT_A_PUBLIC_KEY,
+                c"OSSL_STORE_INFO_get1_PUBKEY",
+            )
+        }
     })
 }
 
@@ -735,7 +764,9 @@ mod tests {
     #[test]
     fn uri_resolution() {
         assert!(matches!(resolve("file:///etc/hosts"), Target::Path(p) if p == "/etc/hosts"));
-        assert!(matches!(resolve("file://localhost/etc/hosts"), Target::Path(p) if p == "/etc/hosts"));
+        assert!(
+            matches!(resolve("file://localhost/etc/hosts"), Target::Path(p) if p == "/etc/hosts")
+        );
         assert!(matches!(resolve("file:rel.pem"), Target::Path(p) if p == "rel.pem"));
         assert!(matches!(resolve("pkcs11:token=x"), Target::Refused));
         assert!(matches!(resolve("http://h/x"), Target::Refused));

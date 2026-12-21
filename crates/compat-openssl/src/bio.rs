@@ -20,8 +20,10 @@
 //! - Null pointers that upstream OpenSSL dereferences (`BIO_puts(b, NULL)`,
 //!   `BIO_gets(b, NULL, n)`): error `passed a null parameter` instead of a
 //!   crash.
-//! - `BIO_new` accepts only OpenTLS methods (no `BIO_meth_new`, no filter
-//!   chains).
+//! - Application methods (`BIO_meth_new`, `meth` module) and chains
+//!   (`BIO_push`) are supported; the only filter is `BIO_f_base64` (`b64`
+//!   module). Reading PEM / DER from a custom or filter BIO pulls up to the
+//!   usual input cap and keeps the unread remainder for the next read.
 //! - Descriptor BIO: no kernel TLS (kTLS), no connection or name resolution
 //!   (`BIO_s_connect`: blocking network call, CLAUDE.md §0.1); PEM / DER
 //!   reading (`PEM_read_bio_*`) is not supported on it.
@@ -1640,7 +1642,10 @@ impl Bio {
         }
         chunk.fill(0);
         let (used, r) = f(all.expose_secret());
-        let rest = all.expose_secret().get(used.min(all.len())..).unwrap_or_default();
+        let rest = all
+            .expose_secret()
+            .get(used.min(all.len())..)
+            .unwrap_or_default();
         wipe(&mut self.unread);
         self.unread = rest.to_vec();
         Some(r)

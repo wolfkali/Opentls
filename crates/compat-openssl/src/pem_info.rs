@@ -197,7 +197,11 @@ unsafe fn info_step(
             out.push(core::mem::replace(cur, X509Info::empty()));
         }
         let Ok(der) = block.decode_public() else {
-            raise!(lib::PEM, PEM_R_BAD_BASE64_DECODE, c"PEM_X509_INFO_read_bio_ex");
+            raise!(
+                lib::PEM,
+                PEM_R_BAD_BASE64_DECODE,
+                c"PEM_X509_INFO_read_bio_ex"
+            );
             return false;
         };
         cur.x509 = cert(&der);
@@ -208,7 +212,11 @@ unsafe fn info_step(
             out.push(core::mem::replace(cur, X509Info::empty()));
         }
         let Ok(der) = block.decode_public() else {
-            raise!(lib::PEM, PEM_R_BAD_BASE64_DECODE, c"PEM_X509_INFO_read_bio_ex");
+            raise!(
+                lib::PEM,
+                PEM_R_BAD_BASE64_DECODE,
+                c"PEM_X509_INFO_read_bio_ex"
+            );
             return false;
         };
         cur.crl = crl(&der);
@@ -219,14 +227,16 @@ unsafe fn info_step(
             out.push(core::mem::replace(cur, X509Info::empty()));
         }
         // SAFETY: contract forwarded.
-        let k = match unsafe { crate::pem::decode_private(block, cb, u, c"PEM_X509_INFO_read_bio_ex") } {
-            Block::Key(k) => k,
-            Block::Stop => return false,
-            Block::Skip => {
-                raise!(lib::PEM, R_ASN1_LIB, c"PEM_X509_INFO_read_bio_ex");
-                return false;
-            }
-        };
+        let k =
+            match unsafe { crate::pem::decode_private(block, cb, u, c"PEM_X509_INFO_read_bio_ex") }
+            {
+                Block::Key(k) => k,
+                Block::Stop => return false,
+                Block::Skip => {
+                    raise!(lib::PEM, R_ASN1_LIB, c"PEM_X509_INFO_read_bio_ex");
+                    return false;
+                }
+            };
         cur.x_pkey = ffi::into_raw(X509Pkey {
             version: 0,
             enc_algor: core::ptr::null_mut(),
@@ -260,7 +270,11 @@ pub unsafe extern "C" fn PEM_X509_INFO_read_bio(
     ffi::guard(core::ptr::null_mut(), || {
         // SAFETY: (a)–(c) null or live BIO, exclusive (contract).
         let Some(bio) = (unsafe { bio_mut(bp) }) else {
-            raise!(lib::PEM, reason::PASSED_NULL_PARAMETER, c"PEM_X509_INFO_read_bio_ex");
+            raise!(
+                lib::PEM,
+                reason::PASSED_NULL_PARAMETER,
+                c"PEM_X509_INFO_read_bio_ex"
+            );
             return core::ptr::null_mut();
         };
         let got = bio.with_input(|input| {
@@ -282,7 +296,11 @@ pub unsafe extern "C" fn PEM_X509_INFO_read_bio(
         let Some(Some(items)) = got else {
             return core::ptr::null_mut();
         };
-        let st = if sk.is_null() { crate::stack::new_stack() } else { sk };
+        let st = if sk.is_null() {
+            crate::stack::new_stack()
+        } else {
+            sk
+        };
         for it in items {
             let p = ffi::into_raw(it);
             // SAFETY: live stack (created above or given), `p` handed over.
@@ -352,12 +370,22 @@ unsafe fn read_bytes(bp: *mut Bio, name: &str, func: &CStr) -> Option<(String, S
                 }
             };
         }
-        raise!(
-            lib::PEM,
-            PEM_R_NO_START_LINE,
-            c"get_name",
-            &format!("Expecting: {name}")
-        );
+        if name == "PARAMETERS" {
+            // `PEM_read_bio_Parameters` goes through the decoders.
+            raise!(
+                lib::DECODER,
+                reason::UNSUPPORTED,
+                c"OSSL_DECODER_from_bio",
+                "No supported data to decode. Input type: PEM"
+            );
+        } else {
+            raise!(
+                lib::PEM,
+                PEM_R_NO_START_LINE,
+                c"get_name",
+                &format!("Expecting: {name}")
+            );
+        }
         (input.len(), None)
     })
     .flatten()
@@ -429,7 +457,8 @@ pub unsafe extern "C" fn PEM_bytes_read_bio_secmem(
 }
 
 /// `d2i_of_void`.
-pub type D2iFn = Option<unsafe extern "C" fn(*mut *mut c_void, *mut *const c_uchar, c_long) -> *mut c_void>;
+pub type D2iFn =
+    Option<unsafe extern "C" fn(*mut *mut c_void, *mut *const c_uchar, c_long) -> *mut c_void>;
 
 /// `PEM_ASN1_read_bio`: first block named `name`, decoded by the caller's
 /// `d2i`.
@@ -479,7 +508,10 @@ pub unsafe extern "C" fn PEM_ASN1_read_bio(
 /// `bp`: live BIO; `x`: null or writable (`*x` null or a key handed
 /// over).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PEM_read_bio_Parameters(bp: *mut Bio, x: *mut *mut EvpPkey) -> *mut EvpPkey {
+pub unsafe extern "C" fn PEM_read_bio_Parameters(
+    bp: *mut Bio,
+    x: *mut *mut EvpPkey,
+) -> *mut EvpPkey {
     const FUNC: &CStr = c"PEM_read_bio_Parameters_ex";
     ffi::guard(core::ptr::null_mut(), || {
         // SAFETY: contract forwarded.
@@ -491,7 +523,12 @@ pub unsafe extern "C" fn PEM_read_bio_Parameters(bp: *mut Bio, x: *mut *mut EvpP
             return core::ptr::null_mut();
         }
         if nm != "EC PARAMETERS" {
-            raise!(lib::PEM, PEM_R_NO_START_LINE, FUNC, &format!("unsupported parameters: {nm}"));
+            raise!(
+                lib::PEM,
+                PEM_R_NO_START_LINE,
+                FUNC,
+                &format!("unsupported parameters: {nm}")
+            );
             return core::ptr::null_mut();
         }
         let curve = match DomainParams::ec_from_der(der.expose_secret()) {

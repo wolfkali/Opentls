@@ -157,10 +157,17 @@ fn load(c: *const LibCtx, name: &[u8], retain: bool) -> *mut Provider {
                 LIB_DSO,
                 DSO_R_LOAD_FAILED,
                 c"dlfcn_load",
-                &format!("filename({so}): {so}: cannot open shared object file: No such file or directory")
+                &format!(
+                    "filename({so}): {so}: cannot open shared object file: No such file or directory"
+                )
             );
             raise!(LIB_DSO, DSO_R_LOAD_FAILED, c"DSO_load");
-            raise!(lib::CRYPTO, R_PROVIDER_INIT, c"provider_init", &format!("name={n}"));
+            raise!(
+                lib::CRYPTO,
+                R_PROVIDER_INIT,
+                c"provider_init",
+                &format!("name={n}")
+            );
             return core::ptr::null_mut();
         }
     };
@@ -257,7 +264,9 @@ pub struct InitSettings {
 /// `OPENSSL_INIT_new`.
 #[unsafe(no_mangle)]
 pub extern "C" fn OPENSSL_INIT_new() -> *mut InitSettings {
-    ffi::guard(core::ptr::null_mut(), || ffi::into_raw(InitSettings::default()))
+    ffi::guard(core::ptr::null_mut(), || {
+        ffi::into_raw(InitSettings::default())
+    })
 }
 
 /// `OPENSSL_INIT_set_config_appname`: 1.

@@ -31,6 +31,8 @@ const OSSL_PARAM_OCTET_PTR: c_uint = 7;
 const OSSL_PARAM_ALLOCATED_END: c_uint = 127;
 /// `CRYPTO_R_PARAM_OF_INCOMPATIBLE_TYPE`.
 const R_INCOMPATIBLE_TYPE: c_int = 129;
+/// `ERR_R_BN_LIB` (common reason).
+const R_BN_LIB: c_int = 3 | (0x2 << 18);
 /// `CRYPTO_R_NO_PARAMS_TO_MERGE`.
 const R_NO_PARAMS_TO_MERGE: c_int = 131;
 /// `OSSL_PARAM_MERGE_LIST_MAX`.
@@ -81,7 +83,13 @@ pub unsafe extern "C" fn OSSL_PARAM_BLD_free(bld: *mut ParamBld) {
 /// # Safety
 ///
 /// `bld`: null or a live builder; `key`: null or a C string.
-unsafe fn push(bld: *mut ParamBld, key: *const c_char, kind: c_uint, value: SecretBytes, size: usize) -> c_int {
+unsafe fn push(
+    bld: *mut ParamBld,
+    key: *const c_char,
+    kind: c_uint,
+    value: SecretBytes,
+    size: usize,
+) -> c_int {
     // SAFETY: (a)–(c) null or live builder, exclusive (contract).
     let Some(b) = (unsafe { ffi::handle_mut(bld) }) else {
         raise!(lib::CRYPTO, reason::PASSED_NULL_PARAMETER, c"param_push");
@@ -118,7 +126,10 @@ fn negate(mag: &[u8], width: usize) -> Vec<u8> {
     let mut v = vec![0u8; width];
     let off = width.saturating_sub(mag.len());
     if let Some(d) = v.get_mut(off..) {
-        d.copy_from_slice(mag.get(mag.len().saturating_sub(width)..).unwrap_or_default());
+        d.copy_from_slice(
+            mag.get(mag.len().saturating_sub(width)..)
+                .unwrap_or_default(),
+        );
     }
     let mut carry = 1u16;
     for b in v.iter_mut().rev() {
@@ -138,7 +149,11 @@ fn negate(mag: &[u8], width: usize) -> Vec<u8> {
 /// `bld`: null or a live builder; `key`: null or a C string; `bn`: null
 /// or a valid `BIGNUM`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn OSSL_PARAM_BLD_push_BN(bld: *mut ParamBld, key: *const c_char, bn: *const Bignum) -> c_int {
+pub unsafe extern "C" fn OSSL_PARAM_BLD_push_BN(
+    bld: *mut ParamBld,
+    key: *const c_char,
+    bn: *const Bignum,
+) -> c_int {
     ffi::guard(0, || {
         // SAFETY: null or valid `BIGNUM` (contract).
         let mag = unsafe { crate::bn::magnitude(bn) }.unwrap_or_default();
@@ -181,14 +196,26 @@ pub unsafe extern "C" fn OSSL_PARAM_BLD_push_utf8_string(
             unsafe { ffi::bytes(buf.cast(), bsize) }
         };
         let Some(s) = s else {
-            raise!(lib::CRYPTO, reason::PASSED_NULL_PARAMETER, c"OSSL_PARAM_BLD_push_utf8_string");
+            raise!(
+                lib::CRYPTO,
+                reason::PASSED_NULL_PARAMETER,
+                c"OSSL_PARAM_BLD_push_utf8_string"
+            );
             return 0;
         };
         let mut v = Vec::with_capacity(s.len() + 1);
         v.extend_from_slice(s);
         v.push(0);
         // SAFETY: contract forwarded.
-        unsafe { push(bld, key, OSSL_PARAM_UTF8_STRING, SecretBytes::from_vec(v), s.len()) }
+        unsafe {
+            push(
+                bld,
+                key,
+                OSSL_PARAM_UTF8_STRING,
+                SecretBytes::from_vec(v),
+                s.len(),
+            )
+        }
     })
 }
 
@@ -208,11 +235,23 @@ pub unsafe extern "C" fn OSSL_PARAM_BLD_push_octet_string(
     ffi::guard(0, || {
         // SAFETY: `buf` readable over `bsize` bytes (contract).
         let Some(s) = (unsafe { ffi::bytes(buf.cast(), bsize) }) else {
-            raise!(lib::CRYPTO, reason::PASSED_NULL_PARAMETER, c"OSSL_PARAM_BLD_push_octet_string");
+            raise!(
+                lib::CRYPTO,
+                reason::PASSED_NULL_PARAMETER,
+                c"OSSL_PARAM_BLD_push_octet_string"
+            );
             return 0;
         };
         // SAFETY: contract forwarded.
-        unsafe { push(bld, key, OSSL_PARAM_OCTET_STRING, SecretBytes::from_slice(s), bsize) }
+        unsafe {
+            push(
+                bld,
+                key,
+                OSSL_PARAM_OCTET_STRING,
+                SecretBytes::from_slice(s),
+                bsize,
+            )
+        }
     })
 }
 
@@ -232,7 +271,11 @@ pub unsafe extern "C" fn OSSL_PARAM_BLD_to_param(bld: *mut ParamBld) -> *mut Oss
     ffi::guard(core::ptr::null_mut(), || {
         // SAFETY: (a)–(c) null or live builder, exclusive (contract).
         let Some(b) = (unsafe { ffi::handle_mut(bld) }) else {
-            raise!(lib::CRYPTO, reason::PASSED_NULL_PARAMETER, c"OSSL_PARAM_BLD_to_param");
+            raise!(
+                lib::CRYPTO,
+                reason::PASSED_NULL_PARAMETER,
+                c"OSSL_PARAM_BLD_to_param"
+            );
             return core::ptr::null_mut();
         };
         let items = core::mem::take(&mut b.items);
@@ -291,14 +334,11 @@ pub unsafe extern "C" fn OSSL_PARAM_BLD_to_param(bld: *mut ParamBld) -> *mut Oss
 ///
 /// `p`: non-null terminated array.
 unsafe fn count(p: *const OsslParam) -> Option<usize> {
-    for i in 0..MAX_WALK {
+    (0..MAX_WALK).find(|&i| {
         // SAFETY: (a) aligned array; (b) `i` does not go past the
-        // terminator, which stops the loop; (c) read only.
-        if unsafe { (*p.wrapping_add(i)).key }.is_null() {
-            return Some(i);
-        }
-    }
-    None
+        // terminator, which stops the search; (c) read only.
+        unsafe { (*p.wrapping_add(i)).key }.is_null()
+    })
 }
 
 /// `OSSL_PARAM_free`: wipes a block built by `OSSL_PARAM_BLD_to_param`,
@@ -362,9 +402,14 @@ unsafe fn locate(p: *const OsslParam, key: *const c_char) -> *const OsslParam {
 ///
 /// See `locate`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn OSSL_PARAM_locate(p: *mut OsslParam, key: *const c_char) -> *mut OsslParam {
-    // SAFETY: contract forwarded.
-    ffi::guard(core::ptr::null_mut(), || unsafe { locate(p, key) }.cast_mut())
+pub unsafe extern "C" fn OSSL_PARAM_locate(
+    p: *mut OsslParam,
+    key: *const c_char,
+) -> *mut OsslParam {
+    ffi::guard(core::ptr::null_mut(), || {
+        // SAFETY: contract forwarded.
+        unsafe { locate(p, key) }.cast_mut()
+    })
 }
 
 /// `OSSL_PARAM_locate_const`.
@@ -373,7 +418,10 @@ pub unsafe extern "C" fn OSSL_PARAM_locate(p: *mut OsslParam, key: *const c_char
 ///
 /// See `locate`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn OSSL_PARAM_locate_const(p: *const OsslParam, key: *const c_char) -> *const OsslParam {
+pub unsafe extern "C" fn OSSL_PARAM_locate_const(
+    p: *const OsslParam,
+    key: *const c_char,
+) -> *const OsslParam {
     // SAFETY: contract forwarded.
     ffi::guard(core::ptr::null(), || unsafe { locate(p, key) })
 }
@@ -410,14 +458,23 @@ unsafe fn sorted(p: *const OsslParam) -> Vec<(Vec<u8>, *const OsslParam)> {
 ///
 /// `p1`, `p2`: null or terminated arrays.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn OSSL_PARAM_merge(p1: *const OsslParam, p2: *const OsslParam) -> *mut OsslParam {
+pub unsafe extern "C" fn OSSL_PARAM_merge(
+    p1: *const OsslParam,
+    p2: *const OsslParam,
+) -> *mut OsslParam {
     ffi::guard(core::ptr::null_mut(), || {
         if p1.is_null() && p2.is_null() {
-            raise!(lib::CRYPTO, reason::PASSED_NULL_PARAMETER, c"OSSL_PARAM_merge");
+            raise!(
+                lib::CRYPTO,
+                reason::PASSED_NULL_PARAMETER,
+                c"OSSL_PARAM_merge"
+            );
             return core::ptr::null_mut();
         }
         // SAFETY: contract forwarded.
-        let (l1, l2) = unsafe { (sorted(p1), sorted(p2)) };
+        let l1 = unsafe { sorted(p1) };
+        // SAFETY: contract forwarded.
+        let l2 = unsafe { sorted(p2) };
         if l1.is_empty() && l2.is_empty() {
             raise!(lib::CRYPTO, R_NO_PARAMS_TO_MERGE, c"OSSL_PARAM_merge");
             return core::ptr::null_mut();
@@ -454,15 +511,18 @@ pub unsafe extern "C" fn OSSL_PARAM_merge(p1: *const OsslParam, p2: *const OsslP
         }
         let size = (out.len() + 1) * core::mem::size_of::<OsslParam>();
         // SAFETY: allocator without precondition.
-        let arr = unsafe { crate::mem::CRYPTO_zalloc(size, core::ptr::null(), 0) }.cast::<OsslParam>();
+        let arr =
+            unsafe { crate::mem::CRYPTO_zalloc(size, core::ptr::null(), 0) }.cast::<OsslParam>();
         if arr.is_null() {
             return core::ptr::null_mut();
         }
         for (n, e) in out.iter().enumerate() {
-            // SAFETY: (a) aligned slots of the new array; (b) `n <
-            // out.len()`; (c) source entries readable (contract), bitwise
+            // SAFETY: (a)–(c) source entry readable (contract); bitwise
             // copy of a plain C structure.
-            unsafe { arr.wrapping_add(n).write(e.read()) };
+            let entry = unsafe { e.read() };
+            // SAFETY: (a) aligned slot of the new array; (b) `n <
+            // out.len()`; (c) array not shared yet.
+            unsafe { arr.wrapping_add(n).write(entry) };
         }
         // The terminator stays zeroed (`OSSL_PARAM_END`).
         arr
@@ -474,7 +534,11 @@ pub unsafe extern "C" fn OSSL_PARAM_merge(p1: *const OsslParam, p2: *const OsslP
 /// # Safety
 ///
 /// `p`: null or a valid entry.
-unsafe fn entry<'a>(p: *const OsslParam, val_null: bool, func: &core::ffi::CStr) -> Option<&'a OsslParam> {
+unsafe fn entry<'a>(
+    p: *const OsslParam,
+    val_null: bool,
+    func: &core::ffi::CStr,
+) -> Option<&'a OsslParam> {
     // SAFETY: (a)–(c) null or valid entry (contract).
     match unsafe { p.as_ref() } {
         Some(e) if !val_null => Some(e),
@@ -502,6 +566,7 @@ pub unsafe extern "C" fn OSSL_PARAM_get_BN(p: *const OsslParam, val: *mut *mut B
         };
         if e.data_type != OSSL_PARAM_UNSIGNED_INTEGER && e.data_type != OSSL_PARAM_INTEGER {
             raise!(lib::CRYPTO, R_INCOMPATIBLE_TYPE, FUNC);
+            raise!(lib::CRYPTO, R_BN_LIB, FUNC);
             return 0;
         }
         if e.data.is_null() || e.data_size > MAX_VALUE {
@@ -528,8 +593,10 @@ pub unsafe extern "C" fn OSSL_PARAM_get_BN(p: *const OsslParam, val: *mut *mut B
             return 0;
         }
         if neg {
-            // SAFETY: `*val` set just above.
-            unsafe { crate::bn::set_negative(val.read()) };
+            // SAFETY: `val` non-null and readable (contract).
+            let bn = unsafe { val.read() };
+            // SAFETY: `*val` set just above to a valid `BIGNUM`.
+            unsafe { crate::bn::set_negative(bn) };
         }
         1
     })

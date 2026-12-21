@@ -147,11 +147,16 @@ static DEFAULT: AtomicPtr<UiMethod> = AtomicPtr::new(core::ptr::null_mut());
 fn openssl_ui() -> &'static UiMethod {
     let m = &OPENSSL_UI;
     if m.reader.load(Ordering::Acquire) == 0 && m.opener.load(Ordering::Acquire) == 0 {
-        m.opener.store(tty_open as SessionFn as usize, Ordering::Release);
-        m.writer.store(tty_write as StringFn as usize, Ordering::Release);
-        m.flusher.store(tty_flush as SessionFn as usize, Ordering::Release);
-        m.reader.store(tty_read as StringFn as usize, Ordering::Release);
-        m.closer.store(tty_close as SessionFn as usize, Ordering::Release);
+        m.opener
+            .store(tty_open as SessionFn as usize, Ordering::Release);
+        m.writer
+            .store(tty_write as StringFn as usize, Ordering::Release);
+        m.flusher
+            .store(tty_flush as SessionFn as usize, Ordering::Release);
+        m.reader
+            .store(tty_read as StringFn as usize, Ordering::Release);
+        m.closer
+            .store(tty_close as SessionFn as usize, Ordering::Release);
     }
     m
 }
@@ -159,11 +164,7 @@ fn openssl_ui() -> &'static UiMethod {
 /// Default method in force.
 pub(crate) fn default_method() -> *const UiMethod {
     let d = DEFAULT.load(Ordering::Acquire);
-    if d.is_null() {
-        openssl_ui()
-    } else {
-        d
-    }
+    if d.is_null() { openssl_ui() } else { d }
 }
 
 /// `UI_STRING`: one prompt and its result.
@@ -277,7 +278,11 @@ pub(crate) enum UiError {
 }
 
 /// Runs `strings` through the method `m` (`UI_process`): 0, -1 or -2.
-fn process(m: *const UiMethod, user_data: *mut c_void, strings: Vec<UiString>) -> (c_int, Vec<UiString>) {
+fn process(
+    m: *const UiMethod,
+    user_data: *mut c_void,
+    strings: Vec<UiString>,
+) -> (c_int, Vec<UiString>) {
     let ptrs: Vec<*mut UiString> = strings.into_iter().map(ffi::into_raw).collect();
     let u = ffi::into_raw(Ui {
         method: m,
@@ -656,7 +661,11 @@ fn set_result(s: &mut UiString, result: &[u8]) -> c_int {
 ///
 /// `s`: null or a live `UI_STRING`; `result`: null or a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn UI_set_result(_u: *mut Ui, s: *mut UiString, result: *const c_char) -> c_int {
+pub unsafe extern "C" fn UI_set_result(
+    _u: *mut Ui,
+    s: *mut UiString,
+    result: *const c_char,
+) -> c_int {
     ffi::guard(-1, || {
         // SAFETY: bounded C string or null (contract).
         let r = unsafe { ffi::cstr_bounded(result, BUFSIZ) };
@@ -749,7 +758,10 @@ unsafe extern "C" fn wrap_read(u: *mut Ui, s: *mut UiString) -> c_int {
 ///
 /// `cb`: null or a `pem_password_cb`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn UI_UTIL_wrap_read_pem_callback(cb: PemPasswordCb, rwflag: c_int) -> *mut UiMethod {
+pub unsafe extern "C" fn UI_UTIL_wrap_read_pem_callback(
+    cb: PemPasswordCb,
+    rwflag: c_int,
+) -> *mut UiMethod {
     ffi::guard(core::ptr::null_mut(), || {
         let m = UiMethod::with(
             c"PEM password callback wrapper",
@@ -762,7 +774,8 @@ pub unsafe extern "C" fn UI_UTIL_wrap_read_pem_callback(cb: PemPasswordCb, rwfla
                 wrap_session as SessionFn as usize,
             ],
         );
-        m.pem_cb.store(cb.map_or(0, |f| f as usize), Ordering::Release);
+        m.pem_cb
+            .store(cb.map_or(0, |f| f as usize), Ordering::Release);
         m.rwflag.store(rwflag, Ordering::Release);
         // The name is static: mark as owned without a leaked name.
         let p = ffi::into_raw(m);
@@ -785,8 +798,10 @@ pub unsafe extern "C" fn UI_UTIL_wrap_read_pem_callback(cb: PemPasswordCb, rwfla
 /// Restores the terminal and closes what was opened.
 fn tty_release(t: Tty) {
     if let Some(saved) = t.saved {
-        // SAFETY: open input stream; attributes read by `tcgetattr`.
-        unsafe { tcsetattr(fileno(t.input), 0, saved.as_ptr()) };
+        // SAFETY: open input stream.
+        let fd = unsafe { fileno(t.input) };
+        // SAFETY: attributes read by `tcgetattr`.
+        unsafe { tcsetattr(fd, 0, saved.as_ptr()) };
     }
     if t.own_in {
         // SAFETY: stream opened by `tty_open`.
@@ -821,8 +836,10 @@ unsafe extern "C" fn tty_open(u: *mut Ui) -> c_int {
             return 0;
         }
         let mut t = [0u8; TERMIOS_SIZE];
-        // SAFETY: open stream; `t` larger than `struct termios`.
-        let saved = (unsafe { tcgetattr(fileno(input), t.as_mut_ptr()) } == 0).then_some(t);
+        // SAFETY: open stream.
+        let fd = unsafe { fileno(input) };
+        // SAFETY: `t` larger than `struct termios`.
+        let saved = (unsafe { tcgetattr(fd, t.as_mut_ptr()) } == 0).then_some(t);
         // SAFETY: live `UI` (callback contract), short borrow.
         match unsafe { ui(u) } {
             Some(x) => {
@@ -881,8 +898,8 @@ unsafe extern "C" fn tty_flush(_u: *mut Ui) -> c_int {
 /// Reads one line (echo off unless `echo`), without its line feed.
 fn read_line(u: *mut Ui, echo: bool) -> Option<SecretBytes> {
     // SAFETY: live `UI` (callers' contract), short borrow.
-    let (input, output, saved) = unsafe { ui(u) }
-        .and_then(|x| x.tty.as_ref().map(|t| (t.input, t.output, t.saved)))?;
+    let (input, output, saved) =
+        unsafe { ui(u) }.and_then(|x| x.tty.as_ref().map(|t| (t.input, t.output, t.saved)))?;
     let hide = !echo && saved.is_some();
     if let (true, Some(mut t)) = (hide, saved) {
         if let Some(word) = t.get_mut(LFLAG_OFFSET..LFLAG_OFFSET + 4) {
@@ -891,16 +908,20 @@ fn read_line(u: *mut Ui, echo: bool) -> Option<SecretBytes> {
             let v = u32::from_ne_bytes(f) & !ECHO;
             word.copy_from_slice(&v.to_ne_bytes());
         }
-        // SAFETY: open stream; attributes from `tcgetattr`.
-        unsafe { tcsetattr(fileno(input), 0, t.as_ptr()) };
+        // SAFETY: open stream.
+        let fd = unsafe { fileno(input) };
+        // SAFETY: attributes from `tcgetattr`.
+        unsafe { tcsetattr(fd, 0, t.as_ptr()) };
     }
     let mut buf = SecretBytes::zeroed(BUFSIZ);
     let size = c_int::try_from(BUFSIZ).unwrap_or(0);
     // SAFETY: open stream, buffer of `BUFSIZ` writable bytes.
     let got = unsafe { fgets(buf.expose_secret_mut().as_mut_ptr().cast(), size, input) };
     if let (true, Some(s)) = (hide, saved) {
-        // SAFETY: open streams; saved attributes.
-        unsafe { tcsetattr(fileno(input), 0, s.as_ptr()) };
+        // SAFETY: open stream.
+        let fd = unsafe { fileno(input) };
+        // SAFETY: saved attributes.
+        unsafe { tcsetattr(fd, 0, s.as_ptr()) };
         // SAFETY: open stream, literal.
         unsafe { fputs(c"\n".as_ptr(), output) };
         // SAFETY: open stream.
@@ -920,7 +941,8 @@ fn read_line(u: *mut Ui, echo: bool) -> Option<SecretBytes> {
 unsafe extern "C" fn tty_read(u: *mut Ui, s: *mut UiString) -> c_int {
     ffi::guard(0, || {
         // SAFETY: live string, short borrow.
-        let Some((kind, flags, verify_of)) = (unsafe { uis(s) }).map(|x| (x.kind, x.flags, x.verify_of))
+        let Some((kind, flags, verify_of)) =
+            (unsafe { uis(s) }).map(|x| (x.kind, x.flags, x.verify_of))
         else {
             return 0;
         };
@@ -950,9 +972,8 @@ unsafe extern "C" fn tty_read(u: *mut Ui, s: *mut UiString) -> c_int {
                 .and_then(|x| x.strings.get(i).copied())
                 // SAFETY: string of the same live `UI`.
                 .and_then(|p| unsafe { uis(p) }.map(|x| x.result.duplicate()));
-            let same = first.is_some_and(|f| {
-                crypto_core::ct::eq(f.expose_secret(), line.expose_secret())
-            });
+            let same =
+                first.is_some_and(|f| crypto_core::ct::eq(f.expose_secret(), line.expose_secret()));
             if !same {
                 if let Some(out) = tty_out(u) {
                     // SAFETY: open stream, literal.
@@ -1000,7 +1021,11 @@ pub unsafe extern "C" fn EVP_read_pw_string(
     ffi::guard(-1, || {
         // SAFETY: bounded C string or null (contract).
         let Some(p) = (unsafe { ffi::cstr(prompt) }) else {
-            raise!(LIB_UI, reason::PASSED_NULL_PARAMETER, c"general_allocate_prompt");
+            raise!(
+                LIB_UI,
+                reason::PASSED_NULL_PARAMETER,
+                c"general_allocate_prompt"
+            );
             return -1;
         };
         let Ok(len) = usize::try_from(length) else {

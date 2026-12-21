@@ -1248,3 +1248,57 @@ The build script now also exports the `i2a_` / `a2i_` prefixes
   with `X509_FILETYPE_DEFAULT` honours `SSL_CERT_FILE` / `SSL_CERT_DIR`.
 - `OCSP_RESPONSE_new` gives an empty response (`OCSP_response_status` -1,
   not encodable until filled), as OpenSSL.
+
+## v1 targets: BIO methods, UI, OSSL_STORE, providers, OSSL_PARAM_BLD, PEM extras (2026-12-21)
+
+83 libcrypto symbols for libcurl, Apache `mod_ssl`, lighttpd, nginx and
+Python. Differential programs: `libcrypto_v1w3_bio.c`,
+`libssl_v1w3_custombio.c`, `libcrypto_v1w3_ui.c`, `libcrypto_v1w3_store.c`,
+`libcrypto_v1w3_params.c`, `libcrypto_v1w3_pem.c`; refusals:
+`policy_v1w3_refusals.c`.
+
+### Implemented
+
+| Group | Symbols | Notes |
+|---|---|---|
+| BIO methods (`bio/meth.rs`) | `BIO_meth_new`, `BIO_meth_free`, `BIO_meth_set_{write,read,puts,gets,ctrl,create,destroy}`, `BIO_set_data`, `BIO_get_data`, `BIO_set_init`, `BIO_set_shutdown`, `BIO_get_shutdown`, `BIO_set_callback_ex`, `BIO_set_callback_arg`, `BIO_get_callback_arg`, `BIO_push` | `bio_lib.c` semantics: `callback_ex` before / after (`BIO_CB_RETURN`, `processed`), -2 + `unsupported method` without a callback, `uninitialized` when `init` is 0, a method without `create` gives an initialised BIO, a failing `create` gives NULL + `ERR_R_INIT_FAIL`, `BIO_free_all` stops at a shared BIO. libssl reads / writes through such BIOs (`SSL_set_bio`) and honours their retry flags |
+| Filter | `BIO_f_base64` | encode / decode (constant-time Base64 of `formats-store`), 64-column lines or `BIO_FLAGS_BASE64_NO_NL`, `BIO_flush` writes the remainder |
+| UI (`ui.rs`) | `UI_create_method`, `UI_destroy_method`, `UI_method_{set,get}_{opener,writer,reader,closer}`, `UI_OpenSSL`, `UI_null`, `UI_get_default_method`, `UI_set_default_method`, `UI_get0_user_data`, `UI_get0_output_string`, `UI_get_string_type`, `UI_get_input_flags`, `UI_get_result_maxsize`, `UI_set_result`, `UI_UTIL_wrap_read_pem_callback`, `EVP_read_pw_string` | `UI_process` order and return values (reader -1: cancelled); `UI_OpenSSL` reads `/dev/tty` (fallback stdin / stderr) with echo off; results in wiped buffers; `EVP_read_pw_string` verification compared in constant time |
+| OSSL_STORE (`store.rs`) | `OSSL_STORE_open`, `OSSL_STORE_open_ex`, `OSSL_STORE_expect`, `OSSL_STORE_load`, `OSSL_STORE_eof`, `OSSL_STORE_close`, `OSSL_STORE_INFO_{get_type,free,get1_CERT,get1_PKEY,get1_PUBKEY}` | `file:` URIs (`file:p`, `file:///p`, `file://localhost/p`) and plain paths; PEM (several objects) or DER; certificates, CRLs, private keys (PBES2 PKCS#8 through the UI method), public keys; decoding by `formats-store` / `pki-x509`. Same sequence as OpenSSL (a final NULL load before `eof`), same errors for a wrong / missing passphrase and for skipped objects under `OSSL_STORE_expect` |
+| Providers (`provider.rs`) | `OSSL_PROVIDER_load`, `_try_load`, `_unload`, `_available`, `OSSL_LIB_CTX_new`, `_free`, `_load_config`, `OPENSSL_INIT_new`, `_free`, `_set_config_appname` | `default` and `base` only (bookkeeping: availability, fallback disabled by an explicit load, as OpenSSL); `OSSL_LIB_CTX_load_config(NULL)` and existing files: 1, nothing applied (conf removed, decisions.md §1.12); a missing file: OpenSSL's three errors |
+| OSSL_PARAM (`params/bld.rs`) | `OSSL_PARAM_BLD_new`, `_free`, `_push_BN`, `_push_utf8_string`, `_push_octet_string`, `_to_param`, `OSSL_PARAM_free`, `_locate`, `_locate_const`, `_merge`, `_get_BN`, `_get_octet_string_ptr` | one block per array, wiped by `OSSL_PARAM_free` (`OSSL_PARAM_ALLOCATED_END` terminator); negative BIGNUMs as signed integers; merge sorted case-insensitively, the second list wins |
+| PEM (`pem_info.rs`) | `PEM_X509_INFO_read_bio`, `X509_INFO_free`, `PEM_bytes_read_bio_secmem`, `PEM_ASN1_read_bio`, `PEM_read_bio_Parameters`, `PEM_write_bio_X509_AUX`, `CRYPTO_secure_clear_free` | `X509_INFO` / `X509_PKEY` with OpenSSL 4.0's public layout, grouped as `pem_info.c`; name matching of `check_pem` (`ANY PRIVATE KEY`, `PARAMETERS`, `X509 CERTIFICATE`…); `PEM_read_bio_Parameters` returns a parameters-only EC key (P-256 / P-384) |
+
+### Refused (`policy_v1w3_refusals.c`)
+
+| Call | OpenSSL | OpenTLS |
+|---|---|---|
+| `OSSL_PROVIDER_load` / `_try_load` of `legacy`, `fips` or any other name | loads the module | NULL with the errors of a missing module (`DSO ... cannot open shared object file`, `reason(37)` `name=<n>`) |
+| `PEM_read_bio_DHparams`, `PEM_read_DHparams` (nginx `ssl_dhparam`, Python) | DH parameters | NULL; a `DH PARAMETERS` block: `EVP_R_UNSUPPORTED` with the DH policy text (decisions.md §1.28); no block: OpenSSL's `no start line` |
+| `PEM_read_bio_Parameters` on DH or non-base EC parameters (secp256k1…) | key parameters | NULL, policy text |
+| Legacy PEM encryption (`Proc-Type: 4,ENCRYPTED`) in `PEM_bytes_read_bio_secmem` / `PEM_X509_INFO_read_bio` | decrypts with `EVP_BytesToKey` | 0 / NULL, policy text (CLAUDE.md §0.2) |
+| `OSSL_STORE_open` on another scheme (`http:`, `pkcs11:`…) | provider loaders | NULL, OpenSSL's "No store loader found" error |
+
+### Deviations
+
+- `OSSL_STORE_open` without a UI method cannot ask for a passphrase
+  ("No password method specified", as OpenSSL): the default UI method is
+  never used by the store. `PEM_read_bio_*` with a NULL callback still do
+  not read the terminal (see the PEM section).
+- A failed passphrase prompt in OSSL_STORE is asked three times (as
+  OpenSSL 4.0's decoder chain); only the last attempt's errors are kept.
+- Directory URIs list the entries (`OSSL_STORE_INFO_NAME`) but do not
+  reproduce OpenSSL's per-entry errors; `OSSL_STORE_INFO_get1_NAME` is not
+  exported.
+- `OSSL_PARAM_BLD_to_param` copies the keys into the block (OpenSSL keeps
+  the caller's key pointers).
+- `PEM_write_bio_X509_AUX` writes the certificate without trust / alias
+  data (OpenTLS keeps none); `PEM_ASN1_read_bio` and
+  `PEM_bytes_read_bio_secmem` ignore the password callback (legacy PEM
+  encryption is refused).
+- `X509_INFO.enc_data` / `enc_cipher` are never set.
+- libssl calls `BIO_flush` on the write BIO after handshake flights and
+  alerts, not after application data records, as OpenSSL (buffering BIOs
+  such as `mod_ssl`'s rely on it).
+- `ERR_error_string_n` prints an unknown reason without its flags
+  (`reason(37)`, not `reason(524325)`), as OpenSSL.

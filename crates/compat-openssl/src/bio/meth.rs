@@ -252,7 +252,19 @@ pub(super) unsafe fn read_any(b: *mut Bio, out: *mut u8, len: usize) -> (c_int, 
     }
     if let Some(cb) = v.cb {
         // SAFETY: callback with the `BIO_CB_READ` arguments; no borrow held.
-        let r = unsafe { call(cb, b, CB_READ, out.cast(), len, 0, 0, 1, core::ptr::null_mut()) };
+        let r = unsafe {
+            call(
+                cb,
+                b,
+                CB_READ,
+                out.cast(),
+                len,
+                0,
+                0,
+                1,
+                core::ptr::null_mut(),
+            )
+        };
         if r <= 0 {
             return (narrow(r), 0);
         }
@@ -912,8 +924,10 @@ pub unsafe extern "C" fn BIO_get_data(a: *mut Bio) -> *mut c_void {
 /// `a`: null or a live BIO.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn BIO_set_init(a: *mut Bio, init: c_int) {
-    // SAFETY: contract forwarded.
-    ffi::guard((), || unsafe { with(a, |b| b.init = init != 0) }.unwrap_or(()));
+    ffi::guard((), || {
+        // SAFETY: contract forwarded.
+        unsafe { with(a, |b| b.init = init != 0) }.unwrap_or(())
+    });
 }
 
 /// `BIO_set_shutdown`.
@@ -923,8 +937,10 @@ pub unsafe extern "C" fn BIO_set_init(a: *mut Bio, init: c_int) {
 /// `a`: null or a live BIO.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn BIO_set_shutdown(a: *mut Bio, shut: c_int) {
-    // SAFETY: contract forwarded.
-    ffi::guard((), || unsafe { with(a, |b| b.shutdown = shut) }.unwrap_or(()));
+    ffi::guard((), || {
+        // SAFETY: contract forwarded.
+        unsafe { with(a, |b| b.shutdown = shut) }.unwrap_or(())
+    });
 }
 
 /// `BIO_get_shutdown`.

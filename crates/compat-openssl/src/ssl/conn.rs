@@ -1336,7 +1336,10 @@ impl Inner {
                 IoOutcome::WouldBlock => return Err(Stop::WantWrite),
             }
         }
-        if bio_flush && wrote && let Io::Bio(b) = self.wio {
+        if bio_flush
+            && wrote
+            && let Io::Bio(b) = self.wio
+        {
             // `BIO_flush` after the records are written, as OpenSSL's
             // `statem_flush`: application BIOs (Apache `mod_ssl`) buffer
             // until then. A flush asking for a retry is a `WANT_WRITE`.

@@ -105,7 +105,10 @@ fn drain(b: &mut Bio, next: *mut Bio) -> Result<(), bool> {
         // SAFETY: `next` is the next BIO of the chain, a live object distinct
         // from `b`.
         let (r, n) = unsafe { write_any(next, Some(&pending), pending.len()) };
-        let rest = pending.get(n.min(pending.len())..).unwrap_or_default().to_vec();
+        let rest = pending
+            .get(n.min(pending.len())..)
+            .unwrap_or_default()
+            .to_vec();
         let mut pending = pending;
         super::wipe(&mut pending);
         if let Some(st) = state(b) {
