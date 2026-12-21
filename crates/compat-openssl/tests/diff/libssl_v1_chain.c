@@ -4,7 +4,10 @@
  * add1_chain_cert, SSL_set0_chain), as nginx uses them: an empty stack
  * for a leaf-only certificate file, NULL to clear. Then a handshake
  * whose server sends leaf + intermediate set by set1_chain; the client
- * prints the length of the received chain.
+ * prints the length of the received chain. Then SSL_CTX_build_cert_chain and,
+ * as lighttpd does from its certificate callback, SSL_use_certificate +
+ * SSL_set1_chain_cert_store + SSL_build_cert_chain (with and without
+ * SSL_BUILD_CHAIN_FLAG_NO_ROOT).
  */
 #include <stdio.h>
 #include <string.h>
@@ -37,6 +40,24 @@ static X509 *make_cert(EVP_PKEY *k, EVP_PKEY *signer, const char *cn, const char
     X509_EXTENSION_free(e);
     X509_sign(c, signer, EVP_sha256());
     return c;
+}
+
+static X509 *g_leaf, *g_inter;
+static EVP_PKEY *g_lk;
+static long g_flags, g_rv;
+
+static int cert_cb(SSL *s, void *arg)
+{
+    (void)arg;
+    X509_STORE *st = X509_STORE_new();
+    X509_STORE_add_cert(st, g_inter);
+    SSL_use_certificate(s, g_leaf);
+    SSL_use_PrivateKey(s, g_lk);
+    SSL_set1_chain_cert_store(s, st);
+    g_rv = SSL_build_cert_chain(s, g_flags);
+    SSL_set0_chain_cert_store(s, NULL);
+    X509_STORE_free(st);
+    return g_rv == 1;
 }
 
 static int pump(SSL *cl, SSL *sv)
@@ -89,6 +110,38 @@ int main(void)
         }
     SSL_free(cl);
     SSL_free(sv);
+
+    /* Context-level chain building from the trust store. */
+    X509_STORE_add_cert(SSL_CTX_get_cert_store(sc), inter);
+    SSL_CTX_clear_chain_certs(sc);
+    printf("CTX_build_cert_chain %ld\n", (long)SSL_CTX_build_cert_chain(sc, 0));
+
+    /* Certificate callback (lighttpd). */
+    g_leaf = leaf;
+    g_inter = inter;
+    g_lk = lk;
+    long fl[2] = {0, SSL_BUILD_CHAIN_FLAG_NO_ROOT | SSL_BUILD_CHAIN_FLAG_IGNORE_ERROR |
+                         SSL_BUILD_CHAIN_FLAG_CLEAR_ERROR};
+    for (int f = 0; f < 2; f++) {
+        SSL_CTX *sc2 = SSL_CTX_new(TLS_server_method());
+        SSL_CTX_set_cert_cb(sc2, cert_cb, NULL);
+        g_flags = fl[f];
+        SSL *c2 = SSL_new(cc), *s2 = SSL_new(sc2);
+        BIO *a2 = BIO_new(BIO_s_mem()), *b2 = BIO_new(BIO_s_mem());
+        BIO_up_ref(a2);
+        BIO_up_ref(b2);
+        SSL_set_bio(c2, a2, b2);
+        SSL_set_bio(s2, b2, a2);
+        SSL_set_connect_state(c2);
+        SSL_set_accept_state(s2);
+        int h = pump(c2, s2);
+        STACK_OF(X509) *g = SSL_get_peer_cert_chain(c2);
+        printf("cert_cb flags %ld: build %ld handshake %d chain length %d\n", g_flags, g_rv, h,
+               g ? sk_X509_num(g) : -1);
+        SSL_free(c2);
+        SSL_free(s2);
+        SSL_CTX_free(sc2);
+    }
     SSL_CTX_free(sc);
     SSL_CTX_free(cc);
     X509_free(leaf);

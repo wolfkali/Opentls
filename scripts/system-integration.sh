@@ -30,7 +30,8 @@
 #   --strict              GAP counts as a failure;
 #   --keep                keep the working directory (certificates, logs).
 # Environment: INTEG_DIR (working directory, default: mktemp -d), INTEG_ONLY
-# (groups to run: curl python server nginx other online), NGINX_BIN,
+# (groups to run: curl python server nginx lighttpd httpd other online),
+# NGINX_BIN, LIGHTTPD_BIN, LIGHTTPD_MODDIR, HTTPD_BIN, MOD_SSL,
 # CARGO_TARGET_DIR (as scripts/build-libssl.sh).
 # Prerequisite: target/opentls built (scripts/build-libssl.sh). No root, no
 # package installation; every server started is killed on exit.
@@ -478,7 +479,12 @@ case("get_ciphers", ciphers)
 def options():
     c = ssl.create_default_context()
     need = ssl.OP_NO_SSLv2 | ssl.OP_NO_SSLv3 | ssl.OP_NO_COMPRESSION
-    return expect(c.options & need == need and c.minimum_version >= ssl.TLSVersion.TLSv1_2,
+    # OpenTLS: no openssl.cnf crypto policy, minimum_version reads back as
+    # MINIMUM_SUPPORTED like OpenSSL without configuration; OpenTLS never
+    # negotiates below TLS 1.2 (TLS 1.2 itself only on explicit request).
+    low_ok = c.minimum_version >= ssl.TLSVersion.TLSv1_2 or (
+        under == "opentls" and c.minimum_version == ssl.TLSVersion.MINIMUM_SUPPORTED)
+    return expect(c.options & need == need and low_ok,
                   f"options={c.options!r} minimum={c.minimum_version!r}")
 case("SSLContext options / minimum_version", options)
 def peercert():
@@ -625,12 +631,27 @@ server_cases() {
         grep -q 'version=TLSv1.3' <<< "$out" && ok "system curl -> python server under test TLS 1.3" \
             || fail "system curl -> python server under test TLS 1.3" "$out"
         out=$("${scu[@]}" --tlsv1.2 --tls-max 1.2 "https://localhost:$p/s" 2>&1)
-        grep -q 'version=TLSv1.2' <<< "$out" && ok "system curl -> python server under test TLS 1.2" \
-            || fail "system curl -> python server under test TLS 1.2" "$out"
+        if [[ $under == opentls ]]; then
+            # TLS 1.2 only on explicit request (decisions.md §1.18); the
+            # system OpenSSL gets TLSv1.2 from the Fedora crypto policy.
+            grep -q 'version=' <<< "$out" \
+                && fail "python server under test: TLS 1.2 refused by default" "$out" \
+                || ok "python server under test: TLS 1.2 refused by default"
+        else
+            grep -q 'version=TLSv1.2' <<< "$out" && ok "system curl -> python server under test TLS 1.2" \
+                || fail "system curl -> python server under test TLS 1.2" "$out"
+        fi
         out=$(echo | sys openssl s_client -tls1_1 -connect "127.0.0.1:$p" 2>&1)
         grep -qE 'alert|error|no protocols' <<< "$out" && ! grep -q 'Protocol *: TLSv1.1' <<< "$out" \
             && ok "python server under test refuses TLS 1.1" \
             || fail "python server under test refuses TLS 1.1" "$(tail -2 <<< "$out")"
+        stop "$HPID"
+        p=$(free_port)
+        httpsd ut "$p" ec min=TLSv1_2
+        out=$("${scu[@]}" --tlsv1.2 --tls-max 1.2 "https://localhost:$p/s" 2>&1)
+        grep -q 'version=TLSv1.2' <<< "$out" \
+            && ok "system curl -> python server under test TLS 1.2 (minimum_version=TLSv1_2)" \
+            || fail "system curl -> python server under test TLS 1.2 (minimum_version=TLSv1_2)" "$out"
         stop "$HPID"
         local mode
         for mode in required optional; do
@@ -820,6 +841,170 @@ nginx_cases() {
     fi
 }
 
+# --- lighttpd and Apache httpd under test (server side) -------------------------
+# Same pattern as nginx: binaries from $LIGHTTPD_BIN (module directory
+# $LIGHTTPD_MODDIR, must contain mod_openssl.so) and $HTTPD_BIN + $MOD_SSL
+# (default: /usr/sbin/httpd and its module directory). Several workers.
+# resume_check NAME PORT TLS-VERSION [SNI]: ticket resumption, 4 reconnections.
+resume_check() {
+    local name=$1 port=$2 v=$3 out i reused=0
+    printf 'GET / HTTP/1.0\r\n\r\n' | sc -quiet -tls${v/./_} -CAfile "$pki/ca.pem" \
+        -sess_out "$work/sess-$port-$v.pem" -connect "localhost:$port" > /dev/null 2>&1
+    for i in 1 2 3 4; do
+        out=$(printf 'GET / HTTP/1.0\r\n\r\n' | sc -tls${v/./_} -CAfile "$pki/ca.pem" \
+            -sess_in "$work/sess-$port-$v.pem" -connect "localhost:$port" 2>&1)
+        grep -q '^Reused' <<< "$out" && reused=$((reused + 1))
+    done
+    ((reused == 4)) && ok "$name resumption TLS $v (4/4)" || fail "$name resumption TLS $v (4/4)" "$reused/4 reused"
+}
+lighttpd_cases() {
+    local bin=${LIGHTTPD_BIN:-$(command -v lighttpd 2> /dev/null)}
+    local moddir=${LIGHTTPD_MODDIR:-/usr/lib64/lighttpd}
+    [[ -n $bin && -x $bin && -e $moddir/mod_openssl.so ]] \
+        || { skip "lighttpd" "not installed (set LIGHTTPD_BIN, LIGHTTPD_MODDIR)"; return; }
+    can_load "lighttpd mod_openssl" "$moddir/mod_openssl.so" "$bin" -v || return
+    local d=$work/lighttpd p out scu=(sys curl -sS --max-time 20 --cacert "$pki/ca.pem")
+    mkdir -p "$d/www"
+    echo "lighttpd-ok" > "$d/www/index.html"
+    p=$(free_port)
+    cat > "$d/lighttpd.conf" << EOF
+server.modules = ("mod_openssl")
+server.document-root = "$d/www"
+server.bind = "127.0.0.1"
+server.port = $p
+server.errorlog = "$d/error.log"
+server.max-worker = 4
+index-file.names = ("index.html")
+ssl.engine = "enable"
+ssl.pemfile = "$pki/ec.pem"
+ssl.privkey = "$pki/ec.key"
+ssl.ca-file = "$pki/ca.pem"
+ssl.openssl.ssl-conf-cmd = ("MinProtocol" => "TLSv1.2")
+\$HTTP["host"] == "sni.test" {
+    ssl.pemfile = "$pki/sni.pem"
+    ssl.privkey = "$pki/sni.key"
+}
+\$HTTP["url"] =~ "^/mtls" {
+    ssl.verifyclient.activate = "enable"
+    ssl.verifyclient.enforce = "enable"
+}
+EOF
+    ut "$bin" -D -f "$d/lighttpd.conf" -m "$moddir" > "$d/start.log" 2>&1 &
+    pids+=($!)
+    local lp=$!
+    if ! wait_port "$p"; then
+        fail "lighttpd starts (4 workers)" "$(tail -3 "$d/start.log" "$d/error.log" 2> /dev/null | tr '\n' ' ')"
+        stop "$lp"
+        return
+    fi
+    ok "lighttpd starts (4 workers)"
+    out=$("${scu[@]}" "https://localhost:$p/" 2>&1)
+    [[ $out == lighttpd-ok ]] && ok "system curl -> lighttpd under test TLS 1.3" \
+        || fail "system curl -> lighttpd under test TLS 1.3" "$out"
+    out=$("${scu[@]}" --tlsv1.2 --tls-max 1.2 "https://localhost:$p/" 2>&1)
+    [[ $out == lighttpd-ok ]] && ok "system curl -> lighttpd under test TLS 1.2" \
+        || fail "system curl -> lighttpd under test TLS 1.2" "$out"
+    out=$("${scu[@]}" --resolve "sni.test:$p:127.0.0.1" "https://sni.test:$p/" 2>&1)
+    [[ $out == lighttpd-ok ]] && ok "lighttpd under test SNI certificate" \
+        || fail "lighttpd under test SNI certificate" "$out"
+    resume_check "lighttpd under test" "$p" 1.3
+    resume_check "lighttpd under test" "$p" 1.2
+    out=$(echo | sc -tls1_1 -connect "127.0.0.1:$p" 2>&1)
+    ! grep -q 'Protocol *: TLSv1.1' <<< "$out" && ok "lighttpd under test refuses TLS 1.1" \
+        || fail "lighttpd under test refuses TLS 1.1" "$(tail -2 <<< "$out")"
+    stop "$lp"
+}
+httpd_cases() {
+    local bin=${HTTPD_BIN:-$(command -v httpd 2> /dev/null)}
+    local mods=/usr/lib64/httpd/modules
+    local modssl=${MOD_SSL:-$mods/mod_ssl.so}
+    [[ -n $bin && -x $bin && -e $modssl && -e $mods/mod_mpm_event.so ]] \
+        || { skip "Apache httpd" "not installed (set HTTPD_BIN, MOD_SSL)"; return; }
+    can_load "Apache mod_ssl" "$modssl" "$bin" -v || return
+    local d=$work/httpd p out scu=(sys curl -sS --max-time 20 --cacert "$pki/ca.pem")
+    mkdir -p "$d/www/pha" "$d/logs"
+    echo "httpd-ok" > "$d/www/index.html"
+    echo "httpd-pha-ok" > "$d/www/pha/index.html"
+    p=$(free_port)
+    local m
+    {
+        for m in mpm_event unixd authz_core socache_shmcb dir mime log_config; do
+            echo "LoadModule ${m}_module $mods/mod_$m.so"
+        done
+        echo "LoadModule ssl_module $modssl"
+        cat << EOF
+ServerRoot "$d"
+DefaultRuntimeDir "$d"
+PidFile "$d/httpd.pid"
+Mutex file:$d default
+ErrorLog "$d/error.log"
+LogLevel warn ssl:info
+Listen 127.0.0.1:$p
+ServerName localhost
+StartServers 2
+ServerLimit 2
+ThreadsPerChild 4
+MaxRequestWorkers 8
+DocumentRoot "$d/www"
+DirectoryIndex index.html
+TypesConfig /dev/null
+SSLSessionCache "shmcb:$d/scache(512000)"
+SSLProtocol -all +TLSv1.2 +TLSv1.3
+SSLCACertificateFile "$pki/ca.pem"
+<VirtualHost 127.0.0.1:$p>
+    ServerName localhost
+    SSLEngine on
+    SSLCertificateFile "$pki/ec.pem"
+    SSLCertificateKeyFile "$pki/ec.key"
+    <Location "/pha/">
+        SSLVerifyClient require
+        SSLVerifyDepth 2
+    </Location>
+</VirtualHost>
+<VirtualHost 127.0.0.1:$p>
+    ServerName sni.test
+    SSLEngine on
+    SSLCertificateFile "$pki/sni.pem"
+    SSLCertificateKeyFile "$pki/sni.key"
+</VirtualHost>
+EOF
+    } > "$d/httpd.conf"
+    ut "$bin" -d "$d" -f "$d/httpd.conf" -DFOREGROUND > "$d/start.log" 2>&1 &
+    pids+=($!)
+    local hp=$!
+    if ! wait_port "$p"; then
+        fail "Apache httpd starts (event MPM, 2 processes)" \
+            "$(tail -3 "$d/start.log" "$d/error.log" 2> /dev/null | tr '\n' ' ')"
+        stop "$hp"
+        return
+    fi
+    ok "Apache httpd starts (event MPM, 2 processes)"
+    out=$("${scu[@]}" "https://localhost:$p/" 2>&1)
+    [[ $out == httpd-ok ]] && ok "system curl -> Apache httpd under test TLS 1.3" \
+        || fail "system curl -> Apache httpd under test TLS 1.3" "$out"
+    out=$("${scu[@]}" --tlsv1.2 --tls-max 1.2 "https://localhost:$p/" 2>&1)
+    [[ $out == httpd-ok ]] && ok "system curl -> Apache httpd under test TLS 1.2" \
+        || fail "system curl -> Apache httpd under test TLS 1.2" "$out"
+    out=$("${scu[@]}" --resolve "sni.test:$p:127.0.0.1" "https://sni.test:$p/" 2>&1)
+    [[ $out == httpd-ok ]] && ok "Apache httpd under test SNI virtual host" \
+        || fail "Apache httpd under test SNI virtual host" "$out"
+    resume_check "Apache httpd under test" "$p" 1.3
+    resume_check "Apache httpd under test" "$p" 1.2
+    # Per-directory client certificate: post-handshake authentication in TLS 1.3.
+    out=$(printf 'GET /pha/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' \
+        | sc -quiet -tls1_3 -enable_pha -cert "$pki/client.pem" -key "$pki/client.key" \
+            -CAfile "$pki/ca.pem" -connect "localhost:$p" 2>&1)
+    grep -q 'httpd-pha-ok' <<< "$out" && ok "Apache httpd under test per-directory client certificate (TLS 1.3 PHA)" \
+        || fail "Apache httpd under test per-directory client certificate (TLS 1.3 PHA)" "$(head -3 <<< "$out" | tr '\n' ' ')"
+    out=$("${scu[@]}" -o /dev/null -w '%{http_code}' "https://localhost:$p/pha/" 2>&1)
+    [[ $out != 200 ]] && ok "Apache httpd under test /pha/ without certificate refused" \
+        || fail "Apache httpd under test /pha/ without certificate refused" "$out"
+    out=$(echo | sc -tls1_1 -connect "127.0.0.1:$p" 2>&1)
+    ! grep -q 'Protocol *: TLSv1.1' <<< "$out" && ok "Apache httpd under test refuses TLS 1.1" \
+        || fail "Apache httpd under test refuses TLS 1.1" "$(tail -2 <<< "$out")"
+    stop "$hp"
+}
+
 # --- Other programs that use libcrypto --------------------------------------------
 other_cases() {
     if have rsync && can_load rsync /usr/bin/rsync rsync --version; then
@@ -873,7 +1058,7 @@ online_cases() {
 }
 
 # INTEG_ONLY="nginx python…": run only these groups of cases.
-for g in curl python server nginx other online; do
+for g in curl python server nginx lighttpd httpd other online; do
     [[ -z ${INTEG_ONLY:-} || " $INTEG_ONLY " == *" $g "* ]] && "${g}_cases"
 done
 
