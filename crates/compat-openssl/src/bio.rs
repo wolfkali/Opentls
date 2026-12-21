@@ -32,6 +32,9 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use crate::err::{lib, raise, reason};
 use crate::ffi;
 
+pub mod b64;
+pub mod meth;
+
 // ---------------------------------------------------------------------------
 // Constants from `<openssl/bio.h>`
 // ---------------------------------------------------------------------------
@@ -227,6 +230,10 @@ enum Kind {
     DgramPair,
     /// `BIO_s_datagram` (socket UDP).
     Datagram,
+    /// Application method (`BIO_meth_new`): C callbacks.
+    Custom,
+    /// `BIO_f_base64` filter.
+    Base64,
 }
 
 /// `BIO_METHOD` (static object).
@@ -237,6 +244,8 @@ pub struct BioMethod {
     name: &'static CStr,
     /// Nature.
     kind: Kind,
+    /// Callbacks of an application method (empty for OpenTLS methods).
+    cbs: meth::Callbacks,
 }
 
 /// `BIO_TYPE_MEM`.
@@ -255,18 +264,21 @@ static MEM: BioMethod = BioMethod {
     type_: TYPE_MEM,
     name: c"memory buffer",
     kind: Kind::Mem,
+    cbs: meth::Callbacks::new(),
 };
 /// "Secure" memory method.
 static SECMEM: BioMethod = BioMethod {
     type_: TYPE_MEM,
     name: c"secure memory buffer",
     kind: Kind::SecMem,
+    cbs: meth::Callbacks::new(),
 };
 /// File method.
 static FILE: BioMethod = BioMethod {
     type_: TYPE_FILE,
     name: c"FILE pointer",
     kind: Kind::File,
+    cbs: meth::Callbacks::new(),
 };
 
 /// Socket method.
@@ -274,12 +286,14 @@ static SOCKET: BioMethod = BioMethod {
     type_: TYPE_SOCKET,
     name: c"socket",
     kind: Kind::Socket,
+    cbs: meth::Callbacks::new(),
 };
 /// File descriptor method.
 static FD: BioMethod = BioMethod {
     type_: TYPE_FD,
     name: c"file descriptor",
     kind: Kind::Fd,
+    cbs: meth::Callbacks::new(),
 };
 
 /// Datagram pair method.
@@ -287,6 +301,7 @@ static DGRAM_PAIR: BioMethod = BioMethod {
     type_: 26 | 0x0400,
     name: c"BIO dgram pair",
     kind: Kind::DgramPair,
+    cbs: meth::Callbacks::new(),
 };
 
 /// Datagram socket method.
@@ -294,11 +309,12 @@ static DATAGRAM: BioMethod = BioMethod {
     type_: 21 | 0x0400 | TYPE_DESCRIPTOR,
     name: c"datagram socket",
     kind: Kind::Datagram,
+    cbs: meth::Callbacks::new(),
 };
 
 /// OpenTLS method designated by `p`, recognized by its address.
 fn method(p: *const BioMethod) -> Option<&'static BioMethod> {
-    [&MEM, &SECMEM, &FILE, &SOCKET, &FD, &DATAGRAM]
+    [&MEM, &SECMEM, &FILE, &SOCKET, &FD, &DATAGRAM, &b64::BASE64]
         .into_iter()
         .find(|m| core::ptr::eq(*m, p))
 }
@@ -516,6 +532,10 @@ enum Io {
     Dgram(DgramEnd),
     /// Datagram socket.
     Udp(Udp),
+    /// Application method: the state lives behind `BIO_get_data`.
+    Custom,
+    /// Base64 filter.
+    B64(b64::B64),
 }
 
 /// State of a datagram socket BIO (`bss_dgram.c`, reduced).
@@ -592,6 +612,17 @@ pub struct Bio {
     num_write: u64,
     /// Support.
     io: Io,
+    /// Application data (`BIO_set_data`).
+    data: *mut c_void,
+    /// Next BIO of the chain (`BIO_push`), one reference held by the chain.
+    next: *mut Bio,
+    /// `BIO_set_callback_ex` (address of the C function, 0: none).
+    callback_ex: usize,
+    /// `BIO_set_callback_arg`.
+    cb_arg: *mut c_char,
+    /// Bytes read ahead by a PEM / DER reading of a stream BIO and not
+    /// consumed: served first by the next reads (wiped).
+    unread: Vec<u8>,
 }
 
 impl Drop for Bio {
@@ -623,7 +654,10 @@ impl Drop for Bio {
                     unsafe { close(u.fd) };
                 }
             }
+            Io::Custom => {}
+            Io::B64(st) => st.wipe(),
         }
+        wipe(&mut self.unread);
     }
 }
 
@@ -655,6 +689,8 @@ impl Bio {
                 0,
                 0,
             ),
+            Kind::Custom => (Io::Custom, false, 0, 0),
+            Kind::Base64 => (Io::B64(b64::B64::default()), true, 0, 0),
         };
         Self {
             refs: AtomicU32::new(1),
@@ -666,6 +702,11 @@ impl Bio {
             num_read: 0,
             num_write: 0,
             io,
+            data: core::ptr::null_mut(),
+            next: core::ptr::null_mut(),
+            callback_ex: 0,
+            cb_arg: core::ptr::null_mut(),
+            unread: Vec::new(),
         }
     }
 
@@ -790,6 +831,10 @@ impl Bio {
                 }
                 c_int::try_from(n).unwrap_or(c_int::MAX)
             }
+            // Application methods are dispatched by `meth::read_any`.
+            Io::Custom => -2,
+            // SAFETY: `out` null or writable over `outl` bytes (contract).
+            Io::B64(_) => unsafe { b64::read(self, out, outl) },
         }
     }
 
@@ -885,6 +930,9 @@ impl Bio {
                 q.items.push_back(src.to_vec());
                 inl
             }
+            // Application methods are dispatched by `meth::write_any`.
+            Io::Custom => -2,
+            Io::B64(_) => b64::write(self, src, inl),
         }
     }
 
@@ -1039,6 +1087,8 @@ impl Bio {
             Io::Desc(_) => self.desc_ctrl(cmd, num, ptr),
             Io::Dgram(_) => self.dgram_ctrl(cmd),
             Io::Udp(_) => self.udp_ctrl(cmd, num, ptr),
+            Io::Custom => 0,
+            Io::B64(_) => b64::ctrl(self, cmd, num, ptr),
         }
     }
 
@@ -1329,9 +1379,12 @@ impl Bio {
                 if !ptr.is_null() {
                     let f = match self.io {
                         Io::File(f) => f,
-                        Io::Mem(_) | Io::Desc(_) | Io::Dgram(_) | Io::Udp(_) => {
-                            core::ptr::null_mut()
-                        }
+                        Io::Mem(_)
+                        | Io::Desc(_)
+                        | Io::Dgram(_)
+                        | Io::Udp(_)
+                        | Io::Custom
+                        | Io::B64(_) => core::ptr::null_mut(),
                     };
                     // SAFETY: `ptr`: writable `FILE **` (contract).
                     unsafe { ffi::set(ptr.cast::<*mut CFile>(), f) };
@@ -1459,6 +1512,11 @@ impl Bio {
                 let s = unsafe { core::slice::from_raw_parts(buf.cast::<u8>(), cap) };
                 c_int::try_from(s.iter().position(|&b| b == 0).unwrap_or(cap)).unwrap_or(0)
             }
+            Io::Custom | Io::B64(_) => {
+                // No `bgets` (application methods: `meth::gets_any`).
+                raise!(lib::BIO, R_UNSUPPORTED_METHOD, c"BIO_gets");
+                -2
+            }
             Io::Desc(_) | Io::Dgram(_) | Io::Udp(_) if self.method.kind != Kind::Fd => {
                 // `sock` and `dgram_pair` have no `bgets`.
                 raise!(lib::BIO, R_UNSUPPORTED_METHOD, c"BIO_gets");
@@ -1550,7 +1608,42 @@ impl Bio {
                 raise!(lib::BIO, R_UNSUPPORTED_METHOD, c"bio_read_intern");
                 None
             }
+            Io::Custom | Io::B64(_) => self.with_stream_input(f),
         }
+    }
+
+    /// [`Bio::with_input`] for a stream (application method, filter): reads
+    /// up to the end (or a retry), hands everything to `f`, and keeps the
+    /// unconsumed bytes for the next reads.
+    fn with_stream_input<R>(&mut self, f: impl FnOnce(&[u8]) -> (usize, R)) -> Option<R> {
+        let p: *mut Self = self;
+        let mut all = crypto_core::secret::SecretBytes::zeroed(0);
+        let mut chunk = [0u8; 4096];
+        loop {
+            // SAFETY: `p` comes from `self`, not used otherwise meanwhile
+            // (application callbacks receive it as their `BIO *`); `chunk`
+            // writable.
+            let (r, n) = unsafe { meth::read_any(p, chunk.as_mut_ptr(), chunk.len()) };
+            if r <= 0 || n == 0 {
+                break;
+            }
+            let mut grown = crypto_core::secret::SecretBytes::zeroed(all.len() + n);
+            let dst = grown.expose_secret_mut();
+            dst.get_mut(..all.len())?
+                .copy_from_slice(all.expose_secret());
+            dst.get_mut(all.len()..)?.copy_from_slice(chunk.get(..n)?);
+            all = grown;
+            if all.len() > MAX_INPUT {
+                chunk.fill(0);
+                return None;
+            }
+        }
+        chunk.fill(0);
+        let (used, r) = f(all.expose_secret());
+        let rest = all.expose_secret().get(used.min(all.len())..).unwrap_or_default();
+        wipe(&mut self.unread);
+        self.unread = rest.to_vec();
+        Some(r)
     }
 
     /// Writes all of `data` (PEM / DER writing); `false` on failure.
@@ -1558,7 +1651,10 @@ impl Bio {
         if data.is_empty() {
             return true;
         }
-        let (r, n) = self.write_intern(Some(data), data.len());
+        let p: *mut Self = self;
+        // SAFETY: `p` comes from `self`, not used otherwise meanwhile
+        // (application callbacks receive it as their `BIO *`).
+        let (r, n) = unsafe { meth::write_any(p, Some(data), data.len()) };
         r > 0 && n == data.len()
     }
 }
@@ -1588,11 +1684,18 @@ pub(crate) unsafe fn bio_mut<'a>(p: *mut Bio) -> Option<&'a mut Bio> {
 /// `BIO_s_file` (compared by address, never read otherwise).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn BIO_new(method_: *const BioMethod) -> *mut Bio {
-    ffi::guard(core::ptr::null_mut(), || match method(method_) {
-        Some(m) => ffi::into_raw(Bio::new(m)),
-        None => {
-            raise!(lib::BIO, R_UNSUPPORTED_METHOD, c"BIO_new_ex");
-            core::ptr::null_mut()
+    ffi::guard(core::ptr::null_mut(), || {
+        if let Some(m) = method(method_) {
+            return ffi::into_raw(Bio::new(m));
+        }
+        // SAFETY: (a)–(c) null or a method from `BIO_meth_new`, alive as
+        // long as its BIOs (contract); only atomics change through it.
+        match unsafe { method_.as_ref() } {
+            Some(m) if m.kind == Kind::Custom => meth::new_custom(m),
+            _ => {
+                raise!(lib::BIO, R_UNSUPPORTED_METHOD, c"BIO_new_ex");
+                core::ptr::null_mut()
+            }
         }
     })
 }
@@ -1721,17 +1824,8 @@ pub unsafe extern "C" fn BIO_new_fp(stream: *mut CFile, close_flag: c_int) -> *m
 /// reference is freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn BIO_free(a: *mut Bio) -> c_int {
-    ffi::guard(0, || {
-        // SAFETY: live BIO or null (contract).
-        let Some(b) = (unsafe { a.as_ref() }) else {
-            return 0;
-        };
-        if b.refs.fetch_sub(1, Ordering::AcqRel) == 1 {
-            // SAFETY: last reference: `a` comes from `ffi::into_raw`.
-            unsafe { ffi::free(a) };
-        }
-        1
-    })
+    // SAFETY: contract forwarded.
+    ffi::guard(0, || unsafe { meth::free_any(a) })
 }
 
 /// `BIO_vfree`.
@@ -1756,12 +1850,8 @@ pub unsafe extern "C" fn BIO_vfree(a: *mut Bio) {
 /// See [`BIO_free`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn BIO_free_all(a: *mut Bio) {
-    crate::ffi::guard((), || {
-        // SAFETY: (a)–(b) `a`: null or allocated by the matching constructor
-        // and not yet freed (C contract); (c) ownership handed over, not used
-        // afterwards.
-        unsafe { BIO_free(a) };
-    })
+    // SAFETY: contract forwarded (every BIO of the chain).
+    crate::ffi::guard((), || unsafe { meth::free_all(a) })
 }
 
 /// `BIO_up_ref`.
@@ -1796,16 +1886,9 @@ pub unsafe extern "C" fn BIO_read(b: *mut Bio, data: *mut c_void, dlen: c_int) -
             raise!(lib::BIO, reason::PASSED_INVALID_ARGUMENT, c"BIO_read");
             return -1;
         };
-        // SAFETY: (a) `b`: null (gives `None`) or a live object handed out by
-        // this library (C contract), aligned by its `Box`; (b) valid for the
-        // whole object; (c) exclusive borrow for the call (the C API forbids
-        // concurrent use of one object).
-        let Some(b) = (unsafe { bio_mut(b) }) else {
-            raise!(lib::BIO, reason::PASSED_NULL_PARAMETER, c"bio_read_intern");
-            return -1;
-        };
-        // SAFETY: `data` writable over `dlen` bytes (contract).
-        let (ret, n) = unsafe { b.read_intern(data.cast(), len) };
+        // SAFETY: `b` null or live, `data` writable over `dlen` bytes
+        // (contract).
+        let (ret, n) = unsafe { meth::read_any(b, data.cast(), len) };
         if ret > 0 {
             c_int::try_from(n).unwrap_or(c_int::MAX)
         } else {
@@ -1827,16 +1910,9 @@ pub unsafe extern "C" fn BIO_read_ex(
     readbytes: *mut usize,
 ) -> c_int {
     ffi::guard(0, || {
-        // SAFETY: (a) `b`: null (gives `None`) or a live object handed out by
-        // this library (C contract), aligned by its `Box`; (b) valid for the
-        // whole object; (c) exclusive borrow for the call (the C API forbids
-        // concurrent use of one object).
-        let Some(bio) = (unsafe { bio_mut(b) }) else {
-            raise!(lib::BIO, reason::PASSED_NULL_PARAMETER, c"bio_read_intern");
-            return 0;
-        };
-        // SAFETY: `data` writable over `dlen` bytes (contract).
-        let (ret, n) = unsafe { bio.read_intern(data.cast(), dlen) };
+        // SAFETY: `b` null or live, `data` writable over `dlen` bytes
+        // (contract).
+        let (ret, n) = unsafe { meth::read_any(b, data.cast(), dlen) };
         // SAFETY: `readbytes` null or writable (contract).
         unsafe { ffi::set(readbytes, n) };
         c_int::from(ret > 0)
@@ -1854,19 +1930,13 @@ pub unsafe extern "C" fn BIO_write(b: *mut Bio, data: *const c_void, dlen: c_int
         let Ok(len) = usize::try_from(dlen) else {
             return 0;
         };
-        if len == 0 {
+        if len == 0 || b.is_null() {
             return 0;
         }
-        // SAFETY: (a) `b`: null (gives `None`) or a live object handed out by
-        // this library (C contract), aligned by its `Box`; (b) valid for the
-        // whole object; (c) exclusive borrow for the call (the C API forbids
-        // concurrent use of one object).
-        let Some(b) = (unsafe { bio_mut(b) }) else {
-            return 0;
-        };
         // SAFETY: `data` readable over `dlen` bytes (contract).
         let src = unsafe { ffi::bytes(data.cast(), len) };
-        let (ret, n) = b.write_intern(src, len);
+        // SAFETY: live BIO (contract).
+        let (ret, n) = unsafe { meth::write_any(b, src, len) };
         if ret > 0 {
             c_int::try_from(n).unwrap_or(c_int::MAX)
         } else {
@@ -1890,16 +1960,13 @@ pub unsafe extern "C" fn BIO_write_ex(
     ffi::guard(0, || {
         // SAFETY: `written` null or writable (contract).
         unsafe { ffi::set(written, 0) };
-        // SAFETY: (a) `b`: null (gives `None`) or a live object handed out by
-        // this library (C contract), aligned by its `Box`; (b) valid for the
-        // whole object; (c) exclusive borrow for the call (the C API forbids
-        // concurrent use of one object).
-        let Some(bio) = (unsafe { bio_mut(b) }) else {
+        if b.is_null() {
             return 0;
-        };
+        }
         // SAFETY: `data` readable over `dlen` bytes (contract).
         let src = unsafe { ffi::bytes(data.cast(), dlen) };
-        let (ret, n) = bio.write_intern(src, dlen);
+        // SAFETY: live BIO (contract).
+        let (ret, n) = unsafe { meth::write_any(b, src, dlen) };
         // SAFETY: (a) `written`: nullness tested by `ffi::set`, unaligned
         // write; (b) writable for one value (C contract); (c) exclusive during
         // the call.
@@ -1915,32 +1982,8 @@ pub unsafe extern "C" fn BIO_write_ex(
 /// `b`: live BIO or null; `buf`: valid C string or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn BIO_puts(b: *mut Bio, buf: *const c_char) -> c_int {
-    const FUNC: &CStr = c"BIO_puts";
-    ffi::guard(-1, || {
-        // SAFETY: (a) `b`: null (gives `None`) or a live object handed out by
-        // this library (C contract), aligned by its `Box`; (b) valid for the
-        // whole object; (c) exclusive borrow for the call (the C API forbids
-        // concurrent use of one object).
-        let Some(b) = (unsafe { bio_mut(b) }) else {
-            raise!(lib::BIO, reason::PASSED_NULL_PARAMETER, FUNC);
-            return -1;
-        };
-        if !b.init {
-            raise!(lib::BIO, R_UNINITIALIZED, FUNC);
-            return -1;
-        }
-        // SAFETY: valid C string (contract), read within the bound.
-        let Some(s) = (unsafe { ffi::cstr_bounded(buf, MAX_STRING) }) else {
-            raise!(lib::BIO, reason::PASSED_NULL_PARAMETER, FUNC);
-            return -1;
-        };
-        let n = c_int::try_from(s.len()).unwrap_or(c_int::MAX);
-        let ret = b.method_write(Some(s), n);
-        if ret > 0 {
-            b.num_write += u64::try_from(ret).unwrap_or(0);
-        }
-        ret
-    })
+    // SAFETY: contract forwarded.
+    ffi::guard(-1, || unsafe { meth::puts_any(b, buf) })
 }
 
 /// `BIO_gets`: reads one line (with its `\n`) into `buf`, NUL-terminated.
@@ -1950,31 +1993,8 @@ pub unsafe extern "C" fn BIO_puts(b: *mut Bio, buf: *const c_char) -> c_int {
 /// `b`: live BIO or null; `buf`: writable over `size` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn BIO_gets(b: *mut Bio, buf: *mut c_char, size: c_int) -> c_int {
-    const FUNC: &CStr = c"BIO_gets";
-    ffi::guard(-1, || {
-        // SAFETY: (a) `b`: null (gives `None`) or a live object handed out by
-        // this library (C contract), aligned by its `Box`; (b) valid for the
-        // whole object; (c) exclusive borrow for the call (the C API forbids
-        // concurrent use of one object).
-        let Some(b) = (unsafe { bio_mut(b) }) else {
-            raise!(lib::BIO, reason::PASSED_NULL_PARAMETER, FUNC);
-            return -1;
-        };
-        if size < 0 {
-            raise!(lib::BIO, R_INVALID_ARGUMENT, FUNC);
-            return -1;
-        }
-        if !b.init {
-            raise!(lib::BIO, R_UNINITIALIZED, FUNC);
-            return -1;
-        }
-        if buf.is_null() {
-            raise!(lib::BIO, reason::PASSED_NULL_PARAMETER, FUNC);
-            return -1;
-        }
-        // SAFETY: `buf` writable over `size` bytes (contract).
-        unsafe { b.method_gets(buf, size) }
-    })
+    // SAFETY: contract forwarded.
+    ffi::guard(-1, || unsafe { meth::gets_any(b, buf, size) })
 }
 
 // ---------------------------------------------------------------------------
@@ -1995,16 +2015,8 @@ pub unsafe extern "C" fn BIO_ctrl(
     larg: c_long,
     parg: *mut c_void,
 ) -> c_long {
-    ffi::guard(0, || {
-        // SAFETY: (a) `b`: null (gives `None`) or a live object handed out by
-        // this library (C contract), aligned by its `Box`; (b) valid for the
-        // whole object; (c) exclusive borrow for the call (the C API forbids
-        // concurrent use of one object).
-        let Some(b) = (unsafe { bio_mut(b) }) else {
-            return -1;
-        };
-        b.ctrl(cmd, larg, parg)
-    })
+    // SAFETY: contract forwarded.
+    ffi::guard(0, || unsafe { meth::ctrl_any(b, cmd, larg, parg) })
 }
 
 /// `BIO_int_ctrl` (`BIO_set_fd` is a macro over it).
@@ -2143,13 +2155,8 @@ pub unsafe extern "C" fn BIO_ctrl_wpending(b: *mut Bio) -> usize {
 /// `b` must be a live BIO (or null: 1).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn BIO_eof(b: *mut Bio) -> c_int {
-    ffi::guard(1, || {
-        // SAFETY: (a) `b`: null (gives `None`) or a live object handed out by
-        // this library (C contract), aligned by its `Box`; (b) valid for the
-        // whole object; (c) exclusive borrow for the call (the C API forbids
-        // concurrent use of one object).
-        unsafe { bio_mut(b) }.map_or(1, Bio::eof)
-    })
+    // SAFETY: contract forwarded.
+    ffi::guard(1, || unsafe { meth::eof_any(b) })
 }
 
 /// `BIO_test_flags`.

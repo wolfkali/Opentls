@@ -433,6 +433,9 @@ const fn curve_name(c: EcCurve) -> &'static CStr {
 enum Key {
     /// `EVP_PKEY_new()`: without a type.
     Empty,
+    /// EC domain parameters only (`PEM_read_bio_Parameters`): named curve
+    /// of the base, no key.
+    EcParams(EcCurve),
     /// X25519.
     X25519 {
         /// Private key.
@@ -563,6 +566,7 @@ impl Key {
     fn kind(&self) -> Option<Kind> {
         match self {
             Self::Empty => None,
+            Self::EcParams(_) => Some(Kind::Ec),
             Self::X25519 { .. } => Some(Kind::X25519),
             Self::X448 { .. } => Some(Kind::X448),
             Self::Ed25519 { .. } => Some(Kind::Ed25519),
@@ -594,6 +598,7 @@ impl Key {
     fn curve(&self) -> Option<EcCurve> {
         match self {
             Self::Ec { pk, .. } => Some(pk.curve()),
+            Self::EcParams(c) => Some(*c),
             _ => None,
         }
     }
@@ -607,6 +612,10 @@ impl Key {
             Self::Ed25519 { .. } => (256, 128, 64),
             Self::Ed448 { .. } => (456, 224, 114),
             Self::Ec { pk, .. } => match pk.curve() {
+                EcCurve::P256 => (256, 128, 72),
+                EcCurve::P384 => (384, 192, 104),
+            },
+            Self::EcParams(c) => match c {
                 EcCurve::P256 => (256, 128, 72),
                 EcCurve::P384 => (384, 192, 104),
             },
@@ -718,7 +727,7 @@ impl Key {
     /// Raw public key.
     fn public(&self) -> Option<Vec<u8>> {
         match self {
-            Self::Empty => None,
+            Self::Empty | Self::EcParams(_) => None,
             Self::X25519 { pk, .. } => Some(pk.to_vec()),
             Self::X448 { pk, .. } => Some(pk.to_vec()),
             Self::Ed25519 { pk, .. } => Some(pk.to_bytes().to_vec()),
@@ -5074,7 +5083,7 @@ impl EvpPkey {
     /// Family.
     pub(crate) fn family(&self) -> Family {
         match &self.key {
-            Key::Empty => Family::Empty,
+            Key::Empty | Key::EcParams(_) => Family::Empty,
             Key::X25519 { .. } | Key::X448 { .. } | Key::Ed25519 { .. } | Key::Ed448 { .. } => {
                 Family::Ecx
             }
@@ -5192,7 +5201,7 @@ impl EvpPkey {
             Key::MlKem { pk, .. } => P::MlKem(pk.clone()),
             Key::MlDsa { pk, .. } => P::MlDsa(pk.clone()),
             Key::SlhDsa { pk, .. } => P::SlhDsa(pk.clone()),
-            Key::Empty | Key::Hybrid { .. } => return None,
+            Key::Empty | Key::EcParams(_) | Key::Hybrid { .. } => return None,
         })
     }
 
@@ -5282,6 +5291,11 @@ fn pss_from_der(der: Option<&[u8]>, func: &CStr) -> Option<Pss> {
             None
         }
     }
+}
+
+/// New parameter-only EC key (one reference): `PEM_read_bio_Parameters`.
+pub(crate) fn ec_params(c: EcCurve) -> *mut EvpPkey {
+    new_pkey(Key::EcParams(c))
 }
 
 /// New key (one reference) from a private key read by

@@ -1096,7 +1096,16 @@ fn format_error(e: c_ulong, func: &[u8], len: usize) -> Vec<u8> {
     } else {
         reason_text(e).map(|s| s.to_bytes().to_vec())
     }
-    .unwrap_or_else(|| format!("reason({})", get_reason(e)).into_bytes());
+    .unwrap_or_else(|| {
+        // OpenSSL prints the reason without its flags (`ERR_RFLAGS_MASK`
+        // at bit 18, e.g. `ERR_RFLAG_COMMON`) for a system-less code.
+        let r = if e & ERR_SYSTEM_FLAG != 0 {
+            get_reason(e)
+        } else {
+            get_reason(e) & ((1 << 18) - 1)
+        };
+        format!("reason({r})").into_bytes()
+    });
     let mut out = format!("error:{e:08X}:").into_bytes();
     out.extend_from_slice(&lib);
     out.push(b':');

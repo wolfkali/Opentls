@@ -200,7 +200,7 @@ fn no_private(f: Family) {
 
 /// Wrong password (or tampered ciphertext: no oracle, a single
 /// error).
-fn bad_decrypt(empty: bool) {
+pub(crate) fn bad_decrypt(empty: bool) {
     raise!(lib::PROV, PROV_R_BAD_DECRYPT, c"ossl_cipher_unpadblock");
     raise!(
         lib::PKCS12,
@@ -231,7 +231,7 @@ fn no_password_source(func: &CStr) {
 }
 
 /// Policy refusal for the name `what` (rule `rule`).
-fn policy(func: &CStr, what: &str, rule: &str) {
+pub(crate) fn policy(func: &CStr, what: &str, rule: &str) {
     match crypto_core::policy::check_name(rule) {
         Err(e) => err::prohibited(func, what, &e),
         Ok(()) => err::not_provided(func, what),
@@ -240,7 +240,7 @@ fn policy(func: &CStr, what: &str, rule: &str) {
 
 /// `formats-store` error: policy refusal recorded (`true`), other error
 /// to be handled by the caller (`false`).
-fn policy_error(func: &CStr, what: &str, e: &FsError) -> bool {
+pub(crate) fn policy_error(func: &CStr, what: &str, e: &FsError) -> bool {
     match e {
         FsError::Crypto(c @ crypto_core::Error::Prohibited { algorithm, .. }) => {
             let requested = if what.is_empty() { algorithm } else { what };
@@ -359,7 +359,7 @@ enum Want {
 }
 
 /// Outcome of decoding a block.
-enum Block {
+pub(crate) enum Block {
     /// Key read.
     Key(*mut EvpPkey),
     /// Final failure (error recorded): reading stops.
@@ -398,7 +398,7 @@ fn public_to_pkey(k: PublicKey, func: &CStr) -> Block {
 /// # Safety
 ///
 /// See `ask`.
-unsafe fn decode_private(
+pub(crate) unsafe fn decode_private(
     b: &PemBlock<'_>,
     cb: PemPasswordCb,
     u: *mut c_void,
