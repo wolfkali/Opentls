@@ -26,9 +26,13 @@ use tls_proto::ticket::AeadTicketer;
 /// `SSL_CTRL_EXTRA_CHAIN_CERT`.
 const CTRL_EXTRA_CHAIN_CERT: c_int = 14;
 /// `SSL_CTRL_CHAIN`.
-const CTRL_CHAIN: c_int = 88;
+pub(crate) const CTRL_CHAIN: c_int = 88;
 /// `SSL_CTRL_CHAIN_CERT`.
-const CTRL_CHAIN_CERT: c_int = 89;
+pub(crate) const CTRL_CHAIN_CERT: c_int = 89;
+/// `SSL_CTRL_SET_CHAIN_CERT_STORE`.
+pub(crate) const CTRL_SET_CHAIN_CERT_STORE: c_int = 107;
+/// `SSL_CTRL_GET_CHAIN_CERT_STORE`.
+const CTRL_GET_CHAIN_CERT_STORE: c_int = 138;
 /// `SSL_CTRL_MODE`.
 pub(crate) const CTRL_MODE: c_int = 33;
 /// `SSL_CTRL_SET_SESS_CACHE_MODE`.
@@ -128,6 +132,9 @@ pub(crate) struct Settings {
     pub(crate) cert: *mut X509,
     /// Intermediate certificates (one reference each).
     pub(crate) chain: Vec<*mut X509>,
+    /// Store used to build the chain (`SSL_CTX_set1_chain_cert_store`;
+    /// one reference, null: the context's trust store).
+    pub(crate) chain_store: *mut Store,
     /// Private key (one reference).
     pub(crate) key: *mut EvpPkey,
     /// Tickets issued per connection (server).
@@ -253,6 +260,7 @@ impl Settings {
             alpn_cb: (None, 0),
             cert: core::ptr::null_mut(),
             chain: Vec::new(),
+            chain_store: core::ptr::null_mut(),
             key: core::ptr::null_mut(),
             num_tickets: 2,
             max_early_data: 0,
@@ -353,6 +361,11 @@ impl Clone for Settings {
             alpn_cb: self.alpn_cb,
             cert: self.cert,
             chain: self.chain.clone(),
+            chain_store: {
+                // SAFETY: store held by `self` (null accepted).
+                unsafe { crate::x509_vfy::X509_STORE_up_ref(self.chain_store) };
+                self.chain_store
+            },
             key: self.key,
             num_tickets: self.num_tickets,
             max_early_data: self.max_early_data,
@@ -374,6 +387,8 @@ impl Clone for Settings {
 
 impl Drop for Settings {
     fn drop(&mut self) {
+        // SAFETY: reference held by the settings (null accepted).
+        unsafe { X509_STORE_free(self.chain_store) };
         for &c in core::iter::once(&self.cert).chain(&self.chain) {
             // SAFETY: references held by the settings.
             unsafe { X509_free(c) };
@@ -748,6 +763,27 @@ pub(crate) unsafe fn settings_ctrl(
             s.chain = new;
             1
         }
+        // SSL_CTRL_SET_CHAIN_CERT_STORE (`SSL_CTX_set0/1_chain_cert_store`,
+        // larg 0 / 1): store used by `SSL_build_cert_chain` (lighttpd passes
+        // its CA file this way); NULL restores the trust store.
+        CTRL_SET_CHAIN_CERT_STORE => {
+            if larg != 0 {
+                // SAFETY: `parg`: null or a live store (C contract).
+                unsafe { crate::x509_vfy::X509_STORE_up_ref(parg.cast()) };
+            }
+            let old = core::mem::replace(&mut s.chain_store, parg.cast());
+            // SAFETY: reference held by the settings until now.
+            unsafe { X509_STORE_free(old) };
+            1
+        }
+        // SSL_CTRL_GET_CHAIN_CERT_STORE (borrowed).
+        CTRL_GET_CHAIN_CERT_STORE => {
+            if !parg.is_null() {
+                // SAFETY: writable `X509_STORE **` (macro contract).
+                unsafe { *parg.cast::<*mut Store>() = s.chain_store };
+            }
+            1
+        }
         // SSL_CTRL_CHAIN_CERT (`SSL_CTX_add0_chain_cert` / `add1`).
         CTRL_CHAIN_CERT => {
             if parg.is_null() {
@@ -762,6 +798,154 @@ pub(crate) unsafe fn settings_ctrl(
         }
         _ => return super::v1::settings_ctrl(&mut s.v1, cmd, larg, parg),
     })
+}
+
+/// `SSL_CTRL_BUILD_CERT_CHAIN` (`SSL_CTX_build_cert_chain`,
+/// `SSL_build_cert_chain`; lighttpd builds the chain of every certificate
+/// this way).
+pub(crate) const CTRL_BUILD_CERT_CHAIN: c_int = 105;
+/// `SSL_BUILD_CHAIN_FLAG_NO_ROOT`.
+const BUILD_CHAIN_NO_ROOT: c_long = 0x2;
+/// `SSL_BUILD_CHAIN_FLAG_IGNORE_ERROR`.
+const BUILD_CHAIN_IGNORE_ERROR: c_long = 0x8;
+/// `SSL_BUILD_CHAIN_FLAG_CLEAR_ERROR`.
+const BUILD_CHAIN_CLEAR_ERROR: c_long = 0x10;
+
+/// Builds the chain of the current certificate as OpenSSL's
+/// `ssl_build_cert_chain`: verification of the certificate against `store`
+/// with the current chain as untrusted certificates (path building and
+/// checks stay in `X509_verify_cert`), then the end-entity certificate is
+/// removed, and the self-signed root with `NO_ROOT`. Returns 1, 2 (error
+/// ignored with `IGNORE_ERROR`) or 0.
+///
+/// # Safety
+///
+/// `store`: null or a valid store.
+pub(crate) unsafe fn build_cert_chain(
+    s: &mut Settings,
+    store: *mut Store,
+    flags: c_long,
+) -> c_long {
+    let store = if s.chain_store.is_null() {
+        store
+    } else {
+        s.chain_store
+    };
+    // SAFETY: certificate, chain and store held by the settings / context.
+    match unsafe { chain_for(s.cert, &s.chain, store, flags) } {
+        Some((new, rv)) => {
+            for &x in &s.chain {
+                // SAFETY: references held by the settings.
+                unsafe { X509_free(x) };
+            }
+            s.chain = new;
+            rv
+        }
+        None => 0,
+    }
+}
+
+/// Chain built for `cert` (one reference each) and the return value (1, or
+/// 2 when an error was ignored); `None` after a recorded error.
+///
+/// # Safety
+///
+/// `cert`: null or valid; `chain`: valid certificates; `store`: null or a
+/// valid store.
+pub(crate) unsafe fn chain_for(
+    cert: *mut X509,
+    chain: &[*mut X509],
+    store: *mut Store,
+    flags: c_long,
+) -> Option<(Vec<*mut X509>, c_long)> {
+    use crate::stack::{
+        OPENSSL_sk_free, OPENSSL_sk_num, OPENSSL_sk_pop, OPENSSL_sk_shift, OPENSSL_sk_value,
+    };
+    use crate::x509_vfy::{
+        X509_STORE_CTX_free, X509_STORE_CTX_get1_chain, X509_STORE_CTX_init, X509_STORE_CTX_new,
+        X509_verify_cert,
+    };
+    if cert.is_null() {
+        raise_ssl(
+            reason::NO_CERTIFICATE_ASSIGNED,
+            c"ssl_build_cert_chain",
+            None,
+        );
+        return None;
+    }
+    // Untrusted certificates: the current chain. OpenSSL adds it to the
+    // trusted store unless `SSL_BUILD_CHAIN_FLAG_UNTRUSTED`; OpenTLS always
+    // treats it as untrusted (stricter: a chain certificate is never a
+    // trust anchor by itself).
+    let untrusted = crate::stack::new_stack();
+    // SAFETY: fresh stack.
+    if let Some(st) = unsafe { crate::stack::stack_mut(untrusted) } {
+        for &x in chain {
+            st.push_ptr(x.cast());
+        }
+    }
+    let xs = X509_STORE_CTX_new();
+    let mut rv: c_long = 1;
+    // SAFETY: fresh context; store, certificate and stack alive for the call.
+    let mut ok = unsafe { X509_STORE_CTX_init(xs, store, cert, untrusted) } == 1
+        // SAFETY: initialised context.
+        && unsafe { X509_verify_cert(xs) } > 0;
+    if !ok && flags & BUILD_CHAIN_IGNORE_ERROR != 0 {
+        if flags & BUILD_CHAIN_CLEAR_ERROR != 0 {
+            crate::err::ERR_clear_error();
+        }
+        ok = true;
+        rv = 2;
+    }
+    let got = if ok {
+        // SAFETY: context after a successful (or ignored) verification.
+        unsafe { X509_STORE_CTX_get1_chain(xs) }
+    } else {
+        core::ptr::null_mut()
+    };
+    // SAFETY: context owned here, not used afterwards.
+    unsafe { X509_STORE_CTX_free(xs) };
+    // SAFETY: stack owned here; it holds borrowed pointers only.
+    unsafe { OPENSSL_sk_free(untrusted) };
+    if !ok {
+        raise_ssl(
+            reason::CERTIFICATE_VERIFY_FAILED,
+            c"ssl_build_cert_chain",
+            None,
+        );
+        return None;
+    }
+    let mut new: Vec<*mut X509> = Vec::new();
+    if !got.is_null() {
+        // SAFETY: stack returned by `X509_STORE_CTX_get1_chain`.
+        let leaf: *mut X509 = unsafe { OPENSSL_sk_shift(got) }.cast();
+        // SAFETY: reference taken from the chain, released.
+        unsafe { X509_free(leaf) };
+        if flags & BUILD_CHAIN_NO_ROOT != 0 {
+            // SAFETY: same stack.
+            let n = unsafe { OPENSSL_sk_num(got) };
+            if n > 0 {
+                // SAFETY: index in range.
+                let last: *mut X509 = unsafe { OPENSSL_sk_value(got, n - 1) }.cast();
+                // SAFETY: live certificate of the chain.
+                if unsafe { crate::x509::X509_self_signed(last, 0) } == 1 {
+                    // SAFETY: same stack.
+                    let root: *mut X509 = unsafe { OPENSSL_sk_pop(got) }.cast();
+                    // SAFETY: reference taken from the chain, released.
+                    unsafe { X509_free(root) };
+                }
+            }
+        }
+        // SAFETY: same stack.
+        let n = unsafe { OPENSSL_sk_num(got) };
+        for i in 0..n {
+            // SAFETY: index in range; the reference moves to the result.
+            new.push(unsafe { OPENSSL_sk_value(got, i) }.cast());
+        }
+        // SAFETY: container only (references now held by `new`).
+        unsafe { OPENSSL_sk_free(got) };
+    }
+    Some((new, rv))
 }
 
 /// `SSL_CTX_ctrl`.
@@ -786,6 +970,11 @@ pub unsafe extern "C" fn SSL_CTX_ctrl(
         };
         if let Some(r) = super::v1::ctx_ctrl(c, cmd, larg) {
             return r;
+        }
+        if cmd == CTRL_BUILD_CERT_CHAIN {
+            let store = c.store;
+            // SAFETY: store held by the context.
+            return unsafe { build_cert_chain(&mut c.s, store, larg) };
         }
         match cmd {
             CTRL_SET_TLSEXT_SERVERNAME_ARG => {
