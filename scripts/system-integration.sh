@@ -556,7 +556,8 @@ print("hmac-sha3_512", hmac.new(b"key", data, "sha3_512").hexdigest())
 print("pbkdf2-sha256", hashlib.pbkdf2_hmac("sha256", b"pw", b"salt" * 4, 1000).hex())
 print("compare_digest", hmac.compare_digest(b"a" * 32, b"a" * 32))
 # Algorithms OpenTLS refuses through OpenSSL: refusal recorded (Python then
-# falls back to its built-in implementations for md5 / sha1 / blake2).
+# falls back to its built-in implementations for md5 / blake2); sha1 is a
+# plain digest allowed by decisions.md §1.29.
 for n in ("md5", "sha1", "sha224", "sha3_224", "blake2b", "blake2s"):
     try:
         _hashlib.new(n, b"")
@@ -586,7 +587,9 @@ python_cases() {
         fi
         if [[ $under == opentls ]]; then
             local want
-            for want in "md5: _hashlib refuses" "sha1: _hashlib refuses" "sha224: _hashlib refuses" \
+            # sha1: plain digest allowed in the C ABI (decisions.md §1.29);
+            # pbkdf2-sha1 stays refused.
+            for want in "md5: _hashlib refuses" "sha1: _hashlib provides it" "sha224: _hashlib refuses" \
                 "sha3_224: _hashlib refuses" "blake2b: _hashlib refuses" "pbkdf2-sha1: refused" \
                 "scrypt: refused"; do
                 grep -qF "policy $want" "$work/pyhash.$under" && ok "python policy $want" \
