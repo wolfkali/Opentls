@@ -83,6 +83,18 @@ impl DomainParams {
         Ok(Self::Ec(key::curve_from_oid(t.as_oid()?)?))
     }
 
+    /// Reads `ECParameters` at the start of `der` (data may follow, as for
+    /// `d2i_ECPKParameters`); returns the parameters and the consumed
+    /// length. Named curves of the base only.
+    ///
+    /// # Errors
+    ///
+    /// As [`DomainParams::ec_from_der`].
+    pub fn ec_from_der_prefix(der: &[u8]) -> Result<(Self, usize), Error> {
+        let t = Reader::new(der).read_tlv()?;
+        Ok((Self::ec_from_der(t.raw)?, t.raw.len()))
+    }
+
     /// Reads the first `EC PARAMETERS` PEM block; other blocks are
     /// ignored (`openssl ecparam -genkey` writes the parameters before the
     /// key). A DH parameter block is refused.
@@ -157,6 +169,13 @@ mod tests {
         assert!(matches!(
             DomainParams::ec_from_der(&p.to_der().unwrap()).unwrap(),
             DomainParams::Ec(EcCurve::P256)
+        ));
+        let mut der = p.to_der().unwrap();
+        let n = der.len();
+        der.push(0x30);
+        assert!(matches!(
+            DomainParams::ec_from_der_prefix(&der).unwrap(),
+            (DomainParams::Ec(EcCurve::P256), m) if m == n
         ));
         // implicitCurve (NULL) and specifiedCurve (SEQUENCE): refused.
         assert_eq!(

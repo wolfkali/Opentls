@@ -487,6 +487,20 @@ pub fn ecdsa_signature_from_der(sig: &[u8]) -> Result<(&[u8], &[u8]), Error> {
     Ok((r, v))
 }
 
+/// Reads an `Ecdsa-Sig-Value` at the start of `der` (data may follow, as
+/// for `d2i_ECDSA_SIG`) and returns `(r, s, consumed length)`.
+///
+/// # Errors
+///
+/// [`Error::SignatureInvalid`] for any non-conforming encoding.
+pub fn ecdsa_signature_from_der_prefix(der: &[u8]) -> Result<(&[u8], &[u8], usize), Error> {
+    let tlv = Reader::new(der)
+        .read_tlv()
+        .map_err(|_| Error::SignatureInvalid)?;
+    let (r, s) = ecdsa_signature_from_der(tlv.raw)?;
+    Ok((r, s, tlv.raw.len()))
+}
+
 impl PrivateKey {
     /// Signs `msg` with `alg` (digest computed here for RSA and ECDSA;
     /// message signed as is for EdDSA and PQC).
@@ -674,5 +688,21 @@ mod tests {
         );
         let alg = SignatureAlgorithm::RsaPss(p);
         assert_eq!(parse_alg(&alg.to_der().unwrap()), alg);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod prefix_tests {
+    use super::*;
+
+    #[test]
+    fn ecdsa_prefix_reports_consumed_length() {
+        let mut der = ecdsa_signature_to_der(&[1, 2], &[0x80]).unwrap();
+        let n = der.len();
+        der.extend_from_slice(&[0xAA, 0xBB]);
+        let (r, s, used) = ecdsa_signature_from_der_prefix(&der).unwrap();
+        assert_eq!((r, s, used), (&[1u8, 2][..], &[0x80u8][..], n));
+        assert!(ecdsa_signature_from_der_prefix(&der[..n - 1]).is_err());
     }
 }

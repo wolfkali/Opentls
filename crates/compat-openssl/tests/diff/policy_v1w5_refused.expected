@@ -1,0 +1,44 @@
+== legacy digests and ciphers
+MD5_Init=0 ctx_zeroed=1 [md5] {error:0308010C:digital envelope routines::unsupported|MD5 is prohibited by the OpenTLS security policy: broken hash function (practical collisions); use SHA-256/384/512 or SHA3-256/384/512}
+MD5_Update=0 [md5] {error:0308010C:digital envelope routines::unsupported|MD5 is prohibited by the OpenTLS security policy: broken hash function (practical collisions); use SHA-256/384/512 or SHA3-256/384/512}
+MD5_Final=0 out_zeroed=1 [md5] {error:0308010C:digital envelope routines::unsupported|MD5 is prohibited by the OpenTLS security policy: broken hash function (practical collisions); use SHA-256/384/512 or SHA3-256/384/512}
+SHA1=NULL out_zeroed=1 [sha1] {error:0308010C:digital envelope routines::unsupported|SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger}
+DES_set_odd_parity key_unchanged=1 [des] {error:0308010C:digital envelope routines::unsupported|DES (DES / 3DES) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+DES_set_key_unchecked schedule_zeroed=1 [des] {error:0308010C:digital envelope routines::unsupported|DES (DES / 3DES) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+DES_ecb_encrypt out_zeroed=1 [des] {error:0308010C:digital envelope routines::unsupported|DES (DES / 3DES) is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+DH_free(NULL) [dh]
+fips(1)=0 [fips] {error:0308010C:digital envelope routines::unsupported|FIPS mode (fips=yes) is not provided by OpenTLS}
+== curves
+EC_GROUP_new_by_curve_name(716)=NULL [group] {error:0308010C:digital envelope routines::unsupported|P-521 (P-224 / P-521 / secp256k1 / Brainpool / Ed25519ctx / Ed25519ph / Ed448ph) is prohibited by the OpenTLS security policy: curve or signature variant removed from OpenTLS (out of scope); use P-256, P-384, X25519, X448, Ed25519 or Ed448}
+EC_KEY_new_by_curve_name(716)=NULL [key] {error:0308010C:digital envelope routines::unsupported|P-521 (P-224 / P-521 / secp256k1 / Brainpool / Ed25519ctx / Ed25519ph / Ed448ph) is prohibited by the OpenTLS security policy: curve or signature variant removed from OpenTLS (out of scope); use P-256, P-384, X25519, X448, Ed25519 or Ed448}
+OSSL_EC_curve_nid2name(716)=NULL
+EC_GROUP_new_by_curve_name(714)=NULL [group] {error:0308010C:digital envelope routines::unsupported|secp256k1 (P-224 / P-521 / secp256k1 / Brainpool / Ed25519ctx / Ed25519ph / Ed448ph) is prohibited by the OpenTLS security policy: curve or signature variant removed from OpenTLS (out of scope); use P-256, P-384, X25519, X448, Ed25519 or Ed448}
+EC_KEY_new_by_curve_name(714)=NULL [key] {error:0308010C:digital envelope routines::unsupported|secp256k1 (P-224 / P-521 / secp256k1 / Brainpool / Ed25519ctx / Ed25519ph / Ed448ph) is prohibited by the OpenTLS security policy: curve or signature variant removed from OpenTLS (out of scope); use P-256, P-384, X25519, X448, Ed25519 or Ed448}
+OSSL_EC_curve_nid2name(714)=NULL
+EC_GROUP_new_by_curve_name(713)=NULL [group] {error:0308010C:digital envelope routines::unsupported|P-224 (P-224 / P-521 / secp256k1 / Brainpool / Ed25519ctx / Ed25519ph / Ed448ph) is prohibited by the OpenTLS security policy: curve or signature variant removed from OpenTLS (out of scope); use P-256, P-384, X25519, X448, Ed25519 or Ed448}
+EC_KEY_new_by_curve_name(713)=NULL [key] {error:0308010C:digital envelope routines::unsupported|P-224 (P-224 / P-521 / secp256k1 / Brainpool / Ed25519ctx / Ed25519ph / Ed448ph) is prohibited by the OpenTLS security policy: curve or signature variant removed from OpenTLS (out of scope); use P-256, P-384, X25519, X448, Ed25519 or Ed448}
+OSSL_EC_curve_nid2name(713)=NULL
+EC_GROUP_new_by_curve_name(1)=NULL [group] {error:08000081:elliptic curve routines::unknown group|name=rsadsi}
+EC_KEY_new_by_curve_name(1)=NULL [key] {error:08000081:elliptic curve routines::unknown group|name=rsadsi}
+OSSL_EC_curve_nid2name(1)=NULL
+d2i_ECPKParameters(P-521)=NULL [d2i] {error:0308010C:digital envelope routines::unsupported|curve outside the base (P-224 / P-521 / secp256k1 / Brainpool / Ed25519ctx / Ed25519ph / Ed448ph) is prohibited by the OpenTLS security policy: curve or signature variant removed from OpenTLS (out of scope); use P-256, P-384, X25519, X448, Ed25519 or Ed448}
+d2i_ECPKParameters(explicit)=NULL [d2i] {error:0308010C:digital envelope routines::unsupported|explicit EC parameters is prohibited by the OpenTLS security policy: explicit or implicit curve parameters are refused (CLAUDE.md §0.2); use a named curve (P-256, P-384)}
+== keys
+set_private_key(0)=0 [priv] {error:0800007B:elliptic curve routines::invalid private key|}
+set_private_key(n)=0 [priv] {error:0800007B:elliptic curve routines::invalid private key|}
+set_affine(x=p)=0 [affine] {error:0800006B:elliptic curve routines::point is not on curve|}
+RSA_bits=1024 assign(RSA-1024)=0 [assign] {error:0308010C:digital envelope routines::unsupported|RSA < 2048 bits is prohibited by the OpenTLS security policy: RSA keys shorter than 2048 bits are too weak}
+assign(DH)=0 [assign] {error:0308010C:digital envelope routines::unsupported|DH (finite-field Diffie-Hellman) is prohibited by the OpenTLS security policy: finite-field Diffie-Hellman removed from OpenTLS; use X25519, X448, ECDH P-256/384 or a hybrid ML-KEM group}
+new_mac_key(CMAC)=NULL [mac] {error:0308010C:digital envelope routines::unsupported|CMAC (CMAC / GMAC / KMAC / SipHash / standalone Poly1305) is prohibited by the OpenTLS security policy: MAC removed from OpenTLS (out of scope); use HMAC-SHA-256/384/512 or an AEAD}
+HMAC DigestVerifyInit=0 [hmac] {error:03000096:digital envelope routines::operation not supported for this keytype|HMAC digest_verify_init}
+HMAC-SHA1=0 [hmac] {error:0308010C:digital envelope routines::unsupported|SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger} {error:03000098:digital envelope routines::invalid digest|}
+paramgen_init(RSA)=-2 [paramgen] {error:03000096:digital envelope routines::operation not supported for this keytype|}
+EVP_PKEY_CTX_new_id(DH)=NULL [dh] {error:0308010C:digital envelope routines::unsupported|DH (finite-field Diffie-Hellman) is prohibited by the OpenTLS security policy: finite-field Diffie-Hellman removed from OpenTLS; use X25519, X448, ECDH P-256/384 or a hybrid ML-KEM group}
+== kem
+EVP_KEM_fetch(RSA)=NULL [kem] {error:0308010C:digital envelope routines::unsupported|RSA KEM (RSASVE) is prohibited by the OpenTLS security policy: RSASVE removed from OpenTLS (decisions.md §1.12); use ML-KEM or a hybrid KEM}
+EVP_KEM_fetch(EC)=NULL [kem] {error:0308010C:digital envelope routines::unsupported|EC (DHKEM) is not provided by OpenTLS (outside the supported algorithm set)}
+EVP_KEM_fetch(X25519)=NULL [kem] {error:0308010C:digital envelope routines::unsupported|X25519 (DHKEM) is not provided by OpenTLS (outside the supported algorithm set)}
+EVP_KEM_fetch(X448)=NULL [kem] {error:0308010C:digital envelope routines::unsupported|X448 (DHKEM) is not provided by OpenTLS (outside the supported algorithm set)}
+EVP_KEM_fetch(foo)=NULL [kem] {error:0308010C:digital envelope routines::unsupported|Global default library context, Algorithm (foo : 0), Properties (<null>)}
+== EVP_Cipher bad tag
+data=-1 [dec] {error:1C800066:Provider routines::cipher operation failed|authentication failed (wrong tag, AAD or ciphertext; OpenTLS verifies the whole message in a single EVP_DecryptUpdate call): no plaintext released}

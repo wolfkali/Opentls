@@ -61,6 +61,29 @@ macro_rules! md_engine {
                 self.buffered = crate::util::copy_at(&mut self.buffer, 0, tail);
             }
 
+            /// Exported state: chaining value, total length in bytes,
+            /// partial block and its fill (legacy `*_CTX` structures of the
+            /// C ABI).
+            #[allow(dead_code)]
+            pub(crate) fn export(&self) -> ([$word; $nwords], $total, [u8; $block], usize) {
+                (self.state, self.total, self.buffer, self.buffered)
+            }
+
+            /// Restores an exported state (`buffered` capped at a block).
+            #[allow(dead_code)]
+            pub(crate) fn import(
+                &mut self,
+                state: [$word; $nwords],
+                total: $total,
+                buffer: [u8; $block],
+                buffered: usize,
+            ) {
+                self.state = state;
+                self.total = total;
+                self.buffer = buffer;
+                self.buffered = buffered.min($block - 1);
+            }
+
             /// Final padding; writes the first `out.len()` bytes of the digest
             /// (truncation: SHA-384).
             pub(crate) fn finalize_into(&mut self, out: &mut [u8]) {

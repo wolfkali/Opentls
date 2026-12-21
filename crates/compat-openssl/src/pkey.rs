@@ -45,6 +45,8 @@ use crate::err::{self, lib, raise, reason};
 use crate::ffi;
 use crate::params::{self, OsslParam};
 
+pub mod lowlevel;
+
 /// `EVP_PKEY_X25519`.
 const NID_X25519: c_int = 1034;
 /// `EVP_PKEY_X448`.
@@ -97,6 +99,11 @@ enum Kind {
     SlhDsa(SlhDsaParams),
     /// TLS hybrid KEM (`X25519MLKEM768`…).
     Hybrid(HybridKemParams),
+    /// HMAC key (`EVP_PKEY_new_mac_key`): `EVP_DigestSign*` only.
+    Hmac,
+    /// HKDF through `EVP_PKEY_derive` (`EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF)`):
+    /// context only, no key.
+    Hkdf,
 }
 
 /// Post-quantum types: `(type, name, description, OID)` (OpenSSL 4.0.3
@@ -270,6 +277,8 @@ impl Kind {
             Self::Ec => NID_EC,
             Self::Rsa => NID_RSA,
             Self::RsaPss => NID_RSA_PSS,
+            Self::Hmac => lowlevel::NID_HMAC,
+            Self::Hkdf => lowlevel::NID_HKDF,
         }
     }
 
@@ -286,6 +295,8 @@ impl Kind {
             Self::Ec => c"EC",
             Self::Rsa => c"RSA",
             Self::RsaPss => c"RSA-PSS",
+            Self::Hmac => c"HMAC",
+            Self::Hkdf => c"HKDF",
         }
     }
 
@@ -303,6 +314,8 @@ impl Kind {
             Self::Ec => c"OpenSSL EC implementation",
             Self::Rsa => c"OpenSSL RSA implementation",
             Self::RsaPss => c"OpenSSL RSA-PSS implementation",
+            Self::Hmac => c"OpenSSL HMAC via EVP_PKEY implementation",
+            Self::Hkdf => c"OpenSSL HKDF via EVP_PKEY implementation",
         }
     }
 
@@ -319,6 +332,8 @@ impl Kind {
             Self::Ec => "1.2.840.10045.2.1",
             Self::Rsa => "1.2.840.113549.1.1.1",
             Self::RsaPss => "1.2.840.113549.1.1.10",
+            Self::Hmac => "1.3.6.1.5.5.8.1.2",
+            Self::Hkdf => "1.2.840.113549.1.9.16.3.28",
         }
     }
 
@@ -329,7 +344,7 @@ impl Kind {
             Self::X25519 | Self::Ed25519 => Some((32, 32)),
             Self::X448 => Some((56, 56)),
             Self::Ed448 => Some((57, 57)),
-            Self::Ec | Self::Rsa | Self::RsaPss => None,
+            Self::Ec | Self::Rsa | Self::RsaPss | Self::Hmac | Self::Hkdf => None,
             Self::MlKem(p) => Some((p.dk_len(), p.ek_len())),
             Self::MlDsa(p) => Some((p.sk_len(), p.pk_len())),
             Self::SlhDsa(p) => Some((4 * p.n(), 2 * p.n())),
@@ -505,6 +520,11 @@ enum Key {
         /// Encapsulation key (boxed: about 2 KiB).
         pk: Box<HybridEncapsKey>,
     },
+    /// Domain parameters of a named curve only (`EVP_PKEY_paramgen`,
+    /// `EVP_PKEY_copy_parameters`).
+    EcParams(EcCurve),
+    /// HMAC secret (`EVP_PKEY_new_mac_key`).
+    Hmac(SecretBytes),
 }
 
 /// Restrictions of an RSA-PSS key (the key's `RSASSA-PSS-params`,
@@ -574,6 +594,8 @@ impl Key {
             Self::MlDsa { pk, .. } => Some(Kind::MlDsa(pk.params())),
             Self::SlhDsa { pk, .. } => Some(Kind::SlhDsa(pk.params())),
             Self::Hybrid { pk, .. } => Some(Kind::Hybrid(pk.params())),
+            Self::EcParams(_) => Some(Kind::Ec),
+            Self::Hmac(_) => Some(Kind::Hmac),
         }
     }
 
@@ -594,6 +616,7 @@ impl Key {
     fn curve(&self) -> Option<EcCurve> {
         match self {
             Self::Ec { pk, .. } => Some(pk.curve()),
+            Self::EcParams(c) => Some(*c),
             _ => None,
         }
     }
@@ -601,7 +624,11 @@ impl Key {
     /// `(bits, security bits, maximum output size)`.
     fn sizes(&self) -> Option<(c_int, c_int, c_int)> {
         Some(match self {
-            Self::Empty => return None,
+            Self::Empty | Self::Hmac(_) => return None,
+            Self::EcParams(c) => match c {
+                EcCurve::P256 => (256, 128, 72),
+                EcCurve::P384 => (384, 192, 104),
+            },
             Self::X25519 { .. } => (253, 128, 32),
             Self::X448 { .. } => (448, 224, 56),
             Self::Ed25519 { .. } => (256, 128, 64),
@@ -718,7 +745,7 @@ impl Key {
     /// Raw public key.
     fn public(&self) -> Option<Vec<u8>> {
         match self {
-            Self::Empty => None,
+            Self::Empty | Self::EcParams(_) | Self::Hmac(_) => None,
             Self::X25519 { pk, .. } => Some(pk.to_vec()),
             Self::X448 { pk, .. } => Some(pk.to_vec()),
             Self::Ed25519 { pk, .. } => Some(pk.to_bytes().to_vec()),
@@ -784,7 +811,8 @@ impl Key {
                 let pk = sk.public_key();
                 Self::Ed448 { sk: Some(sk), pk }
             }
-            Kind::Ec | Kind::Rsa | Kind::RsaPss => return None,
+            Kind::Ec | Kind::Rsa | Kind::RsaPss | Kind::Hkdf => return None,
+            Kind::Hmac => Self::Hmac(SecretBytes::from_slice(raw)),
             Kind::MlKem(p) => {
                 let sk = MlKemDecapsKey::from_bytes(p, raw).ok()?;
                 let pk = Box::new(sk.encaps_key());
@@ -870,7 +898,7 @@ impl Key {
                 sk: None,
                 pk: Ed448PublicKey::from_bytes(raw.try_into().ok()?),
             },
-            Kind::Ec | Kind::Rsa | Kind::RsaPss => return None,
+            Kind::Ec | Kind::Rsa | Kind::RsaPss | Kind::Hmac | Kind::Hkdf => return None,
             Kind::MlKem(p) => Self::MlKem {
                 sk: None,
                 pk: Box::new(MlKemEncapsKey::from_bytes(p, raw).ok()?),
@@ -963,6 +991,7 @@ impl Key {
                     pk,
                 }
             }
+            Kind::Hmac | Kind::Hkdf => return None,
         })
     }
 }
@@ -992,8 +1021,11 @@ struct RsaParts<'a> {
 pub struct EvpPkey {
     /// References.
     refs: AtomicU32,
-    /// Material (immutable).
+    /// Material (immutable, except through `EVP_PKEY_assign` /
+    /// `EVP_PKEY_copy_parameters` on an unshared key).
     key: Key,
+    /// Low-level `RSA` / `EC_KEY` views (`EVP_PKEY_get0_RSA`…).
+    legacy: lowlevel::Legacy,
 }
 
 /// Allocates a key (one reference).
@@ -1001,6 +1033,7 @@ fn new_pkey(key: Key) -> *mut EvpPkey {
     ffi::into_raw(EvpPkey {
         refs: AtomicU32::new(1),
         key,
+        legacy: lowlevel::Legacy::default(),
     })
 }
 
@@ -1145,9 +1178,24 @@ macro_rules! pkey_getter {
     )+};
 }
 
+/// `EVP_PKEY_get_id` (HMAC keys: `EVP_PKEY_HMAC`, with no size).
+///
+/// # Safety
+///
+/// `pkey`: null or valid key.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn EVP_PKEY_get_id(pkey: *const EvpPkey) -> c_int {
+    ffi::guard(0, || {
+        // SAFETY: contract forwarded.
+        match unsafe { self::pkey(pkey) }.map(|p| (&p.key, p.key.sizes())) {
+            Some((Key::Hmac(_), _)) => lowlevel::NID_HMAC,
+            Some((k, Some(_))) => k.kind().map_or(0, Kind::nid),
+            _ => 0,
+        }
+    })
+}
+
 pkey_getter! {
-    /// `EVP_PKEY_get_id`.
-    EVP_PKEY_get_id => |k| k.1.nid(), 0;
     /// `EVP_PKEY_get_base_id`.
     EVP_PKEY_get_base_id => |k| k.1.nid().max(0), 0;
     /// `EVP_PKEY_get_bits` (empty key: `unknown bits`).
@@ -1323,6 +1371,11 @@ fn new_raw(kind: Option<Kind>, raw: Option<&[u8]>, private: bool) -> *mut EvpPke
 fn kind_by_nid(id: c_int, func: &CStr) -> Option<Kind> {
     if let Some(k) = Kind::from_nid(id) {
         return Some(k);
+    }
+    match id {
+        lowlevel::NID_HKDF => return Some(Kind::Hkdf),
+        lowlevel::NID_HMAC => return Some(Kind::Hmac),
+        _ => {}
     }
     let name = match id {
         116 => "DSA",
@@ -1595,6 +1648,8 @@ enum Op {
     Encaps,
     /// `EVP_PKEY_decapsulate_init`.
     Decaps,
+    /// `EVP_PKEY_paramgen_init`.
+    Paramgen,
 }
 
 /// Context (`EVP_PKEY_CTX`).
@@ -1631,6 +1686,8 @@ pub struct EvpPkeyCtx {
     seed: Option<SeedBuf>,
     /// RSA-PSS: restrictions of the key to generate.
     pss_gen: PssGen,
+    /// HKDF parameters (`EVP_PKEY_CTX_set_hkdf_*`).
+    hkdf: lowlevel::HkdfParams,
 }
 
 /// Restrictions requested for an RSA-PSS key to generate
@@ -1713,6 +1770,7 @@ impl EvpPkeyCtx {
             oaep_label: Vec::new(),
             seed: None,
             pss_gen: PssGen::default(),
+            hkdf: lowlevel::HkdfParams::default(),
         }
         .with_pss_defaults()
     }
@@ -1934,7 +1992,10 @@ macro_rules! init_fns {
                 // object).
                 match unsafe { ctx_mut(ctx) } {
                     Some(c) => {
-                        if $op == Op::Derive && (!c.kind.can_derive() || c.pkey.is_none()) {
+                        if $op == Op::Derive
+                            && c.kind != Kind::Hkdf
+                            && (!c.kind.can_derive() || c.pkey.is_none())
+                        {
                             raise!(
                                 lib::EVP,
                                 reason::EVP_OPERATION_NOT_SUPPORTED_FOR_KEYTYPE,
@@ -2369,6 +2430,11 @@ pub unsafe extern "C" fn EVP_PKEY_derive(
             raise!(lib::EVP, reason::PASSED_NULL_PARAMETER, c"EVP_PKEY_derive");
             return 0;
         }
+        if c.kind == Kind::Hkdf {
+            // SAFETY: `key`: null or `*keylen` writable bytes; `keylen`
+            // non-null (contract).
+            return unsafe { lowlevel::hkdf_derive(c, key, keylen) };
+        }
         let n = match (c.kind.raw_len(), c.group) {
             (Some((l, _)), _) => l,
             (None, Some(curve)) => curve.field_len(),
@@ -2439,6 +2505,8 @@ pub(crate) struct SigState {
     hasher: Option<Hasher>,
     /// ECDSA: deterministic nonce (RFC 6979, parameter `nonce-type` = 1).
     deterministic: bool,
+    /// HMAC key (`EVP_PKEY_new_mac_key`): running MAC.
+    mac: Option<lowlevel::MacState>,
 }
 
 /// Digest requested from `EVP_DigestSignInit*`.
@@ -2523,6 +2591,39 @@ unsafe fn sigver_init(
         return 0;
     };
     let kname = c.kind.name().to_string_lossy();
+    if c.kind == Kind::Hmac && sign {
+        let md = match md {
+            MdChoice::Object(p) if p.is_null() => None,
+            // SAFETY: contract forwarded.
+            _ => match unsafe { ecdsa_md(md) } {
+                Some(a) => Some(a),
+                None => return 0,
+            },
+        };
+        let Some(mac) = lowlevel::hmac_state(&c, md) else {
+            return 0;
+        };
+        c.op = Op::Sign;
+        let st = SigState {
+            pctx: Box::new(c),
+            sign,
+            done: false,
+            context: Vec::new(),
+            md,
+            hasher: None,
+            deterministic: false,
+            mac: Some(mac),
+        };
+        m.reset_for_signature(st);
+        if !pctx.is_null() {
+            let p = m.signature_mut().map_or(core::ptr::null_mut(), |s| {
+                core::ptr::from_mut(s.pctx.as_mut())
+            });
+            // SAFETY: `pctx` non-null, writable (contract).
+            unsafe { ffi::set(pctx, p) };
+        }
+        return 1;
+    }
     if !c.kind.is_signature() {
         let what = if sign {
             "digest_sign_init"
@@ -2551,6 +2652,7 @@ unsafe fn sigver_init(
         md: None,
         hasher: None,
         deterministic: false,
+        mac: None,
     };
     if c.kind == Kind::Ec || c.kind.is_rsa() {
         let explicit = match md {
@@ -2880,6 +2982,9 @@ fn ecdsa_verify(key: &Key, digest: &[u8], sig: &[u8]) -> c_int {
 
 /// Maximum signature size of a state's key.
 fn max_sig(st: &SigState) -> usize {
+    if let Some(m) = st.mac.as_ref() {
+        return m.len();
+    }
     st.pctx
         .pkey
         .as_ref()
@@ -3071,6 +3176,17 @@ pub unsafe extern "C" fn EVP_DigestSign(
         let kind = st.pctx.kind;
         // SAFETY: `siglen` non-null, readable (contract).
         let cap = unsafe { siglen.read_unaligned() };
+        if let Some(mac) = st.mac.as_ref() {
+            if cap < size {
+                raise!(lib::PROV, reason::PROV_OUTPUT_BUFFER_TOO_SMALL, FUNC);
+                return 0;
+            }
+            let Some(tag) = mac.tag(Some(msg)) else {
+                return 0;
+            };
+            // SAFETY: `sigret`: `cap ≥ size` bytes.
+            return unsafe { emit(&tag, sigret, siglen) };
+        }
         if kind == Kind::Ec || kind.is_rsa() {
             if cap < size {
                 if kind.is_rsa() {
@@ -3229,6 +3345,14 @@ unsafe fn sigver_update(
     let Some(st) = state(m, sign, func) else {
         return 0;
     };
+    if let Some(mac) = lowlevel::mac_of(st) {
+        // SAFETY: `n` readable bytes (contract).
+        let Some(data) = (unsafe { ffi::bytes(d.cast::<u8>(), n) }) else {
+            return 0;
+        };
+        mac.update(data);
+        return 1;
+    }
     let Some(h) = st.hasher.as_mut() else {
         raise!(lib::EVP, reason::EVP_UPDATE_ERROR, func);
         return 0;
@@ -3304,7 +3428,7 @@ pub unsafe extern "C" fn EVP_DigestSignFinal(
         let Some(st) = state(m, true, FUNC) else {
             return 0;
         };
-        if st.hasher.is_none() {
+        if st.hasher.is_none() && st.mac.is_none() {
             raise!(lib::EVP, reason::EVP_FINAL_ERROR, FUNC);
             return 0;
         }
@@ -3333,7 +3457,11 @@ pub unsafe extern "C" fn EVP_DigestSignFinal(
             }
             return 0;
         }
-        let Some(s) = ecdsa_state_sign(st, None) else {
+        let s = match st.mac.as_ref() {
+            Some(mac) => mac.tag(None),
+            None => ecdsa_state_sign(st, None),
+        };
+        let Some(s) = s else {
             raise!(lib::EVP, reason::EVP_FINAL_ERROR, FUNC);
             return 0;
         };
@@ -5074,7 +5202,8 @@ impl EvpPkey {
     /// Family.
     pub(crate) fn family(&self) -> Family {
         match &self.key {
-            Key::Empty => Family::Empty,
+            // Parameters only, HMAC secrets: nothing to encode.
+            Key::Empty | Key::EcParams(_) | Key::Hmac(_) => Family::Empty,
             Key::X25519 { .. } | Key::X448 { .. } | Key::Ed25519 { .. } | Key::Ed448 { .. } => {
                 Family::Ecx
             }
@@ -5192,7 +5321,7 @@ impl EvpPkey {
             Key::MlKem { pk, .. } => P::MlKem(pk.clone()),
             Key::MlDsa { pk, .. } => P::MlDsa(pk.clone()),
             Key::SlhDsa { pk, .. } => P::SlhDsa(pk.clone()),
-            Key::Empty | Key::Hybrid { .. } => return None,
+            Key::Empty | Key::Hybrid { .. } | Key::EcParams(_) | Key::Hmac(_) => return None,
         })
     }
 

@@ -1,13 +1,22 @@
-//! Minimal `BIGNUM`: integer container for exchanges with
-//! `EVP_PKEY_get_bn_param`, `OSSL_PARAM` and callers (binary, hexadecimal,
-//! decimal conversion, comparison).
+//! `BIGNUM`: integer container for exchanges with `EVP_PKEY_get_bn_param`,
+//! `OSSL_PARAM` and callers (binary, hexadecimal, decimal conversion),
+//! and the arithmetic used by libssh / libfido2 (`BN_sub`, `BN_div`,
+//! `BN_cmp`, `BN_is_bit_set`, `BN_CTX_*`; decisions.md §1.28).
 //!
-//! No arithmetic is exposed: key arithmetic stays in `crypto-core`, in
-//! constant time. The content (often secret: private scalar) is wiped on
-//! free and on every replacement.
+//! The arithmetic and the comparisons are those of
+//! `crypto_core::bignum`, in constant time with respect to the values
+//! (only the byte lengths, which are public, matter); this module only
+//! translates. Results are stored without leading zero bytes (like
+//! OpenSSL's `bn_correct_top`): the trimming reveals the byte length of
+//! the result, which `BN_num_bytes` exposes anyway. Conversions and
+//! printing (`BN_bn2hex`, `BN_bn2dec`, `BN_print`) are variable-time:
+//! their output reveals the value. `BN_FLG_CONSTTIME` is accepted and
+//! changes nothing (everything is constant-time already).
+//!
+//! The content (often secret: private scalar) is wiped on free and on
+//! every replacement.
 
-use core::cmp::Ordering;
-use core::ffi::{c_char, c_int, c_uchar, c_ulong};
+use core::ffi::{c_char, c_int, c_uchar, c_ulong, c_void};
 
 use crate::ffi;
 
@@ -45,12 +54,19 @@ impl Bignum {
         }
     }
 
-    /// Comparison of absolute values.
-    fn ucmp(&self, other: &Self) -> Ordering {
-        self.mag
-            .len()
-            .cmp(&other.mag.len())
-            .then_with(|| self.mag.cmp(&other.mag))
+    /// Operand of `crypto_core::bignum`.
+    fn operand(&self) -> crypto_core::bignum::Operand<'_> {
+        crypto_core::bignum::Operand {
+            magnitude: &self.mag,
+            negative: self.neg,
+        }
+    }
+
+    /// Result of `crypto_core::bignum` (leading zeros trimmed).
+    fn from_ct(v: &crypto_core::bignum::CtInt) -> Self {
+        let mut b = Self::from_be(v.magnitude());
+        b.neg = v.is_negative() && !b.mag.is_empty();
+        b
     }
 }
 
@@ -64,6 +80,11 @@ impl Drop for Bignum {
 fn wipe(v: &mut [u8]) {
     // SAFETY: local slice valid over `v.len()` bytes.
     unsafe { crate::mem::cleanse(v.as_mut_ptr(), v.len()) };
+}
+
+/// Wipes a byte vector (copies of secret values).
+pub(crate) fn wipe_vec(v: &mut Vec<u8>) {
+    wipe(v.as_mut_slice());
 }
 
 /// Integer from a C pointer.
@@ -307,12 +328,7 @@ pub unsafe extern "C" fn BN_cmp(a: *const Bignum, b: *const Bignum) -> c_int {
         let (Some(x), Some(y)) = (unsafe { bn(a) }, unsafe { bn(b) }) else {
             return 0;
         };
-        let o = match (x.neg && !x.mag.is_empty(), y.neg && !y.mag.is_empty()) {
-            (false, false) => x.ucmp(y),
-            (true, true) => y.ucmp(x),
-            (true, false) => Ordering::Less,
-            (false, true) => Ordering::Greater,
-        };
+        let o = crypto_core::bignum::cmp(x.operand(), y.operand());
         o as c_int
     })
 }
@@ -329,7 +345,17 @@ pub unsafe extern "C" fn BN_ucmp(a: *const Bignum, b: *const Bignum) -> c_int {
         // by this library (C contract), aligned by its `Box`; (b) valid for the
         // whole object; (c) shared borrow, no write to it during the call.
         match (unsafe { bn(a) }, unsafe { bn(b) }) {
-            (Some(x), Some(y)) => x.ucmp(y) as c_int,
+            // OpenSSL returns the difference of the word counts (public
+            // lengths) when they differ, otherwise -1 / 0 / 1.
+            (Some(x), Some(y)) => {
+                let wx = c_int::try_from(x.mag.len().div_ceil(8)).unwrap_or(c_int::MAX);
+                let wy = c_int::try_from(y.mag.len().div_ceil(8)).unwrap_or(c_int::MAX);
+                if wx != wy {
+                    wx - wy
+                } else {
+                    crypto_core::bignum::cmp_magnitude(&x.mag, &y.mag) as c_int
+                }
+            }
             _ => 0,
         }
     })
@@ -657,4 +683,423 @@ pub unsafe extern "C" fn BN_hex2bn(a: *mut *mut Bignum, str_: *const c_char) -> 
         }
         c_int::try_from(nd + usize::from(neg)).unwrap_or(0)
     })
+}
+
+// ---------------------------------------------------------------------------
+// Helpers for the other modules (EC, RSA, ECDSA_SIG objects)
+// ---------------------------------------------------------------------------
+
+/// New positive `BIGNUM` of big-endian value `be` (one owner).
+pub(crate) fn new_from_be(be: &[u8]) -> *mut Bignum {
+    ffi::into_raw(Bignum::from_be(be))
+}
+
+/// Value of a `BIGNUM`: (big-endian magnitude, negative); `None` if null.
+///
+/// # Safety
+///
+/// `p`: null or a valid `BIGNUM`.
+pub(crate) unsafe fn value(p: *const Bignum) -> Option<(Vec<u8>, bool)> {
+    // SAFETY: (a) `p`: null (gives `None`) or a live object handed out by this
+    // library (C contract), aligned by its `Box`; (b) valid for the whole
+    // object; (c) shared borrow, no write to it during the call.
+    unsafe { bn(p) }.map(|b| (b.mag.clone(), b.neg && !b.mag.is_empty()))
+}
+
+/// Sets the value of an existing `BIGNUM` (positive, big-endian `be`);
+/// `false` if `p` is null.
+///
+/// # Safety
+///
+/// `p`: null or a valid, exclusive `BIGNUM`.
+pub(crate) unsafe fn set_be(p: *mut Bignum, be: &[u8]) -> bool {
+    // SAFETY: contract forwarded.
+    unsafe { put(p, Bignum::from_be(be)) }
+}
+
+/// Owned `BIGNUM` pointer (freed, value wiped, on drop): members of `RSA`,
+/// `EC_KEY` and `ECDSA_SIG` objects handed out by `get0` accessors.
+pub(crate) struct OwnedBn(*mut Bignum);
+
+// SAFETY: the pointed object is only read through shared accessors after
+// construction (`get0`) or mutated under the C API's exclusive-use rule;
+// `Bignum` itself is `Send + Sync`.
+unsafe impl Send for OwnedBn {}
+// SAFETY: see `Send`.
+unsafe impl Sync for OwnedBn {}
+
+impl OwnedBn {
+    /// Takes ownership of `p` (null: `None`).
+    pub(crate) fn adopt(p: *mut Bignum) -> Option<Self> {
+        (!p.is_null()).then_some(Self(p))
+    }
+
+    /// New positive value.
+    pub(crate) fn from_be(be: &[u8]) -> Self {
+        Self(new_from_be(be))
+    }
+
+    /// C pointer (still owned).
+    pub(crate) fn as_ptr(&self) -> *mut Bignum {
+        self.0
+    }
+
+    /// Big-endian magnitude and sign.
+    pub(crate) fn value(&self) -> (Vec<u8>, bool) {
+        // SAFETY: owned, live object (type invariant).
+        unsafe { value(self.0) }.unwrap_or_default()
+    }
+}
+
+impl Drop for OwnedBn {
+    fn drop(&mut self) {
+        // SAFETY: (a)–(b) allocated by this library, owned (type invariant);
+        // (c) not used afterwards.
+        unsafe { ffi::free(self.0) };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Arithmetic (constant time, decisions.md §1.28)
+// ---------------------------------------------------------------------------
+
+/// `ERR_LIB_BN`.
+const LIB_BN: c_int = 3;
+/// `BN_R_DIV_BY_ZERO`.
+const BN_R_DIV_BY_ZERO: c_int = 103;
+
+/// Stores `v` into the `BIGNUM` `p` (no-op if null).
+///
+/// # Safety
+///
+/// `p`: null or a valid, exclusive `BIGNUM`, not borrowed elsewhere.
+unsafe fn put(p: *mut Bignum, v: Bignum) -> bool {
+    // SAFETY: (a) `p`: null (gives `None`) or a live object handed out by this
+    // library (C contract), aligned by its `Box`; (b) valid for the whole
+    // object; (c) exclusive borrow for the call: inputs were copied before.
+    match unsafe { ffi::handle_mut(p) } {
+        Some(b) => {
+            b.assign(v);
+            true
+        }
+        None => false,
+    }
+}
+
+/// `BN_sub`: `r = a − b` (constant time; `r` may alias `a` or `b`).
+///
+/// # Safety
+///
+/// `r`, `a`, `b`: valid `BIGNUM`s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn BN_sub(r: *mut Bignum, a: *const Bignum, b: *const Bignum) -> c_int {
+    ffi::guard(0, || {
+        // SAFETY: (a) `a`, `b`: null (gives `None`) or live objects handed
+        // out by this library (C contract); (b) valid for the whole object;
+        // (c) shared borrows, released before `r` is written.
+        let res = match (unsafe { bn(a) }, unsafe { bn(b) }) {
+            (Some(x), Some(y)) => crypto_core::bignum::sub(x.operand(), y.operand()),
+            _ => return 0,
+        };
+        let Ok(v) = res else {
+            return 0;
+        };
+        // SAFETY: `r` valid and exclusive (contract); `a` / `b` no longer
+        // borrowed.
+        c_int::from(unsafe { put(r, Bignum::from_ct(&v)) })
+    })
+}
+
+/// `BN_div`: `dv = trunc(m / d)`, `rem = m − dv·d` (each optional; constant
+/// time). Division by zero: 0 with `BN_R_DIV_BY_ZERO`.
+///
+/// # Safety
+///
+/// `dv`, `rem`: null or valid `BIGNUM`s; `m`, `d`: valid `BIGNUM`s;
+/// `ctx`: ignored.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn BN_div(
+    dv: *mut Bignum,
+    rem: *mut Bignum,
+    m: *const Bignum,
+    d: *const Bignum,
+    _ctx: *mut BnCtx,
+) -> c_int {
+    ffi::guard(0, || {
+        // SAFETY: (a) `m`, `d`: null (gives `None`) or live objects handed
+        // out by this library (C contract); (b) valid for the whole object;
+        // (c) shared borrows, released before the outputs are written.
+        let res = match (unsafe { bn(m) }, unsafe { bn(d) }) {
+            (Some(x), Some(y)) => crypto_core::bignum::div_rem(x.operand(), y.operand()),
+            _ => return 0,
+        };
+        let Ok((q, r)) = res else {
+            crate::err::raise!(LIB_BN, BN_R_DIV_BY_ZERO, c"BN_div");
+            return 0;
+        };
+        if !dv.is_null() && core::ptr::eq(dv, rem) {
+            crate::err::raise!(
+                LIB_BN,
+                crate::err::reason::PASSED_INVALID_ARGUMENT,
+                c"BN_div"
+            );
+            return 0;
+        }
+        // SAFETY: `dv` / `rem` null or valid and exclusive (contract); the
+        // inputs are no longer borrowed.
+        unsafe {
+            put(dv, Bignum::from_ct(&q));
+        }
+        // SAFETY: as above.
+        unsafe {
+            put(rem, Bignum::from_ct(&r));
+        }
+        1
+    })
+}
+
+/// `BN_is_bit_set`: bit `n` of the absolute value (0 for `n < 0` or beyond
+/// the value).
+///
+/// # Safety
+///
+/// `a`: null or a valid `BIGNUM`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn BN_is_bit_set(a: *const Bignum, n: c_int) -> c_int {
+    ffi::guard(0, || {
+        let Ok(n) = usize::try_from(n) else {
+            return 0;
+        };
+        // SAFETY: (a) `a`: null (gives `None`) or a live object handed out by
+        // this library (C contract); (b) valid for the whole object; (c)
+        // shared borrow during the call.
+        c_int::from(unsafe { bn(a) }.is_some_and(|b| crypto_core::bignum::bit(&b.mag, n)))
+    })
+}
+
+/// Constant one of `BN_value_one` (never freed).
+static ONE: std::sync::OnceLock<Bignum> = std::sync::OnceLock::new();
+
+/// `BN_value_one`: constant `BIGNUM` 1 (read-only, never to be freed).
+#[unsafe(no_mangle)]
+pub extern "C" fn BN_value_one() -> *const Bignum {
+    ffi::guard(core::ptr::null(), || {
+        core::ptr::from_ref(ONE.get_or_init(|| Bignum::from_be(&[1])))
+    })
+}
+
+/// `BN_set_flags`: accepted and ignored (`BN_FLG_CONSTTIME`: every
+/// operation is constant-time already).
+#[unsafe(no_mangle)]
+pub extern "C" fn BN_set_flags(_b: *mut Bignum, _n: c_int) {
+    ffi::guard((), || ());
+}
+
+/// `BN_print`: uppercase hexadecimal without leading zero digit ("0" for
+/// zero, "-" for a negative) written to a `BIO`; 1 on success. Variable
+/// time: the output reveals the value.
+///
+/// # Safety
+///
+/// `bp`: valid `BIO`; `a`: valid `BIGNUM`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn BN_print(bp: *mut crate::bio::Bio, a: *const Bignum) -> c_int {
+    ffi::guard(0, || {
+        // SAFETY: (a) `a`: null (gives `None`) or a live object handed out by
+        // this library (C contract); (b) valid for the whole object; (c)
+        // shared borrow during the call.
+        let Some(b) = (unsafe { bn(a) }) else {
+            return 0;
+        };
+        let mut s = String::new();
+        if b.neg && !b.mag.is_empty() {
+            s.push('-');
+        }
+        let hex: String = b.mag.iter().map(|x| format!("{x:02X}")).collect();
+        let t = hex.trim_start_matches('0');
+        s.push_str(if t.is_empty() { "0" } else { t });
+        let Ok(n) = c_int::try_from(s.len()) else {
+            return 0;
+        };
+        // SAFETY: `bp` valid (contract); `s`: `n` readable bytes.
+        let w = unsafe { crate::bio::BIO_write(bp, s.as_ptr().cast::<c_void>(), n) };
+        c_int::from(w == n)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// BN_CTX
+// ---------------------------------------------------------------------------
+
+/// `BN_CTX`: pool of temporaries handed out by `BN_CTX_get` and released
+/// (values wiped) by `BN_CTX_end`.
+#[derive(Default)]
+pub struct BnCtx {
+    /// Temporaries, in allocation order.
+    pool: Vec<OwnedBn>,
+    /// Pool size at each open `BN_CTX_start`.
+    frames: Vec<usize>,
+}
+
+/// Maximum number of temporaries of one context (anti-DoS).
+const BN_CTX_MAX: usize = 1 << 16;
+
+/// `BN_CTX_new`.
+#[unsafe(no_mangle)]
+pub extern "C" fn BN_CTX_new() -> *mut BnCtx {
+    ffi::guard(core::ptr::null_mut(), || ffi::into_raw(BnCtx::default()))
+}
+
+/// `BN_CTX_free`: frees the context and its temporaries (wiped).
+///
+/// # Safety
+///
+/// `ctx`: null or a context from [`BN_CTX_new`], not yet freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn BN_CTX_free(ctx: *mut BnCtx) {
+    // SAFETY: (a)–(b) `ctx`: null or allocated by `BN_CTX_new` and not yet
+    // freed (C contract); (c) ownership handed over.
+    ffi::guard((), || unsafe { ffi::free(ctx) });
+}
+
+/// `BN_CTX_start`: opens a frame.
+///
+/// # Safety
+///
+/// `ctx`: null or a valid context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn BN_CTX_start(ctx: *mut BnCtx) {
+    ffi::guard((), || {
+        // SAFETY: (a) `ctx`: null (gives `None`) or a live context (C
+        // contract); (b) valid; (c) exclusive borrow for the call.
+        if let Some(c) = unsafe { ffi::handle_mut(ctx) } {
+            c.frames.push(c.pool.len());
+        }
+    });
+}
+
+/// `BN_CTX_get`: zero temporary, valid until the matching `BN_CTX_end`.
+///
+/// # Safety
+///
+/// `ctx`: null or a valid context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn BN_CTX_get(ctx: *mut BnCtx) -> *mut Bignum {
+    ffi::guard(core::ptr::null_mut(), || {
+        // SAFETY: (a) `ctx`: null (gives `None`) or a live context (C
+        // contract); (b) valid; (c) exclusive borrow for the call.
+        let Some(c) = (unsafe { ffi::handle_mut(ctx) }) else {
+            return core::ptr::null_mut();
+        };
+        if c.pool.len() >= BN_CTX_MAX {
+            crate::err::raise!(LIB_BN, 109, c"BN_CTX_get");
+            return core::ptr::null_mut();
+        }
+        let b = OwnedBn::from_be(&[]);
+        let p = b.as_ptr();
+        c.pool.push(b);
+        p
+    })
+}
+
+/// `BN_CTX_end`: releases (wipes) the temporaries of the last frame.
+///
+/// # Safety
+///
+/// `ctx`: null or a valid context; the temporaries of the frame are no
+/// longer used.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn BN_CTX_end(ctx: *mut BnCtx) {
+    ffi::guard((), || {
+        // SAFETY: (a) `ctx`: null (gives `None`) or a live context (C
+        // contract); (b) valid; (c) exclusive borrow for the call.
+        if let Some(c) = unsafe { ffi::handle_mut(ctx) } {
+            let base = c.frames.pop().unwrap_or(0);
+            c.pool.truncate(base);
+        }
+    });
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::multiple_unsafe_ops_per_block,
+    clippy::undocumented_unsafe_blocks,
+    clippy::unwrap_used,
+    clippy::indexing_slicing
+)]
+mod tests {
+    use super::*;
+
+    unsafe fn hex(p: *const Bignum) -> String {
+        let s = unsafe { BN_bn2hex(p) };
+        let out = unsafe { core::ffi::CStr::from_ptr(s) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { crate::mem::CRYPTO_free(s.cast(), core::ptr::null(), 0) };
+        out
+    }
+
+    unsafe fn from_hex(h: &core::ffi::CStr) -> *mut Bignum {
+        let mut p = core::ptr::null_mut();
+        assert!(unsafe { BN_hex2bn(&mut p, h.as_ptr()) } > 0);
+        p
+    }
+
+    #[test]
+    fn known_answer_arithmetic() {
+        unsafe {
+            // 2^128 + 5 divided by 0x1_0000_0001 (2^32 ≡ −1: remainder 6).
+            let m = from_hex(c"100000000000000000000000000000005");
+            let d = from_hex(c"100000001");
+            let q = BN_new();
+            let r = BN_new();
+            assert_eq!(BN_div(q, r, m, d, core::ptr::null_mut()), 1);
+            assert_eq!(hex(q), "FFFFFFFF00000000FFFFFFFF");
+            assert_eq!(hex(r), "06");
+            // −7 / 2 = −3 remainder −1 (truncation, like OpenSSL).
+            let a = from_hex(c"-7");
+            let two = from_hex(c"2");
+            assert_eq!(BN_div(q, r, a, two, core::ptr::null_mut()), 1);
+            assert_eq!(hex(q), "-03");
+            assert_eq!(hex(r), "-01");
+            // Division by zero.
+            let z = BN_new();
+            assert_eq!(BN_div(q, r, a, z, core::ptr::null_mut()), 0);
+            crate::err::clear();
+            // BN_sub, aliasing the output.
+            assert_eq!(BN_sub(a, a, two), 1);
+            assert_eq!(hex(a), "-09");
+            assert_eq!(BN_sub(a, two, a), 1);
+            assert_eq!(hex(a), "0B");
+            assert_eq!(BN_cmp(a, two), 1);
+            assert_eq!(BN_cmp(two, a), -1);
+            assert_eq!(BN_cmp(BN_value_one(), BN_value_one()), 0);
+            assert_eq!(BN_is_bit_set(a, 0), 1);
+            assert_eq!(BN_is_bit_set(a, 2), 0);
+            assert_eq!(BN_is_bit_set(a, 3), 1);
+            assert_eq!(BN_is_bit_set(a, 64), 0);
+            assert_eq!(BN_is_bit_set(a, -1), 0);
+            for p in [m, d, q, r, a, two, z] {
+                BN_free(p);
+            }
+        }
+    }
+
+    #[test]
+    fn ctx_frames() {
+        unsafe {
+            let c = BN_CTX_new();
+            BN_CTX_start(c);
+            let a = BN_CTX_get(c);
+            assert_eq!(BN_is_zero(a), 1);
+            BN_CTX_start(c);
+            let b = BN_CTX_get(c);
+            assert!(!b.is_null());
+            BN_CTX_end(c);
+            assert_eq!((*c).pool.len(), 1);
+            BN_CTX_end(c);
+            assert!((*c).pool.is_empty());
+            BN_CTX_free(c);
+        }
+    }
 }

@@ -53,6 +53,7 @@
 pub mod aead;
 mod arch;
 mod bigint;
+pub mod bignum;
 pub mod cipher;
 pub mod ct;
 pub mod curve25519;

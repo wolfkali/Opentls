@@ -39,12 +39,13 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use crypto_core::aead::{AesGcmSiv, AesSiv, ChaCha20Poly1305, Gcm};
+use crypto_core::bignum::{self, Operand};
 use crypto_core::cipher::{Aes, keywrap, pbes2_cbc};
 use crypto_core::ct;
 use crypto_core::curve448::{Ed448PrivateKey, X448PrivateKey};
 use crypto_core::curve25519::{Ed25519PrivateKey, X25519PrivateKey};
 use crypto_core::digest::DigestAlgorithm;
-use crypto_core::ec::{EcCurve, EcPrivateKey, EcdsaNonce};
+use crypto_core::ec::{self as ec, EcCurve, EcPrivateKey, EcdsaNonce, Scalar};
 use crypto_core::kdf::{
     Argon2Params, Argon2Variant, argon2, hkdf_expand, hkdf_extract, pbkdf2_hmac,
 };
@@ -1004,5 +1005,109 @@ fn main() {
                 );
             },
         );
+    }
+    if want("bignum") {
+        // BN_* (compat-openssl, decisions.md §1.28): fixed public widths;
+        // small value (1) vs random value of the same width.
+        let div = [0xC3u8; 32];
+        let input = |c: u8, r: &mut Rng| {
+            let mut a = vec![0u8; 64];
+            if c == 0 {
+                if let Some(b) = a.last_mut() {
+                    *b = 1;
+                }
+            } else {
+                r.fill(&mut a);
+            }
+            a
+        };
+        audit(
+            "bignum div_rem 512/256 bits (1 / random)",
+            20_000,
+            1,
+            input,
+            |a: &Vec<u8>| {
+                black_box(bignum::div_rem(operand(a), operand(&div)).is_ok());
+            },
+        );
+        audit(
+            "bignum sub 512 bits (1 / random)",
+            20_000,
+            4,
+            input,
+            |a: &Vec<u8>| {
+                black_box(bignum::sub(operand(&div), operand(a)).is_ok());
+            },
+        );
+        audit(
+            "bignum cmp 512 bits (1 / random)",
+            20_000,
+            16,
+            input,
+            |a: &Vec<u8>| {
+                black_box(bignum::cmp(operand(&div), operand(a)));
+            },
+        );
+    }
+    if want("ec-lowlevel") {
+        // EC_POINT_mul (compat-openssl): k·G and k·Q with k = 1 vs random k
+        // of the same width.
+        for curve in [EcCurve::P256, EcCurve::P384] {
+            let Ok(q) = ec::mul_add(
+                curve,
+                Some(Scalar {
+                    magnitude: &[7],
+                    negative: false,
+                }),
+                None,
+            ) else {
+                return;
+            };
+            let input = |c: u8, r: &mut Rng| {
+                let mut k = vec![0u8; curve.scalar_len()];
+                if c == 0 {
+                    if let Some(b) = k.last_mut() {
+                        *b = 1;
+                    }
+                } else {
+                    r.fill(&mut k);
+                }
+                k
+            };
+            audit(
+                &format!("EC_POINT_mul {} k·G (k = 1 / random)", curve.name()),
+                4_000,
+                1,
+                input,
+                |k: &Vec<u8>| {
+                    black_box(ec::mul_add(curve, Some(scalar(k)), None).is_ok());
+                },
+            );
+            audit(
+                &format!("EC_POINT_mul {} k·Q (k = 1 / random)", curve.name()),
+                4_000,
+                1,
+                input,
+                |k: &Vec<u8>| {
+                    black_box(ec::mul_add(curve, None, Some((&q, scalar(k)))).is_ok());
+                },
+            );
+        }
+    }
+}
+
+/// Non-negative big-number operand.
+fn operand(m: &[u8]) -> Operand<'_> {
+    Operand {
+        magnitude: m,
+        negative: false,
+    }
+}
+
+/// Non-negative EC scalar.
+fn scalar(k: &[u8]) -> Scalar<'_> {
+    Scalar {
+        magnitude: k,
+        negative: false,
     }
 }

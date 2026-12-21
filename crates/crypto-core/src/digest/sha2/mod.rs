@@ -50,3 +50,71 @@ md_hasher!(
     /// SHA-512 (FIPS 180-4).
     Sha512, EngineBe64x8, IV_512, arch::sha512_compress(), 64, Sha512
 );
+
+/// Exportable SHA-256 state (OpenSSL's `SHA256_CTX` low-level API:
+/// `SHA256_Init` / `SHA256_Update` / `SHA256_Final` keep the state in a
+/// caller-owned C structure). Wiped on drop.
+#[derive(Clone)]
+pub struct Sha256State {
+    /// Chaining value.
+    pub h: [u32; 8],
+    /// Total length hashed, in bytes.
+    pub total: u64,
+    /// Partial block.
+    pub buffer: [u8; 64],
+    /// Bytes used in `buffer` (`< 64`).
+    pub buffered: usize,
+}
+
+impl Drop for Sha256State {
+    fn drop(&mut self) {
+        crate::sys::zeroize(&mut self.h);
+        crate::sys::zeroize(&mut self.buffer);
+    }
+}
+
+impl core::fmt::Debug for Sha256State {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Sha256State { .. }")
+    }
+}
+
+impl Sha256 {
+    /// Current state (to be stored by the caller).
+    #[must_use]
+    pub fn export_state(&self) -> Sha256State {
+        let (h, total, buffer, buffered) = self.0.export();
+        Sha256State {
+            h,
+            total,
+            buffer,
+            buffered,
+        }
+    }
+
+    /// Context resumed from an exported state (`buffered` capped at 63).
+    #[must_use]
+    pub fn from_state(st: &Sha256State) -> Self {
+        let mut s = Self::new();
+        s.0.import(st.h, st.total, st.buffer, st.buffered);
+        s
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+
+    #[test]
+    fn export_import_resumes() {
+        let msg: Vec<u8> = (0..200u8).collect();
+        for split in [0usize, 1, 63, 64, 65, 130, 200] {
+            let mut a = Sha256::new();
+            a.update(msg.get(..split).unwrap_or(&[]));
+            let st = a.export_state();
+            let mut b = Sha256::from_state(&st);
+            b.update(msg.get(split..).unwrap_or(&[]));
+            assert_eq!(b.finalize(), Sha256::digest(&msg));
+        }
+    }
+}

@@ -41,7 +41,7 @@ pub(crate) mod sha1;
 pub(crate) mod sha2;
 pub(crate) mod sha3;
 
-pub use sha2::{Sha256, Sha384, Sha512};
+pub use sha2::{Sha256, Sha256State, Sha384, Sha512};
 pub use sha3::{Sha3_256, Sha3_384, Sha3_512, Shake128, Shake256, XofReader};
 
 use crate::Error;

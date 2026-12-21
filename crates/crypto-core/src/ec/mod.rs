@@ -195,6 +195,11 @@ impl EcCurve {
     }
 }
 
+mod lowlevel;
+pub use lowlevel::{
+    EcPoint, PointForm, Scalar, check_private_scalar, field_params, mul_add, order,
+};
+
 // ---------------------------------------------------------------------------
 // Generic operations (monomorphised per curve)
 // ---------------------------------------------------------------------------

@@ -41,6 +41,8 @@
 //! - AES-KW with a custom IV: refused (not provided).
 //! - Copying a context in the middle of an encryption: refused.
 
+pub mod oneshot;
+
 use core::ffi::{CStr, c_char, c_int, c_uchar, c_ulong, c_void};
 use std::ffi::CString;
 
