@@ -1126,3 +1126,69 @@ SHA-256 without failing.
   (`PEM_*_Parameters`), per-type functions (`PEM_read_bio_RSAPrivateKey`…),
   `PKCS8_*`.
 - `libssl`: see the "libssl" sections (lot 6a done, the rest listed).
+
+## v1 targets: TLS 1.3 post-handshake authentication (2026-12-21)
+
+Decision: `docs/specs/decisions.md` §1.28 (TLS 1.3 only; neither TLS 1.2,
+where renegotiation stays forbidden, nor DTLS, nor QUIC). Protocol in
+`tls-proto` (`client/pha.rs`, `server/pha.rs`), C layer in
+`crates/compat-openssl/src/ssl/conn/pha.rs`. Users: Apache httpd `mod_ssl`
+(per-directory `SSLVerifyClient`), Python `ssl`
+(`SSLContext.post_handshake_auth`, `SSLSocket.verify_client_post_handshake`).
+
+Implemented (3 symbols):
+
+- `SSL_CTX_set_post_handshake_auth(ctx, val)`,
+  `SSL_set_post_handshake_auth(s, val)`: client offers the
+  `post_handshake_auth` extension in TLS 1.3 (read when the `ClientHello` is
+  built; no effect on a server). A request is then answered while reading
+  (`SSL_read`, `SSL_peek`...) with the certificate of
+  `SSL_use_certificate` / `SSL_CTX_use_certificate*` or of
+  `SSL_CTX_set_client_cert_cb` (called on the first request only: as
+  OpenSSL, the certificate it returns is kept for the connection's later
+  requests); empty `Certificate` if none fits. The answer is flushed by the
+  same call.
+- `SSL_verify_client_post_handshake(s)`: OpenSSL's error cases in its order,
+  `SSL_R_WRONG_SSL_VERSION` (not TLS 1.3, handshake not done),
+  `SSL_R_NOT_SERVER`, `SSL_R_STILL_IN_INIT`,
+  `SSL_R_EXTENSION_NOT_RECEIVED`, `SSL_R_STILL_IN_INIT` (request queued but
+  not sent yet, as OpenSSL "in init") / `SSL_R_REQUEST_SENT` (answer
+  awaited), `SSL_R_INVALID_CONFIG` (`SSL_VERIFY_PEER` unset, or
+  `SSL_VERIFY_CLIENT_ONCE` after a first `CertificateRequest`). On success
+  the request is queued and leaves at the next `SSL_do_handshake`,
+  `SSL_write` or `SSL_read`. The verify mode and CA names are read at request
+  time (mod_ssl calls `SSL_set_verify` just before). The answer is verified
+  like the in-handshake chain (context store, verify callback,
+  `SSL_get_verify_result`, error `SSL_R_CERTIFICATE_VERIFY_FAILED` and alert
+  in `SSL_VERIFY_PEER` mode); `SSL_VERIFY_FAIL_IF_NO_PEER_CERT` turns an
+  empty answer into `SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE` and a
+  `certificate_required` alert. `SSL_get0_peer_certificate`,
+  `SSL_get1_peer_certificate` and `SSL_get_peer_cert_chain` show the new
+  chain once the answer is complete (never a chain that failed).
+- `SSL_VERIFY_POST_HANDSHAKE` (`SSL_CTX_set_verify` / `SSL_set_verify`):
+  no `CertificateRequest` during a TLS 1.3 handshake (TLS 1.2 still
+  requests it, as OpenSSL).
+- Zero-length `SSL_read` / `SSL_peek` on a server waiting for an answer
+  processes it before returning 0 (mod_ssl's `SSL_peek(ssl, buf, 0)` after
+  `SSL_do_handshake`); without a pending request it still returns 0 at once.
+
+Deviations from OpenSSL:
+
+- The request is built at `SSL_verify_client_post_handshake` time, not at
+  the next `SSL_do_handshake`; `SSL_in_init` stays 0 in between (the error
+  reason seen by a second call is the same).
+- After an empty answer, `SSL_get_peer_cert_chain` returns `NULL` (OpenSSL:
+  an empty stack).
+- No new session ticket is sent after a post-handshake authentication
+  (OpenTLS tickets keep the handshake identity).
+- The client answers at most 64 requests per connection (anti-DoS) and
+  refuses an empty or reused `certificate_request_context`
+  (`illegal_parameter`), as RFC 8446 §4.3.2 requires.
+
+Tests: `crates/compat-openssl/tests/diff/libssl_v1w2_pha.c` (identical
+output with the system OpenSSL 4.0: error cases, request / answer with data
+both ways, two successive requests, `SSL_VERIFY_CLIENT_ONCE`, client without
+certificate (optional, required), client certificate callback, untrusted
+client certificate, TLS 1.2); `tls-proto` tests listed in
+`docs/specs/tls-proto.md` §1.4, interoperability with `openssl s_server` /
+`s_client -enable_pha`.

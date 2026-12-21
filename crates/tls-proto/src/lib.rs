@@ -54,6 +54,10 @@
 
 #![forbid(unsafe_code)]
 
+// Unit tests sharing the integration tests' PKI helpers (`tests/common`).
+#[cfg(test)]
+extern crate self as tls_proto;
+
 pub mod alert;
 pub mod client;
 pub mod codec;
