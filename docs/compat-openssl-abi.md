@@ -1248,3 +1248,76 @@ The build script now also exports the `i2a_` / `a2i_` prefixes
   with `X509_FILETYPE_DEFAULT` honours `SSL_CERT_FILE` / `SSL_CERT_DIR`.
 - `OCSP_RESPONSE_new` gives an empty response (`OCSP_response_status` -1,
   not encodable until filled), as OpenSSL.
+
+## v1 targets: BN, EC, RSA, EVP legacy and refused digests (2026-12-21)
+
+Symbols needed by libssh, libfido2, libk5crypto, libcurl, Python, nginx,
+mod_ssl and coreutils `sha256sum` (decisions.md §1.28). Modules:
+`bn.rs`, `ec_key.rs`, `rsa_key.rs`, `pkey/lowlevel.rs`,
+`cipher/oneshot.rs`, `legacy.rs`. The arithmetic lives in `crypto-core`
+(`bignum`, `ec::lowlevel`), the DER parsing in `formats-store`
+(`ecdsa_signature_from_der_prefix`, `DomainParams::ec_from_der_prefix`).
+Tests: `libcrypto_v1w5_bn_ec.c`, `libcrypto_v1w5_evp.c` (differential),
+`policy_v1w5_refused.c` (refusals); constant-time audit sections `bignum`
+and `ec-lowlevel` in `scripts/ct-audit.sh`.
+
+### Implemented
+
+| Family | Symbols | Notes |
+|---|---|---|
+| BIGNUM | `BN_sub`, `BN_div`, `BN_is_bit_set`, `BN_value_one`, `BN_set_flags`, `BN_print`, `BN_CTX_new` / `free` / `start` / `get` / `end` | Constant time (decisions.md §1.28): public widths (the longest operand + one limb), no branch or index on the values; `BN_div` is a bit-serial restoring division (truncated quotient, remainder with the sign of the dividend, as OpenSSL); `BN_cmp` / `BN_ucmp` are branch-free. Results are trimmed to their minimal length afterwards: only that length is revealed. `BN_set_flags` accepts `BN_FLG_CONSTTIME` (and anything) with no effect. `BN_print` is variable-time (it prints the value). `BN_CTX_get` is capped at 65536 numbers per context |
+| EC groups | `EC_GROUP_new_by_curve_name(_ex)`, `EC_GROUP_free`, `EC_GROUP_get_curve_name`, `OSSL_EC_curve_nid2name`, `d2i_ECPKParameters` | P-256 (`prime256v1`) and P-384 (`secp384r1`) only. `d2i_ECPKParameters` accepts a named-curve OID only |
+| EC points | `EC_POINT_new` / `free` / `is_on_curve` / `point2oct` / `oct2point` / `get_affine_coordinates_GFp` / `set_affine_coordinates_GFp` / `mul` | `EC_POINT_mul` (`n·G + m·Q`): constant-time blinded scalar multiplication of `crypto-core` (scalars reduced modulo n in constant time; negative scalars allowed). `oct2point` checks that the point is on the curve (compressed, uncompressed, hybrid forms; `00` is the point at infinity) |
+| EC keys and signatures | `EC_KEY_new_by_curve_name` / `free` / `get0_group` / `get0_private_key` / `get0_public_key` / `set_private_key` / `set_public_key`, `ECDSA_SIG_new` / `free` / `get0` / `set0`, `i2d_ECDSA_SIG`, `d2i_ECDSA_SIG` | Private scalars are wiped on free; `d2i_ECDSA_SIG` is strict DER (trailing data after the first TLV is left unread, as OpenSSL) |
+| RSA | `RSA_new` / `free` / `bits` / `flags` / `get0_key` / `set0_key` | `RSA_flags` gives 0x400, the value OpenSSL 4.0 reports; keys below 2048 bits are refused when used (`EVP_PKEY_assign`) |
+| EVP_PKEY bridges | `EVP_PKEY_assign` (RSA, EC), `EVP_PKEY_get0_RSA`, `EVP_PKEY_get1_RSA`, `EVP_PKEY_get0_EC_KEY`, `EVP_PKEY_copy_parameters`, `EVP_PKEY_get_group_name`, `EVP_PKEY_paramgen_init`, `EVP_PKEY_paramgen`, `EVP_PKEY_todata` | `get0` views are built once and cached in the key (OpenSSL 3+ semantics: changing them does not change the key). `paramgen` produces EC parameters for the base curves. `todata` returns one `CRYPTO_zalloc` block (array, names, values; integers native-endian unsigned) to be freed by `OSSL_PARAM_free` |
+| HKDF | `EVP_PKEY_CTX_set_hkdf_md` / `set_hkdf_mode` / `set1_hkdf_salt` / `set1_hkdf_key` / `add1_hkdf_info` | Through `EVP_PKEY_derive` (`EVP_PKEY_HKDF`), delegated to the `EVP_KDF` HKDF; extract-only gives the digest size; `info` capped at 32 KiB; -2 on a context that is not an HKDF derivation |
+| HMAC | `EVP_PKEY_new_mac_key` | `EVP_PKEY_HMAC` only, used through `EVP_DigestSign*` (SHA-2 / SHA-3 digests) |
+| Ciphers | `EVP_Cipher`, `EVP_CIPHER_CTX_get_updated_iv` | `EVP_Cipher` follows the provider ("custom cipher") convention: bytes written or -1; NULL input finishes, NULL output feeds AAD |
+| KEM | `EVP_KEM_fetch`, `EVP_KEM_free` | ML-KEM-512/768/1024 (and `MLKEMxxx`, OID aliases) and the hybrids `X25519MLKEM768`, `X448MLKEM1024`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`; static objects (`free` is a no-op) |
+| SHA-256 | `SHA256`, `SHA256_Init` / `Update` / `Final` | `SHA256_CTX` has the OpenSSL layout (112 bytes; `Nl` / `Nh` count bits); `sha256sum` gives the same output as with the system libcrypto. `SHA256(…, NULL)` uses a per-thread buffer |
+| FIPS | `EVP_default_properties_enable_fips` | 0 returns 1 |
+
+### Refused (`policy_v1w5_refused.c`)
+
+| Call | OpenTLS |
+|---|---|
+| `MD5_Init` / `MD5_Update` / `MD5_Final` | 0, MD5 policy text; `MD5_Init` zeroes the context, `MD5_Final` zeroes the 16-byte output |
+| `SHA1` (one-shot) | NULL, SHA-1 policy text, 20-byte output zeroed (no identifier exception applies, decisions.md §1.11) |
+| `DES_ecb_encrypt`, `DES_set_key_unchecked`, `DES_set_odd_parity` | `void`: DES policy error queued; the output block / key schedule are zeroed; `DES_set_odd_parity` leaves the key unchanged |
+| `DH_free` | no-op (no DH object can exist), accepts NULL |
+| `EVP_default_properties_enable_fips(…, 1)` | 0, `EVP_R_UNSUPPORTED` ("FIPS mode (fips=yes) is not provided by OpenTLS") |
+| `EC_GROUP_new_by_curve_name*`, `EC_KEY_new_by_curve_name` on P-224, P-521, secp256k1, Brainpool, SM2 | NULL with the removed-curve policy text; unknown NIDs give `EC_R_UNKNOWN_GROUP` as OpenSSL |
+| `OSSL_EC_curve_nid2name` on removed curves | NULL (no error) |
+| `d2i_ECPKParameters` with explicit parameters, or a removed curve | NULL, policy text ("explicit EC parameters") |
+| `EVP_PKEY_assign` of RSA < 2048 bits, of DH / DSA | 0, policy text; the caller keeps its reference |
+| `EVP_PKEY_new_mac_key` other than HMAC (CMAC, SipHash, Poly1305) | NULL, policy text |
+| `EVP_KEM_fetch("RSA")` | NULL, RSASVE policy text; `EC` / `X25519` / `X448` (DHKEM): not provided; unknown names: OpenSSL's fetch error |
+| `EVP_PKEY_paramgen_init` on a non-EC context | -2; DH contexts are refused at creation |
+
+### Deviations
+
+- `EC_KEY_set_private_key` checks `1 ≤ d < n` in constant time
+  (`EC_R_INVALID_PRIVATE_KEY`); OpenSSL accepts any value. NULL clears the
+  key and returns 0.
+- `EC_POINT_set_affine_coordinates_GFp` refuses negative or unreduced
+  coordinates (`EC_R_POINT_IS_NOT_ON_CURVE`).
+- `EC_GROUP_new_by_curve_name` and `OSSL_EC_curve_nid2name` give NULL for
+  removed curves (OpenSSL knows P-521 and secp256k1).
+- `EVP_default_properties_enable_fips(…, 1)` fails (OpenSSL returns 1 and
+  fails later when fetching).
+- `EVP_KEM_fetch` of the DHKEMs (`EC`, `X25519`, `X448`) fails: HPKE is
+  internal to ECH only (decisions.md §1.12).
+- `EVP_PKEY_assign` and `EVP_PKEY_copy_parameters` modify a key only while
+  it is unshared (one reference); otherwise they fail with
+  `ERR_R_PASSED_INVALID_ARGUMENT`.
+- An RSA object with `d` but without the CRT factors is accepted as a
+  private key (non-CRT private operation).
+- `EVP_Cipher` decryption with a wrong tag fails at the data step
+  (single-update AEAD decryption, decisions.md §1.16), not at the final
+  step.
+- HMAC `EVP_DigestVerifyInit` is refused as in OpenSSL; HMAC with SHA-1 is
+  refused (policy).
+- `EVP_PKEY_todata` arrays must be freed with `OSSL_PARAM_free`, which
+  should wipe each value before freeing the block (private components are
+  included for `EVP_PKEY_KEYPAIR`).
