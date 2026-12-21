@@ -833,6 +833,32 @@ impl PrivateKey {
         Self::read_pem(text, Some(password), &DecryptLimits::default())
     }
 
+    /// Strict PKCS#8 PEM reading, as `openssl pkcs8` without `-topk8`: the
+    /// first `PRIVATE KEY` block when `password` is absent, the first
+    /// `ENCRYPTED PRIVATE KEY` block (PBES2, default [`DecryptLimits`]) when
+    /// it is present. Blocks with another label, traditional forms
+    /// included, are skipped, as OpenSSL's `PEM_read_bio` does for an
+    /// expected label.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::PemNoStartLine`] if no block has the expected label; as
+    /// [`PrivateKey::from_der`] / [`PrivateKey::from_encrypted_der`].
+    pub fn from_pkcs8_pem(text: &[u8], password: Option<&[u8]>) -> Result<Self, Error> {
+        let want = if password.is_some() {
+            Label::EncryptedPrivateKey
+        } else {
+            Label::PrivateKey
+        };
+        for block in pem::iter(text) {
+            let block = block?;
+            if block.label() == want {
+                return Self::from_pem_block(&block, password, &DecryptLimits::default());
+            }
+        }
+        Err(Error::PemNoStartLine)
+    }
+
     /// Common PEM reading (optional password).
     fn read_pem(
         text: &[u8],
@@ -1111,5 +1137,57 @@ mod generate_tests {
             })
             .is_err()
         );
+    }
+
+    /// `from_pkcs8_pem` keeps only the expected PKCS#8 label: plaintext
+    /// without a password, encrypted with one; traditional forms are skipped.
+    #[test]
+    fn strict_pkcs8_pem() {
+        let k = PrivateKey::generate(KeySpec::Ec(EcCurve::P256)).unwrap();
+        let plain = k.to_pem().unwrap();
+        let trad = k.to_traditional_pem().unwrap();
+        let params = Pbes2Params {
+            kdf: pkcs5::Kdf::Pbkdf2 {
+                prf: pkcs5::Prf::HmacSha256,
+                iterations: 2,
+            },
+            ..Pbes2Params::recommended()
+        };
+        let enc = k.to_encrypted_pem(b"pw", &params).unwrap();
+        let der = k.to_der().unwrap();
+        let read = |t: &[u8], pw: Option<&[u8]>| PrivateKey::from_pkcs8_pem(t, pw);
+        assert_eq!(
+            read(plain.expose_secret(), None)
+                .unwrap()
+                .to_der()
+                .unwrap()
+                .expose_secret(),
+            der.expose_secret()
+        );
+        assert!(matches!(
+            read(trad.expose_secret(), None),
+            Err(Error::PemNoStartLine)
+        ));
+        assert!(matches!(
+            read(enc.expose_secret(), None),
+            Err(Error::PemNoStartLine)
+        ));
+        assert!(matches!(
+            read(plain.expose_secret(), Some(b"pw")),
+            Err(Error::PemNoStartLine)
+        ));
+        assert_eq!(
+            read(enc.expose_secret(), Some(b"pw"))
+                .unwrap()
+                .to_der()
+                .unwrap()
+                .expose_secret(),
+            der.expose_secret()
+        );
+        assert!(read(enc.expose_secret(), Some(b"bad")).is_err());
+        // A traditional block before the PKCS#8 one is skipped.
+        let mut both = trad.expose_secret().to_vec();
+        both.extend_from_slice(plain.expose_secret());
+        assert!(read(&both, None).is_ok());
     }
 }

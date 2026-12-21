@@ -198,7 +198,7 @@ Decision of 2026-12-05, taken by the user. These items were in the code, neither
 - **Argon2d and Argon2i** (RFC 9106): variants of the same function; **Argon2id remains the default** for any password-based encryption emitted by OpenTLS (§1.10). BLAKE2b stays internal to Argon2.
 - **Inverse AES-KW / KWP wrapping** (OpenSSL's `AES-*-WRAP-INV`, `AES-*-WRAP-PAD-INV`): same RFC 3394 / 5649 construction with the inverse block function; integrity is checked in the same call (§1.16 does not apply).
 
-Still pending: RSA PKCS#1 v1.5 signatures with SHA-2 (needed for X.509).
+RSA PKCS#1 v1.5 signatures with SHA-2, pending here, were settled on 2026-12-18 (section 1.25).
 
 ## 1.18 Hardened TLS 1.2 and a TLS stack without external library (2026-12-05)
 Decision of 2026-12-05, taken by the user. It changes CLAUDE.md §0.2 and §0.4, and sections 1.3 (rustls dropped) and 1.12 (TLS 1.2 PRF and TLS 1.2 rejection). **Changed 2026-12-06 (sections 1.20 to 1.22)**: 0-RTT (opt-in), DTLS 1.3 and hardened DTLS 1.2, ECH and external PSKs are allowed; contrary statements below ("DTLS refused", "without 0-RTT", ECH deferred) are superseded by those sections.
@@ -281,3 +281,35 @@ Decision of 2026-12-07, taken by the user. It promotes PASETO (signed or encrypt
 - **Bounded AES-256-CTR exception**: CTR mode (unauthenticated, removed from the public API, §1.12) is allowed **only** inside `crypto_core::paseto`, which exposes only the complete authenticated `v5.local` construction (derivation, CTR, HMAC checked before decryption). Same principle as AES-CBC in PBES2 (§1.12) and HPKE for ECH (§1.20).
 - **Algorithm lucidity**: the algorithm is bound to the key, never to the token header (distinct key types per version and purpose); the `crypto_core::vault` vault can hold the keys.
 - **Out of scope**: PASERK (key serialisation and sealing), CBOR format (`v5c`), interpretation of JSON claims (the content is returned to the application as bytes).
+
+## 1.25 RSASSA-PKCS1-v1_5 signatures in the base (2026-12-18)
+
+Decision of 2026-12-18, taken by the user. It settles the item left pending by section 1.17 and `socle-actif.md` §9. The code already provided these signatures (X.509, composites, CLI, C ABI). They now belong to the base, within the bounds below. RSAES-PKCS1-v1_5 **encryption** is not concerned and stays forbidden.
+
+- **Allowed**: generation and verification of RSASSA-PKCS1-v1_5 signatures (RFC 8017 §8.2) with SHA-256, SHA-384, SHA-512, SHA3-256, SHA3-384 or SHA3-512, on keys of at least 2048 bits. Verification re-encodes the expected block and compares it in constant time; it never parses the recovered block. Every produced signature is verified before it is returned (fault countermeasure, section 1.1).
+- **Uses**: X.509 certificates, CSRs, CRLs and OCSP responses, at issuance and verification (the most common signature of the Web PKI); the RSA variants `.38`, `.42` and `.44` of RFC 10073 composites (section 1.15); `dgst -sign` / `-verify`, `req` and `x509`; the C ABI (`EVP_DigestSign*`, `EVP_PKEY_sign` with `RSA_PKCS1_PADDING`, lot 4c).
+- **C ABI without a digest**: `EVP_PKEY_sign` / `EVP_PKEY_verify` without `EVP_PKEY_CTX_set_signature_md` sign the caller's bytes as given, with type-1 padding and no `DigestInfo` (OpenSSL's `pkeyutl -sign`; `alg = None` in `crypto_core::rsa`). This is padded RSA, not raw RSA (`RSA_NO_PADDING` stays refused). It is kept for ABI compatibility; what is signed is the caller's responsibility.
+- **Still refused**:
+  - in TLS 1.3 and hardened TLS 1.2 handshakes (`rsa_pkcs1_*` in `CertificateVerify` and `ServerKeyExchange`, section 1.18). Certificate chains signed this way stay accepted (RFC 8446 §4.2.3);
+  - with SHA-1, MD5 or any digest outside the base (sections 1.11 and 1.12);
+  - with RSA keys below 2048 bits;
+  - RSAES-PKCS1-v1_5 encryption and decryption (Bleichenbacher; section 1.9, CLAUDE.md §0.2).
+- **Defaults**: where OpenSSL chooses PKCS#1 v1.5 (`req` / `x509` with an RSA key, the default padding of `EVP_DigestSign`), OpenTLS does the same for ABI compatibility (section 1.2). RSA-PSS stays available through the key type (`RSA-PSS`) or an option.
+- **Validation (already in place)**: signatures byte-identical to OpenSSL's (`libcrypto_lot4c.c`, `scripts/cli-diff.sh`), RFC 10073 vectors, constant-time audit (`scripts/ct-audit.sh`).
+
+## 1.26 CLI: `paseto` and `pkcs8` subcommands, `enc` refused (2026-12-18)
+
+Decision of 2026-12-18, taken by the user ("short batch"). It completes the CLI lots of section 1.23.
+
+- **`opentls paseto`** (no `openssl` equivalent; specification `docs/specs/cli.md` §5): modes `-genkey`, `-encrypt` / `-decrypt` (`v5.local`), `-sign` / `-verify` (`v5.public`, `v6.public`), with options `-footer` (expected footer on opening, compared in constant time) and `-implicit`.
+  - The `v5.local` key is a file of exactly 32 raw bytes. It goes into the vault as soon as it is read, and `-genkey` writes it with mode `0600`.
+  - Signing keys are the PKCS#8 / SPKI keys of `genpkey -algorithm ML-DSA-87 | ML-DSA-44` (OpenTLS or OpenSSL), in seed or expanded form. The version follows the key (ML-DSA-87 → v5, ML-DSA-44 → v6; any other key is refused), so there is no `-version` option (algorithm lucidity, section 1.24).
+  - PASERK stays out of scope.
+  - Library additions in `formats_store::paseto`: `SecretKey::from_ml_dsa`, `PublicKey::from_ml_dsa`, `Version::for_params`.
+- **`opentls pkcs8`**: compatible with `openssl pkcs8` (`-topk8`, `-nocrypt`, `-traditional`, `-v2`, `-v2prf`, `-iter`, `-noiter`, `-saltlen`).
+  - Without `-topk8`, only PKCS#8 is read, through the new `PrivateKey::from_pkcs8_pem` (`formats-store`).
+  - Encryption is PBES2 only (sections 1.10 and 1.12), with 600,000 iterations by default.
+  - `-v1` and `-scrypt` are refused with the policy text.
+  - Deliberate deviation: `-traditional` on a type without a traditional form is an error, where OpenSSL writes nothing and exits with 0.
+- **`enc` refused**: `openssl enc` offers only unauthenticated modes (CBC, CTR, CFB, OFB, ECB, keys from `EVP_BytesToKey` or PBKDF2) and refuses AEAD ciphers ("AEAD ciphers not supported", checked against OpenSSL 4.0). No form of it is both compatible and allowed by CLAUDE.md §0.2. `opentls enc` therefore exits with an explicit text pointing to `paseto -encrypt` for files and to `pkcs8 -topk8` / `-aes256` for private keys. Defining an OpenTLS-specific `enc` format would require a separate decision.
+- **Validation**: unit tests of both modules and `scripts/cli-diff.sh` (conversions identical to `openssl pkcs8` for every key family, encrypted files read in both directions, policy refusals, `paseto` round trips with OpenSSL ML-DSA keys).

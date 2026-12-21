@@ -28,7 +28,7 @@
 
 ### 1.4 Elliptic curves, signatures & classical key exchange
 - **Key exchange**: `X25519` and `X448` (*RFC 7748*), `ECDH` on `P-256` (`secp256r1`) and `P-384` (`secp384r1`) (*NIST SP 800-56A*).
-- **Classical signatures**: `Ed25519` and `Ed448` (*RFC 8032*, without the `ctx`/`ph` variants, removed by decision 1.12), deterministic `ECDSA` (*RFC 6979* / *FIPS 186-5*) on `P-256` and `P-384`, `RSA-PSS` (*RFC 8017*, keys $\ge 2048$ bits).
+- **Classical signatures**: `Ed25519` and `Ed448` (*RFC 8032*, without the `ctx`/`ph` variants, removed by decision 1.12), deterministic `ECDSA` (*RFC 6979* / *FIPS 186-5*) on `P-256` and `P-384`, `RSA-PSS` and `RSASSA-PKCS1-v1_5` with SHA-2 / SHA-3 (*RFC 8017*, keys $\ge 2048$ bits; PKCS#1 v1.5 for X.509, composites, CLI and C ABI, never in TLS handshakes: decision 1.25).
 - **Asymmetric encryption**: `RSA-OAEP` (*RFC 8017*, keys $\ge 2048$ bits); prime generation isolated internally (`pub(crate)`) for RSA.
 
 ### 1.5 Post-quantum (PQC) & hybrids

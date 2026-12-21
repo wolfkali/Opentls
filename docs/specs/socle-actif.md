@@ -2,7 +2,7 @@
 
 This document lists the OpenTLS algorithms, primitives and formats **to keep**: the v1 active base. It creates no new rule. It gathers what is already required by `CLAUDE.md` (§0.2 blacklist, §0.4 ACTIVE column), `docs/specs/decisions.md` (§1.9, §1.10, §1.11) and each crate's specification (`docs/specs/*.md`). **If they diverge, those texts take precedence.**
 
-**Removed** items are listed exhaustively in `decisions.md` §1.12 (refused with `Error::Prohibited`), broken primitives in §1.9. An item absent from both lists is neither promoted nor removed: it awaits an explicit decision (for example RSA PKCS#1 v1.5 signatures with SHA-2, needed for X.509 verification and accepted by `pki-x509.md`).
+**Removed** items are listed exhaustively in `decisions.md` §1.12 (refused with `Error::Prohibited`), broken primitives in §1.9. An item absent from both lists is neither promoted nor removed: it awaits an explicit decision.
 
 ---
 
@@ -39,6 +39,7 @@ This document lists the OpenTLS algorithms, primitives and formats **to keep**: 
 - `X25519`, `X448` (RFC 7748).
 - `Ed25519`, `Ed448` (RFC 8032).
 - `RSA-PSS`, `RSA-OAEP` and `MGF1` (RFC 8017), keys **≥ 2048 bits**.
+- `RSASSA-PKCS1-v1_5` signatures (RFC 8017 §8.2) with SHA-256/384/512 or SHA3-256/384/512, keys **≥ 2048 bits**: X.509, RFC 10073 composites, CLI and C ABI; refused in TLS handshakes; added on 2026-12-18 (`decisions.md` §1.25). RSAES-PKCS1-v1_5 encryption stays forbidden.
 - `ML-KEM-512/768/1024` (FIPS 203), `ML-DSA-44/65/87` (FIPS 204), `SLH-DSA` (FIPS 205, all 12 SHA2/SHAKE parameter sets).
 - Classical + ML-KEM hybrids (TLS 1.3 groups, draft-ietf-tls-ecdhe-mlkem):
   - `X25519MLKEM768` (X25519 + ML-KEM-768), preferred hybrid;
@@ -80,4 +81,4 @@ Resolved on 2026-11-30 (`decisions.md` §1.11 and §1.12):
 - CSR: requested extensions are read (isolated reading of `extensionRequest`) and are copied only through an explicit CA policy (`decisions.md` §1.13).
 
 Remaining:
-- Present in the code but neither in this base nor in the removal list (awaiting decision): RSA PKCS#1 v1.5 signatures with SHA-2 (needed for X.509). AES-192, AES-SIV (with internal CMAC), Argon2d / Argon2i and inverse AES-KW wrapping entered the base on 2026-12-05 (`decisions.md` §1.17).
+- None. AES-192, AES-SIV (with internal CMAC), Argon2d / Argon2i and inverse AES-KW wrapping entered the base on 2026-12-05 (`decisions.md` §1.17), RSASSA-PKCS1-v1_5 signatures on 2026-12-18 (§1.25).

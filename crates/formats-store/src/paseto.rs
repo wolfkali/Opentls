@@ -41,6 +41,27 @@ pub enum Version {
 }
 
 impl Version {
+    /// Version bound to ML-DSA parameters `p` (algorithm lucidity: the
+    /// version follows the key): ML-DSA-87 → v5, ML-DSA-44 → v6; `None`
+    /// for ML-DSA-65, which no PASETO version uses.
+    #[must_use]
+    pub const fn for_params(p: MlDsaParams) -> Option<Self> {
+        match p {
+            MlDsaParams::MlDsa87 => Some(Self::V5),
+            MlDsaParams::MlDsa44 => Some(Self::V6),
+            MlDsaParams::MlDsa65 => None,
+        }
+    }
+
+    /// Version prefix (`v5`, `v6`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::V5 => "v5",
+            Self::V6 => "v6",
+        }
+    }
+
     /// ML-DSA parameters of `public`.
     const fn params(self) -> MlDsaParams {
         match self {
@@ -144,6 +165,24 @@ impl SecretKey {
         })
     }
 
+    /// Key from an existing ML-DSA private key (seed or expanded form, as
+    /// read from PKCS#8: `opentls genpkey -algorithm ML-DSA-87`); the
+    /// version follows the key's parameters ([`Version::for_params`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidKey`]: ML-DSA-65 (no PASETO version).
+    pub fn from_ml_dsa(key: MlDsaPrivateKey) -> Result<Self, Error> {
+        let version = Version::for_params(key.params()).ok_or(Error::InvalidKey)?;
+        Ok(Self { version, key })
+    }
+
+    /// Version of the tokens this key signs.
+    #[must_use]
+    pub const fn version(&self) -> Version {
+        self.version
+    }
+
     /// Associated public key.
     ///
     /// # Errors
@@ -176,6 +215,26 @@ impl PublicKey {
         let key =
             MlDsaPublicKey::from_bytes(version.params(), pk).map_err(|_| Error::InvalidKey)?;
         Ok(Self { version, key })
+    }
+
+    /// Key from an ML-DSA public key (as read from an SPKI); the version
+    /// follows its parameters ([`Version::for_params`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidKey`]: ML-DSA-65 (no PASETO version).
+    pub fn from_ml_dsa(key: &MlDsaPublicKey) -> Result<Self, Error> {
+        let version = Version::for_params(key.params()).ok_or(Error::InvalidKey)?;
+        Ok(Self {
+            version,
+            key: key.clone(),
+        })
+    }
+
+    /// Version of the tokens this key verifies.
+    #[must_use]
+    pub const fn version(&self) -> Version {
+        self.version
     }
 
     /// Encoding of the key.
@@ -597,6 +656,35 @@ mod tests {
             decrypt(&k, &t, None, b"").unwrap().payload.expose_secret(),
             b"m"
         );
+    }
+
+    /// Keys built from ML-DSA keys: the version follows the parameters,
+    /// seed and expanded forms sign identically, ML-DSA-65 is refused.
+    #[test]
+    fn keys_from_ml_dsa() {
+        let seed = [7u8; 32];
+        let k87 = MlDsaPrivateKey::from_seed(MlDsaParams::MlDsa87, &seed);
+        let pk = PublicKey::from_ml_dsa(k87.public_key()).unwrap();
+        assert_eq!(pk.version(), Version::V5);
+        let expanded =
+            MlDsaPrivateKey::from_bytes(MlDsaParams::MlDsa87, k87.to_bytes().expose_secret())
+                .unwrap();
+        let from_seed = SecretKey::from_ml_dsa(k87).unwrap();
+        let from_expanded = SecretKey::from_ml_dsa(expanded).unwrap();
+        assert_eq!(from_seed.version(), Version::V5);
+        let t1 = sign_inner(&from_seed, b"m", b"f", b"i", true).unwrap();
+        let t2 = sign_inner(&from_expanded, b"m", b"f", b"i", true).unwrap();
+        assert_eq!(t1, t2);
+        assert!(t1.starts_with("v5.public."));
+        assert_eq!(verify(&pk, &t1, Some(b"f"), b"i").unwrap().payload, b"m");
+        let k44 = MlDsaPrivateKey::from_seed(MlDsaParams::MlDsa44, &seed);
+        assert_eq!(SecretKey::from_ml_dsa(k44).unwrap().version().name(), "v6");
+        let k65 = MlDsaPrivateKey::from_seed(MlDsaParams::MlDsa65, &seed);
+        assert!(PublicKey::from_ml_dsa(k65.public_key()).is_err());
+        assert!(matches!(
+            SecretKey::from_ml_dsa(k65),
+            Err(Error::InvalidKey)
+        ));
     }
 
     #[test]

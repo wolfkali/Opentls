@@ -21,7 +21,7 @@
 
 ### 1.3 Public & private keys (`SPKI`, `PKCS#8`, `AES-KW/KWP`)
 - **SPKI (`RFC 5280` / `RFC 8410` / PQC profiles)**: canonical encoding and decoding of public keys (`SubjectPublicKeyInfo`) for the active algorithms (`P-256/384`, `X25519/X448`, `Ed25519/Ed448`, `RSA` $\ge 2048$ bits, `ML-KEM`, `ML-DSA`, `SLH-DSA`).
-- **PKCS#8 (`RFC 5208` / `RFC 5958`)**: support of `PrivateKeyInfo` and of `EncryptedPrivateKeyInfo` based exclusively on **PKCS#5 PBES2** (*RFC 8018*): `PBKDF2-HMAC` derivation with SHA-256 or stronger (600,000 iterations by default on emission, decision 1.10; PBKDF2-HMAC-SHA1 refused, including as the default PRF), `AES-128/192/256-CBC` encryption internal to PBES2 (bounded exception of decision 1.12, AES-256 by default). Other schemes (GCM…) are refused (`UnsupportedParameters`). `PBES1` is totally forbidden.
+- **PKCS#8 (`RFC 5208` / `RFC 5958`)**: strict PEM reading of a single expected label (`PrivateKey::from_pkcs8_pem`, used by `opentls pkcs8`); support of `PrivateKeyInfo` and of `EncryptedPrivateKeyInfo` based exclusively on **PKCS#5 PBES2** (*RFC 8018*): `PBKDF2-HMAC` derivation with SHA-256 or stronger (600,000 iterations by default on emission, decision 1.10; PBKDF2-HMAC-SHA1 refused, including as the default PRF), `AES-128/192/256-CBC` encryption internal to PBES2 (bounded exception of decision 1.12, AES-256 by default). Other schemes (GCM…) are refused (`UnsupportedParameters`). `PBES1` is totally forbidden.
 - **Key wrapping**: support of `AES-KW` (*RFC 3394*) and `AES-KWP` (*RFC 5649*) for wrapping cryptographic material.
 
 ### 1.4 Modern PKCS#12 / PFX container (*RFC 7292*)
@@ -62,7 +62,7 @@ Signed or encrypted tokens per `paseto-standard/paseto-spec` (version 5 merged o
 
 **Validation**: official vectors `v5.json` and `v6.json` from `paseto-standard/test-vectors` (`tests/vectors/paseto/`, converted to text), tokens reproduced byte for byte (fixed nonce; ML-DSA deterministic with zero randomness); module tests: version refusals, key lucidity, footers, vault.
 
-**Next**: `opentls paseto` subcommand (`cli.md`).
+**CLI**: `opentls paseto` subcommand (`cli.md` §5, decision 1.26); keys from ML-DSA keys read as PKCS#8 / SPKI: `SecretKey::from_ml_dsa`, `PublicKey::from_ml_dsa` (version chosen by the parameters, `Version::for_params`).
 
 ## 2. Password management & secret hygiene
 

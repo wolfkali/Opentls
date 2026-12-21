@@ -62,12 +62,30 @@ it parses options and calls `crypto-core`, `formats-store` and `pki-x509`
 | `dgst` | `-<digest>` (SHA-2, SHA-3, SHAKE with mandatory `-xoflen`), `-hex`, `-c`, `-binary`, `-r`, `-out`, `-hmac key` (key in the vault), `-sign key [-passin]`, `-verify pub` / `-prverify key` with `-signature`, `-keyform PEM` (only PEM accepted) |
 | `genpkey` | `-algorithm` (RSA, RSA-PSS, EC, X25519, X448, ED25519, ED448, ML-KEM-*, ML-DSA-*, SLH-DSA-*), `-pkeyopt rsa_keygen_bits:n` / `ec_paramgen_curve:P-256\|P-384`, `-out`, `-outform`, `-aes256`/`-aes128` + `-pass`, `-text`, `-quiet` (no effect: no progress output) |
 | `pkey` | `-in`, `-inform`, `-passin`, `-pubin`, `-out`, `-outform`, `-pubout`, `-traditional`, `-aes256`/`-aes128` + `-passout`, `-text`, `-text_pub`, `-noout` |
+| `pkcs8` | `-in`, `-inform`, `-passin`, `-out`, `-outform`, `-topk8`, `-nocrypt`, `-traditional`, `-passout`, `-v2` (`aes-128-cbc`, `aes-192-cbc`, `aes-256-cbc`), `-v2prf` (`hmacWithSHA256/384/512`), `-iter`, `-noiter`, `-saltlen`; refused: `-v1`, `-scrypt`, `-scrypt_N/r/p` (decisions.md §1.26) |
 
 `dgst -sign` signing: RSA PKCS#1 v1.5 and ECDSA with the chosen digest,
 RSA-PSS per the key's parameters, EdDSA / ML-DSA / SLH-DSA over the whole
 message (like `openssl dgst`, which also refuses an explicit digest for
 these keys). Signing and verification cover a single file (more are
 refused, as in OpenSSL 4.0).
+
+`pkcs8` follows `openssl pkcs8` (checked against OpenSSL 4.0): without
+`-topk8` the input must be PKCS#8, encrypted (`-passin`) or with
+`-nocrypt` in plaintext, other PEM blocks skipped; the output is plaintext
+PKCS#8, the traditional form with `-traditional`, and in DER the traditional
+form whenever the type has one (RSA, EC), as `i2d_PrivateKey`. With
+`-topk8` any private key is read and written as PBES2-encrypted PKCS#8
+(`-passout`, 600,000 iterations by default, decisions.md §1.10) or in
+plaintext with `-nocrypt`. Deviation: `-traditional` (PEM, without
+`-topk8`) for a type without a traditional form (EdDSA, X25519 / X448,
+ML-KEM, ML-DSA, SLH-DSA, RSA-PSS) is an error; OpenSSL writes nothing and
+exits with 0.
+
+`enc` is refused with an explicit text (decisions.md §1.26): `openssl enc`
+offers only unauthenticated modes and refuses AEAD ciphers, so no form of
+it is both compatible and allowed by the policy. Files are encrypted with
+`paseto -encrypt` (§5), private keys with `pkcs8 -topk8` or `-aes256`.
 
 ## 3. PKI subcommands (batches CLI-2 and CLI-3)
 
@@ -135,7 +153,6 @@ Deliberate deviations from OpenSSL:
 - **No interactive input**: `-subj`, `-keyout`, `-passin`, `-passout` are
   given on the command line.
 
-Next batch: `paseto` (PASETO v5 and v6.public, decisions.md §1.24).
 
 ## 4. Validation
 
@@ -144,4 +161,38 @@ present): output identical to `openssl` (digests, HMAC, SHAKE, `pkey
 -pubout`, `-text`, PEM, DER, `req -text`, `x509` in all its display forms,
 `pkcs12`), keys, signatures, CSRs, certificates and PFX files read and
 verified in both directions, cross-encrypted keys, consecutive `-CAserial`
-serial numbers, `0600` mode, policy refusals.
+serial numbers, `0600` mode, policy refusals; `pkcs8` conversions
+identical for every key family and encrypted files read in both
+directions; `paseto` round trips with OpenTLS and OpenSSL ML-DSA keys,
+version and policy refusals.
+
+## 5. PASETO tokens (`paseto`)
+
+OpenTLS-specific subcommand (no `openssl` equivalent), on
+`formats_store::paseto` (decisions.md §1.24, §1.26). Exactly one mode:
+
+| Mode | Options | Result |
+| :--- | :--- | :--- |
+| `-genkey` | `-out` (required) | random `v5.local` key: 32 raw bytes, mode `0600` |
+| `-encrypt` | `-keyfile`, `-in`, `-out`, `-footer`, `-implicit` | `v5.local` token (one line) |
+| `-decrypt` | `-keyfile`, `-in`, `-out`, `-footer` (expected), `-implicit` | payload, written as a private output (`0600`) |
+| `-sign` | `-inkey`, `-keyform`, `-passin`, `-in`, `-out`, `-footer`, `-implicit` | `v5.public` (ML-DSA-87 key) or `v6.public` (ML-DSA-44 key) token |
+| `-verify` | `-inkey` (`-pubin` for an SPKI), `-keyform`, `-passin`, `-in`, `-out`, `-footer` (expected), `-implicit` | payload |
+
+- **Keys**: `v5.local` key file of exactly 32 raw bytes (`paseto -genkey`,
+  or `openssl rand -out FILE 32`), stored in the vault as soon as it is
+  read. Signing keys: PKCS#8 / SPKI from `genpkey -algorithm ML-DSA-87 |
+  ML-DSA-44` (OpenTLS or OpenSSL, seed or expanded form). The version is
+  chosen by the key, never by the token or an option; an ML-DSA-65,
+  EdDSA, RSA… key is refused. PASERK is out of scope.
+- **Footer**: on opening, `-footer` is the expected footer (constant-time
+  comparison); without it any footer is accepted (it is always
+  authenticated). The `-implicit` assertion must be identical on both
+  sides.
+- **Input / output**: the token is read as text (a final newline is
+  ignored) and written followed by a newline; plaintext to encrypt is read
+  into protected memory.
+- **Refusals**: tokens v1 to v4 and `v6.local` with the policy text; token
+  of another version or purpose than the key, malformed token, wrong footer
+  or assertion: `invalid PASETO token`; options foreign to the mode are
+  refused rather than ignored.

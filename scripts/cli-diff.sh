@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# `opentls` CLI against `openssl` (dgst, genpkey, pkey, req, x509, pkcs12): identical
-# output, cross-reading of keys and signatures, policy rejections.
+# `opentls` CLI against `openssl` (dgst, genpkey, pkey, pkcs8, req, x509, pkcs12):
+# identical output, cross-reading of keys and signatures, policy rejections;
+# `paseto` (no openssl equivalent): round trips and refusals.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo build -q -p cli
@@ -309,5 +310,61 @@ refuse "x509 -req tampered CSR" "x509 -req -in ebad.der -inform DER -CA ca.pem -
 "$B" pkcs12 -export -in p.pem -inkey xk.pem -passout pass:pw -iter 2048 -certpbe AES-192-CBC -out c192.p12
 must "pkcs12 -certpbe AES-192-CBC" "openssl pkcs12 -in c192.p12 -passin pass:pw -info -noout 2>&1 | grep -q 'Encrypted data: PBES2, PBKDF2, AES-192-CBC'"
 refuse "pkcs12 -export -noenc" "pkcs12 -export -noenc -in p.pem -inkey xk.pem -passout pass:pw"
+# pkcs8 (decisions.md §1.26): identical conversions; encrypted PKCS#8 in
+# both directions (-iter 2048: 600 000 is slow in debug, checked once).
+for alg in "RSA -pkeyopt rsa_keygen_bits:2048" RSA-PSS "EC -pkeyopt ec_paramgen_curve:P-384" ED25519 X448 ML-DSA-65 ML-KEM-768; do
+    openssl genpkey -algorithm $alg -out p8.pem 2> /dev/null
+    same "pkcs8 -nocrypt $alg" "pkcs8 -in p8.pem -nocrypt" "pkcs8 -in p8.pem -nocrypt"
+    same "pkcs8 -nocrypt DER $alg" "pkcs8 -in p8.pem -nocrypt -outform DER | od -An -tx1" "pkcs8 -in p8.pem -nocrypt -outform DER | od -An -tx1"
+    same "pkcs8 -topk8 -nocrypt DER $alg" "pkcs8 -topk8 -nocrypt -in p8.pem -outform DER | od -An -tx1" "pkcs8 -topk8 -nocrypt -in p8.pem -outform DER | od -An -tx1"
+    openssl pkcs8 -topk8 -in p8.pem -passout pass:pw -out p8o.pem
+    same "pkcs8 -passin (openssl file) $alg" "pkcs8 -in p8o.pem -passin pass:pw" "pkcs8 -in p8o.pem -passin pass:pw"
+    "$B" pkcs8 -topk8 -in p8.pem -passout pass:pw -iter 2048 -out p8t.pem
+    must "mode 0600 pkcs8 $alg" "[[ \$(stat -c %a p8t.pem) == 600 ]]"
+    same "pkcs8 -passin (opentls file) $alg" "pkcs8 -in p8t.pem -passin pass:pw" "pkcs8 -in p8t.pem -passin pass:pw"
+done
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out p8ec.pem 2> /dev/null
+same "pkcs8 -traditional EC" "pkcs8 -in p8ec.pem -nocrypt -traditional" "pkcs8 -in p8ec.pem -nocrypt -traditional"
+openssl pkcs8 -in p8ec.pem -nocrypt -traditional -out p8trad.pem
+same "pkcs8 -topk8 traditional input" "pkcs8 -topk8 -nocrypt -in p8trad.pem" "pkcs8 -topk8 -nocrypt -in p8trad.pem"
+refuse "pkcs8 traditional input without -topk8" "pkcs8 -in p8trad.pem -nocrypt"
+refuse "pkcs8 plaintext input without -nocrypt" "pkcs8 -in p8ec.pem -passin pass:pw"
+refuse "pkcs8 wrong password" "pkcs8 -in p8o.pem -passin pass:bad"
+"$B" pkcs8 -topk8 -in p8ec.pem -passout pass:pw -out p8d.pem
+must "pkcs8 default 600 000 iterations" "openssl asn1parse -in p8d.pem | grep -q ':0927C0'"
+must "openssl reads opentls default pkcs8" "openssl pkey -in p8d.pem -passin pass:pw -noout"
+"$B" pkcs8 -topk8 -in p8ec.pem -passout pass:pw -v2 aes-128-cbc -v2prf hmacWithSHA512 -iter 3 -saltlen 8 -outform DER -out p8p.der
+must "pkcs8 -v2 -v2prf -saltlen" "openssl asn1parse -inform DER -in p8p.der | grep -q hmacWithSHA512 && openssl asn1parse -inform DER -in p8p.der | grep -q aes-128-cbc"
+same "pkcs8 DER encrypted" "pkcs8 -in p8p.der -inform DER -passin pass:pw" "pkcs8 -in p8p.der -inform DER -passin pass:pw"
+refuse "pkcs8 -v1" "pkcs8 -topk8 -in p8ec.pem -passout pass:pw -v1 PBE-SHA1-3DES"
+refuse "pkcs8 -scrypt" "pkcs8 -topk8 -in p8ec.pem -passout pass:pw -scrypt"
+refuse "pkcs8 -v2 des3" "pkcs8 -topk8 -in p8ec.pem -passout pass:pw -v2 des3"
+refuse "pkcs8 -v2prf hmacWithSHA1" "pkcs8 -topk8 -in p8ec.pem -passout pass:pw -v2prf hmacWithSHA1"
+refuse "pkcs8 -topk8 without -passout" "pkcs8 -topk8 -in p8ec.pem"
+refuse "enc" "enc -aes-256-cbc -in abc.txt -pass pass:x"
+# paseto (decisions.md §1.24, §1.26): v5.local, v5.public (ML-DSA-87),
+# v6.public (ML-DSA-44), keys from genpkey (opentls and openssl).
+printf '{"sub":"alice"}' > claims.json
+"$B" paseto -genkey -out lk.bin
+must "paseto -genkey 32 bytes 0600" "[[ \$(stat -c '%a %s' lk.bin) == '600 32' ]]"
+"$B" paseto -encrypt -keyfile lk.bin -in claims.json -footer kid1 -implicit ctx -out tl.txt
+must "paseto v5.local header" "grep -q '^v5\.local\.' tl.txt"
+must "paseto -decrypt" "[[ \$($B paseto -decrypt -keyfile lk.bin -in tl.txt -footer kid1 -implicit ctx) == \$(cat claims.json) ]]"
+refuse "paseto wrong footer" "paseto -decrypt -keyfile lk.bin -in tl.txt -footer kid2 -implicit ctx"
+refuse "paseto wrong implicit" "paseto -decrypt -keyfile lk.bin -in tl.txt -footer kid1"
+for v in "ML-DSA-87 v5" "ML-DSA-44 v6"; do
+    set -- $v
+    openssl genpkey -algorithm $1 -out ps.pem 2> /dev/null
+    openssl pkey -in ps.pem -pubout -out pp.pem
+    "$B" paseto -sign -inkey ps.pem -in claims.json -out tp.txt
+    must "paseto $2.public header" "grep -q '^$2\.public\.' tp.txt"
+    must "paseto -verify -pubin $2" "[[ \$($B paseto -verify -inkey pp.pem -pubin -in tp.txt) == \$(cat claims.json) ]]"
+done
+refuse "paseto v5 token with v6 key" "paseto -verify -inkey pp.pem -pubin -in tl.txt"
+openssl genpkey -algorithm ML-DSA-65 -out p65.pem 2> /dev/null
+refuse "paseto ML-DSA-65 key" "paseto -sign -inkey p65.pem -in claims.json"
+refuse "paseto Ed25519 key" "paseto -sign -inkey ed.pem -in claims.json"
+printf 'v4.local.AAAA\n' > v4.txt
+refuse "paseto v4 token" "paseto -decrypt -keyfile lk.bin -in v4.txt"
 echo "cli: $ok checks identical or compliant"
 exit $fail

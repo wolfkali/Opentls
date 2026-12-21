@@ -1,6 +1,6 @@
 //! `opentls`: OpenTLS command-line program, with subcommands and options
-//! compatible with `openssl` (CLAUDE.md §0.4: `genpkey`, `pkey`, `req`,
-//! `x509`, `pkcs12`, `dgst`).
+//! compatible with `openssl` (CLAUDE.md §0.4: `genpkey`, `pkey`, `pkcs8`,
+//! `req`, `x509`, `pkcs12`, `dgst`), plus the OpenTLS-specific `paseto`.
 //!
 //! The program holds no cryptographic or format logic: it parses options and
 //! calls `crypto-core`, `formats-store` and `pki-x509`. The security policy
@@ -9,7 +9,9 @@
 //! as soon as they are read; private keys written to a file use mode `0600`.
 //!
 //! Current lots: `dgst`, `genpkey`, `pkey`, `req`, `x509`, `pkcs12`
-//! (decisions.md §1.23).
+//! (decisions.md §1.23), `pkcs8` and `paseto` (§1.26). `enc` is refused
+//! with an explicit text: `openssl enc` offers only unauthenticated modes
+//! and refuses AEAD ciphers, so no compatible form exists (§1.26).
 //!
 //! Validation: `scripts/cli-diff.sh` (output compared with `openssl`'s).
 
@@ -20,7 +22,9 @@ mod dgst;
 mod genpkey;
 mod io;
 mod keys;
+mod paseto;
 mod pkcs12;
+mod pkcs8;
 mod pkey;
 mod pki;
 mod req;
@@ -77,11 +81,17 @@ impl From<std::io::Error> for CliError {
 /// Command result.
 pub(crate) type CliResult = Result<(), CliError>;
 
+/// Refusal text of `enc` (decisions.md §1.26).
+const ENC_REFUSED: &str = "refused by the OpenTLS security policy: openssl enc offers only \
+     unauthenticated modes (CBC, CTR, CFB, OFB, ECB) with EVP_BytesToKey or PBKDF2, and refuses \
+     AEAD ciphers; encrypt files with `opentls paseto -encrypt` (v5.local, authenticated) and \
+     private keys with `opentls pkcs8 -topk8` or `-aes256`";
+
 /// General help.
 fn usage() {
     eprintln!(
         "usage: opentls <command> [options]\n\n\
-         commands: dgst, genpkey, pkcs12, pkey, req, x509, version, help\n\
+         commands: dgst, genpkey, paseto, pkcs12, pkcs8, pkey, req, x509, version, help\n\
          (options as in openssl; algorithms outside the policy are refused)"
     );
 }
@@ -97,8 +107,11 @@ fn main() -> ExitCode {
     let r = match cmd.as_str() {
         "dgst" => dgst::run(rest),
         "genpkey" => genpkey::run(rest),
+        "paseto" => paseto::run(rest),
         "pkcs12" => pkcs12::run(rest),
+        "pkcs8" => pkcs8::run(rest),
         "pkey" => pkey::run(rest),
+        "enc" => Err(CliError::new(ENC_REFUSED)),
         "req" => req::run(rest),
         "x509" => x509::run(rest),
         "version" => {

@@ -20,7 +20,7 @@ Legacy TLS stacks carry decades of memory-safety hazards, permissive fallback mo
 2. **Fail-Closed & Zero Legacy Debt**  
    Obsolete protocols (`SSLv2`, `SSLv3`, `TLS 1.0`, `TLS 1.1`, `DTLS 1.0`), weak hashes (`MD5`, `SHA-1` for signatures/TLS), broken ciphers (`DES`, `3DES`, `RC4`, `ECB`, unauthenticated `CBC`), and non-canonical `BER` are strictly prohibited and rejected with typed errors (`Error::Prohibited`).
 3. **Post-Quantum & Modern Cryptography Ready**  
-   Native support for modern classical primitives alongside NIST PQC (`ML-KEM`, `ML-DSA`, `SLH-DSA`), hybrid key exchanges (`X25519MLKEM768`, `SecP256r1MLKEM768`, etc.), composite signatures (RFC 10073), and modern token formats (**JWT** & **PASETO v5**).
+   Native support for modern classical primitives alongside NIST PQC (`ML-KEM`, `ML-DSA`, `SLH-DSA`), hybrid key exchanges (`X25519MLKEM768`, `SecP256r1MLKEM768`, etc.), composite signatures (RFC 10073), and signed or encrypted tokens (**PASETO v5** and **v6.public**, algorithm bound to the key; no JWT / JOSE).
 4. **Non-Destructive Drop-In Compatibility**  
    `compat-openssl` and the `opentls` CLI expose targeted `EVP_*`, `X509_*`, and `SSL_*` C ABI surfaces while distributing as a single `.rpm` or `.deb` package that never overwrites the host system's OpenSSL.
 
@@ -69,24 +69,24 @@ OpenTLS enforces a **strictly acyclic dependency graph** with zero blocking netw
            │                               ▼
            │             ┌───────────────────────────────────┐
            │             │            [ tls-proto ]          │
-           │             │  TLS 1.3 / 1.2 renforcé,          │
+           │             │  TLS 1.3 / hardened 1.2,          │
            │             │  DTLS 1.3 / 1.2, ECH, 0-RTT, PSK, │
-           │             │  interface TLS pour QUIC          │
+           │             │  TLS interface for QUIC           │
            │             └─────────────────┬─────────────────┘
            ▼                               ▼
 ┌──────────────────────────────────────────────────────────────┐
 │                        [ pki-x509 ]                          │
-│     X.509 v3, chaînes, SAN, CSR, CRL v2, OCSP                │
+│     X.509 v3, chains, SAN, CSR, CRL v2, OCSP                 │
 └──────────────────────────────┬───────────────────────────────┘
                                ▼
 ┌──────────────────────────────────────────────────────────────┐
 │                     [ formats-store ]                        │
-│  DER / PEM stricts, PKCS#8 / #12, PASETO v5 et v6.public     │
+│  strict DER / PEM, PKCS#8 / #12, PASETO v5 and v6.public     │
 └──────────────────────────────┬───────────────────────────────┘
                                ▼
 ┌──────────────────────────────────────────────────────────────┐
 │                      [ crypto-core ]                         │
-│  primitives en temps constant, SIMD, secrets et coffre       │
+│  constant-time primitives, SIMD, secrets and vault           │
 └──────────────────────────────────────────────────────────────┘
 ```
 
@@ -94,18 +94,18 @@ OpenTLS enforces a **strictly acyclic dependency graph** with zero blocking netw
 
 | Crate | Scope & Capabilities |
 | :--- | :--- |
-| **`crypto-core`** | Constant-time classical & post-quantum primitives: `AES-128/192/256-GCM`, `AES-GCM-SIV`, `ChaCha20-Poly1305`, `AES-KW/KWP`, `SHA-256/384/512`, `SHA3`, `SHAKE`, `HMAC`, `HKDF`, `Argon2id`, `PBKDF2`, `P-256/384`, `X25519/X448`, `Ed25519/Ed448`, `RSA-PSS/OAEP (≥2048)`, `ML-KEM`, `ML-DSA`, `SLH-DSA`, hybrid KEMs, composite signatures (RFC 10073), targeted SIMD acceleration, and `sealed-data` secret confinement API. |
-| **`formats-store`** | Strict `DER` and `PEM` (RFC 7468), modern `PKCS#8` (`PBES2`), modern `PKCS#12`, `AES-KW/KWP`, and modern token handling (**JWT** with strict `alg` enforcement + **PASETO v5**). |
+| **`crypto-core`** | Constant-time classical & post-quantum primitives: `AES-128/192/256-GCM`, `AES-GCM-SIV`, `ChaCha20-Poly1305`, `AES-KW/KWP`, `SHA-256/384/512`, `SHA3`, `SHAKE`, `HMAC`, `HKDF`, `Argon2id`, `PBKDF2`, `P-256/384`, `X25519/X448`, `Ed25519/Ed448`, `RSA-PSS/OAEP`, `RSASSA-PKCS1-v1_5` signatures (≥2048), `ML-KEM`, `ML-DSA`, `SLH-DSA`, hybrid KEMs, composite signatures (RFC 10073), targeted SIMD acceleration, and `sealed-data` secret confinement API. |
+| **`formats-store`** | Strict `DER` and `PEM` (RFC 7468), modern `PKCS#8` (`PBES2`), modern `PKCS#12`, `AES-KW/KWP`, and **PASETO** tokens (`v5.local`, `v5.public`, `v6.public`; algorithm bound to the key, no JWT / JOSE). |
 | **`pki-x509`** | Strict `X.509 v3` DER parsing, `PKCS#10` CSRs, chain validation, `BasicConstraints`, `KeyUsage`, `EKU`, strict `SAN` (RFC 9525, no CN fallback), `NameConstraints`, `CRL v2`, and local `OCSP` verification. |
 | **`tls-proto`** | Sans-I/O protocol state machine: **TLS 1.3 (RFC 8446)** by default (1-RTT, PQC hybrids, key updates, PSK/tickets, replay-protected 0-RTT), **hardened TLS 1.2** on explicit opt-in (ECDHE + AEAD, mandatory EMS, no renegotiation), **DTLS 1.3**, **ECH**, mTLS, ALPN, and an external **QUIC TLS interface** (RFC 9001 §4, §8). |
 | **`compat-openssl`** | Thin, hardened C FFI/ABI translation layer exposing targeted `EVP_*`, `X509_*`, and `SSL_*` symbols with `catch_unwind` boundaries and strict pointer/length validation. |
-| **`cli`** | Administrative and diagnostic CLI (`opentls`) supporting essential commands (`genpkey`, `pkey`, `req`, `x509`, `pkcs12`, `dgst`). |
+| **`cli`** | Administrative and diagnostic CLI (`opentls`) supporting essential commands (`genpkey`, `pkey`, `pkcs8`, `req`, `x509`, `pkcs12`, `dgst`) and PASETO tokens (`paseto`). |
 
 ---
 
 ## Non-Negotiable Security Invariants
 
-* **`#![forbid(unsafe_code)]` in Core Crates:** Strictly enforced across `crypto-core`, `formats-store`, `pki-x509`, `tls-proto`, and `cli`. `unsafe` is confined solely to `compat-openssl` (with mandatory `// SAFETY:` proofs) and isolated, audited SIMD modules in `crypto-core`.
+* **No `unsafe` in Core Crates:** `#![forbid(unsafe_code)]` in `formats-store`, `pki-x509`, `tls-proto`, and `cli`; `#![deny(unsafe_code)]` in `crypto-core`, where `unsafe` is allowed only in the isolated, audited `arch/` (SIMD intrinsics) and `sys/` (system calls, locked memory, wiping) modules. Elsewhere, `unsafe` appears only in `compat-openssl`. Every `unsafe` block carries a mandatory `// SAFETY:` justification.
 * **Zero-Panic Production Code (`no-panic`):** `unwrap()`, `expect()`, `panic!()`, `todo!()`, `unimplemented!()`, and unchecked slice indexing (`slice[i]`) are forbidden in production paths (enforced via Clippy lints).
 * **Panic-Safe FFI Boundary:** Every `pub unsafe extern "C" fn` in `compat-openssl` wraps execution in `std::panic::catch_unwind`, validates all pointers/lengths/bounds before dereferencing, and converts failures into deterministic error codes.
 * **Constant-Time Execution:** All MAC, AEAD tag, signature, and secret-dependent comparisons execute in constant time (`subtle::ConstantTimeEq`).
@@ -153,22 +153,18 @@ python3 -I scripts/bench_vs_openssl.py
 Detailed architectural decisions, active cryptographic baselines, and RFC specifications live in `docs/specs/`:
 
 * `docs/specs/socle-actif.md` — Active cryptographic primitives and supported formats
-* `docs/specs/decisions.md` — Recorded architectural & security decisions (§1.1–§1.21)
+* `docs/specs/decisions.md` — Recorded architectural & security decisions (§1.1–§1.26)
 * `docs/performance-x86_64.md` — Hardware acceleration report and `x86_64` benchmarks vs. OpenSSL 4.0.3
 
 ---
 
 ## Contributing & Security Reporting
 
-* **Security Vulnerabilities:** Do not open public GitHub issues for security or cryptographic flaws. Please follow the responsible disclosure process in `SECURITY.md`.
-* **Contributions:** All pull requests must satisfy `#![forbid(unsafe_code)]` in core crates, zero-panic lints, and differential tests where applicable. See `CONTRIBUTING.md`.
+* **Security Vulnerabilities:** Do not open public GitHub issues for security or cryptographic flaws. Please report them privately to the maintainers.
+* **Contributions:** All pull requests must satisfy the `unsafe` policy above, zero-panic lints, and differential tests where applicable. Project rules are in `CLAUDE.md` and `docs/specs/decisions.md`.
 
 ---
 
 ## License
 
-Licensed under either of:
-
-* **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
-
-at your option.
+Licensed under the **Apache License, Version 2.0** ([LICENSE](LICENSE)).
