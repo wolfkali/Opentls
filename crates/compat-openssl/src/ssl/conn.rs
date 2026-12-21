@@ -565,6 +565,9 @@ pub(crate) struct Inner {
     session: *mut SslSession,
     /// Events for the info callback (`where`, `ret`).
     events: Vec<(c_int, c_int)>,
+    /// Client sessions received (one reference each) for the new-session
+    /// callback (`SSL_SESS_CACHE_CLIENT`), handed over by `fire_events`.
+    new_sessions: Vec<*mut SslSession>,
     /// `close_notify` sent.
     sent_shutdown: bool,
     /// `SSL_set_shutdown` flags.
@@ -589,6 +592,10 @@ pub(crate) struct Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        for s in core::mem::take(&mut self.new_sessions) {
+            // SAFETY: reference held for the new-session callback, not handed.
+            unsafe { super::session::SSL_SESSION_free(s) };
+        }
         // `ssl_clear_bad_session`: established connection freed without sending
         // `close_notify` (possible truncation): its session is no longer offered
         // for resumption.
@@ -712,14 +719,15 @@ unsafe fn fire_events(p: *const Ssl) {
     // library (C contract), aligned by its `Box`; (b) valid for the whole
     // object; (c) exclusive borrow for the call (the C API forbids concurrent
     // use of one object).
-    let (events, lines) = match unsafe { ssl_mut(p) } {
+    let (events, lines, sessions) = match unsafe { ssl_mut(p) } {
         Some(mut x) => (
             core::mem::take(&mut x.events),
             x.key_log.as_ref().map(|k| k.take()).unwrap_or_default(),
+            core::mem::take(&mut x.new_sessions),
         ),
         None => return,
     };
-    if events.is_empty() && lines.is_empty() {
+    if events.is_empty() && lines.is_empty() && sessions.is_empty() {
         return;
     }
     // SAFETY: (a) `p`: null (gives `None`) or a live object handed out by this
@@ -743,6 +751,23 @@ unsafe fn fire_events(p: *const Ssl) {
         for (w, r) in events {
             // SAFETY: application callback, with the connection.
             unsafe { cb(p, w, r) };
+        }
+    }
+    // Client new-session callback, one call per received session (as
+    // OpenSSL for each NewSessionTicket): the callback keeps the reference
+    // if it returns 1 (curl's session cache).
+    // SAFETY: context held by the connection.
+    let ncb = unsafe { ctx_ref(o.sh.ctx.get()) }.and_then(|c| c.v1.new_cb);
+    for s in sessions {
+        let kept = match ncb {
+            // SAFETY: application callback with the connection and a session
+            // reference it owns (`SSL_CTX_sess_set_new_cb` contract).
+            Some(cb) => (unsafe { cb(p.cast_mut(), s) }) != 0,
+            None => false,
+        };
+        if !kept {
+            // SAFETY: reference not kept by the callback.
+            unsafe { super::session::SSL_SESSION_free(s) };
         }
     }
 }
@@ -1013,7 +1038,16 @@ impl Inner {
         if self.conn.is_some() {
             return true;
         }
-        let versions = self.s.versions();
+        let mut versions = self.s.versions();
+        // Only hybrid groups configured (`--curves X25519MLKEM768`): TLS 1.2
+        // has no usable key exchange, so it is dropped when TLS 1.3 remains,
+        // as OpenSSL ends up negotiating TLS 1.3 (instead of refusing).
+        if versions.contains(&ProtocolVersion::Tls13)
+            && !self.s.groups.is_empty()
+            && self.s.groups.iter().all(|g| g.is_hybrid())
+        {
+            versions.retain(|v| *v != ProtocolVersion::Tls12);
+        }
         if versions.is_empty() {
             raise_ssl(
                 reason::NO_PROTOCOLS_AVAILABLE,
@@ -1447,17 +1481,36 @@ impl Inner {
 
     /// Received sessions (client): the most recent becomes the connection's
     /// session.
+    ///
+    /// With a client session cache (`SSL_SESS_CACHE_CLIENT`) and a
+    /// new-session callback, every received session is queued for that
+    /// callback (`fire_events`).
     fn collect_sessions(&mut self) {
         let suite = self.cipher_suite();
-        if let Some(Conn::Client(c)) = &mut self.conn
-            && let Some(latest) = c.take_sessions().pop()
-        {
-            let old = core::mem::replace(
-                &mut self.session,
-                new_session(Some(latest), suite, self.verify_result),
-            );
-            // SAFETY: reference held by the connection until now.
-            unsafe { super::session::SSL_SESSION_free(old) };
+        let Some(Conn::Client(c)) = &mut self.conn else {
+            return;
+        };
+        let taken = c.take_sessions();
+        // SAFETY: (a)–(c) context held by the connection.
+        let notify = unsafe { ctx_ref(self.sh().ctx.get()) }
+            .is_some_and(|x| x.sess_cache_mode & 1 != 0 && x.v1.new_cb.is_some());
+        let count = taken.len();
+        for (i, st) in taken.into_iter().enumerate() {
+            let sess = new_session(Some(st), suite, self.verify_result);
+            if notify {
+                // SAFETY: (a)–(c) fresh session; one more reference for the
+                // callback.
+                unsafe { super::session::SSL_SESSION_up_ref(sess) };
+                self.new_sessions.push(sess);
+            }
+            if i + 1 == count {
+                let old = core::mem::replace(&mut self.session, sess);
+                // SAFETY: reference held by the connection until now.
+                unsafe { super::session::SSL_SESSION_free(old) };
+            } else {
+                // SAFETY: local reference (the callback holds its own).
+                unsafe { super::session::SSL_SESSION_free(sess) };
+            }
         }
     }
 
@@ -2030,6 +2083,7 @@ pub unsafe extern "C" fn SSL_new(ctx: *mut SslCtx) -> *mut Ssl {
                 peer_stack: RefCell::new(core::ptr::null_mut()),
                 session: core::ptr::null_mut(),
                 events: Vec::new(),
+                new_sessions: Vec::new(),
                 sent_shutdown: false,
                 forced_shutdown: 0,
                 write_retry: None,
@@ -3137,7 +3191,9 @@ pub unsafe extern "C" fn SSL_ctrl(
         // whole object; (c) exclusive borrow for the call (the C API forbids
         // concurrent use of one object).
         let Some(mut x) = (unsafe { ssl_mut(s) }) else {
-            return 0;
+            // During a callback: chain commands go to the stash.
+            // SAFETY: (a)–(c) contract forwarded.
+            return unsafe { hooks_v1::callback_ctrl(s, cmd, larg, parg) }.unwrap_or(0);
         };
         match cmd {
             // SAFETY: writable `int *` (macro contract).
@@ -3166,6 +3222,13 @@ pub unsafe extern "C" fn SSL_ctrl(
             // SAFETY: contract forwarded (`parg` depends on the command).
             c if x.dtls.is_some() && dtls::is_dtls_ctrl(c) => unsafe { x.dtls_ctrl(c, larg, parg) },
             CTRL_SET_GROUPS_LIST if x.conn.is_some() => 0,
+            super::ctx::CTRL_BUILD_CERT_CHAIN => {
+                // SAFETY: (a)–(c) context held by the connection.
+                let store =
+                    unsafe { ctx_ref(x.sh().ctx.get()) }.map_or(core::ptr::null_mut(), |c| c.store);
+                // SAFETY: store held by the context.
+                unsafe { super::ctx::build_cert_chain(&mut x.s, store, larg) }
+            }
             // SAFETY: (a)–(c) the pointer arguments come unchanged from this
             // function's caller: its `# Safety` contract (pointers null or
             // valid for their lengths, exclusive access for the call) covers

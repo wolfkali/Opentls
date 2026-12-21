@@ -129,6 +129,8 @@ pub(super) struct Stash {
     key: Option<*mut EvpPkey>,
     /// Chain (one reference each), if replaced.
     chain: Option<Vec<*mut X509>>,
+    /// Chain building store (`SSL_set1_chain_cert_store`; one reference).
+    chain_store: Option<*mut crate::x509_vfy::Store>,
 }
 
 impl Stash {
@@ -147,7 +149,108 @@ impl Stash {
             // SAFETY: (a)–(c) reference held by the stash.
             unsafe { EVP_PKEY_free(k) };
         }
+        if let Some(st) = self.chain_store.take() {
+            // SAFETY: (a)–(c) reference held by the stash.
+            unsafe { crate::x509_vfy::X509_STORE_free(st) };
+        }
     }
+}
+
+/// `SSL_ctrl` chain commands during a callback (operations state borrowed):
+/// `SSL_set0/1_chain`, `SSL_add0/1_chain_cert`, `SSL_set0/1_chain_cert_store`
+/// and `SSL_build_cert_chain` act on the stash, applied when the callback
+/// returns (lighttpd's certificate callback). `None`: not such a command.
+///
+/// # Safety
+///
+/// `s`: null or a valid connection; `parg` as the command requires.
+pub(super) unsafe fn callback_ctrl(
+    s: *mut Ssl,
+    cmd: c_int,
+    larg: c_long,
+    parg: *mut c_void,
+) -> Option<c_long> {
+    use super::super::ctx::{
+        CTRL_BUILD_CERT_CHAIN, CTRL_CHAIN, CTRL_CHAIN_CERT, CTRL_SET_CHAIN_CERT_STORE, chain_for,
+    };
+    if !matches!(
+        cmd,
+        CTRL_CHAIN | CTRL_CHAIN_CERT | CTRL_SET_CHAIN_CERT_STORE | CTRL_BUILD_CERT_CHAIN
+    ) {
+        return None;
+    }
+    // SAFETY: (a)–(c) null or a valid connection, shared access.
+    let o = unsafe { outer(s) }?;
+    let Ok(mut st) = o.sh.v1.stash.try_borrow_mut() else {
+        return Some(0);
+    };
+    let release = |list: Vec<*mut X509>| {
+        for x in list {
+            // SAFETY: (a)–(c) reference held by the stash until now.
+            unsafe { X509_free(x) };
+        }
+    };
+    Some(match cmd {
+        CTRL_CHAIN => {
+            let mut list = Vec::new();
+            // SAFETY: `parg`: null or a `STACK_OF(X509)` (C contract).
+            if let Some(stk) = unsafe { crate::stack::stack(parg.cast()) } {
+                for &x in stk.items() {
+                    if larg != 0 {
+                        // SAFETY: (a)–(c) live certificate of the caller's stack.
+                        unsafe { X509_up_ref(x.cast()) };
+                    }
+                    list.push(x.cast());
+                }
+            }
+            if larg == 0 && !parg.is_null() {
+                // SAFETY: stack handed over; its references now in `list`.
+                unsafe { crate::stack::OPENSSL_sk_free(parg.cast()) };
+            }
+            release(st.chain.replace(list).unwrap_or_default());
+            1
+        }
+        CTRL_CHAIN_CERT => {
+            if parg.is_null() {
+                return Some(0);
+            }
+            if larg != 0 {
+                // SAFETY: (a)–(c) live certificate from the caller.
+                unsafe { X509_up_ref(parg.cast()) };
+            }
+            st.chain.get_or_insert_with(Vec::new).push(parg.cast());
+            1
+        }
+        CTRL_SET_CHAIN_CERT_STORE => {
+            if larg != 0 {
+                // SAFETY: `parg`: null or a live store (C contract).
+                unsafe { crate::x509_vfy::X509_STORE_up_ref(parg.cast()) };
+            }
+            let new = (!parg.is_null()).then_some(parg.cast());
+            if let Some(old) = core::mem::replace(&mut st.chain_store, new) {
+                // SAFETY: (a)–(c) reference held by the stash until now.
+                unsafe { crate::x509_vfy::X509_STORE_free(old) };
+            }
+            1
+        }
+        _ => {
+            // CTRL_BUILD_CERT_CHAIN on the stashed certificate.
+            let store = st.chain_store.unwrap_or_else(|| {
+                // SAFETY: (a)–(c) context held by the connection.
+                unsafe { ctx_ref(o.sh.ctx.get()) }.map_or(core::ptr::null_mut(), |c| c.store)
+            });
+            let cert = st.cert.unwrap_or(core::ptr::null_mut());
+            let chain = st.chain.clone().unwrap_or_default();
+            // SAFETY: stashed references and context store, alive for the call.
+            match unsafe { chain_for(cert, &chain, store, larg) } {
+                Some((new, rv)) => {
+                    release(st.chain.replace(new).unwrap_or_default());
+                    rv
+                }
+                None => 0,
+            }
+        }
+    })
 }
 
 /// Extensions of a `ClientHello` (type, content), in wire order.

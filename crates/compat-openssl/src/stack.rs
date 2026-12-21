@@ -93,7 +93,7 @@ pub(crate) unsafe fn stack<'a>(p: *const Stack) -> Option<&'a Stack> {
 /// # Safety
 ///
 /// `p`: null or valid stack, exclusive during `'a`.
-unsafe fn stack_mut<'a>(p: *mut Stack) -> Option<&'a mut Stack> {
+pub(crate) unsafe fn stack_mut<'a>(p: *mut Stack) -> Option<&'a mut Stack> {
     // SAFETY: (a) `p`: null (gives `None`) or a live object handed out by this
     // library (C contract), aligned by its `Box`; (b) valid for the whole
     // object; (c) exclusive borrow for the call (the C API forbids concurrent
