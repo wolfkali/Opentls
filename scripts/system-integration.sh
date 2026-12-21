@@ -771,7 +771,12 @@ nginx_cases() {
         -reqin "$work/nginx/req.der" -respout "$work/nginx/ocsp.der" -ndays 1
 
     p=$(free_port)
-    nginx_conf "$p" "ssl_session_ticket_key $work/nginx/ticket.key; ssl_stapling on; ssl_stapling_file $work/nginx/ocsp.der;"
+    # TLS 1.2 is only enabled on explicit request under OpenTLS (decisions.md
+    # §1.18): ssl_protocols only toggles SSL_OP_NO_*, ssl_conf_command
+    # MinProtocol sets the minimum (the system OpenSSL gets it from the
+    # crypto policy).
+    local tls12="ssl_conf_command MinProtocol TLSv1.2;"
+    nginx_conf "$p" "$tls12 ssl_session_ticket_key $work/nginx/ticket.key; ssl_stapling on; ssl_stapling_file $work/nginx/ocsp.der;"
     if nginx_start "nginx starts (4 workers, tickets, stapling)" "$p"; then
         ok "nginx starts (4 workers, tickets, stapling)"
         out=$("${scu[@]}" "https://localhost:$p/" 2>&1)
@@ -811,7 +816,7 @@ nginx_cases() {
 
     # Session cache without tickets (stateful TLS 1.3 / session IDs), shared by the workers.
     p=$(free_port)
-    nginx_conf "$p" "ssl_session_tickets off;"
+    nginx_conf "$p" "$tls12 ssl_session_tickets off;"
     if nginx_start "nginx under test, session cache without tickets" "$p"; then
         local v
         for v in 1.3 1.2; do
@@ -837,6 +842,15 @@ nginx_cases() {
         out=$("${scu[@]}" -o /dev/null -w '%{http_code}' "https://localhost:$p/" 2>&1)
         [[ $out == 400 ]] && ok "nginx under test mTLS without certificate refused (400)" \
             || fail "nginx under test mTLS without certificate refused (400)" "$out"
+        if [[ $under == opentls ]]; then
+            # No MinProtocol here: ssl_protocols TLSv1.2 alone is not an
+            # explicit request (it is nginx's default).
+            out=$("${scu[@]}" --tlsv1.2 --tls-max 1.2 --cert "$pki/client.pem" --key "$pki/client.key" \
+                "https://localhost:$p/" 2>&1)
+            grep -q 'proto=' <<< "$out" \
+                && fail "nginx under test: TLS 1.2 refused without MinProtocol" "$out" \
+                || ok "nginx under test: TLS 1.2 refused without MinProtocol"
+        fi
         nginx_stop
     fi
 }
