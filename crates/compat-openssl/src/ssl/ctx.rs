@@ -25,6 +25,10 @@ use tls_proto::ticket::AeadTicketer;
 
 /// `SSL_CTRL_EXTRA_CHAIN_CERT`.
 const CTRL_EXTRA_CHAIN_CERT: c_int = 14;
+/// `SSL_CTRL_CHAIN`.
+const CTRL_CHAIN: c_int = 88;
+/// `SSL_CTRL_CHAIN_CERT`.
+const CTRL_CHAIN_CERT: c_int = 89;
 /// `SSL_CTRL_MODE`.
 pub(crate) const CTRL_MODE: c_int = 33;
 /// `SSL_CTRL_SET_SESS_CACHE_MODE`.
@@ -710,6 +714,48 @@ pub(crate) unsafe fn settings_ctrl(
             // Reference handed over by the caller.
             if parg.is_null() {
                 return Some(0);
+            }
+            s.chain.push(parg.cast());
+            1
+        }
+        // SSL_CTRL_CHAIN (`SSL_CTX_set0_chain` / `set1_chain`, larg 0 / 1):
+        // replaces the chain; NULL or an empty stack clears it (nginx sets
+        // an empty stack for a leaf-only file). OpenSSL keeps this chain per
+        // certificate and apart from the extra chain certificates; OpenTLS
+        // holds one chain per settings.
+        CTRL_CHAIN => {
+            let mut new: Vec<*mut X509> = Vec::new();
+            // SAFETY: `parg`: null or a `STACK_OF(X509)` (C contract).
+            if let Some(st) = unsafe { crate::stack::stack(parg.cast()) } {
+                for &x in st.items() {
+                    if larg != 0 {
+                        // SAFETY: element of the caller's stack, a live X509.
+                        unsafe { X509_up_ref(x.cast()) };
+                    }
+                    new.push(x.cast());
+                }
+            }
+            if larg == 0 && !parg.is_null() {
+                // set0: the references now belong to the settings; only
+                // the stack container is released.
+                // SAFETY: stack handed over by the caller.
+                unsafe { crate::stack::OPENSSL_sk_free(parg.cast()) };
+            }
+            for &x in &s.chain {
+                // SAFETY: references held by the settings.
+                unsafe { X509_free(x) };
+            }
+            s.chain = new;
+            1
+        }
+        // SSL_CTRL_CHAIN_CERT (`SSL_CTX_add0_chain_cert` / `add1`).
+        CTRL_CHAIN_CERT => {
+            if parg.is_null() {
+                return Some(0);
+            }
+            if larg != 0 {
+                // SAFETY: live X509 from the caller.
+                unsafe { X509_up_ref(parg.cast()) };
             }
             s.chain.push(parg.cast());
             1

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Integration tests of the OpenTLS libraries with REAL system programs
-# (curl, Python's `ssl` / `hashlib`, the `openssl` CLI, rsync, sqlcipher…),
+# (curl, Python's `ssl` / `hashlib`, the `openssl` CLI, nginx, rsync, sqlcipher…),
 # loaded against target/opentls/libcrypto.so.4 + libssl.so.4 through
 # LD_LIBRARY_PATH, with LD_BIND_NOW=1 so that a missing symbol fails at load
 # time instead of at the first call. Fedora builds its programs with
@@ -29,7 +29,8 @@
 #                         (nothing sent but the GET);
 #   --strict              GAP counts as a failure;
 #   --keep                keep the working directory (certificates, logs).
-# Environment: INTEG_DIR (working directory, default: mktemp -d),
+# Environment: INTEG_DIR (working directory, default: mktemp -d), INTEG_ONLY
+# (groups to run: curl python server nginx other online), NGINX_BIN,
 # CARGO_TARGET_DIR (as scripts/build-libssl.sh).
 # Prerequisite: target/opentls built (scripts/build-libssl.sh). No root, no
 # package installation; every server started is killed on exit.
@@ -665,6 +666,160 @@ server_cases() {
     fi
 }
 
+# --- nginx under test (server side) -------------------------------------------------
+# nginx with OpenTLS, system curl / openssl s_client as clients. The binary is
+# $NGINX_BIN, else `nginx` from PATH (not $NGINX: nginx itself reads that
+# variable for inherited sockets) (an unpacked Fedora nginx-core works: no root
+# needed, everything lives in $work/nginx). Several workers share the session
+# cache, so resumption is checked across worker processes.
+nginx_conf() { # PORT, extra directives for the main server block
+    local port=$1 extra=$2 d=$work/nginx
+    cat > "$d/nginx.conf" << EOF
+worker_processes 4;
+pid $d/nginx.pid;
+error_log $d/error.log info;
+events { worker_connections 64; }
+http {
+    access_log off;
+    client_body_temp_path $d/tmp; proxy_temp_path $d/tmp; fastcgi_temp_path $d/tmp;
+    uwsgi_temp_path $d/tmp; scgi_temp_path $d/tmp;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache shared:SSL:1m;
+    ssl_session_timeout 5m;
+    server {
+        listen 127.0.0.1:$port ssl default_server;
+        http2 on;
+        server_name localhost;
+        ssl_certificate $pki/ec.pem;
+        ssl_certificate_key $pki/ec.key;
+        $extra
+        location / { return 200 "proto=\$ssl_protocol sni=\$ssl_server_name reused=\$ssl_session_reused client=\$ssl_client_s_dn verify=\$ssl_client_verify alpn=\$ssl_alpn_protocol http=\$server_protocol\n"; }
+    }
+    server {
+        listen 127.0.0.1:$port ssl;
+        server_name sni.test;
+        ssl_certificate $pki/sni.pem;
+        ssl_certificate_key $pki/sni.key;
+        location / { return 200 "vhost=sni proto=\$ssl_protocol\n"; }
+    }
+}
+EOF
+}
+# nginx_start: starts nginx (master + workers) on the current nginx.conf;
+# returns 1 and records FAIL NAME if it does not come up.
+nginx_start() {
+    local name=$1 port=$2 out
+    # nginx daemonizes: its output goes to a file, never to a pipe that the
+    # daemon would keep open.
+    ut "$nginx_bin" -p "$work/nginx" -e "$work/nginx/error.log" -c "$work/nginx/nginx.conf" > "$work/nginx/start.log" 2>&1
+    out=$(tail -3 "$work/nginx/start.log")
+    if ! wait_port "$port"; then
+        fail "$name" "$(tail -3 "$work/nginx/error.log" 2> /dev/null | tr '\n' ' ') $out"
+        return 1
+    fi
+    return 0
+}
+nginx_stop() {
+    local pid
+    pid=$(cat "$work/nginx/nginx.pid" 2> /dev/null) || return
+    kill -QUIT "$pid" 2> /dev/null
+    local i
+    for i in $(seq 100); do kill -0 "$pid" 2> /dev/null || break; sleep 0.05; done
+    kill -KILL "$pid" 2> /dev/null
+    rm -f "$work/nginx/nginx.pid"
+}
+# sc ARGS...: system openssl s_client, bounded in time.
+sc() { timeout 20 env -u LD_LIBRARY_PATH openssl s_client "$@"; }
+nginx_cases() {
+    nginx_bin=${NGINX_BIN:-$(command -v nginx 2> /dev/null)}
+    [[ -n $nginx_bin && -x $nginx_bin ]] || { skip "nginx" "not installed (set NGINX_BIN=path)"; return; }
+    can_load nginx "$nginx_bin" "$nginx_bin" -v || return
+    mkdir -p "$work/nginx/tmp" "$work/nginx/logs"
+    local p out scu=(sys curl -sS --max-time 20 --cacert "$pki/ca.pem")
+    # Passphrase-protected key (OSSL_STORE / UI path of nginx).
+    o pkcs8 -topk8 -in "$pki/ec.key" -out "$work/nginx/ec-enc.key" -passout pass:integ-pass -v2 aes-256-cbc
+    echo integ-pass > "$work/nginx/pass.txt"
+    # Ticket key file (80 bytes: SSL_CTX_set_tlsext_ticket_key_evp_cb).
+    head -c 80 /dev/urandom > "$work/nginx/ticket.key"
+    # OCSP response for stapling, signed by the CA.
+    local serial
+    serial=$(o x509 -in "$pki/ec.pem" -noout -serial | cut -d= -f2)
+    printf 'V\t%s\t\t%s\tunknown\t/CN=ec\n' "$(date -u -d '+2 days' +%y%m%d%H%M%SZ)" "$serial" > "$work/nginx/index.txt"
+    o ocsp -issuer "$pki/ca.pem" -cert "$pki/ec.pem" -no_nonce -reqout "$work/nginx/req.der"
+    o ocsp -index "$work/nginx/index.txt" -rsigner "$pki/ca.pem" -rkey "$pki/ca.key" -CA "$pki/ca.pem" \
+        -reqin "$work/nginx/req.der" -respout "$work/nginx/ocsp.der" -ndays 1
+
+    p=$(free_port)
+    nginx_conf "$p" "ssl_session_ticket_key $work/nginx/ticket.key; ssl_stapling on; ssl_stapling_file $work/nginx/ocsp.der;"
+    if nginx_start "nginx starts (4 workers, tickets, stapling)" "$p"; then
+        ok "nginx starts (4 workers, tickets, stapling)"
+        out=$("${scu[@]}" "https://localhost:$p/" 2>&1)
+        grep -q 'proto=TLSv1.3' <<< "$out" && ok "system curl -> nginx under test TLS 1.3" \
+            || fail "system curl -> nginx under test TLS 1.3" "$out"
+        out=$("${scu[@]}" --tlsv1.2 --tls-max 1.2 "https://localhost:$p/" 2>&1)
+        grep -q 'proto=TLSv1.2' <<< "$out" && ok "system curl -> nginx under test TLS 1.2" \
+            || fail "system curl -> nginx under test TLS 1.2" "$out"
+        out=$("${scu[@]}" --http2 "https://localhost:$p/" 2>&1)
+        grep -q 'alpn=h2 http=HTTP/2.0' <<< "$out" && ok "nginx under test ALPN h2" \
+            || fail "nginx under test ALPN h2" "$out"
+        out=$("${scu[@]}" --resolve "sni.test:$p:127.0.0.1" "https://sni.test:$p/" 2>&1)
+        grep -q 'vhost=sni' <<< "$out" && ok "nginx under test SNI virtual host" \
+            || fail "nginx under test SNI virtual host" "$out"
+        # Resumption across workers: many fresh connections reusing one ticket.
+        local v reused=0 i
+        for v in 1.3 1.2; do
+            printf 'GET / HTTP/1.0\r\n\r\n' | sc -quiet -tls${v/./_} -CAfile "$pki/ca.pem" \
+                -sess_out "$work/nginx/sess$v.pem" -connect "localhost:$p" > /dev/null 2>&1
+            reused=0
+            for i in 1 2 3 4 5 6; do
+                out=$(printf 'GET / HTTP/1.0\r\n\r\n' | sc -tls${v/./_} -CAfile "$pki/ca.pem" \
+                    -sess_in "$work/nginx/sess$v.pem" -connect "localhost:$p" 2>&1)
+                grep -q '^Reused' <<< "$out" && reused=$((reused + 1))
+            done
+            ((reused == 6)) && ok "nginx under test resumption TLS $v (tickets, 6/6 across workers)" \
+                || fail "nginx under test resumption TLS $v (tickets, 6/6 across workers)" "$reused/6 reused"
+        done
+        out=$(echo | sc -status -CAfile "$pki/ca.pem" -connect "localhost:$p" 2>&1)
+        grep -q 'OCSP Response Status: successful' <<< "$out" && ok "nginx under test OCSP stapling" \
+            || fail "nginx under test OCSP stapling" "$(grep -i ocsp <<< "$out" | head -2 | tr '\n' ' ')"
+        out=$(echo | sc -tls1_1 -connect "127.0.0.1:$p" 2>&1)
+        ! grep -q 'Protocol *: TLSv1.1' <<< "$out" && ok "nginx under test refuses TLS 1.1" \
+            || fail "nginx under test refuses TLS 1.1" "$(tail -2 <<< "$out")"
+        nginx_stop
+    fi
+
+    # Session cache without tickets (stateful TLS 1.3 / session IDs), shared by the workers.
+    p=$(free_port)
+    nginx_conf "$p" "ssl_session_tickets off;"
+    if nginx_start "nginx under test, session cache without tickets" "$p"; then
+        local v
+        for v in 1.3 1.2; do
+            printf 'GET / HTTP/1.0\r\n\r\n' | sc -quiet -tls${v/./_} -CAfile "$pki/ca.pem" \
+                -sess_out "$work/nginx/c$v.pem" -connect "localhost:$p" > /dev/null 2>&1
+            out=$(printf 'GET / HTTP/1.0\r\n\r\n' | sc -tls${v/./_} -CAfile "$pki/ca.pem" \
+                -sess_in "$work/nginx/c$v.pem" -connect "localhost:$p" 2>&1)
+            grep -q '^Reused' <<< "$out" && ok "nginx under test resumption TLS $v (shared cache, no tickets)" \
+                || fail "nginx under test resumption TLS $v (shared cache, no tickets)" "$(grep -E '^(New|Reused)' <<< "$out")"
+        done
+        nginx_stop
+    fi
+
+    # mTLS and encrypted key with ssl_password_file.
+    p=$(free_port)
+    nginx_conf "$p" "ssl_verify_client on; ssl_client_certificate $pki/ca.pem; ssl_password_file $work/nginx/pass.txt;"
+    sed -i "s|ssl_certificate_key $pki/ec.key;|ssl_certificate_key $work/nginx/ec-enc.key;|" "$work/nginx/nginx.conf"
+    if nginx_start "nginx under test, mTLS and encrypted key" "$p"; then
+        ok "nginx under test loads an encrypted PKCS#8 key (ssl_password_file)"
+        out=$("${scu[@]}" --cert "$pki/client.pem" --key "$pki/client.key" "https://localhost:$p/" 2>&1)
+        grep -q 'client=CN=client verify=SUCCESS' <<< "$out" && ok "nginx under test mTLS with certificate" \
+            || fail "nginx under test mTLS with certificate" "$out"
+        out=$("${scu[@]}" -o /dev/null -w '%{http_code}' "https://localhost:$p/" 2>&1)
+        [[ $out == 400 ]] && ok "nginx under test mTLS without certificate refused (400)" \
+            || fail "nginx under test mTLS without certificate refused (400)" "$out"
+        nginx_stop
+    fi
+}
+
 # --- Other programs that use libcrypto --------------------------------------------
 other_cases() {
     if have rsync && can_load rsync /usr/bin/rsync rsync --version; then
@@ -717,11 +872,10 @@ online_cases() {
     done
 }
 
-curl_cases
-python_cases
-server_cases
-other_cases
-online_cases
+# INTEG_ONLY="nginx python…": run only these groups of cases.
+for g in curl python server nginx other online; do
+    [[ -z ${INTEG_ONLY:-} || " $INTEG_ONLY " == *" $g "* ]] && "${g}_cases"
+done
 
 echo "# $nok ok, $nfail FAIL, $ngap GAP, $nskip skip"
 ((nfail == 0)) || exit 1
