@@ -213,7 +213,7 @@ pub fn os_entropy(buf: &mut [u8]) -> Result<(), Error> {
 }
 
 /// Seed source of the process generators: the kernel, or the thread's
-/// deterministic stream once [`fuzzing_reset`] has been called (feature
+/// deterministic stream once `fuzzing_reset` has been called (feature
 /// `fuzzing-rng` only).
 fn seed_source(buf: &mut [u8]) -> Result<(), Error> {
     #[cfg(feature = "fuzzing-rng")]
