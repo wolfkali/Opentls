@@ -5,7 +5,11 @@
 //!   handshake; `c` typed on its standard input sends the post-handshake
 //!   `CertificateRequest`);
 //! - `s_client -enable_pha` (with and without certificate) ↔ OpenTLS
-//!   server ([`ServerConnection::request_client_auth`]).
+//!   server ([`ServerConnection::request_client_auth`]);
+//! - `s_client -enable_pha -sess_out` ↔ OpenTLS server issuing tickets:
+//!   two after the handshake, two more after the answer (as OpenSSL,
+//!   decisions.md §1.29), the last one resumed by `s_client -sess_in` with
+//!   the client certificate obtained by the post-handshake authentication.
 //!
 //! Ephemeral keys and certificates in a temporary directory removed at the
 //! end. Skipped if `openssl` 4.x is missing.
@@ -31,6 +35,7 @@ use tls_proto::client::ClientConnection;
 use tls_proto::config::{ClientConfig, ServerConfig};
 use tls_proto::server::ServerConnection;
 use tls_proto::sign::SingleCert;
+use tls_proto::ticket::AeadTicketer;
 use tls_proto::verify::WebPkiVerifier;
 
 const HOST: &str = "serveur.example";
@@ -314,4 +319,146 @@ fn openssl_client_answers_opentls_server() {
     // s_client sends its certificate and the CA (chain built from -CAfile).
     assert!(s_client_answers(true) >= 1);
     assert_eq!(s_client_answers(false), 0);
+}
+
+/// Runs `s_client` (extra arguments `args`, `line` on its standard input)
+/// against one connection of `serve`; returns `s_client`'s standard output
+/// and `serve`'s result.
+fn with_s_client<T: Send + 'static>(
+    args: &[&std::ffi::OsStr],
+    line: &[u8],
+    serve: impl FnOnce(TcpStream) -> T + Send + 'static,
+) -> (String, T) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (sock, _) = listener.accept().unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        serve(sock)
+    });
+    let mut child = Proc(
+        Command::new("openssl")
+            .args(["s_client", "-tls1_3", "-enable_pha", "-msg", "-ign_eof"])
+            .args(["-servername", HOST, "-verify_hostname", HOST])
+            .arg("-connect")
+            .arg(format!("127.0.0.1:{port}"))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    child.0.stdin.as_mut().unwrap().write_all(line).unwrap();
+    let r = server.join().unwrap();
+    // The server closed: s_client ends.
+    drop(child.0.stdin.take());
+    let mut out = String::new();
+    child
+        .0
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut out)
+        .unwrap();
+    (out, r)
+}
+
+/// Reads until a line arrives (handshake included).
+fn first_line(s: &mut ServerConnection, sock: &mut TcpStream) -> Vec<u8> {
+    let mut got = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !got.contains(&b'\n') && Instant::now() < deadline {
+        let _ = pull(s, sock).unwrap();
+        let mut b = [0u8; 256];
+        let n = s.recv(&mut b);
+        got.extend_from_slice(&b[..n]);
+    }
+    got
+}
+
+#[test]
+fn openssl_client_gets_tickets_after_the_answer() {
+    if !have_openssl() {
+        eprintln!("openssl 4.x missing: test skipped");
+        return;
+    }
+    let ca = Ca::new("PHA CA");
+    let dir = TempDir::new("tickets");
+    let (ccert, ckey) = write_identity(&ca, &dir, "client", "DNS:client.example", "clientAuth");
+    let ca_pem = dir.path("ca.pem");
+    std::fs::write(&ca_pem, ca.cert.to_pem().unwrap()).unwrap();
+    let sess = dir.path("sess.pem");
+    let cert = ca.certified(Kind::P256, &format!("DNS:{HOST}"), "serverAuth");
+    let verifier = Arc::new(WebPkiVerifier::new(ca.store()).optional());
+    let sc = Arc::new(
+        ServerConfig::new(Arc::new(SingleCert(cert)))
+            .with_client_auth(verifier.clone())
+            .with_post_handshake_client_auth_only()
+            .with_session_tickets(Arc::new(AeadTicketer::new(3600).unwrap()), 2)
+            .unwrap(),
+    );
+
+    // First connection: handshake (2 tickets), request, answer (2 more).
+    let sc1 = sc.clone();
+    let (out, (n, pending)) = with_s_client(
+        &[
+            "-CAfile".as_ref(),
+            ca_pem.as_os_str(),
+            "-cert".as_ref(),
+            ccert.as_os_str(),
+            "-key".as_ref(),
+            ckey.as_os_str(),
+            "-sess_out".as_ref(),
+            sess.as_os_str(),
+        ],
+        b"ping\n",
+        move |mut sock| {
+            let mut s = ServerConnection::new(sc1);
+            assert_eq!(first_line(&mut s, &mut sock), b"ping\n");
+            s.request_client_auth(verifier, &[]).unwrap();
+            flush(&mut s, &mut sock);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while s.post_handshake_auth_pending() && Instant::now() < deadline {
+                let _ = pull(&mut s, &mut sock).unwrap();
+            }
+            s.send(b"done\n").unwrap();
+            flush(&mut s, &mut sock);
+            // Let s_client read the tickets and the line before closing.
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = s.close();
+            flush(&mut s, &mut sock);
+            (s.peer_certificates().len(), s.post_handshake_auth_pending())
+        },
+    );
+    assert!(!pending && n >= 1, "answer with a certificate");
+    let tickets = out.matches("NewSessionTicket").count();
+    assert_eq!(tickets, 4, "s_client output: {out}");
+    // The answer comes before the last two tickets, the line after them.
+    let answer = out.rfind("Finished").unwrap();
+    let last_tickets = out.rmatch_indices("NewSessionTicket").nth(1).unwrap().0;
+    assert!(answer < last_tickets, "s_client output: {out}");
+
+    // Second connection: the last ticket (written by -sess_out) resumes
+    // the session with the client certificate, without a request.
+    let (_, (resumed, n)) = with_s_client(
+        &[
+            "-CAfile".as_ref(),
+            ca_pem.as_os_str(),
+            "-sess_in".as_ref(),
+            sess.as_os_str(),
+        ],
+        b"again\n",
+        move |mut sock| {
+            let mut s = ServerConnection::new(sc);
+            assert_eq!(first_line(&mut s, &mut sock), b"again\n");
+            let r = (s.is_resumed(), s.peer_certificates().len());
+            let _ = s.close();
+            flush(&mut s, &mut sock);
+            r
+        },
+    );
+    assert!(resumed, "session resumed");
+    assert!(n >= 1, "client certificate carried by the ticket");
 }
