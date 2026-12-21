@@ -295,6 +295,10 @@ mod tests {
     use super::LockedBuf;
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "Miri does not emulate mmap/mprotect with PROT_NONE guard pages"
+    )]
     fn locked_buffers_work_and_are_zeroed() {
         let mut b = LockedBuf::<u64>::zeroed(100);
         assert!(b.as_slice().iter().all(|&x| x == 0));

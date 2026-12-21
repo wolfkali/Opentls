@@ -46,6 +46,18 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
+/// Cipher suites of the `ClientHello` in a first flight (record header 5,
+/// handshake header 4, version 2, random 32, session ID, suites).
+fn offered_suites(flight: &[u8]) -> Vec<u16> {
+    let sid = 5 + 4 + 2 + 32;
+    let at = sid + 1 + usize::from(flight[sid]);
+    let n = usize::from(u16::from_be_bytes([flight[at], flight[at + 1]]));
+    flight[at + 2..at + 2 + n]
+        .chunks_exact(2)
+        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+        .collect()
+}
+
 /// Handshake; returns the connections, the results and the client's first
 /// flight (to check what goes in plaintext).
 fn handshake(
@@ -314,8 +326,11 @@ fn ech_with_tls12_enabled_refuses_tls12_server_hello() {
     let mut c = ClientConnection::new(Arc::new(cc.clone()), HOST).unwrap();
     assert_eq!(c.ech_status(), EchStatus::Offered);
     let first = c.take_tls();
-    // No TLS 1.2 version nor suite on the wire.
-    assert!(!contains(&first, &[0xc0, 0x2b]));
+    // No TLS 1.2 suite offered (the cipher suite list only: the rest of
+    // the hello holds random bytes that may contain any pattern).
+    let suites = offered_suites(&first);
+    assert!(!suites.is_empty());
+    assert!(!suites.contains(&0xc02b), "{suites:04x?}");
     c.read_tls(&forged_tls12_server_hello(&first));
     let e = c.process().unwrap_err();
     assert_eq!(e.alert(), Some(AlertDescription::ProtocolVersion), "{e:?}");
