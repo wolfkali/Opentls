@@ -154,7 +154,7 @@ python3 -I scripts/bench_vs_openssl.py
 Detailed architectural decisions, active cryptographic baselines, and RFC specifications live in `docs/specs/`:
 
 * `docs/specs/socle-actif.md` — Active cryptographic primitives and supported formats
-* `docs/specs/decisions.md` — Recorded architectural & security decisions (§1.1–§1.28)
+* `docs/specs/decisions.md` — Recorded architectural & security decisions (§1.1–§1.29)
 * `docs/performance-x86_64.md` — Hardware acceleration report and `x86_64` benchmarks vs. OpenSSL 4.0.3
 
 ---
