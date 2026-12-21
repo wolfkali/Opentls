@@ -22,9 +22,15 @@
 //!   per ticket ([`AntiReplay`], [`StrikeRegister`]) and within a
 //!   freshness window on the ticket age.
 //! - TLS 1.2: the ticket carries the master secret (always derived from
-//!   the *Extended Master Secret*); no session identifier is
-//!   kept on the server side. TLS 1.2 resumption does not redo an
+//!   the *Extended Master Secret*). TLS 1.2 resumption does not redo an
 //!   ECDHE exchange (RFC 5246): the ticket lifetime bounds the exposure.
+//! - Server-side sessions (optional, for the C ABI's session cache):
+//!   a [`SessionStore`] kept by the application stores TLS 1.2 sessions
+//!   under a session identifier (RFC 5246 §7.4.1.2) when no ticket is
+//!   issued, and [`StatefulTicketer`] makes TLS 1.3 tickets plain
+//!   identifiers of stored states. [`AeadTicketer::derived`] derives the
+//!   ticket key from application key material (key callbacks of the C
+//!   ABI). The library itself keeps no cache and takes no lock.
 //! - Clock: [`Clock`] (milliseconds since the Unix epoch), replaceable
 //!   in the configurations for tests.
 //!
@@ -136,6 +142,26 @@ pub trait Ticketer: Send + Sync {
     /// Decrypts a ticket; `None` if it is not recognised (the server
     /// then performs a full handshake).
     fn decrypt(&self, ticket: &[u8]) -> Option<SecretBytes>;
+
+    /// Like [`Ticketer::decrypt`], but able to abort the handshake (an
+    /// application key callback that fails): `Ok(None)` for an unknown
+    /// ticket. By default, [`Ticketer::decrypt`].
+    ///
+    /// # Errors
+    ///
+    /// Fatal failure (the handshake is aborted with its alert).
+    fn decrypt_checked(&self, ticket: &[u8]) -> Result<Option<SecretBytes>, Error> {
+        Ok(self.decrypt(ticket))
+    }
+
+    /// Number of tickets to issue after a resumption, out of `configured`
+    /// (TLS 1.3; in TLS 1.2, RFC 5077 §3.3, a ticket is issued if it is
+    /// not 0). By default `configured`; the C ABI follows OpenSSL (one
+    /// ticket in TLS 1.3, none in TLS 1.2 unless the key callback renews).
+    fn tickets_after_resumption(&self, tls13: bool, configured: u8) -> u8 {
+        let _ = tls13;
+        configured
+    }
 }
 
 /// Key name length.
@@ -183,6 +209,197 @@ impl AeadTicketer {
             aead: Box::new(AesGcm::new(Aes::new(key.expose_secret())?)),
             lifetime,
         })
+    }
+
+    /// Ticket key named `name` derived from application key material
+    /// `key_material` (HKDF-SHA-256, salt `name`): server-side rotation of
+    /// keys shared between processes or machines (`libssl`'s ticket key
+    /// callback). The tickets keep the [`AeadTicketer`] format
+    /// (AES-256-GCM, `name` in plaintext at the start).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`] for key material shorter than 16 bytes, a
+    /// zero lifetime or one longer than 7 days.
+    pub fn derived(
+        name: [u8; KEY_NAME_LEN],
+        key_material: &[u8],
+        lifetime: u32,
+    ) -> Result<Self, Error> {
+        if lifetime == 0 || lifetime > crate::handshake::msgs::NewSessionTicket::MAX_LIFETIME {
+            return Err(Error::InvalidConfig(
+                "ticket lifetime zero or longer than 7 days",
+            ));
+        }
+        if key_material.len() < 16 {
+            return Err(Error::InvalidConfig(
+                "ticket key material shorter than 16 bytes",
+            ));
+        }
+        let mut key = SecretBytes::zeroed(32);
+        crypto_core::kdf::hkdf(
+            crypto_core::digest::DigestAlgorithm::Sha256,
+            &name,
+            key_material,
+            b"OpenTLS session ticket key",
+            key.expose_secret_mut(),
+        )?;
+        Ok(Self {
+            name,
+            aead: Box::new(AesGcm::new(Aes::new(key.expose_secret())?)),
+            lifetime,
+        })
+    }
+}
+
+/// Key name at the start of a ticket in the [`AeadTicketer`] format
+/// (`None` if the ticket is too short).
+#[must_use]
+pub fn ticket_key_name(ticket: &[u8]) -> Option<[u8; KEY_NAME_LEN]> {
+    ticket.get(..KEY_NAME_LEN)?.try_into().ok()
+}
+
+/// Session states kept by the server under an identifier (TLS 1.3
+/// stateful tickets, [`StatefulTicketer`]; TLS 1.2 session identifiers,
+/// [`ServerConfig::with_session_store`](crate::config::ServerConfig::with_session_store)).
+/// The state is an opaque secret ([`ServerSession::decode`] reads it).
+pub trait SessionStore: Send + Sync {
+    /// Keeps `state` under `id` (new session).
+    fn store(&self, id: &[u8], state: &[u8]);
+
+    /// State kept under `id`, if any.
+    fn find(&self, id: &[u8]) -> Option<SecretBytes>;
+}
+
+/// Identifier length of stateful sessions.
+pub const SESSION_ID_LEN: usize = 32;
+
+/// TLS 1.3 stateful tickets: the ticket is a random 32-byte identifier, the
+/// state stays on the server in a [`SessionStore`] (application cache,
+/// shared between processes if it wants).
+pub struct StatefulTicketer {
+    /// Store.
+    store: std::sync::Arc<dyn SessionStore>,
+    /// Advertised lifetime (s).
+    lifetime: u32,
+}
+
+impl StatefulTicketer {
+    /// Tickets kept in `store`, valid `lifetime` seconds.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`] for a zero lifetime or one longer than 7 days.
+    pub fn new(store: std::sync::Arc<dyn SessionStore>, lifetime: u32) -> Result<Self, Error> {
+        if lifetime == 0 || lifetime > crate::handshake::msgs::NewSessionTicket::MAX_LIFETIME {
+            return Err(Error::InvalidConfig(
+                "ticket lifetime zero or longer than 7 days",
+            ));
+        }
+        Ok(Self { store, lifetime })
+    }
+}
+
+impl Ticketer for StatefulTicketer {
+    fn lifetime(&self) -> u32 {
+        self.lifetime
+    }
+
+    fn encrypt(&self, plain: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut id = [0u8; SESSION_ID_LEN];
+        crypto_core::rand::bytes(&mut id)?;
+        self.store.store(&id, plain);
+        Ok(id.to_vec())
+    }
+
+    fn decrypt(&self, ticket: &[u8]) -> Option<SecretBytes> {
+        if ticket.is_empty() || ticket.len() > SESSION_ID_LEN {
+            return None;
+        }
+        self.store.find(ticket)
+    }
+}
+
+/// Server-side session state (the plaintext a [`Ticketer`] or a
+/// [`SessionStore`] receives), readable and adjustable by the application
+/// (`SSL_SESSION` of a server).
+pub struct ServerSession(pub(crate) ServerSessionState);
+
+impl core::fmt::Debug for ServerSession {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ServerSession")
+            .field("suite", &self.0.suite)
+            .field("lifetime", &self.0.lifetime)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ServerSession {
+    /// Decodes a state; `None` if it is malformed.
+    #[must_use]
+    pub fn decode(state: &[u8]) -> Option<Self> {
+        ServerSessionState::decode(state).map(Self)
+    }
+
+    /// Encodes the state (secret).
+    ///
+    /// # Errors
+    ///
+    /// State too large.
+    pub fn encode(&self) -> Result<SecretBytes, Error> {
+        self.0.encode()
+    }
+
+    /// Suite of the session.
+    #[must_use]
+    pub const fn cipher_suite(&self) -> CipherSuite {
+        self.0.suite
+    }
+
+    /// Creation date (ms since the Unix epoch).
+    #[must_use]
+    pub const fn issued_ms(&self) -> u64 {
+        self.0.issued_ms
+    }
+
+    /// Changes the creation date (the session expires `lifetime` after it).
+    pub const fn set_issued_ms(&mut self, ms: u64) {
+        self.0.issued_ms = ms;
+    }
+
+    /// Lifetime (s).
+    #[must_use]
+    pub const fn lifetime(&self) -> u32 {
+        self.0.lifetime
+    }
+
+    /// Changes the lifetime (s).
+    pub const fn set_lifetime(&mut self, seconds: u32) {
+        self.0.lifetime = seconds;
+    }
+
+    /// Server name (SNI) of the original session.
+    #[must_use]
+    pub fn server_name(&self) -> Option<&str> {
+        self.0.server_name.as_deref()
+    }
+
+    /// Client certificates (DER, end entity first) if it authenticated.
+    #[must_use]
+    pub fn peer_certificates(&self) -> &[Vec<u8>] {
+        &self.0.peer_certs
+    }
+
+    /// ALPN protocol of the original session.
+    #[must_use]
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        self.0.alpn.as_deref()
+    }
+
+    /// Early data allowed by the session (0: none).
+    #[must_use]
+    pub const fn max_early_data(&self) -> u32 {
+        self.0.max_early_data
     }
 }
 
@@ -366,8 +583,11 @@ pub struct StoredSession {
     pub(crate) suite: CipherSuite,
     /// Resumption PSK (TLS 1.3) or master secret (TLS 1.2).
     pub(crate) secret: SecretBytes,
-    /// Opaque ticket.
+    /// Opaque ticket (empty for a TLS 1.2 session resumed by identifier).
     pub(crate) ticket: Vec<u8>,
+    /// TLS 1.2 session identifier issued by the server (RFC 5246
+    /// §7.4.1.2), when it sent no ticket.
+    pub(crate) session_id: Vec<u8>,
     /// Age mask.
     pub(crate) age_add: u32,
     /// Lifetime (s).
@@ -403,6 +623,13 @@ impl core::fmt::Debug for StoredSession {
 }
 
 impl StoredSession {
+    /// Does the session carry a ticket (otherwise a TLS 1.2 session
+    /// identifier, RFC 5246 §7.4.1.2)?
+    #[must_use]
+    pub const fn has_ticket(&self) -> bool {
+        !self.ticket.is_empty()
+    }
+
     /// Suite of the original session.
     #[must_use]
     pub const fn cipher_suite(&self) -> CipherSuite {
@@ -419,6 +646,7 @@ impl StoredSession {
             suite: self.suite,
             secret: self.secret.duplicate(),
             ticket: self.ticket.clone(),
+            session_id: self.session_id.clone(),
             age_add: self.age_add,
             lifetime: self.lifetime,
             received_ms: self.received_ms,
@@ -565,6 +793,7 @@ mod tests {
             max_early_data: 0,
             quic_params: None,
             trust_generation: 0,
+            session_id: Vec::new(),
         };
         assert_eq!(s.obfuscated_age(1002), 1);
         assert!(s.is_valid_at(11_000));

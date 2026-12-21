@@ -107,6 +107,7 @@ pub mod pkey;
 pub mod provider;
 pub mod rand;
 pub mod rsa_key;
+pub mod srp_v1;
 pub mod ssl;
 pub mod stack;
 pub mod store;

@@ -206,6 +206,16 @@ macro_rules! on_conn {
     };
 }
 
+mod hooks_v1;
+pub use hooks_v1::{
+    SSL_client_hello_get0_ext, SSL_get_ciphers, SSL_get_client_ciphers, SSL_get_finished,
+    SSL_get_peer_finished, SSL_get_read_ahead, SSL_get_verify_callback, SSL_get_verify_depth,
+    SSL_get0_param, SSL_get0_verified_chain, SSL_set_client_CA_list, SSL_set_msg_callback,
+    SSL_set_quiet_shutdown, SSL_set_read_ahead, SSL_set_session_id_context, SSL_set0_rbio,
+    SSL_set0_wbio, SSL_state_string_long, SSL_use_cert_and_key,
+};
+pub(crate) use hooks_v1::{v1_adopt_session, v1_sid_ctx};
+
 mod dtls;
 pub use dtls::{
     DTLS_get_data_mtu, DTLS_set_timer_cb, DTLSv1_listen, SSL_CTX_set_cookie_generate_cb,
@@ -488,6 +498,8 @@ pub(crate) struct Shared {
     /// (`SSL_get_client_CA_list`, readable from `client_cert_cb`; owned
     /// names), built on demand.
     peer_ca: RefCell<*mut Stack>,
+    /// v1 target programs state (`hooks_v1.rs`).
+    v1: hooks_v1::SharedV1,
 }
 
 impl Drop for Ssl {
@@ -571,6 +583,8 @@ pub(crate) struct Inner {
     dtls: Option<Box<dtls::Dtls>>,
     /// Server verification waiting for the OCSP callback.
     status_wait: Option<tls_proto::step::Completion>,
+    /// v1 target programs state (`hooks_v1.rs`).
+    v1: hooks_v1::ConnV1,
 }
 
 impl Drop for Inner {
@@ -863,6 +877,10 @@ struct SniResolver {
     orig_ctx: usize,
     /// Connection certificate at creation (none: external PSKs only).
     orig: Option<Arc<CertifiedKey>>,
+    /// Certificate callback of the connection (`SSL_CTX_set_cert_cb`).
+    cert_cb: (super::v1::CertCb, usize),
+    /// Signature schemes the certificate key is restricted to.
+    sigalgs: Option<Vec<SignatureScheme>>,
 }
 
 impl ResolvesServerCert for SniResolver {
@@ -903,7 +921,19 @@ impl ResolvesServerCert for SniResolver {
             }
         }
         let current = o.sh.ctx.get();
-        let certified = if current as usize == self.orig_ctx {
+        let switched = current as usize != self.orig_ctx;
+        // Certificate callback: the one of the context switched to, if any
+        // (OpenSSL copies it with the certificates in `SSL_set_SSL_CTX`).
+        let cert_cb = if switched {
+            // SAFETY: current context held by the connection.
+            unsafe { ctx_ref(current) }.map_or((None, 0), |c| c.s.v1.cert_cb)
+        } else {
+            self.cert_cb
+        };
+        let from_cb = hooks_v1::run_cert_cb(ssl, &o.sh, cert_cb, self.sigalgs.as_deref())?;
+        let certified = if let Some(c) = from_cb {
+            Some(c)
+        } else if !switched {
             self.orig.clone()
         } else {
             // SAFETY: current context held by the connection.
@@ -995,8 +1025,13 @@ impl Inner {
         let suites = self.suites_for(&versions);
         let role = self.sh().role.get();
         let certified = self.certified();
-        // Server without a certificate: only with external PSKs.
-        if role == Role::Server && certified.is_none() && !self.s.psk.server_side() {
+        // Server without a certificate: only with external PSKs or a
+        // callback that can set one (certificate, `ClientHello`).
+        if role == Role::Server
+            && certified.is_none()
+            && !self.s.psk.server_side()
+            && !self.cert_from_callback()
+        {
             raise_ssl(reason::NO_CERTIFICATE_ASSIGNED, c"tls_choose_sigalg", None);
             return false;
         }
@@ -1085,10 +1120,12 @@ impl Inner {
             return Ok(Conn::Client(Box::new(c)));
         }
         let c = match host {
-            Some(h) => match ClientConnection::with_session(Arc::clone(&cfg), h, None) {
-                Ok(_) => ClientConnection::with_session(cfg, h, session)?,
-                Err(_) => ClientConnection::without_server_name(cfg, session)?,
-            },
+            // A name unusable in SNI (e.g. with `_`): no SNI, as OpenSSL
+            // does not check it either.
+            Some(h) if ClientConnection::is_valid_server_name(h) => {
+                ClientConnection::with_session(cfg, h, session)?
+            }
+            Some(_) => ClientConnection::without_server_name(cfg, session)?,
             None => ClientConnection::without_server_name(cfg, session)?,
         };
         Ok(Conn::Client(Box::new(c)))
@@ -1120,9 +1157,12 @@ impl Inner {
         let Some(c) = ctx else {
             return Vec::new();
         };
-        // SAFETY: (a)–(c) the context's list is null or a live stack owned
-        // by the context, which outlives this call; shared borrow.
-        let Some(list) = (unsafe { crate::stack::stack(c.client_ca) }) else {
+        // `SSL_set_client_CA_list` first.
+        let own = self.sh().v1.client_ca();
+        let list = if own.is_null() { c.client_ca } else { own };
+        // SAFETY: (a)–(c) the list is null or a live stack owned by the
+        // connection or the context, which outlive this call; shared borrow.
+        let Some(list) = (unsafe { crate::stack::stack(list) }) else {
             return Vec::new();
         };
         list.items()
@@ -1199,6 +1239,9 @@ impl Inner {
         if self.quic_early() || self.early.writing() {
             cfg = cfg.with_early_data();
         }
+        if let Some(o) = self.msg_observer(versions) {
+            cfg = cfg.with_message_observer(o);
+        }
         if self.s.post_handshake_auth {
             cfg = cfg.with_post_handshake_auth();
         }
@@ -1231,6 +1274,8 @@ impl Inner {
             ssl: self.owner as usize,
             orig_ctx: self.sh().orig_ctx as usize,
             orig: certified,
+            cert_cb: self.s.v1.cert_cb,
+            sigalgs: self.s.sigalgs.clone(),
         };
         let mut cfg = ServerConfig::new(Arc::new(resolver))
             .with_protocol_versions(versions)?
@@ -1240,15 +1285,8 @@ impl Inner {
         if self.s.options & super::ctx::OP_CIPHER_SERVER_PREFERENCE == 0 {
             cfg = cfg.with_client_suite_order();
         }
-        // SAFETY: context held by the connection.
-        let ticketer = unsafe { ctx_ref(self.sh().ctx.get()) }.and_then(|c| c.ticketer.clone());
-        if self.s.options & OP_NO_TICKET == 0
-            && self.s.num_tickets > 0
-            && let Some(t) = ticketer
-        {
-            let n = u8::try_from(self.s.num_tickets).unwrap_or(8);
-            cfg = cfg.with_session_tickets(t, n)?;
-        }
+        // Tickets, session cache, `ClientHello` and message callbacks.
+        cfg = self.server_v1(cfg, versions)?;
         if self.s.verify_mode & VERIFY_PEER != 0 {
             cfg = cfg.with_client_auth(Arc::new(Defer {
                 mandatory: self.s.verify_mode & VERIFY_FAIL_IF_NO_PEER_CERT != 0,
@@ -1582,6 +1620,10 @@ impl Inner {
                     };
                 }
             }
+            // `SSL_get0_param` / `SSL_CTX_get0_param` (Python sets the host
+            // and flags there).
+            // SAFETY: initialized context.
+            unsafe { self.v1.apply_param(sc) };
             if self.s.verify_depth >= 0 {
                 // SAFETY: initialized context.
                 unsafe { crate::x509_vfy::X509_STORE_CTX_set_depth(sc, self.s.verify_depth) };
@@ -1592,6 +1634,8 @@ impl Inner {
             }
             // SAFETY: initialized context.
             let ok = unsafe { crate::x509_vfy::X509_verify_cert(sc) };
+            // SAFETY: context after verification (`SSL_get0_verified_chain`).
+            unsafe { self.v1.keep_chain(sc) };
             // SAFETY: (a)–(c) the pointer arguments come unchanged from this
             // function's caller: its `# Safety` contract (pointers null or
             // valid for their lengths, exclusive access for the call) covers
@@ -1714,6 +1758,19 @@ impl Inner {
                         .as_ref()
                         .is_some_and(|c| on_conn!(c, |x| x.is_resumed()));
                     if resumed && self.sh().role.get() == Role::Client {
+                        // Like OpenSSL with a client session cache
+                        // (`SSL_SESS_CACHE_CLIENT`, the session leaves it):
+                        // TLS 1.3 tickets are single use; in TLS 1.2 a
+                        // renewed ticket replaces the offered one.
+                        // SAFETY: (a)–(c) context held by the connection.
+                        let client_cache = unsafe { ctx_ref(self.sh().ctx.get()) }
+                            .is_some_and(|c| c.sess_cache_mode & 1 != 0);
+                        if client_cache
+                            && (version_of(self) == Some(ProtocolVersion::Tls13)
+                                || !self.session.is_null())
+                        {
+                            self.v1.consume_offer();
+                        }
                         self.verify_result = self.resume_verify;
                         if self.session.is_null()
                             && let Some(offer) = self.resume_offer.take()
@@ -1982,6 +2039,7 @@ pub unsafe extern "C" fn SSL_new(ctx: *mut SslCtx) -> *mut Ssl {
                 psk_identity: RefCell::new(None),
                 dtls: c.s.dtls.then(|| Box::new(dtls::Dtls::new())),
                 status_wait: None,
+                v1: hooks_v1::ConnV1::new(c),
             }),
             sh: Shared {
                 ctx: Cell::new(ctx),
@@ -1993,6 +2051,7 @@ pub unsafe extern "C" fn SSL_new(ctx: *mut SslCtx) -> *mut Ssl {
                 ocsp_resp: RefCell::new(None),
                 cb_cert: Cell::new(core::ptr::null_mut()),
                 peer_ca: RefCell::new(core::ptr::null_mut()),
+                v1: hooks_v1::SharedV1::new(&c.s),
             },
         });
         // SAFETY: fresh connection, final address.
@@ -2066,6 +2125,10 @@ pub unsafe extern "C" fn SSL_get_client_CA_list(s: *const Ssl) -> *mut Stack {
             let empty = unsafe { crate::stack::stack(cur) }.is_none_or(|st| st.items().is_empty());
             return if empty { core::ptr::null_mut() } else { cur };
         }
+        let own = o.sh.v1.client_ca();
+        if !own.is_null() {
+            return own;
+        }
         // SAFETY: (a)–(c) context held by the connection, read only.
         unsafe { ctx_ref(o.sh.ctx.get()) }.map_or(core::ptr::null_mut(), |c| c.client_ca)
     })
@@ -2088,6 +2151,19 @@ pub unsafe extern "C" fn SSL_set_SSL_CTX(s: *mut Ssl, ctx: *mut SslCtx) -> *mut 
         };
         let ctx = if ctx.is_null() { o.sh.orig_ctx } else { ctx };
         if ctx != o.sh.ctx.get() {
+            // Like OpenSSL: the session context follows the new context's
+            // if it was the old one's.
+            // SAFETY: (a)–(c) current context held by the connection, read
+            // only.
+            let old = unsafe { ctx_ref(o.sh.ctx.get()) };
+            // SAFETY: (a)–(c) valid context (contract), read only.
+            let new = unsafe { ctx_ref(ctx) };
+            if let (Some(old), Some(new)) = (old, new) {
+                let mut sid = o.sh.v1.sid_ctx.borrow_mut();
+                if *sid == old.s.v1.sid_ctx {
+                    sid.clone_from(&new.s.v1.sid_ctx);
+                }
+            }
             // SAFETY: valid context (contract).
             unsafe { super::ctx::up_ref(ctx) };
             let old = o.sh.ctx.replace(ctx);
@@ -2812,7 +2888,14 @@ pub unsafe extern "C" fn SSL_shutdown(s: *mut Ssl) -> c_int {
         // this library (C contract), aligned by its `Box`; (b) valid for the
         // whole object; (c) exclusive borrow for the call (the C API forbids
         // concurrent use of one object).
-        let r = unsafe { ssl_mut(s) }.map_or(-1, |mut x| x.shutdown());
+        let r = unsafe { ssl_mut(s) }.map_or(-1, |mut x| {
+            if x.s.v1.quiet_shutdown {
+                // `SSL_set_quiet_shutdown`: closed without `close_notify`.
+                x.forced_shutdown |= SENT_SHUTDOWN | RECEIVED_SHUTDOWN;
+                return 1;
+            }
+            x.shutdown()
+        });
         // SAFETY: same (state released).
         unsafe { fire_events(s) };
         r
@@ -3078,7 +3161,8 @@ pub unsafe extern "C" fn SSL_ctrl(
                     _ => 0,
                 }
             }
-            CTRL_GET_NEGOTIATED_GROUP => x.group().map_or(0, |g| c_long::from(g.to_u16())),
+            // Like OpenSSL: the group's NID.
+            CTRL_GET_NEGOTIATED_GROUP => x.group().map_or(0, super::v1_info::group_nid),
             // SAFETY: contract forwarded (`parg` depends on the command).
             c if x.dtls.is_some() && dtls::is_dtls_ctrl(c) => unsafe { x.dtls_ctrl(c, larg, parg) },
             CTRL_SET_GROUPS_LIST if x.conn.is_some() => 0,
@@ -3354,6 +3438,9 @@ pub unsafe extern "C" fn SSL_use_certificate(s: *mut Ssl, x: *mut X509) -> c_int
                 unsafe { st.set_cert(x) };
                 1
             }
+            // During a callback (certificate or `ClientHello` callback).
+            // SAFETY: (a)–(c) contract forwarded.
+            None if !x.is_null() => unsafe { hooks_v1::stash(s, x, core::ptr::null_mut(), None) },
             _ => 0,
         }
     })
@@ -3377,6 +3464,9 @@ pub unsafe extern "C" fn SSL_use_PrivateKey(s: *mut Ssl, k: *mut EvpPkey) -> c_i
                 unsafe { st.set_key(k) };
                 1
             }
+            // During a callback (certificate or `ClientHello` callback).
+            // SAFETY: (a)–(c) contract forwarded.
+            None if !k.is_null() => unsafe { hooks_v1::stash(s, core::ptr::null_mut(), k, None) },
             _ => 0,
         }
     })
@@ -3747,6 +3837,16 @@ pub unsafe extern "C" fn SSL_get_session(s: *mut Ssl) -> *mut SslSession {
         // this library (C contract), aligned by its `Box`; (b) valid for the
         // whole object; (c) exclusive borrow for the call (the C API forbids
         // concurrent use of one object).
+        // Server: the session created or resumed by the cache
+        // (`session_cache.rs`), also during a callback.
+        // SAFETY: (a)–(c) null or a valid connection, shared access.
+        if let Some(o) = unsafe { outer(s) } {
+            let sess = hooks_v1::server_session(o);
+            if !sess.is_null() {
+                return sess;
+            }
+        }
+        // SAFETY: as above, exclusive borrow for the call.
         let Some(mut x) = (unsafe { ssl_mut(s) }) else {
             return core::ptr::null_mut();
         };
@@ -3779,6 +3879,8 @@ pub unsafe extern "C" fn SSL_set_session(s: *mut Ssl, sess: *mut SslSession) -> 
         x.session_in = unsafe { session(sess) }
             .filter(|r| r.resumable())
             .and_then(|r| r.inner.as_ref().map(|i| (i.duplicate(), r.verify_result)));
+        // SAFETY: (a)–(c) null or a valid session (contract).
+        unsafe { x.v1.offer(sess) };
         1
     })
 }

@@ -22,7 +22,10 @@
 //!   refused with an explicit text;
 //! - suites, groups and schemes limited to the active core (OpenSSL names
 //!   outside it are ignored in lists, like an unknown suite);
-//! - server-side sessions through tickets only (no session-ID cache).
+//! - server-side sessions: tickets, TLS 1.3 stateful tickets and TLS 1.2
+//!   session identifiers with OpenSSL's cache callbacks (`session_cache.rs`);
+//!   application ticket keys derive an AES-256-GCM key (no AES-CBC +
+//!   HMAC ticket format, decisions.md §1.12).
 //!
 //! Peer certificate verification follows OpenSSL: it is always performed
 //! (context `X509_STORE`, `SSL_CTX_set_verify` callback, expected name from
@@ -43,6 +46,11 @@ pub mod conn;
 pub mod ctx;
 pub mod ech;
 pub mod session;
+pub mod session_cache;
+pub mod session_v1;
+pub mod v1;
+pub mod v1_info;
+pub mod v1_refused;
 
 use crate::err::raise_at;
 use core::ffi::{CStr, c_char, c_int, c_uchar, c_uint};
@@ -122,6 +130,10 @@ pub(crate) mod reason {
     pub(crate) const SHUTDOWN_WHILE_IN_INIT: c_int = 407;
     /// `SSL_AD_REASON_OFFSET`: reason of a received alert = 1000 + code.
     pub(crate) const ALERT_OFFSET: c_int = 1000;
+    /// `SSL_R_PRIVATE_KEY_MISMATCH`.
+    pub(crate) const PRIVATE_KEY_MISMATCH: c_int = 288;
+    /// `SSL_R_NOT_REPLACING_CERTIFICATE`.
+    pub(crate) const NOT_REPLACING_CERTIFICATE: c_int = 289;
 }
 
 /// Raises an SSL library error.

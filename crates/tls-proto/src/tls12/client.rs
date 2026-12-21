@@ -79,6 +79,9 @@ pub(crate) struct Hs12 {
     resumed: Option<Box<StoredSession>>,
     /// Ticket received: indicative lifetime and ticket.
     new_ticket: Option<(u32, Vec<u8>)>,
+    /// Session identifier issued by the server (full handshake), kept for a
+    /// resumption by identifier if no ticket arrives.
+    server_session_id: Vec<u8>,
     /// Scheme and content to sign (`CertificateVerify`).
     to_sign: Option<(SignatureScheme, Vec<u8>)>,
 }
@@ -307,6 +310,11 @@ impl ClientConnection {
             resumed: None,
             new_ticket: None,
             to_sign: None,
+            server_session_id: if resumed.is_none() {
+                sh.session_id.to_vec()
+            } else {
+                Vec::new()
+            },
         });
         let Some(session) = resumed else {
             return Ok(State12::Certificate(h));
@@ -659,7 +667,10 @@ impl ClientConnection {
         {
             *d = *s;
         }
-        if let Some((hint, ticket)) = h.new_ticket.take() {
+        let by_id = (!h.server_session_id.is_empty())
+            .then(|| (0, Vec::new()))
+            .filter(|_| h.new_ticket.is_none());
+        if let Some((hint, ticket)) = h.new_ticket.take().or(by_id) {
             let lifetime = match hint {
                 0 => DEFAULT_LIFETIME,
                 l => l.min(msgs::NewSessionTicket::MAX_LIFETIME),
@@ -677,6 +688,7 @@ impl ClientConnection {
                 max_early_data: 0,
                 quic_params: None,
                 trust_generation: self.info.trust_generation,
+                session_id: core::mem::take(&mut h.server_session_id),
             };
             if self.sessions.len() >= MAX_SESSIONS {
                 self.sessions.pop_front();

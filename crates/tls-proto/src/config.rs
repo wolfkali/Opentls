@@ -19,12 +19,15 @@
 use crate::Error;
 use crate::ech::{EchConfigList, EchKey};
 use crate::handshake::{DEFAULT_MAX_MESSAGE_LEN, HARD_MAX_MESSAGE_LEN};
+use crate::hooks::{ClientHelloHook, MessageObserver};
 use crate::keylog::KeyLog;
 use crate::kx::NamedGroup;
 use crate::sign::{CertifiedKey, ResolvesServerCert};
 use crate::sigs::SignatureScheme;
 use crate::suites::{CipherSuite, ProtocolVersion};
-use crate::ticket::{AntiReplay, Clock, DEFAULT_EARLY_DATA_WINDOW_MS, Ticketer, system_clock};
+use crate::ticket::{
+    AntiReplay, Clock, DEFAULT_EARLY_DATA_WINDOW_MS, SessionStore, Ticketer, system_clock,
+};
 use crate::verify::{ClientCertVerifier, ServerCertVerifier};
 use std::sync::Arc;
 
@@ -120,6 +123,8 @@ pub struct ClientConfig {
     pub(crate) external_psk: Option<Arc<crate::psk::ExternalPsk>>,
     /// Advertised `record_size_limit` (RFC 8449, none by default).
     pub(crate) record_size_limit: Option<u16>,
+    /// Observer of the protocol messages (none by default).
+    pub(crate) observer: Option<Arc<dyn MessageObserver>>,
     /// Offer post-handshake client authentication (RFC 8446 §4.2.6,
     /// disabled by default).
     pub(crate) post_handshake_auth: bool,
@@ -168,8 +173,17 @@ impl ClientConfig {
             ech: None,
             external_psk: None,
             record_size_limit: None,
+            observer: None,
             post_handshake_auth: false,
         }
+    }
+
+    /// Reports each protocol message sent or received to `observer`
+    /// (module [`crate::hooks`]).
+    #[must_use]
+    pub fn with_message_observer(mut self, observer: Arc<dyn MessageObserver>) -> Self {
+        self.observer = Some(observer);
+        self
     }
 
     /// Advertises `record_size_limit` (RFC 8449, decisions.md §1.18):
@@ -490,6 +504,15 @@ pub struct ServerConfig {
     /// Signature schemes requested from the client (`CertificateRequest`)
     /// and accepted in its `CertificateVerify`.
     pub(crate) client_schemes: Vec<SignatureScheme>,
+    /// Inspection of the received `ClientHello` (none by default).
+    pub(crate) client_hello_hook: Option<Arc<dyn ClientHelloHook>>,
+    /// Observer of the protocol messages (none by default).
+    pub(crate) observer: Option<Arc<dyn MessageObserver>>,
+    /// TLS 1.2 session identifiers (RFC 5246 §7.4.1.2) kept by the
+    /// application (none by default: tickets only).
+    pub(crate) session_store: Option<Arc<dyn SessionStore>>,
+    /// TLS 1.2 tickets issued (RFC 5077) when a [`Ticketer`] is set.
+    pub(crate) tls12_tickets: bool,
     /// TLS 1.3: no `CertificateRequest` during the handshake, client
     /// certificates only through post-handshake authentication.
     pub(crate) client_auth_post_handshake: bool,
@@ -536,7 +559,49 @@ impl ServerConfig {
             early_data_window_ms: DEFAULT_EARLY_DATA_WINDOW_MS,
             ech_keys: Vec::new(),
             psk_store: None,
+            client_hello_hook: None,
+            observer: None,
+            session_store: None,
+            tls12_tickets: true,
         }
+    }
+
+    /// TLS 1.2: no ticket issued nor accepted even if a [`Ticketer`] is set
+    /// (it then serves TLS 1.3 only, e.g. stateful tickets); resumption by
+    /// session identifier stays possible with
+    /// [`ServerConfig::with_session_store`].
+    #[must_use]
+    pub const fn without_tls12_tickets(mut self) -> Self {
+        self.tls12_tickets = false;
+        self
+    }
+
+    /// Calls `hook` on each received `ClientHello`, before any negotiation
+    /// (module [`crate::hooks`]).
+    #[must_use]
+    pub fn with_client_hello_hook(mut self, hook: Arc<dyn ClientHelloHook>) -> Self {
+        self.client_hello_hook = Some(hook);
+        self
+    }
+
+    /// Reports each protocol message sent or received to `observer`
+    /// (module [`crate::hooks`]).
+    #[must_use]
+    pub fn with_message_observer(mut self, observer: Arc<dyn MessageObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    /// TLS 1.2: resumption by session identifier (RFC 5246 §7.4.1.2) through
+    /// `store`, for clients that do not use tickets. A full handshake
+    /// without a ticket issues a random 32-byte identifier and hands the
+    /// session state to [`SessionStore::store`]; a `ClientHello` carrying a
+    /// known identifier resumes it (same checks as a ticket). TLS 1.3 uses
+    /// tickets only: see [`crate::ticket::StatefulTicketer`].
+    #[must_use]
+    pub fn with_session_store(mut self, store: Arc<dyn SessionStore>) -> Self {
+        self.session_store = Some(store);
+        self
     }
 
     /// `record_size_limit` returned to clients that offer the extension

@@ -1179,6 +1179,12 @@ pub struct EvpCipherCtx {
     flags: c_int,
     /// Application data.
     app_data: *mut c_void,
+    /// `libssl` ticket key context (`ticket_key_capture_ctx`): AES-CBC
+    /// accepted at initialisation only to record the key, never usable for
+    /// encryption.
+    capture: bool,
+    /// Key recorded in capture mode.
+    captured: Option<SecretBytes>,
 }
 
 impl EvpCipherCtx {
@@ -1200,6 +1206,8 @@ impl EvpCipherCtx {
             finished: false,
             flags: 0,
             app_data: core::ptr::null_mut(),
+            capture: false,
+            captured: None,
         }
     }
 
@@ -1242,6 +1250,24 @@ unsafe fn ctx_mut<'a>(p: *mut EvpCipherCtx) -> Option<&'a mut EvpCipherCtx> {
 #[unsafe(no_mangle)]
 pub extern "C" fn EVP_CIPHER_CTX_new() -> *mut EvpCipherCtx {
     ffi::guard(core::ptr::null_mut(), || ffi::into_raw(EvpCipherCtx::new()))
+}
+
+/// Cipher context handed to a `libssl` ticket key callback: AES-CBC
+/// initialisation only records the key (`captured_ticket_key`).
+pub(crate) fn ticket_key_capture_ctx() -> *mut EvpCipherCtx {
+    let mut c = EvpCipherCtx::new();
+    c.capture = true;
+    ffi::into_raw(c)
+}
+
+/// Key recorded by a context of [`ticket_key_capture_ctx`].
+///
+/// # Safety
+///
+/// `ctx`: null or a valid context with no other access during the call.
+pub(crate) unsafe fn captured_ticket_key(ctx: *mut EvpCipherCtx) -> Option<SecretBytes> {
+    // SAFETY: (a)–(c) contract forwarded to `ctx_mut`.
+    unsafe { ctx_mut(ctx) }.and_then(|c| c.captured.take())
 }
 
 /// `EVP_CIPHER_CTX_free`: wipes then frees.
@@ -1308,6 +1334,8 @@ fn duplicate(src: &EvpCipherCtx) -> Option<EvpCipherCtx> {
         finished: src.finished,
         flags: src.flags,
         app_data: src.app_data,
+        capture: false,
+        captured: None,
     })
 }
 
@@ -2000,6 +2028,19 @@ unsafe fn init(
             );
             return 0;
         };
+        // `libssl` ticket key callback (nginx, Apache, lighttpd initialise
+        // AES-CBC with their ticket key): the key is only recorded; libssl
+        // derives an AES-256-GCM ticket key from it (`tls_proto::ticket`).
+        if c.capture && new.kind == Kind::Pbes2Cbc {
+            if !key.is_null() {
+                // SAFETY: (a)–(c) `key` readable for the algorithm's key size
+                // (`EVP_EncryptInit_ex` contract), read only.
+                if let Some(k) = unsafe { ffi::bytes(key, new.key_len) } {
+                    c.captured = Some(SecretBytes::from_slice(k));
+                }
+            }
+            return 1;
+        }
         // AES-CBC exists only inside PBES2 (§1.12): never directly;
         // object of a refused constructor: unusable.
         if matches!(new.kind, Kind::Pbes2Cbc | Kind::Refused) {

@@ -30,6 +30,8 @@
 //! - [`dtls`]: I/O-free DTLS 1.3 and hardened DTLS 1.2.
 //! - [`ech`]: Encrypted Client Hello (bounded HPKE from `crypto-core`).
 //! - [`quic`]: TLS interface for an external QUIC stack (RFC 9001 §4).
+//! - [`hooks`]: application hooks (`ClientHello` inspection, message
+//!   observation).
 //! - [`keylog`]: secret log (`SSLKEYLOGFILE`), disabled by
 //!   default.
 //! - [`step`]: suspendable steps (verification, signature).
@@ -67,6 +69,7 @@ pub mod dtls;
 pub mod ech;
 mod error;
 pub mod handshake;
+pub mod hooks;
 pub mod key_schedule;
 pub mod keylog;
 pub mod kx;

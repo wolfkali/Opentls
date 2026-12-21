@@ -40,6 +40,8 @@ pub struct SslSession {
     /// External PSK set by the application (per-session lock: a session can be
     /// shared between threads).
     psk: Mutex<PskParts>,
+    /// Identifier, dates, `sid_ctx`, server state (`session_v1.rs`).
+    pub(crate) v1: super::session_v1::SessionV1,
 }
 
 /// External PSK elements set on a session.
@@ -61,7 +63,7 @@ impl Drop for SslSession {
 impl SslSession {
     /// Resumable: ticket received and session not discarded.
     pub(crate) fn resumable(&self) -> bool {
-        self.inner.is_some() && !self.not_resumable.load(Ordering::Relaxed)
+        (self.inner.is_some() || self.v1.is_server()) && !self.not_resumable.load(Ordering::Relaxed)
     }
 
     /// PSK elements (poisoned lock: recovered, the state stays consistent).
@@ -105,7 +107,9 @@ pub(crate) fn new_session(
     suite: Option<CipherSuite>,
     verify_result: core::ffi::c_long,
 ) -> *mut SslSession {
+    let v1 = super::session_v1::SessionV1::new(inner.as_ref());
     let p = ffi::into_raw(SslSession {
+        v1,
         refs: AtomicU32::new(1),
         inner,
         suite,
@@ -275,6 +279,15 @@ const PEM_LABEL: &str = "SSL SESSION PARAMETERS";
 /// DER of the session, or a recorded error (session without ticket: not
 /// resumable, so nothing to save).
 fn session_der(r: &SslSession, func: &core::ffi::CStr) -> Option<crypto_core::secret::SecretBytes> {
+    if let Some(d) = r.v1.server_der() {
+        return match d {
+            Ok(d) => Some(d),
+            Err(e) => {
+                super::raise_tls(&e, func);
+                None
+            }
+        };
+    }
     let Some(inner) = r.inner.as_ref() else {
         super::raise_ssl(
             super::reason::BAD_DATA,
@@ -294,6 +307,9 @@ fn session_der(r: &SslSession, func: &core::ffi::CStr) -> Option<crypto_core::se
 
 /// New session decoded from `der`, or a recorded error.
 fn session_from_der(der: &[u8], func: &core::ffi::CStr) -> *mut SslSession {
+    if let Some(p) = super::session_v1::server_session_from_der(der) {
+        return p;
+    }
     match StoredSession::from_der(der) {
         Ok((s, verify)) => {
             let suite = s.cipher_suite();
@@ -534,7 +550,8 @@ pub unsafe extern "C" fn PEM_read_SSL_SESSION(
     })
 }
 
-/// `SSL_SESSION_get_time` (seconds since the epoch; 0 without ticket).
+/// `SSL_SESSION_get_time` (seconds since the epoch: creation, or the
+/// date set by `SSL_SESSION_set_time`; 0 for an empty session).
 ///
 /// # Safety
 ///
@@ -545,11 +562,7 @@ pub unsafe extern "C" fn SSL_SESSION_get_time(s: *const SslSession) -> core::ffi
         // SAFETY: (a) `s`: null (gives `None`) or a live object handed out by
         // this library (C contract), aligned by its `Box`; (b) valid for the
         // whole object; (c) shared borrow, no write to it during the call.
-        unsafe { session(s) }
-            .and_then(|r| r.inner.as_ref())
-            .map_or(0, |i| {
-                core::ffi::c_long::try_from(i.received_ms() / 1000).unwrap_or(0)
-            })
+        unsafe { session(s) }.map_or(0, |r| r.v1.time(r.inner.as_ref()))
     })
 }
 
@@ -582,9 +595,7 @@ pub unsafe extern "C" fn SSL_SESSION_get_timeout(s: *const SslSession) -> core::
         // SAFETY: (a) `s`: null (gives `None`) or a live object handed out by
         // this library (C contract), aligned by its `Box`; (b) valid for the
         // whole object; (c) shared borrow, no write to it during the call.
-        unsafe { session(s) }
-            .and_then(|r| r.inner.as_ref())
-            .map_or(0, |i| core::ffi::c_long::from(i.lifetime()))
+        unsafe { session(s) }.map_or(0, |r| r.v1.timeout(r.inner.as_ref()))
     })
 }
 
@@ -618,7 +629,9 @@ pub unsafe extern "C" fn SSL_SESSION_has_ticket(s: *const SslSession) -> c_int {
         // SAFETY: (a) `s`: null (gives `None`) or a live object handed out by
         // this library (C contract), aligned by its `Box`; (b) valid for the
         // whole object; (c) shared borrow, no write to it during the call.
-        c_int::from(unsafe { session(s) }.is_some_and(|r| r.inner.is_some()))
+        c_int::from(
+            unsafe { session(s) }.is_some_and(|r| r.inner.as_ref().is_some_and(|i| i.has_ticket())),
+        )
     })
 }
 

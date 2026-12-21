@@ -159,6 +159,12 @@ pub(crate) struct Core {
     /// Server: bytes of refused early records still to
     /// skip.
     pub(crate) skip_early: usize,
+    /// Observer of the protocol messages (`hooks::MessageObserver`).
+    pub(crate) observer: Option<Arc<dyn crate::hooks::MessageObserver>>,
+    /// `verify_data` of the last `Finished` sent.
+    pub(crate) finished_sent: Vec<u8>,
+    /// `verify_data` of the last `Finished` received.
+    pub(crate) finished_received: Vec<u8>,
 }
 
 impl Core {
@@ -251,9 +257,30 @@ impl Core {
             early_read: None,
             early_received: VecDeque::new(),
             skip_early: 0,
+            observer: None,
+            finished_sent: Vec::new(),
+            finished_received: Vec::new(),
             peer_closed: false,
             local_closed: false,
             failed: None,
+        }
+    }
+
+    /// Reports a protocol message to the observer; keeps the `verify_data`
+    /// of `Finished` messages.
+    fn observe(&mut self, sent: bool, content_type: u8, msg: &[u8]) {
+        if content_type == crate::hooks::CONTENT_HANDSHAKE
+            && msg.first() == Some(&crate::handshake::HandshakeType::Finished.to_u8())
+        {
+            let body = msg.get(4..).unwrap_or_default().to_vec();
+            if sent {
+                self.finished_sent = body;
+            } else {
+                self.finished_received = body;
+            }
+        }
+        if let Some(o) = &self.observer {
+            o.message(sent, content_type, msg);
         }
     }
 
@@ -291,6 +318,7 @@ impl Core {
     pub(crate) fn next_handshake(&mut self) -> Result<Option<Vec<u8>>, Error> {
         loop {
             if let Some(m) = self.joiner.next_message()? {
+                self.observe(false, crate::hooks::CONTENT_HANDSHAKE, &m);
                 return Ok(Some(m));
             }
             if self.quic.is_some() {
@@ -331,6 +359,9 @@ impl Core {
             ContentType::ChangeCipherSpec if self.tls12 => {
                 if body != [1] {
                     return Err(Error::unexpected("invalid change_cipher_spec"));
+                }
+                if let Some(o) = &self.observer {
+                    o.message(false, crate::hooks::CONTENT_CHANGE_CIPHER_SPEC, &[1]);
                 }
                 if !self.joiner.is_empty() {
                     return Err(Error::unexpected(
@@ -375,6 +406,9 @@ impl Core {
                 match inner {
                     ContentType::Handshake => self.joiner.push(plain),
                     ContentType::Alert => {
+                        if let Some(o) = &self.observer {
+                            o.message(false, crate::hooks::CONTENT_ALERT, plain);
+                        }
                         let alert = Alert::decode(plain)?;
                         self.handle_alert(alert)
                     }
@@ -409,6 +443,9 @@ impl Core {
                 Err(Error::unexpected("plaintext alert after the key change"))
             }
             ContentType::Alert => {
+                if let Some(o) = &self.observer {
+                    o.message(false, crate::hooks::CONTENT_ALERT, body);
+                }
                 let alert = Alert::decode(body)?;
                 self.handle_alert(alert)
             }
@@ -612,6 +649,7 @@ impl Core {
     /// Emits a handshake message (protected if write keys
     /// are installed).
     pub(crate) fn send_handshake(&mut self, msg: &[u8]) -> Result<(), Error> {
+        self.observe(true, crate::hooks::CONTENT_HANDSHAKE, msg);
         if let Some(q) = self.quic.as_mut() {
             let level = q.write_level.unwrap_or(Level::Initial);
             let out = q
@@ -629,6 +667,7 @@ impl Core {
         if self.quic.is_some() {
             return self.send_handshake(msg);
         }
+        self.observe(true, crate::hooks::CONTENT_HANDSHAKE, msg);
         write_plaintext(ContentType::Handshake, 0x0301, msg, &mut self.outgoing)
     }
 
@@ -637,6 +676,9 @@ impl Core {
     pub(crate) fn send_ccs(&mut self) {
         if self.quic.is_some() {
             return;
+        }
+        if let Some(o) = &self.observer {
+            o.message(true, crate::hooks::CONTENT_CHANGE_CIPHER_SPEC, &[1]);
         }
         let [v0, v1] = LEGACY_RECORD_VERSION.to_be_bytes();
         self.outgoing.extend_from_slice(&[20, v0, v1, 0, 1, 1]);
@@ -672,6 +714,9 @@ impl Core {
         }
         let mut p = Vec::with_capacity(2);
         alert.encode(&mut crate::codec::Writer::new(&mut p));
+        if let Some(o) = &self.observer {
+            o.message(true, crate::hooks::CONTENT_ALERT, &p);
+        }
         self.send(ContentType::Alert, &p)
     }
 
@@ -1022,6 +1067,18 @@ macro_rules! connection_api {
                     return None;
                 }
                 self.pending_op()
+            }
+
+            /// `verify_data` of the last `Finished` sent (empty before).
+            #[must_use]
+            pub fn finished_sent(&self) -> &[u8] {
+                &self.core.finished_sent
+            }
+
+            /// `verify_data` of the last `Finished` received (empty before).
+            #[must_use]
+            pub fn finished_received(&self) -> &[u8] {
+                &self.core.finished_received
             }
 
             /// Completes the deferred operation then resumes processing

@@ -123,6 +123,59 @@ impl Param {
     }
 }
 
+/// Copy of `src` (fresh parameters if `src` is null), for `libssl`
+/// (`SSL_CTX_get0_param`, `SSL_get0_param`).
+///
+/// # Safety
+///
+/// `src`: null or valid parameters.
+pub(crate) unsafe fn param_dup(src: *const Param) -> *mut Param {
+    // SAFETY: (a)–(c) null or valid parameters (contract), read only.
+    let p = unsafe { src.as_ref() }.cloned().unwrap_or_default();
+    ffi::into_raw(p)
+}
+
+/// Applies the settings of `src` that differ from the defaults onto `dst`
+/// (`X509_VERIFY_PARAM_inherit` used by `libssl` before verifying a peer):
+/// flags added, host / e-mail / IP / host flags / depth / purpose / time
+/// replaced when `src` sets them.
+///
+/// # Safety
+///
+/// `dst`: null or valid parameters with no other access; `src`: null or
+/// valid parameters, distinct from `dst`.
+pub(crate) unsafe fn param_overlay(dst: *mut Param, src: *const Param) {
+    // SAFETY: (a)–(c) contract: null or valid, distinct objects.
+    let (Some(d), Some(s)) = (unsafe { param(dst) }, unsafe { src.as_ref() }) else {
+        return;
+    };
+    let def = VerifyParams::default();
+    if s.flags != 0 {
+        d.apply_flags(s.flags, true);
+    }
+    if s.host.is_some() {
+        d.host.clone_from(&s.host);
+    }
+    if s.email.is_some() {
+        d.email.clone_from(&s.email);
+    }
+    if s.ip.is_some() {
+        d.ip.clone_from(&s.ip);
+    }
+    if s.hostflags != 0 {
+        d.hostflags = s.hostflags;
+    }
+    if s.params.depth != def.depth {
+        d.params.depth = s.params.depth;
+    }
+    if s.params.purpose.is_some() {
+        d.params.purpose = s.params.purpose;
+    }
+    if s.params.time.is_some() {
+        d.params.time.clone_from(&s.params.time);
+    }
+}
+
 /// `X509_VERIFY_PARAM *` → `&mut Param`.
 ///
 /// # Safety

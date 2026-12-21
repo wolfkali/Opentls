@@ -83,6 +83,9 @@ pub(crate) struct Srv12 {
     pending_write: Option<RecordCipher>,
     /// Resumed session.
     resumed: bool,
+    /// Session identifier issued (full handshake without a ticket, session
+    /// store configured): the state is stored under it at the end.
+    new_session_id: Option<[u8; crate::ticket::SESSION_ID_LEN]>,
 }
 
 /// TLS 1.2 server states.
@@ -218,15 +221,37 @@ impl ServerConnection {
         if candidates.is_empty() {
             return Err(no_common("no common suite"));
         }
-        let ticket_ext = e.get(typ::SESSION_TICKET);
+        let ticket_ext = e.get(typ::SESSION_TICKET).filter(|_| cfg.tls12_tickets);
         let send_ticket = ticket_ext.is_some() && cfg.ticketer.is_some();
 
         // Ticket resumption, otherwise full handshake.
         let resumed = match ticket_ext {
             Some(t) if !t.is_empty() && !ch.session_id.is_empty() => {
-                self.accept_ticket12(t, &candidates)
+                self.accept_ticket12(t, &candidates)?
             }
             _ => None,
+        };
+        // Otherwise resumption by session identifier (RFC 5246 §7.4.1.2).
+        let resumed = match (resumed, &cfg.session_store) {
+            (None, Some(store)) if !ch.session_id.is_empty() => store
+                .find(ch.session_id)
+                .and_then(|plain| self.accept_state12(plain.expose_secret(), &candidates)),
+            (r, _) => r,
+        };
+        // Resumption by ticket: a new ticket only if the ticketer renews it.
+        let send_ticket = send_ticket
+            && (resumed.is_none()
+                || cfg
+                    .ticketer
+                    .as_ref()
+                    .is_some_and(|t| t.tickets_after_resumption(false, 1) > 0));
+        // New identifier: full handshake without a ticket, store configured.
+        let new_session_id = if resumed.is_none() && !send_ticket && cfg.session_store.is_some() {
+            let mut id = [0u8; crate::ticket::SESSION_ID_LEN];
+            crypto_core::rand::bytes(&mut id)?;
+            Some(id)
+        } else {
+            None
         };
         let (suite, full) = match &resumed {
             Some(state) => (state.suite, None),
@@ -320,10 +345,10 @@ impl ServerConnection {
                 ProtocolVersion::TLS12_WIRE
             },
             random,
-            session_id: if resumed.is_some() {
-                ch.session_id
-            } else {
-                &[]
+            session_id: match (&resumed, &new_session_id) {
+                (Some(_), _) => ch.session_id,
+                (None, Some(id)) => id,
+                (None, None) => &[],
             },
             cipher_suite: suite.to_u16(),
             compression_method: 0,
@@ -358,6 +383,7 @@ impl ServerConnection {
             master: None,
             pending_write: None,
             resumed: false,
+            new_session_id,
         });
 
         let Some(full) = full else {
@@ -405,10 +431,24 @@ impl ServerConnection {
         &self,
         ticket: &[u8],
         candidates: &[CipherSuite],
+    ) -> Result<Option<ServerSessionState>, Error> {
+        let Some(ticketer) = self.config.ticketer.as_ref() else {
+            return Ok(None);
+        };
+        let Some(plain) = ticketer.decrypt_checked(ticket)? else {
+            return Ok(None);
+        };
+        Ok(self.accept_state12(plain.expose_secret(), candidates))
+    }
+
+    /// Session state (ticket or session identifier) acceptable for a
+    /// resumption.
+    fn accept_state12(
+        &self,
+        plain: &[u8],
+        candidates: &[CipherSuite],
     ) -> Option<ServerSessionState> {
-        let ticketer = self.config.ticketer.as_ref()?;
-        let plain = ticketer.decrypt(ticket)?;
-        let state = ServerSessionState::decode(plain.expose_secret())?;
+        let state = ServerSessionState::decode(plain)?;
         let now = (self.config.clock)();
         let fresh = now
             .checked_sub(state.issued_ms)
@@ -696,6 +736,27 @@ impl ServerConnection {
             }
             .encode(&mut m)?;
             self.send12(h, &m)?;
+        }
+        if let (Some(id), Some(store)) = (h.new_session_id.take(), &self.config.session_store) {
+            let state = ServerSessionState {
+                suite: h.suite,
+                secret: master.duplicate(),
+                issued_ms: (self.config.clock)(),
+                age_add: 0,
+                lifetime: self
+                    .config
+                    .ticketer
+                    .as_ref()
+                    .map_or(crate::ticket::DEFAULT_LIFETIME, |t| t.lifetime())
+                    .min(msgs::NewSessionTicket::MAX_LIFETIME),
+                server_name: self.server_name.clone(),
+                peer_certs: self.info.peer_certs.clone(),
+                max_early_data: 0,
+                alpn: None,
+                context: Vec::new(),
+                trust_generation: self.info.trust_generation,
+            };
+            store.store(&id, state.encode()?.expose_secret());
         }
         let write = match h.pending_write.take() {
             Some(w) => w,

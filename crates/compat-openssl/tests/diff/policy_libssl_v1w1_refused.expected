@@ -1,0 +1,16 @@
+srp username 0 password 0 arg 0 callback 0
+[srp ctx] error:0A000114:SSL routines::uninitialized (SRP is not provided by OpenTLS (outside the supported algorithm set): use TLS 1.3 with certificates or external PSKs) error:0A000114:SSL routines::uninitialized (SRP is not provided by OpenTLS (outside the supported algorithm set): use TLS 1.3 with certificates or external PSKs) error:0A000114:SSL routines::uninitialized (SRP is not provided by OpenTLS (outside the supported algorithm set): use TLS 1.3 with certificates or external PSKs) error:0A000114:SSL routines::uninitialized (SRP is not provided by OpenTLS (outside the supported algorithm set): use TLS 1.3 with certificates or external PSKs)
+srp get 1 1 server_param -1
+[srp ssl] error:0A000114:SSL routines::uninitialized (SRP is not provided by OpenTLS (outside the supported algorithm set): use TLS 1.3 with certificates or external PSKs)
+vbase 1 init 3 user 1
+[srp vbase] error:0788010C:common libcrypto routines::unsupported (SRP is not provided by OpenTLS (outside the supported algorithm set))
+renegotiate 0
+[renegotiate] error:0A000153:SSL routines::no renegotiation (renegotiation is prohibited by the OpenTLS security policy: use SSL_key_update (TLS 1.3))
+compression 1 methods 1 count 0 type 0
+compress_certs 0
+[compress_certs] error:0A000101:SSL routines::unsupported compression algorithm (certificate compression is not provided by OpenTLS)
+set0_tmp_dh_pkey 0
+[dh] error:0A0000B5:SSL routines::no ciphers available (finite-field DH is prohibited by the OpenTLS security policy: ECDHE groups (X25519, P-256, hybrids) are used)
+sendfile -1
+[sendfile] error:0A000102:SSL routines::unsupported protocol (SSL_sendfile is not provided by OpenTLS (no kernel TLS): use SSL_write)
+builtin sigalgs ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ed25519:ed448:rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:rsa_pss_pss_sha256:rsa_pss_pss_sha384:rsa_pss_pss_sha512:mldsa44:mldsa65:mldsa87

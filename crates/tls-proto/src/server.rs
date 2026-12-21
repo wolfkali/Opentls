@@ -258,6 +258,7 @@ impl ServerConnection {
         // No change_cipher_spec before the first ClientHello (RFC 8446 §5).
         core.ccs_allowed = false;
         core.key_log.clone_from(&config.key_log);
+        core.observer.clone_from(&config.observer);
         let info = Negotiated {
             trust_generation: config
                 .client_verifier
@@ -861,6 +862,9 @@ impl ServerConnection {
         body: &[u8],
     ) -> Result<State, Error> {
         let ch = self.decode_hello(body)?;
+        if let Some(hook) = self.config.client_hello_hook.clone() {
+            hook.client_hello(&ch)?;
+        }
         let e = &ch.extensions;
         self.core.client_random = ch.random;
         if self.core.is_dtls()
@@ -1373,9 +1377,11 @@ impl ServerConnection {
             .enumerate()
             .take(MAX_PSK_TRIED)
         {
-            let ticket = ticketer
-                .and_then(|t| t.decrypt(identity))
-                .and_then(|plain| ServerSessionState::decode(plain.expose_secret()));
+            let plain = match ticketer {
+                Some(t) => t.decrypt_checked(identity)?,
+                None => None,
+            };
+            let ticket = plain.and_then(|plain| ServerSessionState::decode(plain.expose_secret()));
             let Some(state) = ticket else {
                 // External PSK: known identity, same hash function.
                 let Some(psk) = store
@@ -1652,7 +1658,13 @@ impl ServerConnection {
             .as_ref()
             .map(|q| q.zero_rtt_context.clone())
             .unwrap_or_default();
-        for i in 0..self.config.ticket_count {
+        // After a resumption: as many as the ticketer decides.
+        let count = if self.info.resumed {
+            ticketer.tickets_after_resumption(true, self.config.ticket_count)
+        } else {
+            self.config.ticket_count
+        };
+        for i in 0..count {
             let nonce = [i];
             let mut age_add = [0u8; 4];
             crypto_core::rand::bytes(&mut age_add)?;

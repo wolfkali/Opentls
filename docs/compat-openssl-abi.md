@@ -1376,3 +1376,63 @@ and `ec-lowlevel` in `scripts/ct-audit.sh`.
   `OSSL_PARAM_BLD_to_param` arrays (`OSSL_PARAM_ALLOCATED_END` with the
   block size), so that `OSSL_PARAM_free` wipes the private components
   before freeing; OpenSSL allocates the values separately.
+
+## v1 targets: libssl server and client completions (W1) (2026-12-21)
+
+libssl calls imported by nginx, lighttpd, Apache `mod_ssl`, Python `_ssl`
+and libcurl (decisions.md §1.28). Validation:
+`tests/diff/libssl_v1w1_{session,ticketkey,hooks,info}.c` (OpenSSL and
+OpenTLS outputs identical) and `tests/diff/policy_libssl_v1w1_refused.c`.
+Code: `src/ssl/{session_cache,session_v1,v1,v1_info,v1_refused}.rs`,
+`src/ssl/conn/hooks_v1.rs`, `src/srp_v1.rs`; protocol side in `tls-proto`
+(`hooks.rs`: `ClientHello` hook and message observer; `ticket.rs`:
+`SessionStore`, `StatefulTicketer`, `AeadTicketer::derived`, server
+session DER; TLS 1.2 session identifiers).
+
+### Implemented
+
+| Area | Functions | Behaviour |
+|---|---|---|
+| Session cache | `SSL_CTX_sess_set_new_cb`, `SSL_CTX_sess_set_get_cb`, `SSL_CTX_sess_set_remove_cb`, `SSL_CTX_remove_session`, `SSL_CTX_set_timeout`, `SSL_CTX_get_timeout`, `SSL_set_session_id_context` (and `SSL_CTX_set_session_id_context`, now stored), ctrls `SSL_CTX_sess_number` / `_set_cache_size` / `_get_cache_size` | as OpenSSL: TLS 1.3 tickets get a random 32-byte identifier and go to the new-session callback (internal cache only if a remove callback is set); `SSL_OP_NO_TICKET` gives TLS 1.3 stateful tickets and TLS 1.2 session identifiers, kept in the internal cache (`SSL_SESS_CACHE_SERVER`, `NO_INTERNAL_LOOKUP` / `_STORE` honoured) then looked up through the get-session callback; sessions are resumed only under the same `sid_ctx` and before their timeout; `SSL_CTX_free` flushes the cache through the remove callback; one ticket after a TLS 1.3 resumption; a TLS 1.3 client session is single use, a TLS 1.2 one is replaced by a renewed ticket |
+| Sessions | `SSL_SESSION_get_id`, `SSL_SESSION_set1_id_context`, `SSL_SESSION_get_time_ex`, `SSL_SESSION_set_time`, `SSL_SESSION_set_timeout`, `SSL_SESSION_set1_ticket_appdata`, `SSL_SESSION_get0_ticket_appdata`, `SSL_SESSION_get_compress_id` (0) | server sessions serialise with `i2d_SSL_SESSION` (external caches of nginx / Apache) and resume from `d2i_SSL_SESSION`; `set1_id_context` above 32 bytes: `SSL_R_SSL_SESSION_ID_CONTEXT_TOO_LONG` |
+| Ticket keys | `SSL_CTX_set_tlsext_ticket_key_evp_cb`, legacy `SSL_CTX_set_tlsext_ticket_key_cb` (`SSL_CTX_callback_ctrl` 72, `HMAC_CTX`) | same calls and return codes as OpenSSL (1 use, 2 renew, 0 unknown key: full handshake, < 0 handshake aborted); see the deviation below for the ticket format |
+| Callbacks | `SSL_CTX_set_client_hello_cb`, `SSL_client_hello_get0_ext`, `SSL_CTX_set_cert_cb`, `SSL_CTX_set_msg_callback`, `SSL_set_msg_callback`, `SSL_use_cert_and_key` | the `ClientHello` callback runs before any negotiation and may switch context (`SSL_set_SSL_CTX`, session context follows) or refuse with its alert; the certificate callback runs after the server name callback and may set the certificate (`SSL_use_certificate` / `_PrivateKey` / `SSL_use_cert_and_key`, also from the `ClientHello` callback); a server without a certificate is accepted when such a callback exists |
+| Verification | `SSL_CTX_get0_param`, `SSL_get0_param`, `SSL_get0_verified_chain`, `SSL_CTX_get_verify_callback`, `SSL_CTX_get_verify_depth`, `SSL_get_verify_callback`, `SSL_get_verify_depth` | context parameters are copied into each connection and applied (host, IP, flags, depth, purpose, time) when the peer is verified |
+| Client CA lists | `SSL_CTX_add_client_CA`, `SSL_set_client_CA_list`, `SSL_dup_CA_list`, `SSL_add_file_cert_subjects_to_stack`, `SSL_add_dir_cert_subjects_to_stack` | the per-connection list takes precedence over the context's in the `CertificateRequest` |
+| Ciphers | `SSL_CIPHER_get_cipher_nid`, `_digest_nid`, `_kx_nid`, `_auth_nid`, `SSL_CIPHER_is_aead`, `SSL_CIPHER_description`, `SSL_get_ciphers`, `SSL_get_client_ciphers` | OpenSSL's NIDs and description line for the active-core suites; client ciphers are known after the `ClientHello` callback |
+| Connection | `SSL_get_finished`, `SSL_get_peer_finished`, `SSL_group_to_name`, `SSL_alert_desc_string_long`, `SSL_alert_type_string_long`, `SSL_state_string_long`, `SSL_set0_rbio`, `SSL_set0_wbio`, `SSL_set_quiet_shutdown`, `SSL_set_read_ahead`, `SSL_get_read_ahead`, `SSL_CTX_set_security_level`, `SSL_CTX_get_security_level`, `SSL_CTX_set_default_read_buffer_len`, `SSL_CTX_get0_certificate`, `SSL_get1_builtin_sigalgs` | `SSL_get_negotiated_group` now returns the NID (or `TLSEXT_nid_unknown \| id` for hybrids) as OpenSSL, the form `SSL_group_to_name` takes |
+
+### Refused (`policy_libssl_v1w1_refused.c`)
+
+| Call | OpenTLS |
+|---|---|
+| `SSL_CTX_set_srp_username`, `_password`, `_cb_arg`, `_username_callback`, `SSL_set_srp_server_param` | 0 (-1 for `set_srp_server_param`), `SSL_R_UNINITIALIZED` "SRP is not provided by OpenTLS …"; `SSL_get_srp_username` / `_userinfo` NULL |
+| `SRP_VBASE_new`, `SRP_VBASE_init`, `SRP_VBASE_get1_by_user`, `SRP_VBASE_free`, `SRP_user_pwd_free` (libcrypto) | NULL with `ERR_R_UNSUPPORTED`, `SRP_ERR_OPEN_FILE`, NULL, no-ops |
+| `SSL_renegotiate` | 0, `SSL_R_NO_RENEGOTIATION` (prohibited, CLAUDE.md §0.2) |
+| `SSL_get_current_compression`, `SSL_COMP_get_compression_methods`, `COMP_get_type` (libcrypto), `SSL_CTX_compress_certs` | NULL, an empty list, 0, 0 with `SSL_R_UNSUPPORTED_COMPRESSION_ALGORITHM` |
+| `SSL_CTX_set0_tmp_dh_pkey` | 0 (key left to the caller), finite-field DH removed (§1.12) |
+| `SSL_sendfile` | -1, no kernel TLS: the caller falls back to `SSL_write` (nginx, Apache) |
+
+### Deviations
+
+- **Ticket format with application keys**: the callback initialises
+  AES-CBC and its HMAC key as with OpenSSL, but AES-CBC exists only inside
+  PBES2 (§1.12): the cipher context handed to the callback only records
+  the key, and the ticket is sealed with AES-256-GCM under
+  HKDF-SHA-256(AES key ‖ HMAC(label), salt = key name). Tickets issued by
+  OpenSSL with the same key file are not accepted (full handshake) and
+  conversely; servers sharing a key file must all run OpenTLS.
+- `SSL_CLIENT_HELLO_RETRY` from the `ClientHello` callback and a negative
+  certificate callback result (retry) abort the handshake (no suspension).
+- The message callback reports handshake messages, alerts and
+  `change_cipher_spec` (version 0x0304, or 0x0303 without TLS 1.3), not
+  the record headers (`SSL3_RT_HEADER`) or inner content types.
+- `SSL_state_string_long` gives only "before SSL initialization", the
+  read / write `ClientHello` texts during the handshake and "SSL
+  negotiation finished successfully".
+- The security level is recorded and returned; the OpenTLS policy,
+  stricter than level 2, applies whatever its value.
+  `SSL_CTX_set_default_read_buffer_len` and `SSL_set_read_ahead` are
+  recorded only.
+- `SSL_get1_builtin_sigalgs` lists the active-core schemes only (no SHA-1,
+  PKCS#1 in TLS 1.3, P-521, brainpool, DSA).

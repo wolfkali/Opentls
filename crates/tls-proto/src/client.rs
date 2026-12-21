@@ -309,6 +309,14 @@ impl ClientConnection {
         Self::with_session(config, server_name, None)
     }
 
+    /// Can `server_name` be used with [`Self::with_session`] (IP address or
+    /// valid DNS name)?
+    #[must_use]
+    pub fn is_valid_server_name(server_name: &str) -> bool {
+        pki_x509::hostname::parse_ip(server_name.as_bytes()).is_some()
+            || ext::is_valid_host_name(server_name.as_bytes())
+    }
+
     /// Like [`Self::new`], offering resumption of `session` if it
     /// is still valid, targets `server_name` and a configured suite
     /// (otherwise a full handshake). A session must be used
@@ -522,12 +530,14 @@ impl ClientConnection {
         };
         conn.info.trust_generation = conn.config.verifier.trust_generation();
         conn.core.key_log.clone_from(&conn.config.key_log);
+        conn.core.observer.clone_from(&conn.config.observer);
         // QUIC and DTLS 1.3: neither legacy_session_id nor compatibility mode
         // (RFC 9001 §8.4, RFC 9147 §5.3).
-        let session_id = if matches!(mode, Some(Mode::Quic(_) | Mode::Dtls)) {
-            Vec::new()
-        } else {
-            random::<32>()?.to_vec()
+        let session_id = match &offer {
+            _ if matches!(mode, Some(Mode::Quic(_) | Mode::Dtls)) => Vec::new(),
+            // TLS 1.2 session resumed by identifier (RFC 5246 §7.4.1.2).
+            Some(o) if o.ticket.is_empty() && !o.session_id.is_empty() => o.session_id.clone(),
+            _ => random::<32>()?.to_vec(),
         };
         conn.core.quic = mode.map(|m| {
             Box::new(match m {
@@ -1720,6 +1730,7 @@ impl ClientConnection {
                 .filter(|q| !q.dtls)
                 .and_then(|q| q.peer_params.clone()),
             trust_generation: self.info.trust_generation,
+            session_id: Vec::new(),
         };
         if self.sessions.len() >= MAX_SESSIONS {
             self.sessions.pop_front();

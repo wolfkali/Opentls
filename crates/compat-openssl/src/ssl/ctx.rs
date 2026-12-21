@@ -27,8 +27,6 @@ use tls_proto::ticket::AeadTicketer;
 const CTRL_EXTRA_CHAIN_CERT: c_int = 14;
 /// `SSL_CTRL_MODE`.
 pub(crate) const CTRL_MODE: c_int = 33;
-/// `SSL_CTRL_SET_READ_AHEAD`.
-const CTRL_SET_READ_AHEAD: c_int = 41;
 /// `SSL_CTRL_SET_SESS_CACHE_MODE`.
 const CTRL_SET_SESS_CACHE_MODE: c_int = 44;
 /// `SSL_CTRL_GET_SESS_CACHE_MODE`.
@@ -157,6 +155,8 @@ pub(crate) struct Settings {
     /// Server 0-RTT veto (`SSL_CTX_set_allow_early_data_cb`) and its
     /// argument (address).
     pub(crate) allow_early_data_cb: (super::conn::AllowEarlyDataCb, usize),
+    /// v1 target programs settings (`v1.rs`).
+    pub(crate) v1: super::v1::SettingsV1,
     /// Client: offer post-handshake authentication
     /// (`SSL_CTX_set_post_handshake_auth`).
     pub(crate) post_handshake_auth: bool,
@@ -262,6 +262,7 @@ impl Settings {
             client_cert_cb: None,
             passwd_cb: (None, 0),
             allow_early_data_cb: (None, 0),
+            v1: super::v1::SettingsV1::default(),
             post_handshake_auth: false,
         }
     }
@@ -361,6 +362,7 @@ impl Clone for Settings {
             client_cert_cb: self.client_cert_cb,
             passwd_cb: self.passwd_cb,
             allow_early_data_cb: self.allow_early_data_cb,
+            v1: self.v1.clone(),
             post_handshake_auth: self.post_handshake_auth,
         }
     }
@@ -418,17 +420,22 @@ pub struct SslCtx {
     /// a ticket serves for 0-RTT only once (RFC 8446 §8.1).
     pub(crate) anti_replay: Arc<tls_proto::ticket::StrikeRegister>,
     /// `SSL_SESS_CACHE_*`.
-    sess_cache_mode: c_long,
+    pub(crate) sess_cache_mode: c_long,
     /// OCSP callback (`SSL_CTX_set_tlsext_status_cb`) and its argument.
     pub(crate) status_cb: (super::conn::StatusCb, usize),
     /// Acceptable client CA names (`SSL_CTX_set_client_CA_list`): owned
     /// `STACK_OF(X509_NAME)` (empty when created).
     pub(crate) client_ca: *mut Stack,
+    /// v1 target programs state: session cache, callbacks (`v1.rs`).
+    pub(crate) v1: super::v1::CtxV1,
 }
 
 impl Drop for SslCtx {
     fn drop(&mut self) {
         let me: *mut Self = self;
+        // Like `SSL_CTX_flush_sessions(ctx, 0)` in `SSL_CTX_free`: the
+        // remove callback sees each cached session.
+        super::session_cache::flush(self, me, true);
         self.ex.release(me.cast());
         // SAFETY: reference held by the context.
         unsafe { X509_STORE_free(self.store) };
@@ -537,6 +544,7 @@ pub unsafe extern "C" fn SSL_CTX_new(meth: *const SslMethod) -> *mut SslCtx {
                 status_cb: (None, 0),
                 // Empty list, as OpenSSL (never null before a `set`).
                 client_ca: crate::stack::new_stack(),
+                v1: super::v1::CtxV1::new(),
             });
             // SAFETY: fresh context; application `new_func` callbacks.
             if let Some(c) = unsafe { ctx_mut(p) } {
@@ -706,8 +714,7 @@ pub(crate) unsafe fn settings_ctrl(
             s.chain.push(parg.cast());
             1
         }
-        CTRL_SET_READ_AHEAD => 0,
-        _ => return None,
+        _ => return super::v1::settings_ctrl(&mut s.v1, cmd, larg, parg),
     })
 }
 
@@ -731,6 +738,9 @@ pub unsafe extern "C" fn SSL_CTX_ctrl(
         let Some(c) = (unsafe { ctx_mut(c) }) else {
             return 0;
         };
+        if let Some(r) = super::v1::ctx_ctrl(c, cmd, larg) {
+            return r;
+        }
         match cmd {
             CTRL_SET_TLSEXT_SERVERNAME_ARG => {
                 c.servername_cb.1 = parg as usize;
@@ -793,6 +803,9 @@ pub unsafe extern "C" fn SSL_CTX_callback_ctrl(
         let Some(c) = (unsafe { ctx_mut(c) }) else {
             return 0;
         };
+        if let Some(r) = super::v1::ctx_callback_ctrl(c, cmd, fp) {
+            return r;
+        }
         match cmd {
             CTRL_SET_TLSEXT_STATUS_REQ_CB => {
                 // SAFETY: the caller passes an OCSP callback
@@ -1786,15 +1799,32 @@ early_ctx_api!(
     recv_max_early_data
 );
 
-/// `SSL_CTX_set_session_id_context`: irrelevant (no session-ID cache),
-/// accepted.
+/// `SSL_CTX_set_session_id_context`: context of the sessions created by
+/// this context's connections (at most 32 bytes; a cached session is
+/// resumed only under the same context).
+///
+/// # Safety
+///
+/// `c`: null or a valid context; `sid` readable for `len` bytes.
 #[unsafe(export_name = "opentls_libssl_SSL_CTX_set_session_id_context")]
-pub extern "C" fn SSL_CTX_set_session_id_context(
-    _c: *mut SslCtx,
-    _sid: *const c_uchar,
+pub unsafe extern "C" fn SSL_CTX_set_session_id_context(
+    c: *mut SslCtx,
+    sid: *const c_uchar,
     len: c_uint,
 ) -> c_int {
-    crate::ffi::guard(0, || c_int::from(len <= 32))
+    crate::ffi::guard(0, || {
+        // SAFETY: (a)–(c) `sid` readable for `len` bytes (C contract).
+        let Some(v) = (unsafe {
+            super::session_v1::checked_sid_ctx(sid, len, c"SSL_CTX_set_session_id_context")
+        }) else {
+            return 0;
+        };
+        // SAFETY: (a)–(c) null or a valid context with no other access.
+        unsafe { ctx_settings(c) }.map_or(0, |s| {
+            s.v1.sid_ctx = v;
+            1
+        })
+    })
 }
 
 // ---------------------------------------------------------------------------
