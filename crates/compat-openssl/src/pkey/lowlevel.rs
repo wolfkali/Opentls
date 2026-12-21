@@ -19,7 +19,7 @@
 //! `EVP_PKEY_copy_parameters` modify the key in place even when it is
 //! shared, as OpenSSL (decisions.md §1.29): every holder of a reference
 //! sees the new material. Threading contract (OpenSSL's): the key must not
-//! be used by anyone during the modification; see [`super::InPlace`].
+//! be used by anyone during the modification; see `InPlace` (parent module).
 //! Objects that copied the material earlier (an `SSL_CTX` certificate and
 //! key pair) keep their copy; an `EVP_PKEY_CTX` created before reads the
 //! new material but keeps the key type it was created for.
@@ -946,7 +946,7 @@ pub unsafe extern "C" fn EVP_PKEY_todata(
         let Some(k) = (unsafe { pkey(p) }) else {
             return 0;
         };
-        let Some(list) = export(&*k.key, selection) else {
+        let Some(list) = export(&k.key, selection) else {
             raise!(
                 lib::EVP,
                 reason::EVP_OPERATION_NOT_SUPPORTED_FOR_KEYTYPE,

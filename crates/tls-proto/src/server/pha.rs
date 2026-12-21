@@ -296,10 +296,7 @@ impl ServerConnection {
                 self.info.trust_generation = o.verifier.trust_generation();
                 self.pha.answers = self.pha.answers.wrapping_add(1);
                 // New tickets for the newly authenticated session.
-                let suite = self
-                    .info
-                    .suite
-                    .ok_or(Error::internal("suite absent"))?;
+                let suite = self.info.suite.ok_or(Error::internal("suite absent"))?;
                 if let Some(resumption) = self.info.resumption.as_ref().map(Secret::duplicate) {
                     self.send_tickets(suite, &resumption)?;
                 }

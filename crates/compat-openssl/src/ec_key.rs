@@ -1021,7 +1021,9 @@ mod tests {
             let k = EC_KEY_new_by_curve_name(NID_P384);
             assert!(EC_KEY_get0_private_key(k).is_null());
             let z = crate::bn::BN_new();
-            assert_eq!(EC_KEY_set_private_key(k, z), 0);
+            // Zero is stored, as OpenSSL (checked when the key is used).
+            assert_eq!(EC_KEY_set_private_key(k, z), 1);
+            assert_eq!(hex(EC_KEY_get0_private_key(k)), "0");
             crate::bn::BN_set_word(z, 5);
             assert_eq!(EC_KEY_set_private_key(k, z), 1);
             assert_eq!(hex(EC_KEY_get0_private_key(k)), "05");

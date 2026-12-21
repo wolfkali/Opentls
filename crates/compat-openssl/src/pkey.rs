@@ -3770,13 +3770,13 @@ pub unsafe extern "C" fn EVP_PKEY_verify(
             return c_int::from(
                 c.pkey
                     .as_ref()
-                    .is_some_and(|k| rsa_verify(c, &*k.get().key, c.md, d, s)),
+                    .is_some_and(|k| rsa_verify(c, &k.get().key, c.md, d, s)),
             );
         }
         let r = if c.kind == Kind::Ec && c.md.is_none_or(|m| m.output_len() == d.len()) {
             c.pkey
                 .as_ref()
-                .map_or(0, |k| ecdsa_verify(&*k.get().key, d, s))
+                .map_or(0, |k| ecdsa_verify(&k.get().key, d, s))
         } else {
             0
         };
@@ -5068,7 +5068,7 @@ pub unsafe extern "C" fn EVP_PKEY_get_default_digest_name(
         let Some(k) = (unsafe { self::pkey(pkey) }) else {
             return 0;
         };
-        let (name, code, _) = default_digest(&*k.key);
+        let (name, code, _) = default_digest(&k.key);
         if code < 0 || mdname.is_null() || mdname_sz == 0 {
             return code;
         }
@@ -5099,7 +5099,7 @@ pub unsafe extern "C" fn EVP_PKEY_get_default_digest_nid(
         let Some(k) = (unsafe { self::pkey(pkey) }) else {
             return 0;
         };
-        match default_digest(&*k.key) {
+        match default_digest(&k.key) {
             (_, code, Some(md)) => {
                 let nid = crate::digest::EVP_MD_get_type(crate::digest::legacy_ptr(md));
                 // SAFETY: `pnid` null or writable (contract).
