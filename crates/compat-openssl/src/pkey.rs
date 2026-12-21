@@ -448,6 +448,9 @@ const fn curve_name(c: EcCurve) -> &'static CStr {
 enum Key {
     /// `EVP_PKEY_new()`: without a type.
     Empty,
+    /// EC domain parameters only (`PEM_read_bio_Parameters`): named curve
+    /// of the base, no key.
+    EcParams(EcCurve),
     /// X25519.
     X25519 {
         /// Private key.
@@ -520,9 +523,6 @@ enum Key {
         /// Encapsulation key (boxed: about 2 KiB).
         pk: Box<HybridEncapsKey>,
     },
-    /// Domain parameters of a named curve only (`EVP_PKEY_paramgen`,
-    /// `EVP_PKEY_copy_parameters`).
-    EcParams(EcCurve),
     /// HMAC secret (`EVP_PKEY_new_mac_key`).
     Hmac(SecretBytes),
 }
@@ -583,6 +583,7 @@ impl Key {
     fn kind(&self) -> Option<Kind> {
         match self {
             Self::Empty => None,
+            Self::EcParams(_) => Some(Kind::Ec),
             Self::X25519 { .. } => Some(Kind::X25519),
             Self::X448 { .. } => Some(Kind::X448),
             Self::Ed25519 { .. } => Some(Kind::Ed25519),
@@ -594,7 +595,6 @@ impl Key {
             Self::MlDsa { pk, .. } => Some(Kind::MlDsa(pk.params())),
             Self::SlhDsa { pk, .. } => Some(Kind::SlhDsa(pk.params())),
             Self::Hybrid { pk, .. } => Some(Kind::Hybrid(pk.params())),
-            Self::EcParams(_) => Some(Kind::Ec),
             Self::Hmac(_) => Some(Kind::Hmac),
         }
     }
@@ -625,15 +625,15 @@ impl Key {
     fn sizes(&self) -> Option<(c_int, c_int, c_int)> {
         Some(match self {
             Self::Empty | Self::Hmac(_) => return None,
-            Self::EcParams(c) => match c {
-                EcCurve::P256 => (256, 128, 72),
-                EcCurve::P384 => (384, 192, 104),
-            },
             Self::X25519 { .. } => (253, 128, 32),
             Self::X448 { .. } => (448, 224, 56),
             Self::Ed25519 { .. } => (256, 128, 64),
             Self::Ed448 { .. } => (456, 224, 114),
             Self::Ec { pk, .. } => match pk.curve() {
+                EcCurve::P256 => (256, 128, 72),
+                EcCurve::P384 => (384, 192, 104),
+            },
+            Self::EcParams(c) => match c {
                 EcCurve::P256 => (256, 128, 72),
                 EcCurve::P384 => (384, 192, 104),
             },
@@ -5411,6 +5411,11 @@ fn pss_from_der(der: Option<&[u8]>, func: &CStr) -> Option<Pss> {
             None
         }
     }
+}
+
+/// New parameter-only EC key (one reference): `PEM_read_bio_Parameters`.
+pub(crate) fn ec_params(c: EcCurve) -> *mut EvpPkey {
+    new_pkey(Key::EcParams(c))
 }
 
 /// New key (one reference) from a private key read by

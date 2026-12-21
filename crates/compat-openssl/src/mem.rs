@@ -330,6 +330,25 @@ pub unsafe extern "C" fn CRYPTO_memcmp(a: *const c_void, b: *const c_void, len: 
     })
 }
 
+/// `CRYPTO_secure_clear_free`: OpenTLS has no separate secure heap
+/// (`CRYPTO_secure_malloc` would come from the same allocator), so this
+/// is `CRYPTO_clear_free`: wipes `num` bytes, then frees.
+///
+/// # Safety
+///
+/// `ptr` must be null or come from the libc allocator, valid over `num`
+/// bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CRYPTO_secure_clear_free(
+    ptr: *mut c_void,
+    num: usize,
+    file: *const c_char,
+    line: c_int,
+) {
+    // SAFETY: contract forwarded.
+    crate::ffi::guard((), || unsafe { CRYPTO_clear_free(ptr, num, file, line) });
+}
+
 #[cfg(test)]
 // Tests: sequences of C API calls under one contract (valid local
 // buffers), documented per block rather than per call.

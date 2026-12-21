@@ -917,7 +917,7 @@ fn export(k: &Key, selection: c_int) -> Option<Vec<Exported>> {
 
 /// `EVP_PKEY_todata`: key parameters in a single block allocated by
 /// `CRYPTO_zalloc` (array of `OSSL_PARAM`, then names and values), to be
-/// freed by `OSSL_PARAM_free`. Integers are native-endian unsigned
+/// freed (and wiped) by `OSSL_PARAM_free`. Integers are native-endian unsigned
 /// (`OSSL_PARAM_UNSIGNED_INTEGER`), as OpenSSL.
 ///
 /// # Safety
@@ -1005,7 +1005,7 @@ pub unsafe extern "C" fn EVP_PKEY_todata(
         // SAFETY: last slot of the array.
         unsafe {
             arr.wrapping_add(list.len())
-                .write(crate::params::OSSL_PARAM_construct_end())
+                .write(crate::params::bld::allocated_end(total))
         };
         // SAFETY: `params` writable (contract).
         unsafe { params.write(arr) };

@@ -1249,6 +1249,60 @@ The build script now also exports the `i2a_` / `a2i_` prefixes
 - `OCSP_RESPONSE_new` gives an empty response (`OCSP_response_status` -1,
   not encodable until filled), as OpenSSL.
 
+## v1 targets: BIO methods, UI, OSSL_STORE, providers, OSSL_PARAM_BLD, PEM extras (2026-12-21)
+
+83 libcrypto symbols for libcurl, Apache `mod_ssl`, lighttpd, nginx and
+Python. Differential programs: `libcrypto_v1w3_bio.c`,
+`libssl_v1w3_custombio.c`, `libcrypto_v1w3_ui.c`, `libcrypto_v1w3_store.c`,
+`libcrypto_v1w3_params.c`, `libcrypto_v1w3_pem.c`; refusals:
+`policy_v1w3_refusals.c`.
+
+### Implemented
+
+| Group | Symbols | Notes |
+|---|---|---|
+| BIO methods (`bio/meth.rs`) | `BIO_meth_new`, `BIO_meth_free`, `BIO_meth_set_{write,read,puts,gets,ctrl,create,destroy}`, `BIO_set_data`, `BIO_get_data`, `BIO_set_init`, `BIO_set_shutdown`, `BIO_get_shutdown`, `BIO_set_callback_ex`, `BIO_set_callback_arg`, `BIO_get_callback_arg`, `BIO_push` | `bio_lib.c` semantics: `callback_ex` before / after (`BIO_CB_RETURN`, `processed`), -2 + `unsupported method` without a callback, `uninitialized` when `init` is 0, a method without `create` gives an initialised BIO, a failing `create` gives NULL + `ERR_R_INIT_FAIL`, `BIO_free_all` stops at a shared BIO. libssl reads / writes through such BIOs (`SSL_set_bio`) and honours their retry flags |
+| Filter | `BIO_f_base64` | encode / decode (constant-time Base64 of `formats-store`), 64-column lines or `BIO_FLAGS_BASE64_NO_NL`, `BIO_flush` writes the remainder |
+| UI (`ui.rs`) | `UI_create_method`, `UI_destroy_method`, `UI_method_{set,get}_{opener,writer,reader,closer}`, `UI_OpenSSL`, `UI_null`, `UI_get_default_method`, `UI_set_default_method`, `UI_get0_user_data`, `UI_get0_output_string`, `UI_get_string_type`, `UI_get_input_flags`, `UI_get_result_maxsize`, `UI_set_result`, `UI_UTIL_wrap_read_pem_callback`, `EVP_read_pw_string` | `UI_process` order and return values (reader -1: cancelled); `UI_OpenSSL` reads `/dev/tty` (fallback stdin / stderr) with echo off; results in wiped buffers; `EVP_read_pw_string` verification compared in constant time |
+| OSSL_STORE (`store.rs`) | `OSSL_STORE_open`, `OSSL_STORE_open_ex`, `OSSL_STORE_expect`, `OSSL_STORE_load`, `OSSL_STORE_eof`, `OSSL_STORE_close`, `OSSL_STORE_INFO_{get_type,free,get1_CERT,get1_PKEY,get1_PUBKEY}` | `file:` URIs (`file:p`, `file:///p`, `file://localhost/p`) and plain paths; PEM (several objects) or DER; certificates, CRLs, private keys (PBES2 PKCS#8 through the UI method), public keys; decoding by `formats-store` / `pki-x509`. Same sequence as OpenSSL (a final NULL load before `eof`), same errors for a wrong / missing passphrase and for skipped objects under `OSSL_STORE_expect` |
+| Providers (`provider.rs`) | `OSSL_PROVIDER_load`, `_try_load`, `_unload`, `_available`, `OSSL_LIB_CTX_new`, `_free`, `_load_config`, `OPENSSL_INIT_new`, `_free`, `_set_config_appname` | `default` and `base` only (bookkeeping: availability, fallback disabled by an explicit load, as OpenSSL); `OSSL_LIB_CTX_load_config(NULL)` and existing files: 1, nothing applied (conf removed, decisions.md §1.12); a missing file: OpenSSL's three errors |
+| OSSL_PARAM (`params/bld.rs`) | `OSSL_PARAM_BLD_new`, `_free`, `_push_BN`, `_push_utf8_string`, `_push_octet_string`, `_to_param`, `OSSL_PARAM_free`, `_locate`, `_locate_const`, `_merge`, `_get_BN`, `_get_octet_string_ptr` | one block per array, wiped by `OSSL_PARAM_free` (`OSSL_PARAM_ALLOCATED_END` terminator); negative BIGNUMs as signed integers; merge sorted case-insensitively, the second list wins |
+| PEM (`pem_info.rs`) | `PEM_X509_INFO_read_bio`, `X509_INFO_free`, `PEM_bytes_read_bio_secmem`, `PEM_ASN1_read_bio`, `PEM_read_bio_Parameters`, `PEM_write_bio_X509_AUX`, `CRYPTO_secure_clear_free` | `X509_INFO` / `X509_PKEY` with OpenSSL 4.0's public layout, grouped as `pem_info.c`; name matching of `check_pem` (`ANY PRIVATE KEY`, `PARAMETERS`, `X509 CERTIFICATE`…); `PEM_read_bio_Parameters` returns a parameters-only EC key (P-256 / P-384) |
+
+### Refused (`policy_v1w3_refusals.c`)
+
+| Call | OpenSSL | OpenTLS |
+|---|---|---|
+| `OSSL_PROVIDER_load` / `_try_load` of `legacy`, `fips` or any other name | loads the module | NULL with the errors of a missing module (`DSO ... cannot open shared object file`, `reason(37)` `name=<n>`) |
+| `PEM_read_bio_DHparams`, `PEM_read_DHparams` (nginx `ssl_dhparam`, Python) | DH parameters | NULL; a `DH PARAMETERS` block: `EVP_R_UNSUPPORTED` with the DH policy text (decisions.md §1.28); no block: OpenSSL's `no start line` |
+| `PEM_read_bio_Parameters` on DH or non-base EC parameters (secp256k1…) | key parameters | NULL, policy text |
+| Legacy PEM encryption (`Proc-Type: 4,ENCRYPTED`) in `PEM_bytes_read_bio_secmem` / `PEM_X509_INFO_read_bio` | decrypts with `EVP_BytesToKey` | 0 / NULL, policy text (CLAUDE.md §0.2) |
+| `OSSL_STORE_open` on another scheme (`http:`, `pkcs11:`…) | provider loaders | NULL, OpenSSL's "No store loader found" error |
+
+### Deviations
+
+- `OSSL_STORE_open` without a UI method cannot ask for a passphrase
+  ("No password method specified", as OpenSSL): the default UI method is
+  never used by the store. `PEM_read_bio_*` with a NULL callback still do
+  not read the terminal (see the PEM section).
+- A failed passphrase prompt in OSSL_STORE is asked three times (as
+  OpenSSL 4.0's decoder chain); only the last attempt's errors are kept.
+- Directory URIs list the entries (`OSSL_STORE_INFO_NAME`) but do not
+  reproduce OpenSSL's per-entry errors; `OSSL_STORE_INFO_get1_NAME` is not
+  exported.
+- `OSSL_PARAM_BLD_to_param` copies the keys into the block (OpenSSL keeps
+  the caller's key pointers).
+- `PEM_write_bio_X509_AUX` writes the certificate without trust / alias
+  data (OpenTLS keeps none); `PEM_ASN1_read_bio` and
+  `PEM_bytes_read_bio_secmem` ignore the password callback (legacy PEM
+  encryption is refused).
+- `X509_INFO.enc_data` / `enc_cipher` are never set.
+- libssl calls `BIO_flush` on the write BIO after handshake flights and
+  alerts, not after application data records, as OpenSSL (buffering BIOs
+  such as `mod_ssl`'s rely on it).
+- `ERR_error_string_n` prints an unknown reason without its flags
+  (`reason(37)`, not `reason(524325)`), as OpenSSL.
+
 ## v1 targets: BN, EC, RSA, EVP legacy and refused digests (2026-12-21)
 
 Symbols needed by libssh, libfido2, libk5crypto, libcurl, Python, nginx,
@@ -1270,7 +1324,7 @@ and `ec-lowlevel` in `scripts/ct-audit.sh`.
 | EC points | `EC_POINT_new` / `free` / `is_on_curve` / `point2oct` / `oct2point` / `get_affine_coordinates_GFp` / `set_affine_coordinates_GFp` / `mul` | `EC_POINT_mul` (`n·G + m·Q`): constant-time blinded scalar multiplication of `crypto-core` (scalars reduced modulo n in constant time; negative scalars allowed). `oct2point` checks that the point is on the curve (compressed, uncompressed, hybrid forms; `00` is the point at infinity) |
 | EC keys and signatures | `EC_KEY_new_by_curve_name` / `free` / `get0_group` / `get0_private_key` / `get0_public_key` / `set_private_key` / `set_public_key`, `ECDSA_SIG_new` / `free` / `get0` / `set0`, `i2d_ECDSA_SIG`, `d2i_ECDSA_SIG` | Private scalars are wiped on free; `d2i_ECDSA_SIG` is strict DER (trailing data after the first TLV is left unread, as OpenSSL) |
 | RSA | `RSA_new` / `free` / `bits` / `flags` / `get0_key` / `set0_key` | `RSA_flags` gives 0x400, the value OpenSSL 4.0 reports; keys below 2048 bits are refused when used (`EVP_PKEY_assign`) |
-| EVP_PKEY bridges | `EVP_PKEY_assign` (RSA, EC), `EVP_PKEY_get0_RSA`, `EVP_PKEY_get1_RSA`, `EVP_PKEY_get0_EC_KEY`, `EVP_PKEY_copy_parameters`, `EVP_PKEY_get_group_name`, `EVP_PKEY_paramgen_init`, `EVP_PKEY_paramgen`, `EVP_PKEY_todata` | `get0` views are built once and cached in the key (OpenSSL 3+ semantics: changing them does not change the key). `paramgen` produces EC parameters for the base curves. `todata` returns one `CRYPTO_zalloc` block (array, names, values; integers native-endian unsigned) to be freed by `OSSL_PARAM_free` |
+| EVP_PKEY bridges | `EVP_PKEY_assign` (RSA, EC), `EVP_PKEY_get0_RSA`, `EVP_PKEY_get1_RSA`, `EVP_PKEY_get0_EC_KEY`, `EVP_PKEY_copy_parameters`, `EVP_PKEY_get_group_name`, `EVP_PKEY_paramgen_init`, `EVP_PKEY_paramgen`, `EVP_PKEY_todata` | `get0` views are built once and cached in the key (OpenSSL 3+ semantics: changing them does not change the key). `paramgen` produces EC parameters for the base curves. `todata` returns one `CRYPTO_zalloc` block (array, names, values; integers native-endian unsigned), wiped and freed by `OSSL_PARAM_free` |
 | HKDF | `EVP_PKEY_CTX_set_hkdf_md` / `set_hkdf_mode` / `set1_hkdf_salt` / `set1_hkdf_key` / `add1_hkdf_info` | Through `EVP_PKEY_derive` (`EVP_PKEY_HKDF`), delegated to the `EVP_KDF` HKDF; extract-only gives the digest size; `info` capped at 32 KiB; -2 on a context that is not an HKDF derivation |
 | HMAC | `EVP_PKEY_new_mac_key` | `EVP_PKEY_HMAC` only, used through `EVP_DigestSign*` (SHA-2 / SHA-3 digests) |
 | Ciphers | `EVP_Cipher`, `EVP_CIPHER_CTX_get_updated_iv` | `EVP_Cipher` follows the provider ("custom cipher") convention: bytes written or -1; NULL input finishes, NULL output feeds AAD |
@@ -1318,6 +1372,7 @@ and `ec-lowlevel` in `scripts/ct-audit.sh`.
   step.
 - HMAC `EVP_DigestVerifyInit` is refused as in OpenSSL; HMAC with SHA-1 is
   refused (policy).
-- `EVP_PKEY_todata` arrays must be freed with `OSSL_PARAM_free`, which
-  should wipe each value before freeing the block (private components are
-  included for `EVP_PKEY_KEYPAIR`).
+- `EVP_PKEY_todata` returns one block terminated like the
+  `OSSL_PARAM_BLD_to_param` arrays (`OSSL_PARAM_ALLOCATED_END` with the
+  block size), so that `OSSL_PARAM_free` wipes the private components
+  before freeing; OpenSSL allocates the values separately.

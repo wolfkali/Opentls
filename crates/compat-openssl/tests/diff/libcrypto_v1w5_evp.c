@@ -269,15 +269,18 @@ static void pkey_tests(void)
     OSSL_PARAM *ps = NULL;
     printf("ec pub=%d\n", EVP_PKEY_todata(p384, EVP_PKEY_PUBLIC_KEY, &ps));
     print_params("ec", ps, p384);
+    OSSL_PARAM_free(ps);
     ps = NULL;
     printf("ec keypair=%d\n", EVP_PKEY_todata(p384, EVP_PKEY_KEYPAIR, &ps));
     print_params("ec", ps, p384);
+    OSSL_PARAM_free(ps);
     EVP_PKEY *x = EVP_PKEY_Q_keygen(NULL, NULL, "X25519");
     ps = NULL;
     printf("x25519 keypair=%d\n", EVP_PKEY_todata(x, EVP_PKEY_KEYPAIR, &ps));
     for (OSSL_PARAM *p = ps; p && p->key; p++)
         if (strcmp(p->key, "pub") == 0 || strcmp(p->key, "priv") == 0)
             printf("x25519 %s type=%u size=%zu\n", p->key, p->data_type, p->data_size);
+    OSSL_PARAM_free(ps);
     EVP_PKEY *r = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048);
     ps = NULL;
     printf("rsa pub=%d\n", EVP_PKEY_todata(r, EVP_PKEY_PUBLIC_KEY, &ps));
@@ -286,7 +289,7 @@ static void pkey_tests(void)
             hex("rsa e", p->data, p->data_size);
         else if (strcmp(p->key, "n") == 0)
             printf("rsa n size=%zu\n", p->data_size);
-    /* The arrays are not freed: OSSL_PARAM_free belongs to another lot. */
+    OSSL_PARAM_free(ps);
     EVP_PKEY_free(x);
     EVP_PKEY_free(r);
     EVP_PKEY_free(p384);
