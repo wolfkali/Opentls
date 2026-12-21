@@ -327,3 +327,24 @@ Decision of 2026-12-21, taken by the user. It orders the work in three versions.
   - aarch64 acceleration in `crypto-core::arch` (NEON, AES, PMULL, SHA-2 / SHA-3 extensions), with the same requirements as `x86_64`: tests against the portable code, constant-time audit, Miri, measurements in a `docs/performance-aarch64.md`.
   - Promotions of DEFERRED items, one decision each (for example `XChaCha20-Poly1305`, whose code is kept). AES-GCM-SIV already belongs to v1 (`socle-actif.md`, CLAUDE.md §0.4).
 - **v3: BoringSSL-compatible variant.** As planned by section 1.23: shared code of `compat-openssl` extracted into an internal crate `compat-core`, a separate `compat-boringssl` crate and artefact, on the same Rust core without duplicating primitives, never installed alongside the OpenSSL variant (same symbol names, different semantics). Started only when a target program needs it.
+
+## 1.28 v1 target programs, C ABI extension, post-handshake auth, `BN_*`, packaging (2026-12-21)
+
+Decision of 2026-12-21, taken by the user. It answers the open points of section 1.27 (v1 exit criteria), of `compat-openssl.md` ("Target binaries") and of `docs/packaging.md`.
+
+- **v1 target programs** (Fedora builds, `BIND_NOW`: every OpenSSL symbol imported by the program **and by its libraries** must be exported):
+  - servers: **nginx**, **lighttpd** (`mod_openssl`), **Apache httpd** (`mod_ssl`);
+  - clients: **curl** and the libraries it loads (libcurl, libldap, libssh, libfido2, libk5crypto; `git-remote-https` and `ldapsearch` follow), **Python** `ssl` and `hashlib`, coreutils **`sha256sum`**;
+  - already loading: rsync, sqlcipher.
+  - Not targets: the `openssl` CLI (replaced by `opentls`), wget2 (TLS through GnuTLS).
+  - On 2026-12-21, 302 symbols are missing for this set (measured with `nm -D` against the Fedora 45 packages). Loading is necessary, not sufficient: each program gets functional cases in `scripts/system-integration.sh`.
+- **Forbidden mechanisms imported by these programs: exported and refused**, following the existing rule (`docs/compat-openssl-abi.md`: refused constructors stay exported, the program loads and the call fails with a readable error, never a silent fallback):
+  - SRP (`SRP_*`, `SSL_*_srp_*`), renegotiation (`SSL_renegotiate`), compression (`COMP_*`, `SSL_COMP_*`, `SSL_get_current_compression` returns `NULL`);
+  - `MD5_*`, `DES_*`, one-shot `SHA1()` (section 1.11: no exception applies to an anonymous one-shot hash);
+  - finite-field DH (`DH_*`, `PEM_read*_DHparams` return `NULL` with an error; `SSL_CTX_set0_tmp_dh_pkey` fails);
+  - FIPS mode (`EVP_default_properties_enable_fips(…, 1)` fails, `0` succeeds);
+  - kTLS (`SSL_sendfile` returns -1 with an error), certificate compression (`SSL_CTX_compress_certs` returns 0: no zlib / brotli / zstd in the project);
+  - curves outside the base (`EC_GROUP_new_by_curve_name` for P-521, secp256k1… returns `NULL`), RSA keys below 2048 bits at use.
+- **TLS 1.3 post-handshake client authentication is implemented** (RFC 8446 §4.2.6, §4.6.2): client extension `post_handshake_auth`, server `CertificateRequest` after the handshake, client `Certificate` / `CertificateVerify` / `Finished`, in `tls-proto`, exposed by `SSL_CTX_set_post_handshake_auth`, `SSL_set_post_handshake_auth` and `SSL_verify_client_post_handshake`. Not in TLS 1.2 (renegotiation stays forbidden) nor in DTLS.
+- **`BN_*` API in constant time**: the bignum API (`BN_CTX_*`, `BN_div`, `BN_sub`, `BN_is_bit_set`, … and the low-level `EC_*`, `ECDSA_SIG_*`, `RSA_*` objects used by libssh and libfido2) is built on the arithmetic of `crypto-core`. Any operation that may involve a secret value (arithmetic, modular exponentiation and inversion, comparisons, `EC_POINT_mul`) runs in time independent of the values (it depends only on public sizes); `BN_FLG_CONSTTIME` is accepted and changes nothing. Only conversions and printing, whose output reveals the value anyway, may be variable-time. Curve operations are limited to the curves of the base (P-256, P-384).
+- **Packaging: options A + B of `docs/packaging.md`**: private directory `/usr/lib64/opentls/` (Debian: `/usr/lib/x86_64-linux-gnu/opentls/`), no `ld.so.conf.d` entry and no `ldconfig` call, `/usr/bin/opentls-run` launcher (`LD_LIBRARY_PATH`), `opentls.pc` and development symlinks in the private directory for `RUNPATH` builds. Option C (renamed sonames) is not shipped.
