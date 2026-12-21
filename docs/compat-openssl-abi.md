@@ -1126,3 +1126,125 @@ SHA-256 without failing.
   (`PEM_*_Parameters`), per-type functions (`PEM_read_bio_RSAPrivateKey`…),
   `PKCS8_*`.
 - `libssl`: see the "libssl" sections (lot 6a done, the rest listed).
+
+## v1 targets: TLS 1.3 post-handshake authentication (2026-12-21)
+
+Decision: `docs/specs/decisions.md` §1.28 (TLS 1.3 only; neither TLS 1.2,
+where renegotiation stays forbidden, nor DTLS, nor QUIC). Protocol in
+`tls-proto` (`client/pha.rs`, `server/pha.rs`), C layer in
+`crates/compat-openssl/src/ssl/conn/pha.rs`. Users: Apache httpd `mod_ssl`
+(per-directory `SSLVerifyClient`), Python `ssl`
+(`SSLContext.post_handshake_auth`, `SSLSocket.verify_client_post_handshake`).
+
+Implemented (3 symbols):
+
+- `SSL_CTX_set_post_handshake_auth(ctx, val)`,
+  `SSL_set_post_handshake_auth(s, val)`: client offers the
+  `post_handshake_auth` extension in TLS 1.3 (read when the `ClientHello` is
+  built; no effect on a server). A request is then answered while reading
+  (`SSL_read`, `SSL_peek`...) with the certificate of
+  `SSL_use_certificate` / `SSL_CTX_use_certificate*` or of
+  `SSL_CTX_set_client_cert_cb` (called on the first request only: as
+  OpenSSL, the certificate it returns is kept for the connection's later
+  requests); empty `Certificate` if none fits. The answer is flushed by the
+  same call.
+- `SSL_verify_client_post_handshake(s)`: OpenSSL's error cases in its order,
+  `SSL_R_WRONG_SSL_VERSION` (not TLS 1.3, handshake not done),
+  `SSL_R_NOT_SERVER`, `SSL_R_STILL_IN_INIT`,
+  `SSL_R_EXTENSION_NOT_RECEIVED`, `SSL_R_STILL_IN_INIT` (request queued but
+  not sent yet, as OpenSSL "in init") / `SSL_R_REQUEST_SENT` (answer
+  awaited), `SSL_R_INVALID_CONFIG` (`SSL_VERIFY_PEER` unset, or
+  `SSL_VERIFY_CLIENT_ONCE` after a first `CertificateRequest`). On success
+  the request is queued and leaves at the next `SSL_do_handshake`,
+  `SSL_write` or `SSL_read`. The verify mode and CA names are read at request
+  time (mod_ssl calls `SSL_set_verify` just before). The answer is verified
+  like the in-handshake chain (context store, verify callback,
+  `SSL_get_verify_result`, error `SSL_R_CERTIFICATE_VERIFY_FAILED` and alert
+  in `SSL_VERIFY_PEER` mode); `SSL_VERIFY_FAIL_IF_NO_PEER_CERT` turns an
+  empty answer into `SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE` and a
+  `certificate_required` alert. `SSL_get0_peer_certificate`,
+  `SSL_get1_peer_certificate` and `SSL_get_peer_cert_chain` show the new
+  chain once the answer is complete (never a chain that failed).
+- `SSL_VERIFY_POST_HANDSHAKE` (`SSL_CTX_set_verify` / `SSL_set_verify`):
+  no `CertificateRequest` during a TLS 1.3 handshake (TLS 1.2 still
+  requests it, as OpenSSL).
+- Zero-length `SSL_read` / `SSL_peek` on a server waiting for an answer
+  processes it before returning 0 (mod_ssl's `SSL_peek(ssl, buf, 0)` after
+  `SSL_do_handshake`); without a pending request it still returns 0 at once.
+
+Deviations from OpenSSL:
+
+- The request is built at `SSL_verify_client_post_handshake` time, not at
+  the next `SSL_do_handshake`; `SSL_in_init` stays 0 in between (the error
+  reason seen by a second call is the same).
+- After an empty answer, `SSL_get_peer_cert_chain` returns `NULL` (OpenSSL:
+  an empty stack).
+- No new session ticket is sent after a post-handshake authentication
+  (OpenTLS tickets keep the handshake identity).
+- The client answers at most 64 requests per connection (anti-DoS) and
+  refuses an empty or reused `certificate_request_context`
+  (`illegal_parameter`), as RFC 8446 §4.3.2 requires.
+
+Tests: `crates/compat-openssl/tests/diff/libssl_v1w2_pha.c` (identical
+output with the system OpenSSL 4.0: error cases, request / answer with data
+both ways, two successive requests, `SSL_VERIFY_CLIENT_ONCE`, client without
+certificate (optional, required), client certificate callback, untrusted
+client certificate, TLS 1.2); `tls-proto` tests listed in
+`docs/specs/tls-proto.md` §1.4, interoperability with `openssl s_server` /
+`s_client -enable_pha`.
+
+## v1 targets: X.509 extensions, store lookups and OCSP requests (2026-12-21)
+
+64 libcrypto symbols for the v1 target programs (Python `ssl`, curl,
+nginx, Apache mod_ssl, lighttpd). Parsing, encoding and printing live in
+`pki-x509` (`display::ext_print` / `asn1_string_print_ex`,
+`extension::tls_features` / `display_text`, `GeneralName::to_der`,
+`ocsp::RequestBuilder::build_with_extensions`, `ocsp::response_create`,
+`TrustStore::by_subject_name`); `compat-openssl` only translates
+(`asn1_print.rs`, `x509v3_ext.rs`, `x509_lookup.rs`, `x509_more.rs`,
+`ocsp_req.rs`). Tests: `libcrypto_v1w4_x509v3.c` (209 lines, identical to
+OpenSSL 4.0) and `policy_v1w4_x509v3.c`.
+
+### Implemented
+
+| Area | Symbols | Notes |
+|---|---|---|
+| Typed extensions | `X509_get_ext_d2i`, `X509V3_EXT_d2i`, `GENERAL_NAME_free`, `GENERAL_NAMES_free`, `AUTHORITY_INFO_ACCESS_free`, `CRL_DIST_POINTS_free`, `BASIC_CONSTRAINTS_free` | public OpenSSL structures reproduced in `#[repr(C)]` (`GENERAL_NAME`, `OTHERNAME`, `BASIC_CONSTRAINTS`, `ACCESS_DESCRIPTION`, `DIST_POINT`, `DIST_POINT_NAME`): Python and curl read their fields directly. Typed forms: subject / issuer alternative names, certificate issuer (GENERAL_NAMES), basic constraints, AIA / SIA, CRL distribution points / freshest CRL, subject key identifier, key usage, extended key usage, TLS feature. `crit` / `idx` follow OpenSSL (-1 absent, -2 duplicated) |
+| Printing | `X509V3_EXT_print`, `GENERAL_NAME_print`, `ASN1_STRING_print`, `ASN1_STRING_print_ex`, `ASN1_GENERALIZEDTIME_print`, `i2a_ASN1_INTEGER`, `i2a_ASN1_OBJECT` | same text as OpenSSL (`openssl x509 -text`), TLS feature included |
+| X.509 accessors | `X509_get0_extensions`, `X509_get_X509_PUBKEY`, `i2d_X509_PUBKEY`, `X509_PUBKEY_get0_param`, `X509_NAME_get0_der`, `X509_NAME_digest`, `X509_subject_name_hash`, `X509_get_signature_info`, `X509_check_certificate_times`, `X509_chain_up_ref`, `X509_add_cert`, `X509_get_ex_data`, `X509_set_ex_data`, `d2i_X509_AUX`, `X509_get1_ocsp`, `X509_email_free`, `X509V3_add_standard_extensions` | extension stack and `X509_PUBKEY` cached in the certificate (stable pointers, rebuilt after a change); signature information with OpenSSL's security bits (RSA-PSS from its parameters, Ed25519 128, Ed448 224) and `X509_SIG_INFO_TLS` |
+| ASN.1 I/O | `ASN1_d2i_bio`, `ASN1_i2d_bio`, `d2i_DISPLAYTEXT`, `a2i_IPADDRESS` | `ASN1_d2i_bio` reads one DER element (bounded); `a2i_IPADDRESS` gives NULL without an error for a non-address, as OpenSSL |
+| Store and lookups | `X509_LOOKUP_file`, `X509_LOOKUP_hash_dir`, `X509_STORE_add_lookup`, `X509_LOOKUP_ctrl`, `X509_load_crl_file`, `X509_STORE_get1_objects`, `X509_OBJECT_free`, `X509_OBJECT_get_type`, `X509_OBJECT_get0_X509`, `X509_STORE_CTX_get1_issuer`, `X509_STORE_CTX_get0_current_issuer`, `X509_VERIFY_PARAM_get_hostflags`, `X509_VERIFY_PARAM_set1_ip`, `X509_get_default_cert_file` / `_dir` / `_file_env` / `_dir_env` | lookups feed the store's `pki-x509` trust store (files at once, hashed directories on demand); objects sorted as OpenSSL (certificates, then CRLs, by name); the current issuer is available inside the verification callback |
+| OCSP | `OCSP_REQUEST_new`, `OCSP_REQUEST_free`, `OCSP_request_add0_id`, `OCSP_request_add1_nonce`, `OCSP_REQUEST_add_ext`, `i2d_OCSP_REQUEST`, `OCSP_CERTID_dup`, `OCSP_id_get0_info`, `OCSP_check_nonce`, `OCSP_RESPONSE_new`, `OCSP_response_create` | request DER byte-identical to `openssl ocsp -reqout`; a second nonce replaces the first (`X509V3_ADD_REPLACE`); the CertID hash is the one chosen by `OCSP_cert_to_id` (SHA-1 by default, the identifier exception of decisions.md §1.11) |
+
+The build script now also exports the `i2a_` / `a2i_` prefixes
+(`scripts/build-libcrypto.sh`).
+
+### Refused (`policy_v1w4_x509v3.c`)
+
+| Call | OpenSSL | OpenTLS |
+|---|---|---|
+| `X509_NAME_digest(…, EVP_sha1(), …)` (nginx session id context) | SHA-1 digest | 0, `EVP_R_UNSUPPORTED` with the SHA-1 policy text (CLAUDE.md §0.2); other digests are accepted |
+| `OBJ_create` of a new object (mod_ssl `id-on-dnsSRV` on older OpenSSL) | registers a NID | 0, `ERR_R_UNSUPPORTED` ("object registration is not provided by OpenTLS (static OpenSSL 4.0 object table)"); an existing name or OID gives `OBJ_R_OID_EXISTS` as OpenSSL (`id-on-dnsSRV` is already NID 1210) |
+
+### Deviations
+
+- `X509_get_ext_d2i` / `X509V3_EXT_d2i` give NULL (no error) for the
+  extension types without a typed form here: authority key identifier,
+  certificate policies, policy mappings / constraints, name constraints,
+  Netscape extensions, CRL / OCSP extensions. None of the target programs
+  reads them through these functions.
+- `DIST_POINT_NAME` with a relative name: `name.relativename` is NULL;
+  `EDIPARTYNAME` fields are NULL; `DIST_POINT.dp_reasons` is 0.
+- `X509V3_EXT_print` with `X509V3_EXT_PARSE_UNKNOWN` / `_DUMP_UNKNOWN` on
+  an extension without a printer returns 0 without output (OpenSSL dumps
+  the ASN.1); `X509V3_EXT_ERROR_UNKNOWN` prints `<Not Supported>` (OpenSSL
+  first dumps the value) and `<Parse Error>` as OpenSSL.
+- `d2i_X509_AUX` skips the trust / alias auxiliary data (`X509_AUX`): the
+  certificate is returned without it.
+- `X509_get_ex_new_index` callbacks (`new_func` / `dup_func`) are not
+  called; `free_func` follows the existing ex_data module.
+- Default paths are Fedora's (`/etc/pki/tls/cert.pem`,
+  `/etc/pki/tls/certs`), as the system OpenSSL build; `X509_LOOKUP_ctrl`
+  with `X509_FILETYPE_DEFAULT` honours `SSL_CERT_FILE` / `SSL_CERT_DIR`.
+- `OCSP_RESPONSE_new` gives an empty response (`OCSP_response_status` -1,
+  not encodable until filled), as OpenSSL.

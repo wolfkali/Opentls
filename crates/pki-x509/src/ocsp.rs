@@ -604,6 +604,15 @@ pub struct RequestBuilder {
 impl RequestBuilder {
     /// `TBSRequest` (with `requestorName` if applicable).
     fn tbs(&self, requestor: Option<&[u8]>) -> Result<Vec<u8>, Error> {
+        self.tbs_with(requestor, &[])
+    }
+
+    /// `TBSRequest` with `extra` request extensions after the nonce.
+    fn tbs_with(
+        &self,
+        requestor: Option<&[u8]>,
+        extra: &[OwnedExtension],
+    ) -> Result<Vec<u8>, Error> {
         let mut list = Vec::new();
         for id in &self.ids {
             list.extend_from_slice(&crate::encode_tlv(Tag::SEQUENCE, &id.to_der()?)?);
@@ -615,10 +624,11 @@ impl RequestBuilder {
             body.extend_from_slice(&crate::encode_tlv(Tag::context(1, true), &gn)?);
         }
         body.extend_from_slice(&crate::encode_tlv(Tag::SEQUENCE, &list)?);
-        let exts: Vec<OwnedExtension> = match &self.nonce {
+        let mut exts: Vec<OwnedExtension> = match &self.nonce {
             Some(n) => vec![OwnedExtension::nonce(n)?],
             None => Vec::new(),
         };
+        exts.extend_from_slice(extra);
         body.extend_from_slice(&encode_exts(&exts, 2)?);
         crate::encode_tlv(Tag::SEQUENCE, &body)
     }
@@ -630,6 +640,18 @@ impl RequestBuilder {
     /// Encoding error.
     pub fn build(&self) -> Result<OcspRequest, Error> {
         let tbs = self.tbs(None)?;
+        OcspRequest::from_der(crate::encode_tlv(Tag::SEQUENCE, &tbs)?)
+    }
+
+    /// Unsigned request carrying `extra` request extensions (in order, after
+    /// the nonce if any): the C ABI's `OCSP_REQUEST_add_ext`,
+    /// `OCSP_request_add1_nonce`.
+    ///
+    /// # Errors
+    ///
+    /// Encoding error; invalid extension OID.
+    pub fn build_with_extensions(&self, extra: &[OwnedExtension]) -> Result<OcspRequest, Error> {
+        let tbs = self.tbs_with(None, extra)?;
         OcspRequest::from_der(crate::encode_tlv(Tag::SEQUENCE, &tbs)?)
     }
 
@@ -1109,6 +1131,26 @@ impl ResponseBuilder {
     }
 }
 
+/// `OCSP_response_create(status, bs)`: response with `status` and, if
+/// `from` (a DER `OCSPResponse`) is given, its `responseBytes` copied
+/// unchanged.
+///
+/// # Errors
+///
+/// Invalid `from`; encoding error.
+pub fn response_create(status: u8, from: Option<&[u8]>) -> Result<OcspResponse, Error> {
+    let mut body = crate::encode_tlv(Tag::ENUMERATED, &[status])?;
+    if let Some(d) = from {
+        let mut r = Reader::new(d);
+        let mut s = r.sequence()?;
+        s.read(Tag::ENUMERATED)?;
+        if let Some(t) = s.read_optional(Tag::context(0, true))? {
+            body.extend_from_slice(t.raw);
+        }
+    }
+    OcspResponse::from_der(crate::encode_tlv(Tag::SEQUENCE, &body)?)
+}
+
 /// `OCSP_check_nonce(req, bs)`: 1 equal nonces, 2 no nonce, 3 nonce only in
 /// the response, -1 nonce missing from the response, 0 different nonces.
 #[must_use]
@@ -1406,6 +1448,15 @@ pub fn is_oid(o: ObjectIdentifier<'_>, c: Oid) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_create_status_only() {
+        // Status only.
+        let r = response_create(3, None).unwrap();
+        assert_eq!(r.der(), &[0x30, 0x03, 0x0A, 0x01, 0x03]);
+        // `from` must be an OCSPResponse.
+        assert!(response_create(0, Some(&[0x04, 0x00])).is_err());
+    }
 
     #[test]
     fn validity_windows() {

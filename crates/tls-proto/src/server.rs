@@ -84,6 +84,8 @@ use std::sync::Arc;
 /// Maximum number of PSK identities examined (anti-DoS).
 const MAX_PSK_TRIED: usize = 4;
 
+mod pha;
+
 /// `record_size_limit` advertised by the server (2^14 + 1, TLS 1.3).
 const OWN_RECORD_SIZE_LIMIT: u16 = 0x4001;
 
@@ -200,6 +202,8 @@ pub struct ServerConnection {
     /// QUIC: transport parameters fixed on receipt of the
     /// client's.
     quic_responder: Option<Box<dyn crate::quic::tls::TransportParametersResponder>>,
+    /// Post-handshake client authentication (RFC 8446 §4.6.2).
+    pha: pha::ServerPha,
 }
 
 impl core::fmt::Debug for ServerConnection {
@@ -273,6 +277,7 @@ impl ServerConnection {
             ech_outer_name: None,
             dtls_cookie: false,
             quic_responder: None,
+            pha: pha::ServerPha::default(),
         }
     }
 
@@ -472,6 +477,7 @@ impl ServerConnection {
         match &self.state {
             State::Signing(_) | State::VerifyingClientCert(_) => true,
             State::Tls12(s) => s.is_suspended(),
+            State::Connected => self.pha.is_suspended(),
             _ => false,
         }
     }
@@ -495,12 +501,22 @@ impl ServerConnection {
                 })
             }
             State::Tls12(s) => s.pending_op(&self.info.peer_certs),
+            State::Connected => {
+                let (leaf, rest) = self.pha.verifying_chain()?.split_first()?;
+                Some(PendingOperation::VerifyClientCertificate {
+                    end_entity: leaf,
+                    intermediates: rest.iter().map(Vec::as_slice).collect(),
+                })
+            }
             _ => None,
         }
     }
 
     /// Completes the deferred operation.
     fn complete(&mut self, completion: Completion) -> Result<(), Error> {
+        if matches!(self.state, State::Connected) {
+            return self.pha.complete(completion);
+        }
         match (&self.state, &completion) {
             (State::Signing(_), Completion::Signed(_))
             | (State::VerifyingClientCert(_), Completion::Verified(_)) => {}
@@ -633,8 +649,23 @@ impl ServerConnection {
                 State::Finished(w)
             }
             (State::Connected, HandshakeType::KeyUpdate) => {
+                if self.pha.answer_started() {
+                    // The Finished key would change in the middle of the answer.
+                    return Err(Error::unexpected(
+                        "KeyUpdate inside a post-handshake authentication answer",
+                    ));
+                }
                 let requested = msgs::decode_key_update(body)?;
                 self.core.key_update_received(requested)?;
+                State::Connected
+            }
+            (
+                State::Connected,
+                HandshakeType::Certificate
+                | HandshakeType::CertificateVerify
+                | HandshakeType::Finished,
+            ) if self.pha.is_outstanding() => {
+                self.pha_message(t, &msg, body)?;
                 State::Connected
             }
             _ => return Err(Error::unexpected("unexpected handshake message")),
@@ -900,6 +931,12 @@ impl ServerConnection {
             return self.client_hello12(&ch, msg).map(State::Tls12);
         }
         self.info.version = Some(ProtocolVersion::Tls13);
+        self.pha.offered = match e.get(typ::POST_HANDSHAKE_AUTH) {
+            Some(d) if !d.is_empty() => return Err(Error::decode("non-empty post_handshake_auth")),
+            // Never in QUIC (RFC 9001 §4.4) nor in DTLS (decisions.md §1.28).
+            Some(_) => self.core.quic.is_none(),
+            None => false,
+        };
         let schemes: Vec<SignatureScheme> = ext::u16_list(
             e.get(typ::SIGNATURE_ALGORITHMS)
                 .ok_or(missing("signature_algorithms absent"))?,
@@ -1171,8 +1208,10 @@ impl ServerConnection {
         };
 
         // CertificateRequest.
-        let request_cert = self.config.client_verifier.is_some();
+        let request_cert =
+            self.config.client_verifier.is_some() && !self.config.client_auth_post_handshake;
         if request_cert {
+            self.pha.cert_requests = self.pha.cert_requests.saturating_add(1);
             let mut cr_ext = Extensions::new();
             let list: Vec<u16> = self
                 .config
@@ -1319,11 +1358,12 @@ impl ServerConnection {
             // psk_ke alone (without key exchange): never selected.
             return Ok(None);
         }
-        let mandatory = self
-            .config
-            .client_verifier
-            .as_ref()
-            .is_some_and(|v| v.mandatory());
+        let mandatory = !self.config.client_auth_post_handshake
+            && self
+                .config
+                .client_verifier
+                .as_ref()
+                .is_some_and(|v| v.mandatory());
         let now = (self.config.clock)();
         let alg = suite.hash();
         for (i, ((identity, age), binder)) in offered
@@ -1580,6 +1620,10 @@ impl ServerConnection {
         self.core.ccs_allowed = false;
         self.send_tickets(w.suite, &resumption)?;
         self.info.resumption = Some(resumption);
+        if self.pha.offered {
+            // Handshake context of the post-handshake messages (§4.4).
+            self.pha.base = Some(w.transcript);
+        }
         Ok(State::Connected)
     }
 

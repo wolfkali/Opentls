@@ -89,6 +89,25 @@ pub struct Param {
 }
 
 impl Param {
+    /// Reference time of `X509_check_certificate_times`: the parameter's
+    /// time if `X509_V_FLAG_USE_CHECK_TIME` is set, otherwise `None` (now).
+    pub(crate) fn check_time(&self) -> Option<i64> {
+        if self.flags & FLAG_USE_CHECK_TIME == 0 {
+            return None;
+        }
+        self.params.time.map(|t| t.unix())
+    }
+
+    /// `X509_check_host` flags (`X509_VERIFY_PARAM_get_hostflags`).
+    pub(crate) const fn hostflags(&self) -> c_uint {
+        self.hostflags
+    }
+
+    /// Expected IP address (`X509_VERIFY_PARAM_set1_ip`; `None` clears it).
+    pub(crate) fn set_ip(&mut self, ip: Option<Vec<u8>>) {
+        self.ip = ip;
+    }
+
     /// Applies `X509_V_FLAG_*` (`on`: set, otherwise clear).
     fn apply_flags(&mut self, flags: c_ulong, on: bool) {
         for (bit, set) in FLAGS {
@@ -109,7 +128,7 @@ impl Param {
 /// # Safety
 ///
 /// `p`: null or valid parameters, exclusive during `'a`.
-unsafe fn param<'a>(p: *mut Param) -> Option<&'a mut Param> {
+pub(crate) unsafe fn param<'a>(p: *mut Param) -> Option<&'a mut Param> {
     // SAFETY: (a) `p`: null (gives `None`) or a live object handed out by this
     // library (C contract), aligned by its `Box`; (b) valid for the whole
     // object; (c) exclusive borrow for the call (the C API forbids concurrent
@@ -390,7 +409,7 @@ pub struct Store {
     /// References.
     refs: AtomicU32,
     /// Trust store and added certificates (references held).
-    inner: RwLock<StoreInner>,
+    pub(crate) inner: RwLock<StoreInner>,
     /// Trust generation: derived from the content of the anchors and CRLs
     /// ([`content_generation`]), recomputed on each change. A TLS session
     /// verified under another generation is not resumed (decisions.md
@@ -421,12 +440,15 @@ pub(crate) unsafe fn store_generation(v: *const Store) -> u64 {
 }
 
 /// Content of an `X509_STORE`.
-struct StoreInner {
+pub(crate) struct StoreInner {
     /// `pki-x509` store.
-    trust: TrustStore,
+    pub(crate) trust: TrustStore,
     /// Certificates added by `X509_STORE_add_cert` (one reference
     /// each).
-    certs: Vec<*mut X509>,
+    pub(crate) certs: Vec<*mut X509>,
+    /// Lookups of `X509_STORE_add_lookup` (owned by the store).
+    #[allow(clippy::vec_box)]
+    pub(crate) lookups: Vec<Box<crate::x509_lookup::Lookup>>,
     /// Default parameters of the contexts.
     param: Param,
     /// Default callback of the contexts.
@@ -457,7 +479,7 @@ impl Drop for Store {
 /// # Safety
 ///
 /// `p`: null or valid store during `'a`.
-unsafe fn store<'a>(p: *const Store) -> Option<&'a Store> {
+pub(crate) unsafe fn store<'a>(p: *const Store) -> Option<&'a Store> {
     // SAFETY: (a) `p`: null (gives `None`) or a live object handed out by this
     // library (C contract), aligned by its `Box`; (b) valid for the whole
     // object; (c) shared borrow, no write to it during the call.
@@ -473,6 +495,7 @@ pub extern "C" fn X509_STORE_new() -> *mut Store {
             inner: RwLock::new(StoreInner {
                 trust: TrustStore::new(),
                 certs: Vec::new(),
+                lookups: Vec::new(),
                 param: Param::default(),
                 verify_cb: None,
             }),
@@ -563,7 +586,11 @@ pub(crate) unsafe fn with_trust<R>(
 /// # Safety
 ///
 /// `v`: null or valid store.
-unsafe fn with_store_changed<R>(v: *mut Store, fail: R, f: impl FnOnce(&mut StoreInner) -> R) -> R {
+pub(crate) unsafe fn with_store_changed<R>(
+    v: *mut Store,
+    fail: R,
+    f: impl FnOnce(&mut StoreInner) -> R,
+) -> R {
     // SAFETY: (a)–(c) the pointer comes unchanged from this function's
     // caller, whose `# Safety` contract covers that of `with_store`.
     let r = unsafe { with_store(v, fail, f) };
@@ -815,7 +842,7 @@ pub unsafe extern "C" fn X509_STORE_set_verify_cb(v: *mut Store, cb: VerifyCb) {
 /// `X509_STORE_CTX`.
 pub struct StoreCtx {
     /// Store (one reference).
-    store: *mut Store,
+    pub(crate) store: *mut Store,
     /// Certificate to verify (one reference).
     cert: *mut X509,
     /// Untrusted certificates (caller's stack, not owned).
@@ -829,9 +856,12 @@ pub struct StoreCtx {
     /// Depth of the error.
     error_depth: c_int,
     /// Current certificate (not owned: element of `chain` or of the pool).
-    current: *mut X509,
+    pub(crate) current: *mut X509,
+    /// Issuer of `current` during the callback (not owned; null outside
+    /// `X509_verify_cert`, `X509_STORE_CTX_get0_current_issuer`).
+    pub(crate) current_issuer: *mut X509,
     /// Built chain (stack owning one reference per certificate).
-    chain: *mut Stack,
+    pub(crate) chain: *mut Stack,
     /// Certificates created during verification (one reference each).
     extra: Vec<*mut X509>,
     /// Application data (`X509_STORE_CTX_set_ex_data`; libssl puts the
@@ -851,6 +881,7 @@ impl StoreCtx {
             error: 0,
             error_depth: 0,
             current: core::ptr::null_mut(),
+            current_issuer: core::ptr::null_mut(),
             chain: core::ptr::null_mut(),
             extra: Vec::new(),
             ex: crate::ex_data::Attached::empty(crate::ex_data::CLASS_X509_STORE_CTX),
@@ -882,6 +913,7 @@ impl StoreCtx {
         }
         self.extra.clear();
         self.current = core::ptr::null_mut();
+        self.current_issuer = core::ptr::null_mut();
     }
 }
 
@@ -915,7 +947,7 @@ unsafe fn free_x509_stack(st: *mut Stack) {
 /// # Safety
 ///
 /// `p`: null or valid context, exclusive during `'a`.
-unsafe fn ctx<'a>(p: *mut StoreCtx) -> Option<&'a mut StoreCtx> {
+pub(crate) unsafe fn ctx<'a>(p: *mut StoreCtx) -> Option<&'a mut StoreCtx> {
     // SAFETY: (a) `p`: null (gives `None`) or a live object handed out by this
     // library (C contract), aligned by its `Box`; (b) valid for the whole
     // object; (c) exclusive borrow for the call (the C API forbids concurrent
@@ -1380,6 +1412,10 @@ pub unsafe extern "C" fn X509_verify_cert(c: *mut StoreCtx) -> c_int {
         let mut id_checked = false;
         let mut id_error = None;
         let mut id_aborted = false;
+        // Previous successful event (depth, certificate): `internal_verify`
+        // walks from the top, so the issuer at depth d is the certificate
+        // seen at depth d + 1 (itself at the top).
+        let mut prev: Option<(usize, *mut X509)> = None;
         let outcome = pki_x509::verify::verify_with_callback(
             &leaf_pki,
             &untrusted,
@@ -1409,6 +1445,19 @@ pub unsafe extern "C" fn X509_verify_cert(c: *mut StoreCtx) -> c_int {
                 let depth = c_int::try_from(e.depth).unwrap_or(c_int::MAX);
                 // SAFETY: valid context, with no other live reference.
                 unsafe { set_state(cptr, e.error.0, depth, cur) };
+                let issuer = match prev {
+                    Some((d, p)) if d == e.depth.saturating_add(1) => p,
+                    _ if e.ok => cur,
+                    _ => core::ptr::null_mut(),
+                };
+                if e.ok && !e.crl_path {
+                    prev = Some((e.depth, cur));
+                }
+                // SAFETY: (a)–(c) `cptr`: the live context of this call,
+                // no other reference alive here.
+                if let Some(cx) = unsafe { cptr.as_mut() } {
+                    cx.current_issuer = issuer;
+                }
                 match cb {
                     // SAFETY: caller's callback, valid context.
                     Some(f) => (unsafe { f(c_int::from(e.ok), cptr) }) != 0,
@@ -1435,6 +1484,7 @@ pub unsafe extern "C" fn X509_verify_cert(c: *mut StoreCtx) -> c_int {
         };
         cx.chain = chain;
         cx.extra = extra;
+        cx.current_issuer = core::ptr::null_mut();
         cx.error = outcome.error.0;
         cx.error_depth = c_int::try_from(outcome.error_depth).unwrap_or(0);
         // Identity error: sticky if nothing has replaced it, or if the

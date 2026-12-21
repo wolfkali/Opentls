@@ -1,0 +1,28 @@
+#!/bin/sh
+# opentls-run: run one program on the OpenTLS libcrypto.so.4 / libssl.so.4
+# instead of the system OpenSSL (docs/packaging.md, option A).
+#
+# The OpenTLS libraries live in a private directory that the dynamic loader
+# does not search by default; this launcher prepends it to LD_LIBRARY_PATH
+# for the given command only, then replaces itself with that command.
+#
+# Limits: LD_LIBRARY_PATH is ignored for setuid / setcap programs (secure
+# execution), and it is inherited by child processes.
+#
+# Usage: opentls-run COMMAND [ARGUMENT...]
+libdir='@PRIVLIBDIR@'
+case "${1-}" in
+    '')
+        echo "usage: opentls-run COMMAND [ARGUMENT...]" >&2
+        exit 2
+        ;;
+    -h|--help)
+        echo "usage: opentls-run COMMAND [ARGUMENT...]"
+        echo "Runs COMMAND with the OpenTLS libraries of $libdir"
+        echo "(LD_LIBRARY_PATH); the system OpenSSL is left untouched."
+        exit 0
+        ;;
+esac
+LD_LIBRARY_PATH="$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH
+exec "$@"

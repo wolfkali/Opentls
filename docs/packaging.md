@@ -1,9 +1,10 @@
 # Packaging (`.rpm` / `.deb`): library layout and reproducible builds
 
-Status: **open question, no installation layout implemented**. This note
-sets out the problem and the options; the choice belongs to the project
-owner (CLAUDE.md §1: OpenTLS must coexist with the system OpenSSL and never
-replace it by default).
+Status: **implemented** (2026-12-21) with options A + B below, as decided
+in decisions.md §1.28 (option C is not shipped). CLAUDE.md §1: OpenTLS
+coexists with the system OpenSSL and never replaces it by default. The
+implemented layout, build and test procedure are in sections 6 to 8;
+sections 2 to 4 keep the analysis that led to the choice.
 
 ## 1. What is shipped
 
@@ -98,19 +99,13 @@ the coexistence rule. A *system-wide* switch, if ever wanted, should be an
 explicit administrator action (`alternatives`/`update-alternatives` over a
 private directory) shipped disabled.
 
-## 4. Recommendation
+## 4. Decision
 
-**A as the default, B documented for developers**, both on the same
-private directory `/usr/lib64/opentls/` (Debian: multiarch path), with no
-`ld.so.conf.d` entry and therefore no `ldconfig` call in the maintainer
-scripts. This matches CLAUDE.md §1 (non-destructive coexistence,
-replacement opt-in), needs no extra build variant, and is the configuration
-the differential tests already cover. Option C can be added later if a real
+**A as the default, B for developers**, both on the same private directory
+`/usr/lib64/opentls/` (Debian: `/usr/lib/x86_64-linux-gnu/opentls/`), with
+no `ld.so.conf.d` entry and therefore no `ldconfig` call in the maintainer
+scripts (decisions.md §1.28). Option C can be added later if a real
 consumer needs setuid support or system-wide linking.
-
-Decisions left to the project owner: the option(s); the Debian path; whether
-to ship `opentls.pc` and development symlinks (`libcrypto.so` →
-`libcrypto.so.4` in the private directory, needed only for option B).
 
 ## 5. Reproducible release build
 
@@ -134,3 +129,121 @@ different source paths: identical SHA-256 for `opentls`, `libcrypto.so.4`
 and `libssl.so.4`, and no absolute build path left in the binaries. Without
 the remapping, the absolute source path ends up in `opentls` and
 `libcrypto.so.4` (`DW_AT_comp_dir`).
+
+## 6. Packages and layout
+
+`scripts/build-packages.sh` produces, in `target/packages/`:
+
+| Package | File | Content |
+| :--- | :--- | :--- |
+| `opentls` (main) | `opentls-<version>-1.<dist>.x86_64.rpm`, `opentls_<version>_amd64.deb` | `/usr/bin/opentls`, `/usr/bin/opentls-run`, `<privlib>/libcrypto.so.4`, `<privlib>/libssl.so.4`, licence and documentation |
+| `opentls-devel` (RPM) / `opentls-dev` (Debian) | `opentls-devel-<version>-1.<dist>.x86_64.rpm`, `opentls-dev_<version>_amd64.deb` | `<privlib>/libcrypto.so` → `libcrypto.so.4`, `<privlib>/libssl.so` → `libssl.so.4`, `opentls.pc` (in `/usr/lib64/pkgconfig/`, Debian `/usr/lib/x86_64-linux-gnu/pkgconfig/`) |
+
+`<privlib>` is `/usr/lib64/opentls` (RPM) or
+`/usr/lib/x86_64-linux-gnu/opentls` (Debian). The version is the one of
+`[workspace.package]` in `Cargo.toml`.
+
+- **Why a separate development package.** The unversioned `.so` symlinks
+  and the `pkg-config` file are only needed to *link* a program (option B);
+  at run time only the sonames are opened. Fedora and Debian policies put
+  them in `-devel` / `-dev` packages, and the development package must pull
+  the OpenSSL headers (below), which a user of `opentls-run` or of the CLI
+  does not need. The main package stays the single artefact to install.
+- **Headers.** The repository ships no C header: OpenTLS implements the
+  OpenSSL 4.0 ABI, so programs are compiled with the OpenSSL 4.0 headers of
+  the system. `opentls-devel` requires `openssl-devel >= 1:4.0`;
+  `opentls-dev` only recommends `libssl-dev` (see the Debian note below).
+- **`opentls-run`** (`packaging/opentls-run.in`): prepends `<privlib>` to
+  `LD_LIBRARY_PATH` and `exec`s the command; `opentls-run --help`. Limits of
+  option A apply (setuid / setcap programs, inheritance by children).
+- **`opentls.pc`** (`packaging/opentls.pc.in`):
+  `pkg-config --cflags --libs opentls` gives
+  `-L<privlib> -Wl,-rpath,<privlib> -Wl,--enable-new-dtags -lssl
+  -Wl,--push-state,--no-as-needed -lcrypto -Wl,--pop-state`. `libssl.so.4`
+  itself has no `RUNPATH`; keeping `libcrypto.so.4` as a direct `NEEDED` of
+  the program (even under `--as-needed`) guarantees that the `libcrypto.so.4`
+  required by `libssl.so.4` is the OpenTLS one already loaded from the
+  program's `RUNPATH`, never the system library.
+- **No dependency leak (RPM).** rpmbuild would otherwise advertise
+  `libcrypto.so.4()(64bit)` / `libssl.so.4()(64bit)` from the private
+  directory, and the package manager could then pick `opentls` to satisfy
+  other packages' dependency on the system OpenSSL. The spec excludes every
+  automatic `Provides` from `<privlib>` (`__provides_exclude_from`) and the
+  automatic `Requires` on `libcrypto.so.4` / `libssl.so.4`. The `.deb`
+  ships no `shlibs` / `symbols` file, so nothing is advertised either.
+- **Maintainer scripts** (`%post` / `%preun`, `postinst` / `prerm`): they
+  do nothing (`exit 0`): no loader configuration, no `ldconfig`, the system
+  OpenSSL is never touched. Reinstalling or upgrading is therefore
+  idempotent.
+- **Debian dependencies:** `libc6 (>= <highest GLIBC_x.y symbol version of
+  the binaries>)`, `libgcc-s1`, computed at build time with `objdump -T`.
+- **Debian and OpenSSL 3.** Debian (trixie: 3.5, sid on 2026-12-21: 3.6) is
+  still on OpenSSL 3, whose sonames are `libssl.so.3` / `libcrypto.so.3`.
+  The OpenTLS libraries implement the OpenSSL 4.0 ABI (`.so.4`), so on such
+  a system `opentls-run` cannot switch an unmodified distribution program
+  (it does no harm either: the program keeps loading `libssl.so.3`). The
+  Debian packages are useful there for the `opentls` CLI and for option B
+  builds; the `libssl-dev` 3.x headers only match the 4.0 ABI for the
+  functions whose prototypes did not change, hence a `Recommends`, not a
+  `Depends`. On a system with OpenSSL 4 (Fedora 45) option A works for
+  system programs.
+- **Maintainer field (Debian).** `OpenTLS contributors <opentls@localhost>`
+  is a placeholder until the project has a contact address.
+
+## 7. Building the packages
+
+```sh
+scripts/build-packages.sh               # build-release.sh, then .rpm and .deb
+scripts/build-packages.sh --no-build    # reuse target/reproducible/opentls/
+scripts/build-packages.sh --rpm-only    # or --deb-only
+```
+
+Tools: `rpmbuild` (`packaging/rpm/opentls.spec`, which compiles nothing:
+it lays out the staged artefacts) and `dpkg-deb --root-owner-group` (no
+`fakeroot`, no `debhelper`; templates in `packaging/deb/`). No network. The
+binaries are stripped at staging time.
+
+Reproducibility: `SOURCE_DATE_EPOCH` (default: date of the last commit)
+fixes the file mtimes (staging, `dpkg-deb` clamp, rpm
+`clamp_mtime_to_source_date_epoch`), the rpm build time
+(`use_source_date_epoch_as_buildtime`, `source_date_epoch_from_changelog`
+off) and the Debian changelog date; the rpm build host is set to
+`reproducible`. Checked on 2026-12-21: three successive runs give identical
+SHA-256 for the four packages.
+
+## 8. Testing the packages
+
+`scripts/package-test.sh [rpm|deb|all]` installs the packages in clean
+`podman` containers (`registry.fedoraproject.org/fedora:45`,
+`docker.io/library/debian:trixie`; override with `FEDORA_IMAGE` /
+`DEBIAN_IMAGE`). Prerequisites (curl, openssl, gcc, pkgconf, OpenSSL
+headers) are installed from the distribution mirrors before a snapshot of
+`/usr`, `/etc` and `/opt` is taken. Then it checks:
+
+1. `opentls version` prints `OpenTLS <version>`;
+2. the libraries are in the private directory, no loader configuration
+   mentions OpenTLS, and even after running `ldconfig` the cache does not
+   list them;
+3. the system OpenSSL files have the same SHA-256, `openssl version` works
+   and `ldd curl` resolves exactly as before;
+4. `opentls-run` sets `LD_LIBRARY_PATH` (keeping a previous value) and
+   refuses to run without a command;
+5. option B: a small C program built with `pkg-config opentls` has a
+   `RUNPATH` on the private directory, resolves both libraries there, and
+   runs on OpenTLS (`LD_DEBUG=libs`: `calling init` on the OpenTLS
+   `libcrypto.so.4`) without `LD_LIBRARY_PATH`;
+6. option A (systems with OpenSSL 4 sonames): the same program linked
+   against the system OpenSSL runs on OpenTLS under `opentls-run`
+   (`LD_DEBUG=libs`), and `opentls-run ldd curl` resolves to the private
+   directory (whether curl itself already runs depends on the symbol
+   coverage, decisions.md §1.28: reported as information only);
+7. reinstallation (`rpm -U --replacepkgs`, `dpkg -i` again) changes nothing
+   for the system OpenSSL;
+8. removal (`rpm -e`, `dpkg --purge`) removes the private directory and
+   leaves the file-system snapshot identical to the one taken before
+   installation; the system OpenSSL is intact.
+
+Results on 2026-12-21: Fedora 45 PASS (all checks; `opentls-run curl
+--version` does not run yet, missing symbols), Debian trixie and sid PASS
+(option A not applicable: OpenSSL 3 sonames). No `rpmlint` / `lintian` was available
+on the build machine.

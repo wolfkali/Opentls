@@ -120,6 +120,9 @@ pub struct ClientConfig {
     pub(crate) external_psk: Option<Arc<crate::psk::ExternalPsk>>,
     /// Advertised `record_size_limit` (RFC 8449, none by default).
     pub(crate) record_size_limit: Option<u16>,
+    /// Offer post-handshake client authentication (RFC 8446 §4.2.6,
+    /// disabled by default).
+    pub(crate) post_handshake_auth: bool,
 }
 
 /// Client-side ECH.
@@ -165,6 +168,7 @@ impl ClientConfig {
             ech: None,
             external_psk: None,
             record_size_limit: None,
+            post_handshake_auth: false,
         }
     }
 
@@ -193,6 +197,20 @@ impl ClientConfig {
     #[must_use]
     pub fn with_external_psk(mut self, psk: crate::psk::ExternalPsk) -> Self {
         self.external_psk = Some(Arc::new(psk));
+        self
+    }
+
+    /// Offers post-handshake client authentication (RFC 8446 §4.2.6,
+    /// decisions.md §1.28): empty `post_handshake_auth` extension in the
+    /// TLS 1.3 `ClientHello` (never in QUIC, RFC 9001 §4.4, nor in DTLS).
+    /// A server may then send a `CertificateRequest` at any time after the
+    /// handshake; the client answers it with the certificates of
+    /// [`Self::with_client_auth`] / [`Self::with_client_cert_resolver`]
+    /// (empty `Certificate` if none fits). Without this option, such a
+    /// request is refused (`unexpected_message`).
+    #[must_use]
+    pub const fn with_post_handshake_auth(mut self) -> Self {
+        self.post_handshake_auth = true;
         self
     }
 
@@ -472,6 +490,9 @@ pub struct ServerConfig {
     /// Signature schemes requested from the client (`CertificateRequest`)
     /// and accepted in its `CertificateVerify`.
     pub(crate) client_schemes: Vec<SignatureScheme>,
+    /// TLS 1.3: no `CertificateRequest` during the handshake, client
+    /// certificates only through post-handshake authentication.
+    pub(crate) client_auth_post_handshake: bool,
 }
 
 impl core::fmt::Debug for ServerConfig {
@@ -511,6 +532,7 @@ impl ServerConfig {
             record_size_limit: None,
             client_ca_names: Vec::new(),
             client_schemes: SignatureScheme::DEFAULT.to_vec(),
+            client_auth_post_handshake: false,
             early_data_window_ms: DEFAULT_EARLY_DATA_WINDOW_MS,
             ech_keys: Vec::new(),
             psk_store: None,
@@ -614,6 +636,18 @@ impl ServerConfig {
     #[must_use]
     pub fn with_client_auth(mut self, verifier: Arc<dyn ClientCertVerifier>) -> Self {
         self.client_verifier = Some(verifier);
+        self
+    }
+
+    /// TLS 1.3: the [`Self::with_client_auth`] verifier is not used during
+    /// the handshake (no `CertificateRequest`); client certificates are
+    /// requested only after it, by
+    /// [`ServerConnection::request_client_auth`](crate::server::ServerConnection::request_client_auth)
+    /// (OpenSSL's `SSL_VERIFY_POST_HANDSHAKE`). TLS 1.2 is unaffected (the
+    /// certificate is requested in the handshake: no renegotiation).
+    #[must_use]
+    pub const fn with_post_handshake_client_auth_only(mut self) -> Self {
+        self.client_auth_post_handshake = true;
         self
     }
 
