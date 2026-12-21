@@ -226,6 +226,7 @@ pub unsafe extern "C" fn X509_set_pubkey(x: *mut X509, pkey: *mut EvpPkey) -> c_
         unsafe { crate::pkey::EVP_PKEY_free(c.pubkey) };
         c.pubkey = p;
         c.spki = spki;
+        c.xpub = std::sync::OnceLock::new();
         c.modified = true;
         1
     })

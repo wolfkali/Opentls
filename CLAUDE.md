@@ -93,7 +93,7 @@ The AI MUST code **only** items in the **ACTIVE** column. Any **DEFERRED** item 
 
 ## 1. Packaging, performance and verification
 
-- **`.rpm` and `.deb` packages**: one main artefact per format (`opentls-*.rpm` / `opentls-*.deb`) from a reproducible *release* build, installed under `/usr/lib64/opentls/` with `opentls`, coexisting non-destructively with the system OpenSSL (`ldconfig` and idempotent `postinst`/`prerm`/`%post`/`%preun` scripts; any replacement stays opt-in).
+- **`.rpm` and `.deb` packages**: one main artefact per format (`opentls-*.rpm` / `opentls-*.deb`) from a reproducible *release* build, installed under `/usr/lib64/opentls/` with `opentls`, coexisting non-destructively with the system OpenSSL (private directory, no `ld.so.conf.d` entry and no `ldconfig` call, idempotent `postinst`/`prerm`/`%post`/`%preun` scripts, `opentls-run` launcher; any replacement stays opt-in: `docs/specs/decisions.md` §1.28, `docs/packaging.md`).
 - **Performance & DOD**: prefer *zero-copy* (`&[u8]`) and buffer reuse; SIMD intrinsics (`core::arch`) targeted at bottlenecks (`AES-128-GCM`, `ChaCha20-Poly1305`, modular arithmetic); no blocking network call and no global lock in the libraries.
 - **Continuous verification**: maintain unit tests, differential tests against `openssl`, benchmarks (`benches/`) and *fuzzing* (`fuzz/`) of every parser and FFI entry point; never commit private keys, production certificates or real secrets.
 

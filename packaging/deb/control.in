@@ -1,0 +1,17 @@
+Package: opentls
+Version: @VERSION@
+Architecture: amd64
+Maintainer: OpenTLS contributors <opentls@localhost>
+Installed-Size: @INSTALLED_SIZE@
+Depends: @DEPENDS@
+Section: utils
+Priority: optional
+Description: Rust implementation of OpenSSL cryptography, PKI and TLS
+ OpenTLS is a modular Rust implementation of the cryptography, PKI, TLS and
+ command-line functions of OpenSSL. This package ships the opentls command,
+ and OpenSSL 4.0 compatible libcrypto.so.4 and libssl.so.4 in the private
+ directory
+   @PRIVLIBDIR@
+ The system OpenSSL is never replaced: no loader configuration is installed,
+ and a program runs on OpenTLS only on request, through the opentls-run
+ launcher.

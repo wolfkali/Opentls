@@ -235,6 +235,10 @@ pub use early::{
     SSL_get_recv_max_early_data, SSL_read_early_data, SSL_set_allow_early_data_cb,
     SSL_set_max_early_data, SSL_set_recv_max_early_data, SSL_write_early_data,
 };
+mod pha;
+pub use pha::{
+    SSL_CTX_set_post_handshake_auth, SSL_set_post_handshake_auth, SSL_verify_client_post_handshake,
+};
 mod quic_tls;
 pub use quic_tls::{
     SSL_get_early_data_status, SSL_set_quic_tls_cbs, SSL_set_quic_tls_early_data_enabled,
@@ -293,11 +297,24 @@ struct CbClientCert {
     cb: unsafe extern "C" fn(*mut Ssl, *mut *mut X509, *mut *mut EvpPkey) -> c_int,
     /// `SSL_CTX_set1_sigalgs_list` restriction of the local signatures.
     sigalgs: Option<Vec<SignatureScheme>>,
+    /// Certificate supplied by the callback: OpenSSL installs it in the
+    /// connection, later requests (post-handshake authentication) reuse it
+    /// without calling the callback again.
+    chosen: std::sync::OnceLock<Arc<CertifiedKey>>,
 }
 
 impl tls_proto::sign::ResolvesClientCert for CbClientCert {
     fn resolve(&self, authorities: &[&[u8]], _: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
         let ssl = self.ssl as *mut Ssl;
+        if let Some(c) = self.chosen.get() {
+            // SAFETY: (a)–(c) the connection is live while `tls-proto`
+            // processes its messages (it owns the configuration holding this
+            // resolver); shared borrow of its callback-visible state.
+            if let Some(o) = unsafe { outer(ssl) } {
+                set_peer_ca(&o.sh, authorities.iter().copied());
+            }
+            return Some(Arc::clone(c));
+        }
         // SAFETY: (a)–(c) the connection is live while `tls-proto` processes
         // its handshake (it owns the configuration holding this resolver);
         // shared borrow of its callback-visible state.
@@ -323,6 +340,9 @@ impl tls_proto::sign::ResolvesClientCert for CbClientCert {
         // and not yet freed (C contract); (c) ownership handed over, not used
         // afterwards.
         unsafe { crate::pkey::EVP_PKEY_free(k) };
+        if let Some(c) = &chosen {
+            let _ = self.chosen.set(Arc::clone(c));
+        }
         chosen
     }
 }
@@ -1153,6 +1173,7 @@ impl Inner {
                 ssl: self.owner as usize,
                 cb,
                 sigalgs: self.s.sigalgs.clone(),
+                chosen: std::sync::OnceLock::new(),
             }));
         }
         if let Some(c) = certified {
@@ -1177,6 +1198,9 @@ impl Inner {
         }
         if self.quic_early() || self.early.writing() {
             cfg = cfg.with_early_data();
+        }
+        if self.s.post_handshake_auth {
+            cfg = cfg.with_post_handshake_auth();
         }
         Ok(cfg)
     }
@@ -1233,11 +1257,17 @@ impl Inner {
             let names = self.client_ca_names();
             let refs: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
             cfg = cfg.with_client_ca_names(&refs)?;
-            // Schemes of the CertificateRequest: the client list, failing
-            // that the general one (OpenSSL's `tls12_get_psigalgs`).
-            if let Some(list) = self.s.client_sigalgs.as_ref().or(self.s.sigalgs.as_ref()) {
-                cfg = cfg.with_client_signature_schemes(list)?;
+            if self.s.verify_mode & pha::VERIFY_POST_HANDSHAKE != 0 {
+                // TLS 1.3: certificate requested only by
+                // SSL_verify_client_post_handshake.
+                cfg = cfg.with_post_handshake_client_auth_only();
             }
+        }
+        // Schemes of a CertificateRequest (also after the handshake): the
+        // client list, failing that the general one (OpenSSL's
+        // `tls12_get_psigalgs`).
+        if let Some(list) = self.s.client_sigalgs.as_ref().or(self.s.sigalgs.as_ref()) {
+            cfg = cfg.with_client_signature_schemes(list)?;
         }
         if let (Some(cb), arg) = self.s.alpn_cb {
             cfg = cfg.with_alpn_selector(Arc::new(CbSelector {
@@ -1331,6 +1361,7 @@ impl Inner {
         let Some(c) = &mut self.conn else {
             return Ok(());
         };
+        let answers = pha::answers(c);
         let mut result = Ok(());
         loop {
             let n = c.c().read_tls(&self.inbuf);
@@ -1342,6 +1373,10 @@ impl Inner {
             if n == 0 || self.inbuf.is_empty() {
                 break;
             }
+        }
+        if pha::answers(c) != answers {
+            // Peer chain replaced by a post-handshake authentication.
+            self.clear_peer_certs();
         }
         self.collect_sessions();
         match result {
@@ -1446,10 +1481,15 @@ impl Inner {
         };
         let completion = self.verify_peer(&job.1, &job.2, job.3);
         let completion = self.defer_for_status(completion)?;
+        let answers = self.conn.as_ref().map(pha::answers);
         let r = self
             .conn
             .as_mut()
             .map_or(Ok(()), |c| c.c().complete_operation(completion));
+        if self.conn.as_ref().map(pha::answers) != answers {
+            // Post-handshake answer completed after its verification.
+            self.clear_peer_certs();
+        }
         match r {
             Ok(()) => Ok(true),
             Err(e) => Err(self.fatal(&e, func)),
@@ -1591,6 +1631,13 @@ impl Inner {
                 }
             };
             if done {
+                if goal == Goal::Read {
+                    // Best effort: answers produced while reading (post-
+                    // handshake authentication, KeyUpdate) leave now; a
+                    // transport that cannot take them is retried at the
+                    // next call.
+                    let _ = self.flush();
+                }
                 return Ok(());
             }
             if self.inbuf.is_empty() {
@@ -2459,7 +2506,9 @@ unsafe fn read_common(
         return Err(-1);
     };
     if num == 0 {
-        return Ok(0);
+        // A pending post-handshake authentication answer is processed first
+        // (`SSL_peek(s, buf, 0)` of mod_ssl).
+        return pha::read_nothing(x);
     }
     if buf.is_null() {
         raise_ssl(crate::err::reason::PASSED_NULL_PARAMETER, c"SSL_read", None);

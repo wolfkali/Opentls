@@ -415,6 +415,27 @@ impl TrustStore {
         self.dirs.push(dir.to_path_buf());
     }
 
+    /// Trusted certificates, in insertion order (`X509_STORE_get1_objects`;
+    /// hashed directories are not listed, as with OpenSSL before a lookup).
+    pub fn certificates(&self) -> impl Iterator<Item = &X509> {
+        self.certs.iter().map(|(_, c)| c)
+    }
+
+    /// Loaded CRLs, in insertion order.
+    pub fn crls(&self) -> impl Iterator<Item = &crate::Crl> {
+        self.crls.iter().map(|(_, c)| c)
+    }
+
+    /// Trusted certificates whose subject equals `name` (canonical
+    /// comparison), hashed directories included (`X509_STORE_CTX_get1_issuer`
+    /// candidates).
+    #[must_use]
+    pub fn by_subject_name(&self, name: &crate::name::Name<'_>) -> Vec<X509> {
+        crate::display::name_canonical(name)
+            .map(|c| self.by_subject(&c))
+            .unwrap_or_default()
+    }
+
     /// Content fingerprint: SHA-256 of the anchors, CRLs and hashed
     /// directory paths, in insertion order (each length-prefixed). Two
     /// stores built the same way share it, in any process; any addition

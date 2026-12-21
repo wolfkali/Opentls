@@ -75,6 +75,8 @@ use std::sync::Arc;
 /// forgotten).
 pub(crate) const MAX_SESSIONS: usize = 8;
 
+pub(crate) mod pha;
+
 /// Messages mode of the connection.
 enum Mode {
     /// QUIC, with the local transport parameters.
@@ -143,6 +145,39 @@ pub(crate) struct CertRequest {
     schemes: Vec<SignatureScheme>,
     /// Named authorities (DER `Name`, `certificate_authorities`).
     authorities: Vec<Vec<u8>>,
+}
+
+impl CertRequest {
+    /// Parameters of a received `CertificateRequest` (`signature_algorithms`
+    /// mandatory, `certificate_authorities` optional, other extensions
+    /// ignored, RFC 8446 §4.3.2).
+    fn from_message(cr: &CertificateRequest<'_>) -> Result<Self, Error> {
+        let sa = cr
+            .extensions
+            .get(typ::SIGNATURE_ALGORITHMS)
+            .ok_or(Error::protocol(
+                AlertDescription::MissingExtension,
+                "CertificateRequest without signature_algorithms",
+            ))?;
+        let schemes = ext::u16_list(sa, LenPrefix::U16)?
+            .into_iter()
+            .filter_map(SignatureScheme::from_u16)
+            .collect();
+        let authorities = cr
+            .extensions
+            .get(typ::CERTIFICATE_AUTHORITIES)
+            .map(ext::certificate_authorities)
+            .transpose()?
+            .unwrap_or_default()
+            .into_iter()
+            .map(<[u8]>::to_vec)
+            .collect();
+        Ok(Self {
+            context: cr.context.to_vec(),
+            schemes,
+            authorities,
+        })
+    }
 }
 
 /// Handshake after the `ServerHello`.
@@ -232,6 +267,8 @@ pub struct ClientConnection {
     ech_status: crate::ech::EchStatus,
     /// `retry_configs` received after an ECH refusal.
     ech_retry_configs: Option<Vec<u8>>,
+    /// Post-handshake authentication (RFC 8446 §4.6.2).
+    pha: pha::ClientPha,
 }
 
 impl core::fmt::Debug for ClientConnection {
@@ -481,6 +518,7 @@ impl ClientConnection {
             sessions: VecDeque::new(),
             ech_status: crate::ech::EchStatus::NotOffered,
             ech_retry_configs: None,
+            pha: pha::ClientPha::default(),
         };
         conn.info.trust_generation = conn.config.verifier.trust_generation();
         conn.core.key_log.clone_from(&conn.config.key_log);
@@ -541,6 +579,7 @@ impl ClientConnection {
             _ => {}
         }
         conn.core.client_random = wait.random;
+        conn.pha.offered = conn.offers_pha();
         conn.state = State::ServerHello(Box::new(conn.send_client_hello(wait, None, true)?));
         Ok(conn)
     }
@@ -555,6 +594,7 @@ impl ClientConnection {
         match &self.state {
             State::VerifyingCert(_) | State::Signing(_) => true,
             State::Tls12(s) => s.is_suspended(),
+            State::Connected => self.pha.signing.is_some(),
             _ => false,
         }
     }
@@ -580,12 +620,16 @@ impl ClientConnection {
                     })
             }
             State::Tls12(s) => s.pending_op(&self.info.peer_certs, &self.server_name),
+            State::Connected => self.pha.pending_op(),
             _ => None,
         }
     }
 
     /// Completes the deferred operation.
     fn complete(&mut self, completion: Completion) -> Result<(), Error> {
+        if matches!(self.state, State::Connected) {
+            return self.pha_complete(completion);
+        }
         match (&self.state, &completion) {
             (State::VerifyingCert(_), Completion::Verified(_))
             | (State::Signing(_), Completion::Signed(_)) => {}
@@ -810,6 +854,11 @@ impl ClientConnection {
             let protos: Vec<&[u8]> = cfg.alpn.iter().map(Vec::as_slice).collect();
             e.push_with(typ::ALPN, |w| ext::write_alpn(w, &protos))?;
         }
+        // post_handshake_auth: TLS 1.3, neither QUIC nor DTLS, never in
+        // the ClientHelloOuter (the inner one carries it).
+        if self.pha.offered && !outer {
+            e.push_empty(typ::POST_HANDSHAKE_AUTH)?;
+        }
         if let Some(q) = self.core.quic.as_ref().filter(|q| !q.dtls) {
             e.push_with(crate::quic::tls::TRANSPORT_PARAMETERS_EXT, |w| {
                 w.bytes(&q.local_params);
@@ -992,6 +1041,10 @@ impl ClientConnection {
             (State::Connected, HandshakeType::KeyUpdate) => {
                 let requested = msgs::decode_key_update(body)?;
                 self.core.key_update_received(requested)?;
+                State::Connected
+            }
+            (State::Connected, HandshakeType::CertificateRequest) => {
+                self.pha_request(&msg, body)?;
                 State::Connected
             }
             _ => return Err(Error::unexpected("unexpected handshake message")),
@@ -1417,31 +1470,7 @@ impl ClientConnection {
         if !cr.context.is_empty() {
             return Err(Error::illegal("non-empty CertificateRequest context"));
         }
-        let sa = cr
-            .extensions
-            .get(typ::SIGNATURE_ALGORITHMS)
-            .ok_or(Error::protocol(
-                AlertDescription::MissingExtension,
-                "CertificateRequest without signature_algorithms",
-            ))?;
-        let schemes = ext::u16_list(sa, LenPrefix::U16)?
-            .into_iter()
-            .filter_map(SignatureScheme::from_u16)
-            .collect();
-        let authorities = cr
-            .extensions
-            .get(typ::CERTIFICATE_AUTHORITIES)
-            .map(ext::certificate_authorities)
-            .transpose()?
-            .unwrap_or_default()
-            .into_iter()
-            .map(<[u8]>::to_vec)
-            .collect();
-        h.cert_request = Some(CertRequest {
-            context: cr.context.to_vec(),
-            schemes,
-            authorities,
-        });
+        h.cert_request = Some(CertRequest::from_message(&cr)?);
         h.transcript.add(msg)?;
         Ok(State::Certificate(h))
     }
@@ -1640,6 +1669,11 @@ impl ClientConnection {
         self.info.resumption = Some(f.ks.resumption_master_secret(&th_cf)?);
         self.core.set_write_app(f.client_ap, f.suite.aead())?;
         self.core.ccs_allowed = false;
+        if self.pha.offered {
+            // Handshake context of the post-handshake messages (RFC 8446
+            // §4.4: ClientHello ... client Finished).
+            self.pha.base = Some(f.transcript);
+        }
         Ok(State::Connected)
     }
 

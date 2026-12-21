@@ -46,6 +46,8 @@ pub mod typ {
     pub const PSK_KEY_EXCHANGE_MODES: u16 = 45;
     /// `certificate_authorities`.
     pub const CERTIFICATE_AUTHORITIES: u16 = 47;
+    /// `post_handshake_auth` (RFC 8446 §4.2.6, empty).
+    pub const POST_HANDSHAKE_AUTH: u16 = 49;
     /// `key_share`.
     pub const KEY_SHARE: u16 = 51;
     /// `renegotiation_info` (RFC 5746: signals only the refusal).
