@@ -739,6 +739,14 @@ impl OwnedBn {
         Self(new_from_be(be))
     }
 
+    /// New value with big-endian magnitude `be` and sign `neg` (zero is
+    /// never negative).
+    pub(crate) fn from_signed_be(be: &[u8], neg: bool) -> Self {
+        let mut b = Bignum::from_be(be);
+        b.neg = neg && !b.mag.is_empty();
+        Self(ffi::into_raw(b))
+    }
+
     /// C pointer (still owned).
     pub(crate) fn as_ptr(&self) -> *mut Bignum {
         self.0

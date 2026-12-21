@@ -6,8 +6,8 @@
  * - MD5_*, DES_*, one-shot SHA1: refused, outputs zeroed, error queued;
  * - DH_free: no-op; EVP_default_properties_enable_fips(1): fails;
  * - removed curves (P-521, secp256k1, P-224) and explicit EC parameters;
- * - EC_KEY_set_private_key outside [1, n-1]; EC_POINT_set_affine with
- *   unreduced coordinates;
+ * - EC_POINT_set_affine with unreduced coordinates (EC_KEY_set_private_key
+ *   accepts any value since decisions.md §1.29: policy_v1w8_ec_scalar.c);
  * - EVP_PKEY_assign of RSA < 2048 bits; DHKEM and RSA KEMs; CMAC keys;
  * - EVP_Cipher AEAD decryption with a wrong tag (fails at the data step).
  */
@@ -119,14 +119,6 @@ static void keys(void)
 {
     printf("== keys\n");
     EC_GROUP *g = EC_GROUP_new_by_curve_name(NID_X9_62_prime256v1);
-    EC_KEY *k = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
-    BIGNUM *zero = BN_new(), *n = NULL;
-    BN_zero(zero);
-    BN_hex2bn(&n, "FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551");
-    printf("set_private_key(0)=%d ", EC_KEY_set_private_key(k, zero));
-    errs("priv");
-    printf("set_private_key(n)=%d ", EC_KEY_set_private_key(k, n));
-    errs("priv");
     BIGNUM *pp = NULL, *y = BN_new();
     BN_hex2bn(&pp, "FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF");
     EC_POINT *pt = EC_POINT_new(g);
@@ -134,10 +126,7 @@ static void keys(void)
     printf("set_affine(x=p)=%d ", EC_POINT_set_affine_coordinates_GFp(g, pt, pp, y, NULL));
     errs("affine");
     EC_POINT_free(pt);
-    EC_KEY_free(k);
     EC_GROUP_free(g);
-    BN_free(zero);
-    BN_free(n);
     BN_free(pp);
     BN_free(y);
 

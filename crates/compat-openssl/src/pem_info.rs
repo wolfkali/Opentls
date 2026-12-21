@@ -227,16 +227,16 @@ unsafe fn info_step(
             out.push(core::mem::replace(cur, X509Info::empty()));
         }
         // SAFETY: contract forwarded.
-        let k =
-            match unsafe { crate::pem::decode_private(block, cb, u, c"PEM_X509_INFO_read_bio_ex") }
-            {
-                Block::Key(k) => k,
-                Block::Stop => return false,
-                Block::Skip => {
-                    raise!(lib::PEM, R_ASN1_LIB, c"PEM_X509_INFO_read_bio_ex");
-                    return false;
-                }
-            };
+        let k = match unsafe {
+            crate::pem::decode_private(block, cb, u, c"PEM_X509_INFO_read_bio_ex", 1)
+        } {
+            Block::Key(k) => k,
+            Block::Stop => return false,
+            Block::Skip => {
+                raise!(lib::PEM, R_ASN1_LIB, c"PEM_X509_INFO_read_bio_ex");
+                return false;
+            }
+        };
         cur.x_pkey = ffi::into_raw(X509Pkey {
             version: 0,
             enc_algor: core::ptr::null_mut(),

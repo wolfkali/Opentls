@@ -27,9 +27,15 @@
 //! ## Passwords
 //!
 //! `pem_password_cb` callback (buffer size 1024, like `PEM_BUFSIZE`), or
-//! string `u` (`PEM_def_callback`). Without either, OpenSSL reads the
-//! password from the terminal; OpenTLS does not: error
-//! `PEM routines::problems getting password` and an explicit text.
+//! string `u` (`PEM_def_callback`). Without either, the password is asked
+//! on the terminal through the default UI method, as OpenSSL
+//! (`PEM_def_callback`, decisions.md §1.29): prompt `Enter PEM pass
+//! phrase:` on `/dev/tty` with echo off (standard input and error when
+//! there is no terminal), answer kept in wiped memory; for writing, at
+//! least 4 characters and a second, verifying prompt. A failed read (no
+//! terminal and nothing on standard input) fails as OpenSSL: `UI
+//! routines::processing error`, `PEM routines::problems getting
+//! password`, then the cancellation errors of the caller.
 //!
 //! ## Errors
 //!
@@ -220,14 +226,114 @@ fn passphrase_cancelled(func: &CStr) {
     raise!(lib::PROV, PROV_R_UNABLE_TO_GET_PASSPHRASE, func);
 }
 
-/// No password source (OpenSSL would read the terminal).
-fn no_password_source(func: &CStr) {
-    raise!(
-        lib::PEM,
-        PEM_R_PROBLEMS_GETTING_PASSWORD,
-        func,
-        "no password callback or password string given (OpenTLS never reads a password from the terminal)"
-    );
+/// `PEM_def_callback` prompt (no `EVP_set_pw_prompt`).
+const DEF_PROMPT: &str = "Enter PEM pass phrase:";
+/// `MIN_LENGTH` of `pem_lib.c`: shortest password typed for encryption.
+const DEF_MIN_LENGTH: usize = 4;
+
+/// `PEM_def_callback` without user data: password typed on the terminal
+/// through the default UI method (`rwflag` 1: at least 4 characters,
+/// asked twice), at most `max` bytes. The failure is recorded (`PEM
+/// routines::problems getting password`, after the UI errors).
+fn def_prompt(rwflag: c_int, max: usize) -> Option<SecretBytes> {
+    let enc = rwflag != 0;
+    let min = if enc { DEF_MIN_LENGTH } else { 0 };
+    match crate::ui::read_pw(DEF_PROMPT, min, max, enc) {
+        Ok(pw) => Some(pw),
+        Err(_) => {
+            raise!(
+                lib::PEM,
+                PEM_R_PROBLEMS_GETTING_PASSWORD,
+                c"PEM_def_callback"
+            );
+            None
+        }
+    }
+}
+
+/// `PEM_def_callback`: copies the string `userdata` (at most `num` bytes,
+/// not NUL-terminated, as OpenSSL), or asks the password on the terminal
+/// (see the module documentation); length of the password, -1 on failure
+/// (`buf` then zeroed).
+///
+/// # Safety
+///
+/// `buf`: writable over `num` bytes; `userdata`: null or a C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PEM_def_callback(
+    buf: *mut c_char,
+    num: c_int,
+    rwflag: c_int,
+    userdata: *mut c_void,
+) -> c_int {
+    ffi::guard(-1, || {
+        let Ok(len) = usize::try_from(num) else {
+            return -1;
+        };
+        if buf.is_null() {
+            return -1;
+        }
+        let pw = if userdata.is_null() {
+            let Some(max) = len.checked_sub(1) else {
+                raise!(
+                    lib::PEM,
+                    PEM_R_PROBLEMS_GETTING_PASSWORD,
+                    c"PEM_def_callback"
+                );
+                return -1;
+            };
+            match def_prompt(rwflag, max) {
+                Some(pw) => {
+                    // NUL-terminated, as `EVP_read_pw_string_min` leaves it.
+                    let mut out = SecretBytes::zeroed(pw.len() + 1);
+                    if let Some(d) = out.expose_secret_mut().get_mut(..pw.len()) {
+                        d.copy_from_slice(pw.expose_secret());
+                    }
+                    // SAFETY: `buf` writable over `num > pw.len()` bytes
+                    // (contract; `max = num - 1`).
+                    unsafe { ffi::write(buf.cast(), out.expose_secret()) };
+                    return c_int::try_from(pw.len()).unwrap_or(-1);
+                }
+                None => {
+                    // SAFETY: `buf` writable over `num` bytes (contract).
+                    unsafe { ffi::write(buf.cast(), &vec![0u8; len]) };
+                    return -1;
+                }
+            }
+        } else {
+            // SAFETY: `userdata` is a C string (contract); read up to its
+            // NUL or `num` bytes.
+            unsafe { string_password(userdata, len) }
+        };
+        // SAFETY: `buf` writable over `num ≥ pw.len()` bytes (contract).
+        unsafe { ffi::write(buf.cast(), pw.expose_secret()) };
+        c_int::try_from(pw.len()).unwrap_or(-1)
+    })
+}
+
+/// Password given as the C string `u` (`PEM_def_callback` with user
+/// data): at most `max` bytes, read one by one up to the NUL (never beyond
+/// the bound).
+///
+/// # Safety
+///
+/// `u`: non-null C string (or at least `max` readable bytes).
+unsafe fn string_password(u: *mut c_void, max: usize) -> SecretBytes {
+    let base = u.cast_const().cast::<u8>();
+    let mut pw = SecretBytes::zeroed(max);
+    let mut n = 0;
+    for (i, slot) in pw.expose_secret_mut().iter_mut().enumerate() {
+        // SAFETY: (a) `u` non-null, alignment 1; (b) `i` goes neither past
+        // the terminator of the C string promised by the caller (the loop
+        // stops at the first NUL) nor past `max`; (c) read only.
+        let c = unsafe { base.wrapping_add(i).read() };
+        if c == 0 {
+            break;
+        }
+        *slot = c;
+        n += 1;
+    }
+    SecretBytes::from_slice(pw.expose_secret().get(..n).unwrap_or_default())
 }
 
 /// Policy refusal for the name `what` (rule `rule`).
@@ -255,56 +361,39 @@ pub(crate) fn policy_error(func: &CStr, what: &str, e: &FsError) -> bool {
 // Passwords
 // ---------------------------------------------------------------------------
 
-/// Failure to obtain a password.
-enum PwError {
-    /// Callback failure (negative code or longer than the buffer).
-    Cancelled,
-    /// Neither callback nor string.
-    NoSource,
-}
+/// Failure to obtain a password (callback failure: negative code or
+/// longer than the buffer; or no answer on the terminal).
+struct Cancelled;
 
-/// Password from a callback or from the string `u` (`PEM_def_callback`).
+/// Password from a callback, from the string `u`, or typed on the
+/// terminal (`PEM_def_callback`).
 ///
 /// # Safety
 ///
-/// `cb`: valid C callback; `u`: callback data, or C string if `cb` is
-/// null.
-unsafe fn ask(cb: PemPasswordCb, u: *mut c_void, rwflag: c_int) -> Result<SecretBytes, PwError> {
+/// `cb`: valid C callback; `u`: callback data, or null or a C string if
+/// `cb` is null.
+unsafe fn ask(cb: PemPasswordCb, u: *mut c_void, rwflag: c_int) -> Result<SecretBytes, Cancelled> {
     if let Some(cb) = cb {
         let mut buf = SecretBytes::zeroed(PEM_BUFSIZE);
         let size = c_int::try_from(PEM_BUFSIZE).unwrap_or(0);
         // SAFETY: caller's callback, buffer of `PEM_BUFSIZE` writable
         // bytes (`pem_password_cb` contract).
         let n = unsafe { cb(buf.expose_secret_mut().as_mut_ptr().cast(), size, rwflag, u) };
-        let n = usize::try_from(n).map_err(|_| PwError::Cancelled)?;
-        let pw = buf.expose_secret().get(..n).ok_or(PwError::Cancelled)?;
+        let n = usize::try_from(n).map_err(|_| Cancelled)?;
+        let pw = buf.expose_secret().get(..n).ok_or(Cancelled)?;
         return Ok(SecretBytes::from_slice(pw));
     }
     if u.is_null() {
-        return Err(PwError::NoSource);
+        // `PEM_def_callback` without data: the terminal (the terminating
+        // NUL of OpenSSL's buffer is not counted).
+        return def_prompt(rwflag, PEM_BUFSIZE - 1).ok_or(Cancelled);
     }
-    // Like `PEM_def_callback`: at most `PEM_BUFSIZE` bytes, read one by one
-    // up to the NUL (never beyond the bound).
-    let base = u.cast_const().cast::<u8>();
-    let mut pw = SecretBytes::zeroed(PEM_BUFSIZE);
-    let mut n = 0;
-    for (i, slot) in pw.expose_secret_mut().iter_mut().enumerate() {
-        // SAFETY: (a) `u` non-null, alignment 1; (b) `i` goes neither past
-        // the terminator of the C string promised by the caller (the loop
-        // stops at the first NUL) nor past `PEM_BUFSIZE`; (c) read only.
-        let c = unsafe { base.wrapping_add(i).read() };
-        if c == 0 {
-            break;
-        }
-        *slot = c;
-        n += 1;
-    }
-    Ok(SecretBytes::from_slice(
-        pw.expose_secret().get(..n).unwrap_or_default(),
-    ))
+    // SAFETY: `u` non-null C string (contract).
+    Ok(unsafe { string_password(u, PEM_BUFSIZE) })
 }
 
-/// Write password: callback, else `kstr`, else string `u`.
+/// Write password: callback, else `kstr`, else string `u`, else the
+/// terminal.
 /// `Ok(None)`: negative `klen` (OpenSSL then fails without an error).
 ///
 /// # Safety
@@ -315,7 +404,6 @@ unsafe fn write_password(
     klen: c_int,
     cb: PemPasswordCb,
     u: *mut c_void,
-    func: &CStr,
 ) -> Result<Option<SecretBytes>, ()> {
     if cb.is_none() && !kstr.is_null() {
         // SAFETY: `kstr` readable over `klen` bytes (contract).
@@ -326,12 +414,8 @@ unsafe fn write_password(
     // lengths, exclusive access for the call) covers that of `ask`.
     match unsafe { ask(cb, u, 1) } {
         Ok(p) => Ok(Some(p)),
-        Err(PwError::Cancelled) => {
+        Err(Cancelled) => {
             passphrase_cancelled(c"p8info_to_encp8");
-            Err(())
-        }
-        Err(PwError::NoSource) => {
-            no_password_source(func);
             Err(())
         }
     }
@@ -393,7 +477,10 @@ fn public_to_pkey(k: PublicKey, func: &CStr) -> Block {
     from_store_public(k, func).map_or(Block::Stop, Block::Key)
 }
 
-/// Decodes a private key block.
+/// Decodes a private key block. The password of an encrypted key is
+/// asked up to `tries` times while the callback (or the terminal) fails:
+/// OpenSSL 4.0's `PEM_read_bio_PrivateKey` asks once per candidate
+/// decoder, i.e. twice (a wrong password is not asked again).
 ///
 /// # Safety
 ///
@@ -403,6 +490,7 @@ pub(crate) unsafe fn decode_private(
     cb: PemPasswordCb,
     u: *mut c_void,
     func: &CStr,
+    tries: usize,
 ) -> Block {
     if b.is_legacy_encrypted() {
         policy(
@@ -425,23 +513,26 @@ pub(crate) unsafe fn decode_private(
             return Block::Stop;
         }
         Label::EncryptedPrivateKey => {
-            // SAFETY: (a)–(c) the pointer arguments come unchanged from this
-            // function's caller: its `# Safety` contract (pointers null or
-            // valid for their lengths, exclusive access for the call) covers
-            // that of `ask`.
-            let pw = match unsafe { ask(cb, u, 0) } {
+            let mut got = Err(Cancelled);
+            for _ in 0..tries.max(1) {
+                // SAFETY: (a)–(c) the pointer arguments come unchanged from
+                // this function's caller: its `# Safety` contract (pointers
+                // null or valid for their lengths, exclusive access for the
+                // call) covers that of `ask`.
+                got = unsafe { ask(cb, u, 0) };
+                if got.is_ok() {
+                    break;
+                }
+            }
+            let pw = match got {
                 Ok(p) => p,
-                Err(PwError::Cancelled) => {
+                Err(Cancelled) => {
                     passphrase_cancelled(c"ossl_epki2pki_der_decode");
                     raise!(
                         lib::PEM,
                         PEM_R_BAD_PASSWORD_READ,
                         c"pem_read_bio_key_legacy"
                     );
-                    return Block::Stop;
-                }
-                Err(PwError::NoSource) => {
-                    no_password_source(func);
                     return Block::Stop;
                 }
             };
@@ -528,7 +619,7 @@ unsafe fn read_key(
                 // this function's caller: its `# Safety` contract (pointers
                 // null or valid for their lengths, exclusive access for the
                 // call) covers that of `decode_private`.
-                Want::Private => unsafe { decode_private(&block, cb, u, func) },
+                Want::Private => unsafe { decode_private(&block, cb, u, func, 2) },
                 Want::Public => decode_public(&block, func),
             };
             match r {
@@ -755,7 +846,7 @@ unsafe fn write_pkcs8(
             // function's caller: its `# Safety` contract (pointers null or
             // valid for their lengths, exclusive access for the call) covers
             // that of `write_password`.
-            let pw = match unsafe { write_password(kstr, klen, cb, u, func) } {
+            let pw = match unsafe { write_password(kstr, klen, cb, u) } {
                 Ok(Some(p)) => p,
                 _ => return 0,
             };

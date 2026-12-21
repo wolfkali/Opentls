@@ -10,10 +10,14 @@
 //! (`d2i_ECPKParameters` of a `specifiedCurve`) are refused (CLAUDE.md
 //! §0.2). DER of `ECDSA_SIG` and `ECPKParameters`: `formats-store`.
 //!
-//! Deviations from OpenSSL: `EC_KEY_set_private_key` refuses a scalar
-//! outside `[1, n − 1]` (OpenSSL accepts any value);
-//! `EC_POINT_set_affine_coordinates_GFp` refuses coordinates `≥ p`
-//! (OpenSSL reduces them first).
+//! `EC_KEY_set_private_key` stores any value, as OpenSSL (decisions.md
+//! §1.29); the scalar is checked (`1 ≤ d < n`, constant time) when the key
+//! is used: an `EC_KEY` whose scalar is out of range gives an `EVP_PKEY`
+//! without a usable private key, so signing, ECDH and the private-key
+//! checks fail (OpenSSL signs with such a scalar).
+//!
+//! Deviation from OpenSSL: `EC_POINT_set_affine_coordinates_GFp` refuses
+//! coordinates `≥ p` (OpenSSL reduces them first).
 
 use core::ffi::{CStr, c_char, c_int, c_long, c_uchar, c_void};
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -41,8 +45,6 @@ const EC_R_INVALID_FORM: c_int = 104;
 const EC_R_POINT_AT_INFINITY: c_int = 106;
 /// `EC_R_POINT_IS_NOT_ON_CURVE`.
 const EC_R_POINT_IS_NOT_ON_CURVE: c_int = 107;
-/// `EC_R_INVALID_PRIVATE_KEY`.
-const EC_R_INVALID_PRIVATE_KEY: c_int = 123;
 /// `EC_R_UNKNOWN_GROUP`.
 const EC_R_UNKNOWN_GROUP: c_int = 129;
 /// `ERR_R_EC_LIB`.
@@ -595,7 +597,8 @@ impl EcKey {
         }
     }
 
-    /// Curve, private scalar (big-endian) and public point.
+    /// Curve, private scalar (big-endian magnitude; `None` if absent or
+    /// negative: a negative value is never a valid scalar) and public point.
     pub(crate) fn parts(
         &self,
     ) -> (
@@ -604,8 +607,11 @@ impl EcKey {
         Option<EcPoint>,
     ) {
         let d = self.d.as_ref().map(|b| {
-            let (mut v, _) = b.value();
-            let s = crypto_core::secret::SecretBytes::from_slice(&v);
+            let (mut v, neg) = b.value();
+            // A negative scalar is kept by `EC_KEY_set_private_key` (as
+            // OpenSSL) but never handed out as key material: the zero
+            // scalar takes its place and is refused at use.
+            let s = crypto_core::secret::SecretBytes::from_slice(if neg { &[] } else { &v });
             crate::bn::wipe_vec(&mut v);
             s
         });
@@ -705,16 +711,16 @@ pub unsafe extern "C" fn EC_KEY_get0_public_key(k: *const EcKey) -> *const EcPoi
     })
 }
 
-/// `EC_KEY_set_private_key`: copy of `priv` after validation
-/// (`1 ≤ d < n`, constant time); `priv` null clears the scalar and returns
-/// 0, like OpenSSL.
+/// `EC_KEY_set_private_key`: copy of `priv` (any value, as OpenSSL 4.0:
+/// the range `1 ≤ d < n` is checked when the key is used, see the module
+/// documentation); `priv` null clears the scalar and returns 0, like
+/// OpenSSL.
 ///
 /// # Safety
 ///
 /// `k`: valid key; `priv_`: null or a valid `BIGNUM`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn EC_KEY_set_private_key(k: *mut EcKey, priv_: *const Bignum) -> c_int {
-    const FUNC: &CStr = c"EC_KEY_set_private_key";
     ffi::guard(0, || {
         // SAFETY: (a) null (gives `None`) or a live key (C contract); (b)
         // valid; (c) exclusive for the call.
@@ -726,14 +732,9 @@ pub unsafe extern "C" fn EC_KEY_set_private_key(k: *mut EcKey, priv_: *const Big
             key.d = None;
             return 0;
         };
-        let ok = !neg && crypto_core::ec::check_private_scalar(key.group.curve, &d).is_ok();
-        if ok {
-            key.d = Some(OwnedBn::from_be(&d));
-        } else {
-            raise!(lib::EC, EC_R_INVALID_PRIVATE_KEY, FUNC);
-        }
+        key.d = Some(OwnedBn::from_signed_be(&d, neg));
         crate::bn::wipe_vec(&mut d);
-        c_int::from(ok)
+        1
     })
 }
 

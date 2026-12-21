@@ -24,8 +24,6 @@ OSSL_EC_curve_nid2name(1)=NULL
 d2i_ECPKParameters(P-521)=NULL [d2i] {error:0308010C:digital envelope routines::unsupported|curve outside the base (P-224 / P-521 / secp256k1 / Brainpool / Ed25519ctx / Ed25519ph / Ed448ph) is prohibited by the OpenTLS security policy: curve or signature variant removed from OpenTLS (out of scope); use P-256, P-384, X25519, X448, Ed25519 or Ed448}
 d2i_ECPKParameters(explicit)=NULL [d2i] {error:0308010C:digital envelope routines::unsupported|explicit EC parameters is prohibited by the OpenTLS security policy: explicit or implicit curve parameters are refused (CLAUDE.md §0.2); use a named curve (P-256, P-384)}
 == keys
-set_private_key(0)=0 [priv] {error:0800007B:elliptic curve routines::invalid private key|}
-set_private_key(n)=0 [priv] {error:0800007B:elliptic curve routines::invalid private key|}
 set_affine(x=p)=0 [affine] {error:0800006B:elliptic curve routines::point is not on curve|}
 RSA_bits=1024 assign(RSA-1024)=0 [assign] {error:0308010C:digital envelope routines::unsupported|RSA < 2048 bits is prohibited by the OpenTLS security policy: RSA keys shorter than 2048 bits are too weak}
 assign(DH)=0 [assign] {error:0308010C:digital envelope routines::unsupported|DH (finite-field Diffie-Hellman) is prohibited by the OpenTLS security policy: finite-field Diffie-Hellman removed from OpenTLS; use X25519, X448, ECDH P-256/384 or a hybrid ML-KEM group}

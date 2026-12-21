@@ -5,7 +5,7 @@ aes-128-wrap: cipher=non-NULL write=0 written=0 [aes-128-wrap] {error:0308010C:d
 chacha20-poly1305: cipher=non-NULL write=0 written=0 [chacha20-poly1305] {error:0308010C:digital envelope routines::unsupported|ChaCha20-Poly1305 cannot encrypt a private key: PBES2 with AES-128/192/256-CBC only}
 aes-256-cbc: cipher=non-NULL write=1 written=302 [aes-256-cbc]
 traditional+enc=0 [traditional+enc] {error:0308010C:digital envelope routines::unsupported|traditional PEM encryption (Proc-Type: 4,ENCRYPTED, EVP_BytesToKey) (MD5) is prohibited by the OpenTLS security policy: broken hash function (practical collisions); use SHA-256/384/512 or SHA3-256/384/512}
-no password source=0 [no password source] {error:0480006D:PEM routines::problems getting password|no password callback or password string given (OpenTLS never reads a password from the terminal)}
+no password source=0 [no password source] {error:0480006D:PEM routines::problems getting password|} {error:07880109:common libcrypto routines::interrupted or cancelled|} {error:1C80009F:Provider routines::unable to get passphrase|}
 written=0
 == AES-CBC outside PBES2
 EVP_aes_256_cbc init=0 [init] {error:0308010C:digital envelope routines::unsupported|AES-256-CBC (unauthenticated cipher mode (CBC, CTS, CTR, CFB, OFB, XTS)) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
@@ -17,7 +17,7 @@ pbes1-3des=NULL [pbes1-3des] {error:0308010C:digital envelope routines::unsuppor
 pbes2-3des=NULL [pbes2-3des] {error:0308010C:digital envelope routines::unsupported|DES / 3DES is prohibited by the OpenTLS security policy: weak block cipher (56-bit key or 64-bit block, Sweet32); use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
 proc-type=NULL [proc-type] {error:0308010C:digital envelope routines::unsupported|traditional PEM encryption (Proc-Type: 4,ENCRYPTED, EVP_BytesToKey) (MD5) is prohibited by the OpenTLS security policy: broken hash function (practical collisions); use SHA-256/384/512 or SHA3-256/384/512}
 dsa=NULL [dsa] {error:0308010C:digital envelope routines::unsupported|DSA is prohibited by the OpenTLS security policy: DSA is withdrawn for signature generation by FIPS 186-5; use ECDSA, EdDSA or ML-DSA}
-no password source=NULL [no password source] {error:0480006D:PEM routines::problems getting password|no password callback or password string given (OpenTLS never reads a password from the terminal)}
+no password source=NULL [no password source] {error:0480006D:PEM routines::problems getting password|} {error:0480006D:PEM routines::problems getting password|} {error:07880109:common libcrypto routines::interrupted or cancelled|} {error:1C80009F:Provider routines::unable to get passphrase|} {error:04800068:PEM routines::bad password read|}
 rsa-1024=NULL [rsa-1024] {error:0308010C:digital envelope routines::unsupported|RSA < 2048 bits is prohibited by the OpenTLS security policy: RSA keys shorter than 2048 bits are too weak}
 rsa-pss=key [rsa-pss]
 == d2i types
