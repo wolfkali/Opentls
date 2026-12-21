@@ -101,11 +101,11 @@ machine: run them on the same programs once they are
 | Memory | `CRYPTO_malloc/zalloc/realloc/free`, `CRYPTO_clear_free/clear_realloc`, `CRYPTO_strdup/strndup/memdup`, `OPENSSL_cleanse`, `CRYPTO_memcmp` |
 | Version | `OPENSSL_init_crypto`, `OPENSSL_cleanup`, `OpenSSL_version(_num)`, `OPENSSL_version_major/minor/patch/pre_release/build_metadata` |
 | Randomness | `RAND_bytes(_ex)`, `RAND_priv_bytes(_ex)`, `RAND_status`, `RAND_poll`, `RAND_seed`, `RAND_add` |
-| Digests | `EVP_MD_fetch/free/up_ref`, `EVP_get_digestbyname`, `EVP_sha256/384/512`, `EVP_sha3_256/384/512`, `EVP_shake128/256`, `EVP_MD_get_size/block_size/type/pkey_type/flags/0_name/0_description`, `EVP_MD_xof`, `EVP_MD_is_a`, `EVP_MD_names_do_all`, `EVP_MD_CTX_new/free/reset/copy(_ex)/dup/md/get0_md/get1_md/get_size_ex/set_flags/clear_flags/test_flags`, `EVP_DigestInit(_ex/_ex2)`, `EVP_DigestUpdate`, `EVP_DigestFinal(_ex)`, `EVP_DigestFinalXOF`, `EVP_Digest`, `EVP_Q_digest` |
+| Digests | `EVP_MD_fetch/free/up_ref`, `EVP_get_digestbyname`, `EVP_sha256/384/512`, `EVP_sha1` (plain digest only, decisions.md §1.29), `EVP_sha3_256/384/512`, `EVP_shake128/256`, `EVP_MD_get_size/block_size/type/pkey_type/flags/0_name/0_description`, `EVP_MD_xof`, `EVP_MD_is_a`, `EVP_MD_names_do_all`, `EVP_MD_CTX_new/free/reset/copy(_ex)/dup/md/get0_md/get1_md/get_size_ex/set_flags/clear_flags/test_flags`, `EVP_DigestInit(_ex/_ex2)`, `EVP_DigestUpdate`, `EVP_DigestFinal(_ex)`, `EVP_DigestFinalXOF`, `EVP_Digest`, `EVP_Q_digest` |
 | HMAC | `HMAC`, `HMAC_CTX_new/free/reset/copy/get_md/set_flags`, `HMAC_Init(_ex)`, `HMAC_Update`, `HMAC_Final`, `HMAC_size` |
 | KDF | `PKCS5_PBKDF2_HMAC` |
 | Parameters | `OSSL_PARAM_construct_int/uint/long/ulong/int32/uint32/int64/uint64/size_t/utf8_string/octet_string/end` |
-| Explicit rejections | `EVP_md4`, `EVP_md5`, `EVP_md5_sha1`, `EVP_sha1`, `EVP_sha224`, `EVP_sha512_224`, `EVP_sha512_256`, `EVP_sha3_224`, `EVP_ripemd160`, `EVP_blake2b512`, `EVP_blake2s256`, `EVP_whirlpool`, `EVP_md_null`, `PKCS5_PBKDF2_HMAC_SHA1` |
+| Explicit rejections | `EVP_md4`, `EVP_md5`, `EVP_md5_sha1`, `EVP_sha224`, `EVP_sha512_224`, `EVP_sha512_256`, `EVP_sha3_224`, `EVP_ripemd160`, `EVP_blake2b512`, `EVP_blake2s256`, `EVP_whirlpool`, `EVP_md_null`, `PKCS5_PBKDF2_HMAC_SHA1` |
 
 OpenSSL 4.0 behaviours reproduced (found by probing, then checked by the
 differential test):
@@ -490,7 +490,7 @@ Intended deviations of this lot, checked by `policy_lot8a.c`:
 
 | Point | OpenSSL 4.0.3 | OpenTLS |
 |---|---|---|
-| `X509_sign` / `EVP_DigestSignInit` with `EVP_sha1()`, `EVP_md5()`… | signs | explicit rejection; refused constructors return an unusable object (never `NULL`, which would mean "default digest" and silently sign with SHA-256) |
+| `X509_sign` / `EVP_DigestSignInit` with `EVP_sha1()`, `EVP_md5()`… | signs | explicit rejection; refused constructors return an unusable object (never `NULL`, which would mean "default digest" and silently sign with SHA-256); `EVP_sha1()` is a usable plain digest since decisions.md §1.29, refused here at use |
 | `subjectKeyIdentifier = hash` | SHA-1 | RFC 7093 (truncated SHA-256, §1.11); `hash:sha1` gives OpenSSL's value |
 | `ASN1:` (generic value described for `asn1gen`) | accepted | refused (`asn1gen` removed, §1.12); `DER:` still accepted |
 | Described but unprovided extensions (`tlsfeature`, `sbgp-*`…) | provided | explicit rejection |
@@ -583,8 +583,9 @@ Through `pki_x509::ocsp` (strict DER, no network transport, CLAUDE.md
 SHA-1 and SHA-256 `CertID`s, with and without the signer certificate;
 identical output). `OCSP_cert_to_id(NULL, …)` gives a SHA-1 `CertID` as
 OpenSSL: it only serves to find a certificate in a received response, whose
-identifier the responder chose (decisions.md §1.11, case 3). Deviation,
-`policy_ocsp.c`: `OCSP_cert_to_id(EVP_sha1(), …)` is refused (pass `NULL`).
+identifier the responder chose (decisions.md §1.11, case 3).
+`OCSP_cert_to_id(EVP_sha1(), …)` gives the same `CertID` (decisions.md
+§1.29; it was refused before, `libcrypto_v1w7_sha1.c`).
 Not provided: building requests and responses (`OCSP_REQUEST_*`,
 `OCSP_request_add0_id`, `OCSP_basic_sign`…), `OCSP_sendreq_*` (network).
 
@@ -1223,7 +1224,7 @@ The build script now also exports the `i2a_` / `a2i_` prefixes
 
 | Call | OpenSSL | OpenTLS |
 |---|---|---|
-| `X509_NAME_digest(…, EVP_sha1(), …)` (nginx session id context) | SHA-1 digest | 0, `EVP_R_UNSUPPORTED` with the SHA-1 policy text (CLAUDE.md §0.2); other digests are accepted |
+| ~~`X509_NAME_digest(…, EVP_sha1(), …)`~~ | SHA-1 digest | accepted since decisions.md §1.29 (see "v1 targets: SHA-1 plain digest") |
 | `OBJ_create` of a new object (mod_ssl `id-on-dnsSRV` on older OpenSSL) | registers a NID | 0, `ERR_R_UNSUPPORTED` ("object registration is not provided by OpenTLS (static OpenSSL 4.0 object table)"); an existing name or OID gives `OBJ_R_OID_EXISTS` as OpenSSL (`id-on-dnsSRV` is already NID 1210) |
 
 ### Deviations
@@ -1436,3 +1437,52 @@ session DER; TLS 1.2 session identifiers).
   recorded only.
 - `SSL_get1_builtin_sigalgs` lists the active-core schemes only (no SHA-1,
   PKCS#1 in TLS 1.3, P-521, brainpool, DSA).
+
+## v1 targets: SHA-1 plain digest (2026-12-21)
+
+decisions.md §1.29, first bullet (fifth bounded §1.11 exception): nginx
+derives its session id context from `EVP_DigestInit_ex(EVP_sha1())`,
+`X509_digest` and `X509_NAME_digest` and stops at startup if they fail.
+
+Implemented (`digest.rs`, differential test `libcrypto_v1w7_sha1.c`,
+identical to OpenSSL 4.0):
+
+- `EVP_sha1()`, `EVP_MD_fetch(…, "SHA1" / "SHA-1" / "SSL3-SHA1" /
+  "1.3.14.3.2.26", …)` and `EVP_get_digestbyname` (same names plus
+  `RSA-SHA1`, `sha1WithRSAEncryption`, `RSA-SHA1-2`, which return
+  `EVP_sha1()` as OpenSSL) give a usable `EVP_MD`: size 20, block 64,
+  `NID_sha1` (64), pkey type 65 (legacy object) or 0 (fetched), flags
+  `EVP_MD_FLAG_DIGALGID_ABSENT`, name `SHA1`, description `sha1`.
+- Accepted for plain hashing only: `EVP_Digest`, `EVP_Q_digest`,
+  `EVP_DigestInit(_ex/_ex2)` / `Update` / `Final(_ex)`,
+  `EVP_MD_CTX_copy(_ex)` / `dup`, `X509_digest`, `X509_NAME_digest`,
+  `X509_pubkey_digest`, `OCSP_cert_to_id` (same `CertID` as `NULL`), and
+  `X509_REQ_digest` (same `EVP_Digest` path, not in the differential
+  test). The computation goes through
+  `crypto_core::sha1_id::Sha1IdHasher` (`Sha1Use::CAbiDigest`); SHA-1 is
+  still not a `DigestAlgorithm`.
+- `EVP_MD_is_a` on a legacy object (`EVP_sha1()`, `EVP_sha256()`…) now
+  matches the object table names only (short name, long name, OID), as
+  OpenSSL: `EVP_MD_is_a(EVP_sha256(), "SHA2-256")` is 0.
+
+Refused at use (`policy_v1w7_sha1.c`, `policy_libssl_v1w7_sha1.c`), with
+the §1.11 policy text (`EVP_R_UNSUPPORTED`, then the consumer's own
+OpenSSL error such as `invalid digest`): `EVP_DigestSignInit(_ex)` /
+`EVP_DigestVerifyInit(_ex)` (EC, RSA, HMAC keys from
+`EVP_PKEY_new_mac_key`), `EVP_PKEY_CTX_set_signature_md`,
+`EVP_PKEY_CTX_set_rsa_mgf1_md`, `EVP_PKEY_CTX_set_rsa_oaep_md`,
+`EVP_PKEY_CTX_set_rsa_pss_keygen_md`, `X509_sign`, `X509_REQ_sign`,
+`X509_ALGOR_set_md` (no new SHA-1 `AlgorithmIdentifier`), `HMAC`,
+`HMAC_Init_ex` (HMAC-SHA1 text), `EVP_MAC` HMAC with `digest=SHA1`,
+`PKCS5_PBKDF2_HMAC` (PBKDF2-HMAC-SHA1 text), `PKCS5_PBKDF2_HMAC_SHA1`,
+`EVP_PKEY_CTX_set_hkdf_md`, `EVP_KDF` HKDF / PBKDF2 / TLS13-KDF with
+`digest=SHA1` (TLS1-PRF, X963KDF, SSKDF, KBKDF, SSHKDF, PKCS12KDF are not
+provided at all), the one-shot `SHA1()` (§1.28). TLS signature algorithm
+lists: SHA-1 schemes are filtered out and never offered (a list of SHA-1
+schemes only is refused). `opentls dgst -sha1` stays refused.
+
+Not provided: `ASN1_item_digest` (listed by §1.29, but OpenTLS has no
+`ASN1_ITEM` support and no target program imports it); `X509_CRL_sign`,
+`OCSP_basic_sign`, `PKCS12_set_mac`, `EVP_SignFinal` are not exported, so
+they cannot receive SHA-1.
+

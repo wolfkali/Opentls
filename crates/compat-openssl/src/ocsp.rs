@@ -10,7 +10,8 @@
 //! response received from a responder, which chose the identifier
 //! (decisions.md §1.11, case 3: OCSP `CertID` required by the peer; building
 //! requests is not provided). An explicit digest must be an accepted one
-//! (`EVP_sha256()`…); `EVP_sha1()` is refused (pass `NULL`). Building
+//! (`EVP_sha256()`…); `EVP_sha1()` gives the same SHA-1 identifier as
+//! `NULL` (decisions.md §1.29). Building
 //! requests and responses is not provided.
 
 use core::ffi::{CStr, c_char, c_int, c_long, c_uchar, c_ulong};
@@ -622,8 +623,8 @@ pub unsafe extern "C" fn OCSP_check_validity(
 }
 
 /// `OCSP_cert_to_id`: identifier of `subject` (issuer only when `NULL`)
-/// issued by `issuer`; `dgst` `NULL`: SHA-1 identifier (module
-/// documentation).
+/// issued by `issuer`; `dgst` `NULL` or `EVP_sha1()`: SHA-1 identifier
+/// (module documentation).
 ///
 /// # Safety
 ///
@@ -636,8 +637,15 @@ pub unsafe extern "C" fn OCSP_cert_to_id(
     issuer: *const X509,
 ) -> *mut OcspCertId {
     ffi::guard(core::ptr::null_mut(), || {
-        let Ok(md) = crate::digest::optional(dgst, c"OCSP_cert_to_id") else {
-            return core::ptr::null_mut();
+        // `EVP_sha1()` explicitly: the same SHA-1 identifier as `NULL`
+        // (§1.11 case 3, decisions.md §1.29).
+        let md = if crate::digest::is_sha1(dgst) {
+            None
+        } else {
+            let Ok(md) = crate::digest::optional(dgst, c"OCSP_cert_to_id") else {
+                return core::ptr::null_mut();
+            };
+            md
         };
         // SAFETY: (a)–(c) `issuer`, `subject`: null or live certificates
         // (C contract), shared borrows.

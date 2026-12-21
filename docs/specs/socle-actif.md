@@ -65,7 +65,8 @@ SHA-1 **is not a security use** of the base. It is kept only in an **API dedicat
 1. `CApath` index / subject hash (`x509 -hash`);
 2. reading and comparing an **existing** SKI;
 3. OCSP `CertID` when the peer or responder requires it;
-4. display and compatibility fingerprints.
+4. display and compatibility fingerprints;
+5. plain digest in the C ABI (`decisions.md` §1.29): `EVP_sha1()` / `EVP_MD_fetch("SHA1")` with `EVP_Digest*`, `X509_digest`, `X509_NAME_digest`, `X509_pubkey_digest` (nginx session id context), computed through `Sha1Use::CAbiDigest`; every signature, MAC, KDF, MGF1/OAEP and TLS consumer still refuses it.
 
 Forbidden for: signatures, certificates, CSRs, CRLs, OCSP responses, HMAC/KDF/PRF, any new emission and any security decision.
 

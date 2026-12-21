@@ -1,8 +1,9 @@
 /*
- * Policy (OpenTLS only, compared with policy_ocsp.expected): an explicit
- * SHA-1 digest is refused by OCSP_cert_to_id (OpenSSL accepts it); the
- * default (NULL) keeps OpenSSL's SHA-1 CertID, an identifier chosen by the
- * responder (decisions.md §1.11, case 3), and SHA-256 is accepted.
+ * Policy (OpenTLS only, compared with policy_ocsp.expected): the default
+ * (NULL) keeps OpenSSL's SHA-1 CertID, an identifier chosen by the
+ * responder (decisions.md §1.11, case 3), and SHA-256 is accepted. An
+ * explicit EVP_sha1() gives the same CertID as NULL (decisions.md §1.29,
+ * compared with OpenSSL in libcrypto_v1w7_sha1.c).
  */
 #include <stdio.h>
 #include <openssl/bio.h>
@@ -64,7 +65,6 @@ int main(void)
     X509 *ca = cert_of(CA_PEM), *good = cert_of(GOOD_PEM);
     try_md("default", NULL, good, ca);
     try_md("SHA-256", EVP_sha256(), good, ca);
-    try_md("SHA-1", EVP_sha1(), good, ca);
     try_md("issuer only, default", NULL, NULL, ca);
     X509_free(ca);
     X509_free(good);

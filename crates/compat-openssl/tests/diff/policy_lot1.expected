@@ -8,8 +8,6 @@ ctor[2] null=0
   error:0308010C:digital envelope routines::unsupported
   -> MD5-SHA1 is prohibited by the OpenTLS security policy: broken hash function (practical collisions); use SHA-256/384/512 or SHA3-256/384/512
 ctor[3] null=0
-  error:0308010C:digital envelope routines::unsupported
-  -> SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger
 ctor[4] null=0
   error:0308010C:digital envelope routines::unsupported
   -> SHA224 (SHA-224 / truncated SHA-2 / SHA3-224 / Keccak / cSHAKE / BLAKE2) is prohibited by the OpenTLS security policy: hash function removed from OpenTLS (out of scope); use SHA-256/384/512, SHA3-256/384/512 or SHAKE128/256
@@ -40,9 +38,7 @@ ctor[12] null=0
 fetch(MD5) null=1
   error:0308010C:digital envelope routines::unsupported
   -> MD5 is prohibited by the OpenTLS security policy: broken hash function (practical collisions); use SHA-256/384/512 or SHA3-256/384/512
-fetch(sha1) null=1
-  error:0308010C:digital envelope routines::unsupported
-  -> sha1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger
+fetch(sha1) null=0
 fetch(SHA-224) null=1
   error:0308010C:digital envelope routines::unsupported
   -> SHA-224 (SHA-224 / truncated SHA-2 / SHA3-224 / Keccak / cSHAKE / BLAKE2) is prohibited by the OpenTLS security policy: hash function removed from OpenTLS (out of scope); use SHA-256/384/512, SHA3-256/384/512 or SHAKE128/256

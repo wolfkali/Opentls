@@ -1,0 +1,12 @@
+SSL_CTX_new=1
+SSL_CTX_set1_sigalgs_list(RSA+SHA1)=0
+SSL_CTX_set1_client_sigalgs_list(RSA+SHA1)=0
+SSL_CTX_set1_sigalgs_list(ECDSA+SHA1)=0
+SSL_CTX_set1_client_sigalgs_list(ECDSA+SHA1)=0
+SSL_CTX_set1_sigalgs_list(ecdsa_sha1)=0
+SSL_CTX_set1_client_sigalgs_list(ecdsa_sha1)=0
+SSL_CTX_set1_sigalgs_list(rsa_pkcs1_sha1)=0
+SSL_CTX_set1_client_sigalgs_list(rsa_pkcs1_sha1)=0
+SSL_CTX_set1_sigalgs_list(ECDSA+SHA256:ECDSA+SHA1)=1
+SSL_CTX_set1_client_sigalgs_list(ECDSA+SHA256:ECDSA+SHA1)=1
+SSL_CTX_set1_sigalgs_list(ECDSA+SHA256)=1

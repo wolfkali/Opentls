@@ -3,6 +3,9 @@
  * decisions.md §1.9, §1.11, §1.12) through the libcrypto ABI: each
  * proscribed algorithm gives NULL / 0, the error code OpenSSL uses
  * for an unavailable algorithm (0308010C) and an explicit text.
+ * Exception: EVP_sha1() and EVP_MD_fetch("sha1") are usable for plain
+ * hashing (decisions.md §1.29); their consumers refuse them
+ * (policy_v1w7_sha1.c).
  *
  * Run only with OpenTLS; output compared with policy_lot1.expected
  * (scripts/compat-openssl-diff.sh).

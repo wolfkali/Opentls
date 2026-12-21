@@ -7,8 +7,17 @@
 //!   `EVP_MD_up_ref` therefore have no effect. A received pointer is used
 //!   only after being recognized as one of these objects: a foreign pointer
 //!   is refused without being read.
-//! - A prohibited algorithm (`EVP_md5()`, `EVP_sha1()`, `EVP_MD_fetch(…,
-//!   "MD5", …)`, …) is refused with OpenSSL's error for an unavailable
+//! - SHA-1 (decisions.md §1.29, fifth §1.11 exception): `EVP_sha1()`,
+//!   `EVP_MD_fetch(…, "SHA1", …)` and `EVP_get_digestbyname("sha1")` return
+//!   a usable object, but **only for plain hashing** (`EVP_Digest*`,
+//!   `EVP_Q_digest`, `X509_digest`, `X509_NAME_digest`,
+//!   `X509_pubkey_digest`…), computed by `crypto_core::sha1_id`
+//!   (`Sha1Use::CAbiDigest`). It is not a `DigestAlgorithm`: every consumer
+//!   that gives the digest a security role (signature, MAC, KDF, MGF1,
+//!   OAEP…) obtains it through `algorithm` / `optional`, which refuse it
+//!   at use with the §1.11 policy text.
+//! - A prohibited algorithm (`EVP_md5()`, `EVP_MD_fetch(…, "MD5", …)`, …)
+//!   is refused with OpenSSL's error for an unavailable
 //!   algorithm and the explicit policy text (`crate::err::prohibited`).
 //!   `EVP_MD_fetch` and `EVP_get_digestbyname` return `NULL`; the legacy
 //!   constructors (`EVP_sha1()`…) return an **unusable** non-`NULL` object
@@ -26,6 +35,7 @@ use std::ffi::CString;
 
 use crypto_core::Error;
 use crypto_core::digest::{DigestAlgorithm, Hasher, MAX_OUTPUT_LEN};
+use crypto_core::sha1_id::{Sha1IdHasher, Sha1Use};
 
 use crate::err::{self, lib, raise, reason};
 use crate::ffi;
@@ -39,10 +49,95 @@ const FLAG_DIGALGID_ABSENT: c_ulong = 0x8;
 /// Maximum XOF output size requested at once (anti-DoS): 256 MiB.
 const MAX_XOF_LEN: usize = 1 << 28;
 
+/// Algorithm behind an `EVP_MD`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Alg {
+    /// General-purpose `crypto-core` digest.
+    Core(DigestAlgorithm),
+    /// SHA-1 for plain hashing only (decisions.md §1.29).
+    Sha1,
+}
+
+/// SHA-1 block size, in bytes.
+const SHA1_BLOCK_LEN: usize = 64;
+
+/// Names of SHA-1 accepted by `EVP_MD_fetch` (OpenSSL 4.0 provider names).
+const SHA1_NAMES: &[&str] = &["SHA1", "SHA-1", "SSL3-SHA1", "1.3.14.3.2.26"];
+
+/// Additional names accepted by `EVP_get_digestbyname` (legacy object
+/// table aliases of OpenSSL 4.0, which return the plain digest).
+const SHA1_LEGACY_ALIASES: &[&str] = &["RSA-SHA1", "sha1WithRSAEncryption", "RSA-SHA1-2"];
+
+impl Alg {
+    /// Extendable output.
+    fn is_xof(self) -> bool {
+        matches!(self, Self::Core(a) if a.is_xof())
+    }
+
+    /// Block size.
+    fn block_len(self) -> usize {
+        match self {
+            Self::Core(a) => a.block_len(),
+            Self::Sha1 => SHA1_BLOCK_LEN,
+        }
+    }
+
+    /// Names (`EVP_MD_is_a`, `EVP_MD_names_do_all`).
+    fn names(self) -> &'static [&'static str] {
+        match self {
+            Self::Core(a) => a.names(),
+            Self::Sha1 => SHA1_NAMES,
+        }
+    }
+
+    /// Fresh hash state.
+    fn state(self) -> State {
+        match self {
+            Self::Core(a) => State::Core(Hasher::new(a)),
+            Self::Sha1 => State::Sha1(Sha1IdHasher::new(Sha1Use::CAbiDigest)),
+        }
+    }
+}
+
+/// Running hash state of a context.
+#[derive(Clone)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the general-purpose state is the common case; boxing it would add an allocation per digest"
+)]
+enum State {
+    /// General-purpose digest (state wiped on drop by `crypto-core`).
+    Core(Hasher),
+    /// SHA-1, plain hashing (decisions.md §1.29).
+    Sha1(Sha1IdHasher),
+}
+
+impl State {
+    /// Feeds data.
+    fn update(&mut self, data: &[u8]) {
+        match self {
+            Self::Core(h) => h.update(data),
+            Self::Sha1(h) => h.update(data),
+        }
+    }
+
+    /// Fixed-size output.
+    fn finalize(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Core(h) => {
+                let mut out = [0u8; MAX_OUTPUT_LEN];
+                let n = h.finalize_into(&mut out).ok()?;
+                Some(out.get(..n)?.to_vec())
+            }
+            Self::Sha1(h) => Some(h.finalize().to_vec()),
+        }
+    }
+}
+
 /// A digest algorithm (`EVP_MD`), static object.
 pub struct EvpMd {
-    /// `crypto-core` algorithm.
-    alg: DigestAlgorithm,
+    /// Algorithm.
+    alg: Alg,
     /// Name returned by `EVP_MD_get0_name`.
     name: &'static CStr,
     /// Description (`EVP_MD_get0_description`).
@@ -155,7 +250,7 @@ const INFOS: [Info; 8] = [
 /// `EVP_MD` object of a description: legacy or from `fetch`.
 const fn make(i: &Info, legacy: bool) -> EvpMd {
     EvpMd {
-        alg: i.alg,
+        alg: Alg::Core(i.alg),
         name: if legacy { i.legacy } else { i.fetched },
         desc: i.desc,
         nid: i.nid,
@@ -188,12 +283,44 @@ static LEGACY: [EvpMd; 8] = table(true);
 /// Objects returned by `EVP_MD_fetch`.
 static FETCHED: [EvpMd; 8] = table(false);
 
+/// `EVP_sha1()` object (values of OpenSSL 4.0: NID 64, signature NID 65).
+static SHA1_LEGACY: EvpMd = EvpMd {
+    alg: Alg::Sha1,
+    name: c"SHA1",
+    desc: c"sha1",
+    nid: 64,
+    pkey: 65,
+    size: 20,
+    legacy: true,
+};
+
+/// `EVP_MD_fetch(…, "SHA1", …)` object.
+static SHA1_FETCHED: EvpMd = EvpMd {
+    alg: Alg::Sha1,
+    name: c"SHA1",
+    desc: c"sha1",
+    nid: 64,
+    pkey: 0,
+    size: 20,
+    legacy: false,
+};
+
 /// Recognizes an OpenTLS `EVP_MD` by its address, without reading it.
 fn known(p: *const EvpMd) -> Option<&'static EvpMd> {
     LEGACY
         .iter()
         .chain(FETCHED.iter())
+        .chain([&SHA1_LEGACY, &SHA1_FETCHED])
         .find(|m| core::ptr::eq(*m, p))
+}
+
+/// SHA-1 name (`legacy`: also the aliases of `EVP_get_digestbyname`).
+fn is_sha1_name(n: &str, legacy: bool) -> bool {
+    let aliases: &[&str] = if legacy { SHA1_LEGACY_ALIASES } else { &[] };
+    SHA1_NAMES
+        .iter()
+        .chain(aliases)
+        .any(|x| x.eq_ignore_ascii_case(n))
 }
 
 /// Object of an algorithm in a variant.
@@ -205,7 +332,7 @@ pub(crate) fn fetched_name(alg: DigestAlgorithm) -> &'static CStr {
 /// Object of an algorithm in a variant.
 fn object(alg: DigestAlgorithm, legacy: bool) -> Option<&'static EvpMd> {
     let t = if legacy { &LEGACY } else { &FETCHED };
-    t.iter().find(|m| m.alg == alg)
+    t.iter().find(|m| m.alg == Alg::Core(alg))
 }
 
 impl EvpMd {
@@ -246,6 +373,9 @@ unsafe fn fetch(
     // call.
     let p = unsafe { ffi::cstr(props) };
     if let Some(n) = n {
+        if is_sha1_name(n, false) {
+            return Some(&SHA1_FETCHED);
+        }
         match DigestAlgorithm::from_name(n) {
             Ok(alg) => return object(alg, false),
             Err(e @ Error::Prohibited { .. }) => {
@@ -346,6 +476,9 @@ pub unsafe extern "C" fn EVP_get_digestbyname(name: *const c_char) -> *const Evp
         let Some(n) = (unsafe { ffi::cstr_utf8(name) }) else {
             return core::ptr::null();
         };
+        if is_sha1_name(n, true) {
+            return SHA1_LEGACY.as_ptr();
+        }
         match DigestAlgorithm::from_name(n) {
             Ok(alg) => object(alg, true).map_or(core::ptr::null(), EvpMd::as_ptr),
             Err(e @ Error::Prohibited { .. }) => {
@@ -389,10 +522,17 @@ legacy! {
     EVP_shake256 => Shake256;
 }
 
+/// `EVP_sha1`: usable for plain hashing only (decisions.md §1.29); refused
+/// at use by signature, MAC and KDF consumers (`algorithm`).
+#[unsafe(no_mangle)]
+pub extern "C" fn EVP_sha1() -> *const EvpMd {
+    ffi::guard(core::ptr::null(), || SHA1_LEGACY.as_ptr())
+}
+
 /// Object returned by the refused legacy constructors: unknown to
 /// [`known`], hence refused by every function receiving it.
 static REFUSED: EvpMd = EvpMd {
-    alg: DigestAlgorithm::Sha256,
+    alg: Alg::Core(DigestAlgorithm::Sha256),
     name: c"UNDEF",
     desc: c"digest refused by the OpenTLS security policy",
     nid: 0,
@@ -436,7 +576,6 @@ refused! {
     EVP_md4 => "MD4";
     EVP_md5 => "MD5";
     EVP_md5_sha1 => "MD5-SHA1";
-    EVP_sha1 => "SHA1";
     EVP_sha224 => "SHA224";
     EVP_sha512_224 => "SHA512-224";
     EVP_sha512_256 => "SHA512-256";
@@ -539,6 +678,16 @@ pub unsafe extern "C" fn EVP_MD_is_a(md: *const EvpMd, name: *const c_char) -> c
         let (Some(m), Some(n)) = (known(md), unsafe { ffi::cstr_utf8(name) }) else {
             return 0;
         };
+        if m.legacy {
+            // Legacy object (no provider): OpenSSL compares with the object
+            // table names only (short name, long name, OID).
+            let oid = n.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+            return c_int::from(
+                m.name.to_bytes().eq_ignore_ascii_case(n.as_bytes())
+                    || m.desc.to_bytes().eq_ignore_ascii_case(n.as_bytes())
+                    || (oid && m.alg.names().contains(&n)),
+            );
+        }
         c_int::from(m.alg.names().iter().any(|x| x.eq_ignore_ascii_case(n)))
     })
 }
@@ -598,7 +747,7 @@ pub struct EvpMdCtx {
     /// Algorithm set at initialization.
     md: Option<&'static EvpMd>,
     /// Current state (`None`: not initialized or finalized).
-    state: Option<Hasher>,
+    state: Option<State>,
     /// Finalized (`EVP_MD_CTX_FLAG_FINALISED`).
     finalized: bool,
     /// XOF output length set by the `xoflen` parameter.
@@ -934,7 +1083,7 @@ pub unsafe extern "C" fn EVP_DigestInit_ex2(
         }
         *c = EvpMdCtx {
             md: Some(m),
-            state: Some(Hasher::new(m.alg)),
+            state: Some(m.alg.state()),
             finalized: false,
             xoflen,
             flags: c.flags,
@@ -1035,12 +1184,10 @@ fn finish(c: &mut EvpMdCtx, func: &CStr) -> Result<Vec<u8>, bool> {
     }
     let h = c.state.take().ok_or(false)?;
     c.finalized = true;
-    if let Some(len) = c.xoflen {
-        return xof(h, len, func);
+    match (h, c.xoflen) {
+        (State::Core(h), Some(len)) => xof(h, len, func),
+        (h, _) => h.finalize().ok_or(false),
     }
-    let mut out = [0u8; MAX_OUTPUT_LEN];
-    let n = h.finalize_into(&mut out).map_err(|_| false)?;
-    Ok(out.get(..n).unwrap_or_default().to_vec())
 }
 
 /// XOF output of `len` bytes.
@@ -1148,7 +1295,9 @@ pub unsafe extern "C" fn EVP_DigestFinalXOF(ctx: *mut EvpMdCtx, md: *mut u8, len
         if !m.alg.is_xof() {
             return 0;
         }
-        let Some(h) = c.state.take() else { return 0 };
+        let Some(State::Core(h)) = c.state.take() else {
+            return 0;
+        };
         c.finalized = true;
         c.xoflen = Some(len);
         let Ok(out) = xof(h, len, FUNC) else { return 0 };
@@ -1162,11 +1311,9 @@ fn oneshot(m: &'static EvpMd, data: &[u8]) -> Option<Vec<u8>> {
     if m.alg.is_xof() {
         return None;
     }
-    let mut h = Hasher::new(m.alg);
+    let mut h = m.alg.state();
     h.update(data);
-    let mut out = [0u8; MAX_OUTPUT_LEN];
-    let n = h.finalize_into(&mut out).ok()?;
-    Some(out.get(..n)?.to_vec())
+    h.finalize()
 }
 
 /// `EVP_Digest`: one-shot digest (SHAKE: 0 without error, as OpenSSL 4.0).
@@ -1247,9 +1394,37 @@ pub unsafe extern "C" fn EVP_Q_digest(
     })
 }
 
-/// Algorithm of an OpenTLS `EVP_MD` (for `hmac` and `kdf`).
+/// Algorithm of an OpenTLS `EVP_MD` for a consumer that gives the digest
+/// a security role (signature, MAC, KDF, MGF1, OAEP…): `None` for an
+/// unknown object, and for SHA-1 after recording the §1.11 policy text
+/// (decisions.md §1.29: SHA-1 is accepted for plain hashing only).
 pub(crate) fn algorithm(md: *const EvpMd) -> Option<DigestAlgorithm> {
-    known(md).map(|m| m.alg)
+    algorithm_refusing_sha1(md, c"evp_md_check_policy", "SHA1", "SHA1")
+}
+
+/// Like [`algorithm`], with the policy text of the consumer: `requested`
+/// is the name shown, `policy_name` the name whose §1.11 reason is given
+/// (`HMAC-SHA1` for MACs and KDFs).
+pub(crate) fn algorithm_refusing_sha1(
+    md: *const EvpMd,
+    func: &CStr,
+    requested: &str,
+    policy_name: &str,
+) -> Option<DigestAlgorithm> {
+    match known(md)?.alg {
+        Alg::Core(a) => Some(a),
+        Alg::Sha1 => {
+            if let Err(e) = crypto_core::policy::check_name(policy_name) {
+                err::prohibited(func, requested, &e);
+            }
+            None
+        }
+    }
+}
+
+/// `md` is the SHA-1 object (legacy or fetched).
+pub(crate) fn is_sha1(md: *const EvpMd) -> bool {
+    known(md).is_some_and(|m| m.alg == Alg::Sha1)
 }
 
 /// Optional digest of a setting (`NULL`: default); an unrecognized object
@@ -1329,13 +1504,13 @@ mod tests {
         err::clear();
         // SAFETY: valid C string.
         assert!(
-            unsafe { EVP_MD_fetch(core::ptr::null_mut(), c"sha1".as_ptr(), core::ptr::null()) }
+            unsafe { EVP_MD_fetch(core::ptr::null_mut(), c"md4".as_ptr(), core::ptr::null()) }
                 .is_null()
         );
         assert!(
             err::last_data()
                 .unwrap_or_default()
-                .starts_with("sha1 (SHA-1) is prohibited")
+                .contains("is prohibited by the OpenTLS security policy")
         );
         err::clear();
         // SAFETY: valid C string.
@@ -1426,5 +1601,62 @@ mod tests {
             EVP_MD_CTX_free(dup);
             EVP_MD_CTX_free(ctx);
         }
+    }
+
+    #[test]
+    fn sha1_plain_digest_only() {
+        err::clear();
+        let md = EVP_sha1();
+        assert_eq!(err::peek_code(), None);
+        assert_eq!(
+            hex_digest(md, b"abc"),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            (
+                EVP_MD_get_size(md),
+                EVP_MD_get_block_size(md),
+                EVP_MD_get_type(md),
+                EVP_MD_get_pkey_type(md),
+                EVP_MD_get_flags(md)
+            ),
+            (20, 64, 64, 65, 8)
+        );
+        // SAFETY: valid C strings.
+        let (f, b) = unsafe {
+            (
+                EVP_MD_fetch(core::ptr::null_mut(), c"SHA-1".as_ptr(), core::ptr::null()),
+                EVP_get_digestbyname(c"sha1WithRSAEncryption".as_ptr()),
+            )
+        };
+        assert!(core::ptr::eq(b, md));
+        assert_eq!(EVP_MD_get_pkey_type(f), 0);
+        // Incremental, through a copy.
+        let ctx = EVP_MD_CTX_new();
+        let mut out = [0u8; 64];
+        let mut n: c_uint = 0;
+        // SAFETY: valid context and buffers.
+        unsafe {
+            assert_eq!(EVP_DigestInit_ex(ctx, f, core::ptr::null_mut()), 1);
+            assert_eq!(EVP_DigestUpdate(ctx, b"ab".as_ptr().cast(), 2), 1);
+            let dup = EVP_MD_CTX_dup(ctx);
+            assert_eq!(EVP_DigestUpdate(dup, b"c".as_ptr().cast(), 1), 1);
+            assert_eq!(EVP_DigestFinal_ex(dup, out.as_mut_ptr(), &mut n), 1);
+            assert_eq!(EVP_DigestFinalXOF(ctx, out.as_mut_ptr(), 5), 0);
+            EVP_MD_CTX_free(dup);
+            EVP_MD_CTX_free(ctx);
+        }
+        assert_eq!(n, 20);
+        assert_eq!(out.get(..4), Some(&[0xa9, 0x99, 0x3e, 0x36][..]));
+        // Security consumers refuse it with the §1.11 policy text.
+        assert_eq!(algorithm(md), None);
+        assert!(
+            err::last_data()
+                .unwrap_or_default()
+                .starts_with("SHA1 (SHA-1) is prohibited")
+        );
+        err::clear();
+        assert_eq!(optional(f, c"test"), Err(()));
+        err::clear();
     }
 }

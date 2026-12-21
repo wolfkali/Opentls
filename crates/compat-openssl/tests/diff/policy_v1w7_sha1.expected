@@ -1,0 +1,97 @@
+keys=1
+EVP_Digest(EVP_sha1())=1
+EVP_DigestSignInit(EC, EVP_sha1())=0
+  error:0308010C:digital envelope routines::unsupported (SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger)
+  error:03000098:digital envelope routines::invalid digest
+EVP_DigestSignInit(RSA, EVP_sha1())=0
+  error:0308010C:digital envelope routines::unsupported (SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger)
+  error:03000098:digital envelope routines::invalid digest
+EVP_DigestVerifyInit(EC, EVP_sha1())=0
+  error:0308010C:digital envelope routines::unsupported (SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger)
+  error:03000098:digital envelope routines::invalid digest
+EVP_DigestVerifyInit(RSA, EVP_sha1())=0
+  error:0308010C:digital envelope routines::unsupported (SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger)
+  error:03000098:digital envelope routines::invalid digest
+EVP_DigestSignInit_ex(EC, "SHA1")=0
+  error:0308010C:digital envelope routines::unsupported (SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger)
+EVP_DigestSignInit(EC, fetched SHA1)=0
+  error:0308010C:digital envelope routines::unsupported (SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger)
+  error:03000098:digital envelope routines::invalid digest
+EVP_PKEY_sign_init(EC)=1
+EVP_PKEY_CTX_set_signature_md(EC, EVP_sha1())=0
+  error:0308010C:digital envelope routines::unsupported (SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger)
+  error:03000098:digital envelope routines::invalid digest
+EVP_PKEY_sign_init(RSA)=1
+EVP_PKEY_CTX_set_signature_md(RSA, fetched SHA1)=0
+  error:0308010C:digital envelope routines::unsupported (SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger)
+  error:03000098:digital envelope routines::invalid digest
+EVP_PKEY_CTX_set_rsa_padding(PSS)=1
+EVP_PKEY_CTX_set_rsa_mgf1_md(EVP_sha1())=0
+  error:0308010C:digital envelope routines::unsupported (SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger)
+  error:03000098:digital envelope routines::invalid digest
+EVP_PKEY_encrypt_init(RSA)=1
+EVP_PKEY_CTX_set_rsa_padding(OAEP)=1
+EVP_PKEY_CTX_set_rsa_oaep_md(EVP_sha1())=0
+  error:0308010C:digital envelope routines::unsupported (SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger)
+  error:03000098:digital envelope routines::invalid digest
+EVP_PKEY_CTX_set_rsa_mgf1_md(OAEP, EVP_sha1())=0
+  error:0308010C:digital envelope routines::unsupported (SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger)
+  error:03000098:digital envelope routines::invalid digest
+EVP_PKEY_keygen_init(RSA-PSS)=1
+EVP_PKEY_CTX_set_rsa_pss_keygen_md(EVP_sha1())=0
+  error:0308010C:digital envelope routines::unsupported (SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger)
+  error:03000098:digital envelope routines::invalid digest
+X509_sign(EC, EVP_sha1())=0
+  error:0308010C:digital envelope routines::unsupported (SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger)
+  error:03000098:digital envelope routines::invalid digest
+X509_sign(RSA, EVP_sha1())=0
+  error:0308010C:digital envelope routines::unsupported (SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger)
+  error:03000098:digital envelope routines::invalid digest
+X509_REQ_sign(EC, EVP_sha1())=0
+  error:0308010C:digital envelope routines::unsupported (SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger)
+  error:03000098:digital envelope routines::invalid digest
+X509_ALGOR_set_md(EVP_sha1())=0
+  error:0308010C:digital envelope routines::unsupported (SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger)
+  error:03000098:digital envelope routines::invalid digest
+HMAC(EVP_sha1())=0
+  error:0308010C:digital envelope routines::unsupported (HMAC-SHA1 is prohibited by the OpenTLS security policy: SHA-1 is only allowed as an identifier (CApath hash, SKI, OCSP CertID, fingerprints); use HMAC-SHA-256 or stronger)
+  error:0300008B:digital envelope routines::no digest set
+HMAC_Init_ex(EVP_sha1())=0
+  error:0308010C:digital envelope routines::unsupported (HMAC-SHA1 is prohibited by the OpenTLS security policy: SHA-1 is only allowed as an identifier (CApath hash, SKI, OCSP CertID, fingerprints); use HMAC-SHA-256 or stronger)
+EVP_MAC HMAC digest=SHA1=0
+  error:0308010C:digital envelope routines::unsupported (SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger)
+EVP_PKEY_new_mac_key + EVP_DigestSignInit(EVP_sha1())=0
+  error:0308010C:digital envelope routines::unsupported (SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger)
+  error:03000098:digital envelope routines::invalid digest
+EVP_DigestSign=0
+  error:03000086:digital envelope routines::initialization error
+PKCS5_PBKDF2_HMAC(EVP_sha1())=0
+  error:0308010C:digital envelope routines::unsupported (PBKDF2-HMAC-SHA1 (HMAC-SHA1) is prohibited by the OpenTLS security policy: SHA-1 is only allowed as an identifier (CApath hash, SKI, OCSP CertID, fingerprints); use HMAC-SHA-256 or stronger)
+PKCS5_PBKDF2_HMAC(fetched SHA1)=0
+  error:0308010C:digital envelope routines::unsupported (PBKDF2-HMAC-SHA1 (HMAC-SHA1) is prohibited by the OpenTLS security policy: SHA-1 is only allowed as an identifier (CApath hash, SKI, OCSP CertID, fingerprints); use HMAC-SHA-256 or stronger)
+PKCS5_PBKDF2_HMAC_SHA1=0
+  error:0308010C:digital envelope routines::unsupported (PBKDF2-HMAC-SHA1 (HMAC-SHA1) is prohibited by the OpenTLS security policy: SHA-1 is only allowed as an identifier (CApath hash, SKI, OCSP CertID, fingerprints); use HMAC-SHA-256 or stronger)
+EVP_PKEY_derive_init(HKDF)=1
+EVP_PKEY_CTX_set_hkdf_md(EVP_sha1())=0
+  error:0308010C:digital envelope routines::unsupported (SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger)
+  error:1C80007A:Provider routines::invalid digest
+EVP_KDF HKDF digest=SHA1=0
+  error:0308010C:digital envelope routines::unsupported (SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger)
+EVP_KDF PBKDF2 digest=SHA1=0
+  error:0308010C:digital envelope routines::unsupported (SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger)
+EVP_KDF TLS1-PRF fetch=0
+  error:0308010C:digital envelope routines::unsupported (TLS1-PRF (TLS 1.2 PRF (generic KDF)) is prohibited by the OpenTLS security policy: the TLS 1.2 PRF is not exposed as a generic KDF (used only inside hardened TLS 1.2, decisions.md §1.18); use HKDF or TLS13-KDF)
+EVP_KDF TLS13-KDF digest=SHA1=0
+  error:0308010C:digital envelope routines::unsupported (SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger)
+EVP_KDF X963KDF fetch=0
+  error:0308010C:digital envelope routines::unsupported (X963KDF (scrypt / specialised KDF) is prohibited by the OpenTLS security policy: key derivation function removed from OpenTLS (out of scope); use HKDF, Argon2id or PBKDF2-HMAC-SHA-256)
+EVP_KDF SSKDF fetch=0
+  error:0308010C:digital envelope routines::unsupported (SSKDF (scrypt / specialised KDF) is prohibited by the OpenTLS security policy: key derivation function removed from OpenTLS (out of scope); use HKDF, Argon2id or PBKDF2-HMAC-SHA-256)
+EVP_KDF KBKDF fetch=0
+  error:0308010C:digital envelope routines::unsupported (KBKDF (scrypt / specialised KDF) is prohibited by the OpenTLS security policy: key derivation function removed from OpenTLS (out of scope); use HKDF, Argon2id or PBKDF2-HMAC-SHA-256)
+EVP_KDF SSHKDF fetch=0
+  error:0308010C:digital envelope routines::unsupported (SSHKDF (scrypt / specialised KDF) is prohibited by the OpenTLS security policy: key derivation function removed from OpenTLS (out of scope); use HKDF, Argon2id or PBKDF2-HMAC-SHA-256)
+EVP_KDF PKCS12KDF fetch=0
+  error:0308010C:digital envelope routines::unsupported (PKCS12KDF (scrypt / specialised KDF) is prohibited by the OpenTLS security policy: key derivation function removed from OpenTLS (out of scope); use HKDF, Argon2id or PBKDF2-HMAC-SHA-256)
+SHA1()=0
+  error:0308010C:digital envelope routines::unsupported (SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger)

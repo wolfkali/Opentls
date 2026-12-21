@@ -38,6 +38,13 @@ pub enum Sha1Use {
     /// Case 4: display and compatibility fingerprints (`-fingerprint -sha1`);
     /// never a trust decision.
     Fingerprint,
+    /// Case 5 (`docs/specs/decisions.md` §1.29): plain digest in the C ABI
+    /// (`EVP_sha1()` with `EVP_Digest*`, `X509_digest`, …), used by
+    /// programs such as nginx for cache partition keys. Only through
+    /// [`Sha1IdHasher`] / [`sha1_identifier`]: every consumer that would give
+    /// SHA-1 a security role (signature, MAC, KDF, PRF, MGF1, TLS) still
+    /// refuses it.
+    CAbiDigest,
 }
 
 impl Sha1Use {
@@ -49,7 +56,45 @@ impl Sha1Use {
             Self::SubjectKeyId => 2,
             Self::Ocsp => 3,
             Self::Fingerprint => 4,
+            Self::CAbiDigest => 5,
         }
+    }
+}
+
+/// Incremental SHA-1 for an allowed use case (§1.11), needed when the input
+/// arrives in pieces (`EVP_DigestUpdate`, decisions.md §1.29). Clonable
+/// (`EVP_MD_CTX_copy`); it is not a [`crate::digest::Hasher`] and cannot be
+/// passed to HMAC, a KDF or a signature.
+#[derive(Clone)]
+pub struct Sha1IdHasher {
+    /// Internal state.
+    inner: Sha1,
+}
+
+impl Sha1IdHasher {
+    /// Empty state for use case `usage`.
+    #[must_use]
+    pub fn new(usage: Sha1Use) -> Self {
+        // As in `sha1_identifier`: the use case documents the call.
+        let _ = usage.case();
+        Self { inner: Sha1::new() }
+    }
+
+    /// Feeds data.
+    pub fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
+    }
+
+    /// Finishes and returns the 20-byte digest.
+    #[must_use]
+    pub fn finalize(self) -> [u8; SHA1_LEN] {
+        self.inner.finalize()
+    }
+}
+
+impl core::fmt::Debug for Sha1IdHasher {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Sha1IdHasher(..)")
     }
 }
 
