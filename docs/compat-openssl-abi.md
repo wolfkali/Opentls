@@ -1192,3 +1192,59 @@ certificate (optional, required), client certificate callback, untrusted
 client certificate, TLS 1.2); `tls-proto` tests listed in
 `docs/specs/tls-proto.md` §1.4, interoperability with `openssl s_server` /
 `s_client -enable_pha`.
+
+## v1 targets: X.509 extensions, store lookups and OCSP requests (2026-12-21)
+
+64 libcrypto symbols for the v1 target programs (Python `ssl`, curl,
+nginx, Apache mod_ssl, lighttpd). Parsing, encoding and printing live in
+`pki-x509` (`display::ext_print` / `asn1_string_print_ex`,
+`extension::tls_features` / `display_text`, `GeneralName::to_der`,
+`ocsp::RequestBuilder::build_with_extensions`, `ocsp::response_create`,
+`TrustStore::by_subject_name`); `compat-openssl` only translates
+(`asn1_print.rs`, `x509v3_ext.rs`, `x509_lookup.rs`, `x509_more.rs`,
+`ocsp_req.rs`). Tests: `libcrypto_v1w4_x509v3.c` (209 lines, identical to
+OpenSSL 4.0) and `policy_v1w4_x509v3.c`.
+
+### Implemented
+
+| Area | Symbols | Notes |
+|---|---|---|
+| Typed extensions | `X509_get_ext_d2i`, `X509V3_EXT_d2i`, `GENERAL_NAME_free`, `GENERAL_NAMES_free`, `AUTHORITY_INFO_ACCESS_free`, `CRL_DIST_POINTS_free`, `BASIC_CONSTRAINTS_free` | public OpenSSL structures reproduced in `#[repr(C)]` (`GENERAL_NAME`, `OTHERNAME`, `BASIC_CONSTRAINTS`, `ACCESS_DESCRIPTION`, `DIST_POINT`, `DIST_POINT_NAME`): Python and curl read their fields directly. Typed forms: subject / issuer alternative names, certificate issuer (GENERAL_NAMES), basic constraints, AIA / SIA, CRL distribution points / freshest CRL, subject key identifier, key usage, extended key usage, TLS feature. `crit` / `idx` follow OpenSSL (-1 absent, -2 duplicated) |
+| Printing | `X509V3_EXT_print`, `GENERAL_NAME_print`, `ASN1_STRING_print`, `ASN1_STRING_print_ex`, `ASN1_GENERALIZEDTIME_print`, `i2a_ASN1_INTEGER`, `i2a_ASN1_OBJECT` | same text as OpenSSL (`openssl x509 -text`), TLS feature included |
+| X.509 accessors | `X509_get0_extensions`, `X509_get_X509_PUBKEY`, `i2d_X509_PUBKEY`, `X509_PUBKEY_get0_param`, `X509_NAME_get0_der`, `X509_NAME_digest`, `X509_subject_name_hash`, `X509_get_signature_info`, `X509_check_certificate_times`, `X509_chain_up_ref`, `X509_add_cert`, `X509_get_ex_data`, `X509_set_ex_data`, `d2i_X509_AUX`, `X509_get1_ocsp`, `X509_email_free`, `X509V3_add_standard_extensions` | extension stack and `X509_PUBKEY` cached in the certificate (stable pointers, rebuilt after a change); signature information with OpenSSL's security bits (RSA-PSS from its parameters, Ed25519 128, Ed448 224) and `X509_SIG_INFO_TLS` |
+| ASN.1 I/O | `ASN1_d2i_bio`, `ASN1_i2d_bio`, `d2i_DISPLAYTEXT`, `a2i_IPADDRESS` | `ASN1_d2i_bio` reads one DER element (bounded); `a2i_IPADDRESS` gives NULL without an error for a non-address, as OpenSSL |
+| Store and lookups | `X509_LOOKUP_file`, `X509_LOOKUP_hash_dir`, `X509_STORE_add_lookup`, `X509_LOOKUP_ctrl`, `X509_load_crl_file`, `X509_STORE_get1_objects`, `X509_OBJECT_free`, `X509_OBJECT_get_type`, `X509_OBJECT_get0_X509`, `X509_STORE_CTX_get1_issuer`, `X509_STORE_CTX_get0_current_issuer`, `X509_VERIFY_PARAM_get_hostflags`, `X509_VERIFY_PARAM_set1_ip`, `X509_get_default_cert_file` / `_dir` / `_file_env` / `_dir_env` | lookups feed the store's `pki-x509` trust store (files at once, hashed directories on demand); objects sorted as OpenSSL (certificates, then CRLs, by name); the current issuer is available inside the verification callback |
+| OCSP | `OCSP_REQUEST_new`, `OCSP_REQUEST_free`, `OCSP_request_add0_id`, `OCSP_request_add1_nonce`, `OCSP_REQUEST_add_ext`, `i2d_OCSP_REQUEST`, `OCSP_CERTID_dup`, `OCSP_id_get0_info`, `OCSP_check_nonce`, `OCSP_RESPONSE_new`, `OCSP_response_create` | request DER byte-identical to `openssl ocsp -reqout`; a second nonce replaces the first (`X509V3_ADD_REPLACE`); the CertID hash is the one chosen by `OCSP_cert_to_id` (SHA-1 by default, the identifier exception of decisions.md §1.11) |
+
+The build script now also exports the `i2a_` / `a2i_` prefixes
+(`scripts/build-libcrypto.sh`).
+
+### Refused (`policy_v1w4_x509v3.c`)
+
+| Call | OpenSSL | OpenTLS |
+|---|---|---|
+| `X509_NAME_digest(…, EVP_sha1(), …)` (nginx session id context) | SHA-1 digest | 0, `EVP_R_UNSUPPORTED` with the SHA-1 policy text (CLAUDE.md §0.2); other digests are accepted |
+| `OBJ_create` of a new object (mod_ssl `id-on-dnsSRV` on older OpenSSL) | registers a NID | 0, `ERR_R_UNSUPPORTED` ("object registration is not provided by OpenTLS (static OpenSSL 4.0 object table)"); an existing name or OID gives `OBJ_R_OID_EXISTS` as OpenSSL (`id-on-dnsSRV` is already NID 1210) |
+
+### Deviations
+
+- `X509_get_ext_d2i` / `X509V3_EXT_d2i` give NULL (no error) for the
+  extension types without a typed form here: authority key identifier,
+  certificate policies, policy mappings / constraints, name constraints,
+  Netscape extensions, CRL / OCSP extensions. None of the target programs
+  reads them through these functions.
+- `DIST_POINT_NAME` with a relative name: `name.relativename` is NULL;
+  `EDIPARTYNAME` fields are NULL; `DIST_POINT.dp_reasons` is 0.
+- `X509V3_EXT_print` with `X509V3_EXT_PARSE_UNKNOWN` / `_DUMP_UNKNOWN` on
+  an extension without a printer returns 0 without output (OpenSSL dumps
+  the ASN.1); `X509V3_EXT_ERROR_UNKNOWN` prints `<Not Supported>` (OpenSSL
+  first dumps the value) and `<Parse Error>` as OpenSSL.
+- `d2i_X509_AUX` skips the trust / alias auxiliary data (`X509_AUX`): the
+  certificate is returned without it.
+- `X509_get_ex_new_index` callbacks (`new_func` / `dup_func`) are not
+  called; `free_func` follows the existing ex_data module.
+- Default paths are Fedora's (`/etc/pki/tls/cert.pem`,
+  `/etc/pki/tls/certs`), as the system OpenSSL build; `X509_LOOKUP_ctrl`
+  with `X509_FILETYPE_DEFAULT` honours `SSL_CERT_FILE` / `SSL_CERT_DIR`.
+- `OCSP_RESPONSE_new` gives an empty response (`OCSP_response_status` -1,
+  not encodable until filled), as OpenSSL.

@@ -34,6 +34,8 @@ pub(crate) const CLASS_SSL: c_int = 0;
 pub(crate) const CLASS_SSL_CTX: c_int = 1;
 /// `CRYPTO_EX_INDEX_SSL_SESSION`.
 pub(crate) const CLASS_SSL_SESSION: c_int = 2;
+/// `CRYPTO_EX_INDEX_X509`.
+pub(crate) const CLASS_X509: c_int = 3;
 /// `CRYPTO_EX_INDEX_X509_STORE_CTX`.
 pub(crate) const CLASS_X509_STORE_CTX: c_int = 5;
 

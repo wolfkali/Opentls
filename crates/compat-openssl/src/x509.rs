@@ -1655,6 +1655,14 @@ pub struct X509 {
     /// Built or modified since reading (OpenSSL's `enc.modified`:
     /// `X509_cmp` then no longer compares the encodings).
     pub(crate) modified: bool,
+    /// Application data (`X509_set_ex_data`).
+    pub(crate) ex: crate::ex_data::Attached,
+    /// `STACK_OF(X509_EXTENSION)` view of `exts` (`X509_get0_extensions`),
+    /// created on first use (null until then), elements not owned.
+    pub(crate) ext_stack: core::sync::atomic::AtomicPtr<crate::stack::Stack>,
+    /// `X509_PUBKEY` of `spki` (`X509_get_X509_PUBKEY`), built on first
+    /// use; reset when the key is replaced.
+    pub(crate) xpub: std::sync::OnceLock<Box<crate::x509_more::X509Pubkey>>,
 }
 
 /// Values computed on the first read of the flags.
@@ -1671,6 +1679,11 @@ impl Drop for X509 {
     fn drop(&mut self) {
         // SAFETY: reference taken at construction (or null).
         unsafe { crate::pkey::EVP_PKEY_free(self.pubkey) };
+        let me: *mut Self = self;
+        self.ex.release(me.cast());
+        // SAFETY: stack created by `X509_get0_extensions` (or null), owned
+        // by the certificate; its elements belong to `exts`.
+        unsafe { crate::stack::OPENSSL_sk_free(*self.ext_stack.get_mut()) };
     }
 }
 
@@ -1732,6 +1745,9 @@ impl X509 {
             signature: AsnString::signature(&[]),
             flags: std::sync::OnceLock::new(),
             modified: true,
+            ex: crate::ex_data::Attached::empty(crate::ex_data::CLASS_X509),
+            ext_stack: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+            xpub: std::sync::OnceLock::new(),
         }
     }
 
@@ -1782,6 +1798,9 @@ impl X509 {
             signature: AsnString::bit_string(sig_t.value)?,
             flags: std::sync::OnceLock::new(),
             modified: false,
+            ex: crate::ex_data::Attached::empty(crate::ex_data::CLASS_X509),
+            ext_stack: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+            xpub: std::sync::OnceLock::new(),
         })
     }
 

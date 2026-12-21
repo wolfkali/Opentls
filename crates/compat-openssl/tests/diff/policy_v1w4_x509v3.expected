@@ -1,0 +1,10 @@
+X509_NAME_digest sha1: 0 len=0
+    error:0308010C:digital envelope routines::unsupported (SHA1 (SHA-1) is prohibited by the OpenTLS security policy: SHA-1 is broken (chosen-prefix collisions) and is only available as an identifier through crypto_core::sha1_id; use SHA-256 or stronger)
+    error:0300008B:digital envelope routines::no digest set
+OBJ_create new: 0
+    error:0408010C:object identifier routines::unsupported (object registration is not provided by OpenTLS (static OpenSSL 4.0 object table))
+OBJ_sn2nid after: 0
+akid d2i null=1 crit=0
+policies d2i null=1 crit=0
+EXT_print parse_unknown: 0 pending=0
+EXT_print error_unknown: 1 [<Not Supported>]

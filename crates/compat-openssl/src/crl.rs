@@ -171,6 +171,17 @@ impl X509Crl {
             .map_or(0, |o| obj::nid_of_der(o.value))
     }
 
+    /// New CRL (one reference) from its DER; null if it does not parse
+    /// (`X509_STORE_get1_objects`).
+    pub(crate) fn from_der_raw(der: &[u8]) -> *mut Self {
+        Self::build(der).map_or(core::ptr::null_mut(), ffi::into_raw)
+    }
+
+    /// Issuer name.
+    pub(crate) const fn issuer(&self) -> &X509Name {
+        &self.issuer
+    }
+
     /// The DER read.
     pub(crate) fn der(&self) -> &[u8] {
         &self.der

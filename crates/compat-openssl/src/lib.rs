@@ -78,6 +78,7 @@
 #![allow(non_snake_case)]
 
 pub mod asn1;
+pub mod asn1_print;
 pub mod asn1_type;
 pub mod bio;
 pub mod bio_addr;
@@ -95,6 +96,7 @@ pub mod mac;
 pub mod mem;
 pub mod obj;
 pub mod ocsp;
+pub mod ocsp_req;
 pub mod params;
 pub mod pem;
 pub mod pkcs12;
@@ -104,7 +106,10 @@ pub mod ssl;
 pub mod stack;
 pub mod version;
 pub mod x509;
+pub mod x509_lookup;
+pub mod x509_more;
 pub mod x509_req;
 pub mod x509_set;
 pub mod x509_vfy;
 pub mod x509v3;
+pub mod x509v3_ext;
