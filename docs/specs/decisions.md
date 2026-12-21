@@ -313,3 +313,17 @@ Decision of 2026-12-18, taken by the user ("short batch"). It completes the CLI 
   - Deliberate deviation: `-traditional` on a type without a traditional form is an error, where OpenSSL writes nothing and exits with 0.
 - **`enc` refused**: `openssl enc` offers only unauthenticated modes (CBC, CTR, CFB, OFB, ECB, keys from `EVP_BytesToKey` or PBKDF2) and refuses AEAD ciphers ("AEAD ciphers not supported", checked against OpenSSL 4.0). No form of it is both compatible and allowed by CLAUDE.md §0.2. `opentls enc` therefore exits with an explicit text pointing to `paseto -encrypt` for files and to `pkcs8 -topk8` / `-aes256` for private keys. Defining an OpenTLS-specific `enc` format would require a separate decision.
 - **Validation**: unit tests of both modules and `scripts/cli-diff.sh` (conversions identical to `openssl pkcs8` for every key family, encrypted files read in both directions, policy refusals, `paseto` round trips with OpenSSL ML-DSA keys).
+
+## 1.27 Roadmap: v1, v2, v3 (2026-12-21)
+
+Decision of 2026-12-21, taken by the user. It orders the work in three versions. It promotes nothing by itself: an item listed under v2 or v3 stays DEFERRED (CLAUDE.md §0.4) until its own decision is recorded here.
+
+- **v1: active base and OpenSSL 4.0 compatibility.** Scope: the ACTIVE column of CLAUDE.md §0.4 for every crate: `crypto-core` (fail-closed base, `socle-actif.md`), `formats-store`, `pki-x509`, `tls-proto` (needed by `libssl`), `compat-openssl` (`libcrypto.so.4`, `libssl.so.4`) and `cli` (`opentls`). Exit criteria:
+  - the v1 target binaries run on the OpenTLS libraries: the differential and interoperability programs already exercised, plus the third-party programs to be chosen by the user (`docs/specs/compat-openssl.md`, "Target binaries", still to be decided), checked by `scripts/system-integration.sh --strict`;
+  - the `.rpm` and `.deb` packages install, coexist with the system OpenSSL and uninstall cleanly (`docs/packaging.md`);
+  - `scripts/check.sh --all` passes (differential tests, fuzz build, constant-time audit, Miri).
+- **v2: native Rust API, ARM acceleration, case-by-case promotions.**
+  - An ergonomic public Rust API over `tls-proto` and `crypto-core`, without any third-party dependency (section 1.3). A backend for an external library (for example a rustls `CryptoProvider`) is not part of it: it would need a separate decision, since rustls was dropped (section 1.18).
+  - aarch64 acceleration in `crypto-core::arch` (NEON, AES, PMULL, SHA-2 / SHA-3 extensions), with the same requirements as `x86_64`: tests against the portable code, constant-time audit, Miri, measurements in a `docs/performance-aarch64.md`.
+  - Promotions of DEFERRED items, one decision each (for example `XChaCha20-Poly1305`, whose code is kept). AES-GCM-SIV already belongs to v1 (`socle-actif.md`, CLAUDE.md §0.4).
+- **v3: BoringSSL-compatible variant.** As planned by section 1.23: shared code of `compat-openssl` extracted into an internal crate `compat-core`, a separate `compat-boringssl` crate and artefact, on the same Rust core without duplicating primitives, never installed alongside the OpenSSL variant (same symbol names, different semantics). Started only when a target program needs it.
