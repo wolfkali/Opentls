@@ -157,6 +157,9 @@ pub(crate) struct Settings {
     /// Server 0-RTT veto (`SSL_CTX_set_allow_early_data_cb`) and its
     /// argument (address).
     pub(crate) allow_early_data_cb: (super::conn::AllowEarlyDataCb, usize),
+    /// Client: offer post-handshake authentication
+    /// (`SSL_CTX_set_post_handshake_auth`).
+    pub(crate) post_handshake_auth: bool,
 }
 
 /// `client_cert_cb` of `SSL_CTX_set_client_cert_cb`.
@@ -259,6 +262,7 @@ impl Settings {
             client_cert_cb: None,
             passwd_cb: (None, 0),
             allow_early_data_cb: (None, 0),
+            post_handshake_auth: false,
         }
     }
 
@@ -357,6 +361,7 @@ impl Clone for Settings {
             client_cert_cb: self.client_cert_cb,
             passwd_cb: self.passwd_cb,
             allow_early_data_cb: self.allow_early_data_cb,
+            post_handshake_auth: self.post_handshake_auth,
         }
     }
 }

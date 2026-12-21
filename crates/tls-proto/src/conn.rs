@@ -553,6 +553,19 @@ impl Core {
         Ok(())
     }
 
+    /// Current application write traffic secret (TLS 1.3, after the
+    /// handshake): base key of a post-handshake `Finished` sent (RFC 8446
+    /// §4.4).
+    pub(crate) fn write_app_secret(&self) -> Option<&Secret> {
+        self.write_app.as_ref().map(|a| &a.secret)
+    }
+
+    /// Current application read traffic secret: base key of a
+    /// post-handshake `Finished` received.
+    pub(crate) fn read_app_secret(&self) -> Option<&Secret> {
+        self.read_app.as_ref().map(|a| &a.secret)
+    }
+
     /// Switches to the TLS 1.2 record format (after a TLS 1.2
     /// `ServerHello`).
     pub(crate) fn enter_tls12(&mut self) {
