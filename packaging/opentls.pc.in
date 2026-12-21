@@ -1,0 +1,13 @@
+# pkg-config file for programs built against OpenTLS (docs/packaging.md,
+# option B). The libraries live in a private directory: the RUNPATH below
+# makes the program load them at run time without LD_LIBRARY_PATH.
+# libcrypto is kept as a direct dependency (--no-as-needed) so that the
+# libcrypto.so.4 needed by libssl.so.4 is the OpenTLS one, never the system
+# library. Headers: the OpenSSL 4.0 headers of the system (/usr/include).
+libdir=@PRIVLIBDIR@
+
+Name: OpenTLS
+Description: OpenSSL 4.0 compatible libssl and libcrypto (OpenTLS, private directory)
+Version: @VERSION@
+Libs: -L${libdir} -Wl,-rpath,${libdir} -Wl,--enable-new-dtags -lssl -Wl,--push-state,--no-as-needed -lcrypto -Wl,--pop-state
+Cflags:

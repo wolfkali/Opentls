@@ -1,0 +1,6 @@
+#!/bin/sh
+# OpenTLS postinst: nothing to do. The private library directory is not known to
+# ldconfig (no /etc/ld.so.conf.d entry), so no ldconfig call is needed, and
+# the system OpenSSL is never touched. Idempotent by construction.
+set -e
+exit 0

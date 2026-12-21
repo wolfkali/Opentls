@@ -1,0 +1,20 @@
+Package: opentls-dev
+Source: opentls
+Version: @VERSION@
+Architecture: amd64
+Maintainer: OpenTLS contributors <opentls@localhost>
+Installed-Size: @INSTALLED_SIZE@
+Depends: opentls (= @VERSION@), pkgconf | pkg-config
+Recommends: libssl-dev
+Section: libdevel
+Priority: optional
+Description: files for building programs against the OpenTLS libraries
+ pkg-config file (opentls.pc) and development symlinks libcrypto.so and
+ libssl.so in the private directory
+   @PRIVLIBDIR@
+ for programs linked with a RUNPATH on the OpenTLS libraries
+ (pkg-config --cflags --libs opentls).
+ .
+ OpenTLS ships no headers: it implements the OpenSSL 4.0 ABI. Build with the
+ OpenSSL 4.0 headers; the libssl-dev of a distribution still on OpenSSL 3
+ does not match that ABI.

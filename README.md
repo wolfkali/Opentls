@@ -117,9 +117,10 @@ OpenTLS enforces a **strictly acyclic dependency graph** with zero blocking netw
 
 OpenTLS is packaged as a single reproducible **`.rpm`** or **`.deb`** artifact designed to run alongside the distribution's native OpenSSL without conflict:
 
-* **Shared Libraries:** `/usr/lib64/opentls/` (managed via idempotent `ldconfig` hooks)
-* **CLI Binary:** `opentls`
-* **Opt-In Integration:** Existing system binaries continue using system OpenSSL unless explicitly linked or pointed to `/usr/lib64/opentls/`.
+* **Shared Libraries:** `libcrypto.so.4` / `libssl.so.4` in the private directory `/usr/lib64/opentls/` (Debian: `/usr/lib/x86_64-linux-gnu/opentls/`), with no `ld.so.conf.d` entry and no `ldconfig` call
+* **CLI Binary:** `/usr/bin/opentls`
+* **Opt-In Integration:** Existing system binaries keep using the system OpenSSL; `opentls-run <program>` runs one program on OpenTLS (`LD_LIBRARY_PATH`), and the `opentls-devel` / `opentls-dev` package provides `opentls.pc` for programs linked with a `RUNPATH` on the private directory
+* **Build & test:** `scripts/build-packages.sh` (reproducible `.rpm` / `.deb` in `target/packages/`), `scripts/package-test.sh` (install, coexistence and removal checks in clean Fedora / Debian containers); details in `docs/packaging.md`
 
 ---
 
