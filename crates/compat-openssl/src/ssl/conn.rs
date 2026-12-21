@@ -1312,12 +1312,20 @@ impl Inner {
         Ok(cfg)
     }
 
-    /// Flushes the bytes to send to the transport.
+    /// Flushes the bytes to send to the transport, then `BIO_flush`.
     fn flush(&mut self) -> Result<(), Stop> {
+        self.send(true)
+    }
+
+    /// Sends the bytes waiting for the transport; `bio_flush`: then
+    /// `BIO_flush` the write BIO (handshake flights and alerts, as
+    /// OpenSSL; application data records are not flushed).
+    fn send(&mut self, bio_flush: bool) -> Result<(), Stop> {
         if let Some(c) = &mut self.conn {
             let more = on_conn!(c, |x| x.take_tls());
             self.out.extend_from_slice(&more);
         }
+        let wrote = !self.out.is_empty();
         while !self.out.is_empty() {
             match self.wio.write(&self.out) {
                 IoOutcome::Done(0) => return Err(Stop::Syscall(0)),
@@ -1326,6 +1334,20 @@ impl Inner {
                     self.out.drain(..n.min(self.out.len()));
                 }
                 IoOutcome::WouldBlock => return Err(Stop::WantWrite),
+            }
+        }
+        if bio_flush
+            && wrote
+            && let Io::Bio(b) = self.wio
+        {
+            // `BIO_flush` after the records are written, as OpenSSL's
+            // `statem_flush`: application BIOs (Apache `mod_ssl`) buffer
+            // until then. A flush asking for a retry is a `WANT_WRITE`.
+            // SAFETY: BIO held by the connection.
+            let r = unsafe { crate::bio::BIO_ctrl(b, 11, 0, core::ptr::null_mut()) };
+            // SAFETY: BIO held by the connection.
+            if r <= 0 && unsafe { crate::bio::BIO_test_flags(b, 8) } != 0 {
+                return Err(Stop::WantWrite);
             }
         }
         Ok(())
@@ -1793,7 +1815,7 @@ impl Inner {
                 self.last_error = ERROR_SSL;
                 return Err(-1);
             }
-            return match self.flush() {
+            return match self.send(false) {
                 Ok(()) => {
                     self.write_retry = None;
                     self.last_error = ERROR_NONE;
@@ -1812,7 +1834,7 @@ impl Inner {
             let s = self.fatal(&e, func);
             return Err(self.stop(s, func));
         }
-        match self.flush() {
+        match self.send(false) {
             Ok(()) => {
                 self.last_error = ERROR_NONE;
                 Ok(data.len())

@@ -7,6 +7,8 @@ use core::ffi::{CStr, c_char, c_uchar, c_uint, c_void};
 
 use crate::ffi;
 
+pub mod bld;
+
 /// `OSSL_PARAM_INTEGER`.
 const OSSL_PARAM_INTEGER: c_uint = 1;
 /// `OSSL_PARAM_UNSIGNED_INTEGER`.
