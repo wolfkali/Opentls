@@ -23,8 +23,12 @@
 //!   A `KeyUpdate` in the middle of the answer: `unexpected_message`.
 //! - Once the answer is complete (`Finished` verified), the chain replaces
 //!   the peer chain ([`ServerConnection::peer_certificates`]; an empty
-//!   answer clears it, as OpenSSL); a failed answer never shows. No new
-//!   ticket is issued after it.
+//!   answer clears it, as OpenSSL); a failed answer never shows.
+//! - Then, as OpenSSL 4.0, the server issues new session tickets (as many
+//!   as at the end of the handshake: the configured count, or the
+//!   ticketer's choice on a resumed connection) whose session carries the
+//!   new peer chain: a resumption with one of them authenticates the
+//!   client without a new request (decisions.md §1.29).
 
 use super::ServerConnection;
 use crate::Error;
@@ -33,7 +37,7 @@ use crate::codec::LenPrefix;
 use crate::handshake::HandshakeType;
 use crate::handshake::ext::{self, Extensions, typ};
 use crate::handshake::msgs::{Certificate, CertificateRequest, CertificateVerify};
-use crate::key_schedule::check_finished;
+use crate::key_schedule::{Secret, check_finished};
 use crate::sigs::{SignatureScheme, tls13_signed_content};
 use crate::step::{Completion, NOT_PENDING, Step, fatal};
 use crate::suites::ProtocolVersion;
@@ -287,7 +291,15 @@ impl ServerConnection {
                     self.info.peer_signature = None;
                 }
                 self.info.peer_certs = o.chain;
+                // The tickets below record the generation of the anchors
+                // that verified this chain (§1.22).
+                self.info.trust_generation = o.verifier.trust_generation();
                 self.pha.answers = self.pha.answers.wrapping_add(1);
+                // New tickets for the newly authenticated session.
+                let suite = self.info.suite.ok_or(Error::internal("suite absent"))?;
+                if let Some(resumption) = self.info.resumption.as_ref().map(Secret::duplicate) {
+                    self.send_tickets(suite, &resumption)?;
+                }
                 return Ok(());
             }
             _ => return Err(Error::unexpected("unexpected handshake message")),

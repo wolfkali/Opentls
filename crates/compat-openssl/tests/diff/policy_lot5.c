@@ -20,6 +20,7 @@
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/ui.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -153,9 +154,13 @@ int main(void)
                                       b, ec, EVP_aes_128_cbc(), (const unsigned char *)"pw", 2,
                                       NULL, NULL));
     errs("traditional+enc");
+    /* No password source: OpenSSL's terminal prompt (decisions.md §1.29),
+     * answered here by UI_null() (cancelled) so the test never waits. */
+    UI_set_default_method(UI_null());
     printf("no password source=%d ",
            PEM_write_bio_PrivateKey(b, ed, EVP_aes_256_cbc(), NULL, 0, NULL, NULL));
     errs("no password source");
+    UI_set_default_method(UI_OpenSSL());
     printf("written=%ld\n", (long)BIO_ctrl_pending(b));
     BIO_free(b);
 
@@ -177,7 +182,9 @@ int main(void)
     read_priv("pbes2-3des", ED_PBES2_3DES, "pw");
     read_priv("proc-type", LEGACY_ENCRYPTED, "pw");
     read_priv("dsa", DSA_KEY, NULL);
+    UI_set_default_method(UI_null());
     read_priv("no password source", ED_PBES2_AES256, NULL);
+    UI_set_default_method(UI_OpenSSL());
     read_pub("rsa-1024", RSA1024_PUB);
     read_pub("rsa-pss", RSA_PSS_PUB);
 

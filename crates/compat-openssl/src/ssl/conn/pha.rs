@@ -27,7 +27,9 @@
 //!
 //! Differences: the request is queued in the connection at once (OpenSSL
 //! builds it at the next `SSL_do_handshake`); `SSL_in_init` stays 0 in the
-//! meantime. No new session ticket after the answer.
+//! meantime. After a complete answer, the server issues new session
+//! tickets as OpenSSL (`SSL_CTX_set_num_tickets`; decisions.md §1.29),
+//! whose session carries the client certificate.
 
 use super::{Conn, ERROR_NONE, Inner, Role, Ssl, Stop, ssl_mut, ssl_settings};
 use crate::ffi;

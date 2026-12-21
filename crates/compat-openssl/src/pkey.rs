@@ -23,6 +23,7 @@
 //! take a reference (`PkeyRef`) and give it back when freed.
 //! `crypto-core` private keys wipe their secrets on `Drop`.
 
+use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char, c_int, c_uchar, c_void};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -1017,23 +1018,73 @@ struct RsaParts<'a> {
     qinv: Option<&'a [u8]>,
 }
 
+/// Part of an `EVP_PKEY` that `EVP_PKEY_assign` and
+/// `EVP_PKEY_copy_parameters` replace in place, even when the key is
+/// shared (more than one reference), as OpenSSL (decisions.md §1.29).
+///
+/// Threading contract (the OpenSSL one): a key must not be used, by this
+/// thread or another, while one of those functions modifies it. Taking or
+/// giving back a reference (`EVP_PKEY_up_ref` / `EVP_PKEY_free`) stays
+/// allowed concurrently: the counter lies outside this cell. Inside the
+/// library, references obtained through `Deref` never outlive the call
+/// that took them.
+pub(crate) struct InPlace<T>(UnsafeCell<T>);
+
+impl<T> InPlace<T> {
+    /// New cell.
+    const fn new(v: T) -> Self {
+        Self(UnsafeCell::new(v))
+    }
+
+    /// Replaces the value; gives back the old one.
+    ///
+    /// # Safety
+    ///
+    /// No reference obtained through `Deref` on this cell is alive, in this
+    /// thread or another (C API rule: a key is not used while it is
+    /// modified).
+    unsafe fn replace(&self, v: T) -> T {
+        // SAFETY: (a) the pointer comes from a live `UnsafeCell`, non-null
+        // and aligned; (b) valid for a whole `T`; (c) exclusive: no other
+        // reference to the content is alive (caller contract).
+        core::mem::replace(unsafe { &mut *self.0.get() }, v)
+    }
+}
+
+impl<T> core::ops::Deref for InPlace<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: (a) non-null, aligned pointer of a live `UnsafeCell`; (b)
+        // valid `T`; (c) the value is only written by `replace`, whose
+        // contract excludes any live reference (C API rule).
+        unsafe { &*self.0.get() }
+    }
+}
+
+// SAFETY: the cell owns its `T` (moved with it).
+unsafe impl<T: Send> Send for InPlace<T> {}
+// SAFETY: shared access is read-only, except `replace`, whose contract
+// excludes any concurrent access (C API rule).
+unsafe impl<T: Send + Sync> Sync for InPlace<T> {}
+
 /// Key (`EVP_PKEY`), reference-counted.
 pub struct EvpPkey {
     /// References.
     refs: AtomicU32,
     /// Material (immutable, except through `EVP_PKEY_assign` /
-    /// `EVP_PKEY_copy_parameters` on an unshared key).
-    key: Key,
+    /// `EVP_PKEY_copy_parameters`, shared key or not).
+    key: InPlace<Key>,
     /// Low-level `RSA` / `EC_KEY` views (`EVP_PKEY_get0_RSA`…).
-    legacy: lowlevel::Legacy,
+    legacy: InPlace<lowlevel::Legacy>,
 }
 
 /// Allocates a key (one reference).
 fn new_pkey(key: Key) -> *mut EvpPkey {
     ffi::into_raw(EvpPkey {
         refs: AtomicU32::new(1),
-        key,
-        legacy: lowlevel::Legacy::default(),
+        key: InPlace::new(key),
+        legacy: InPlace::new(lowlevel::Legacy::default()),
     })
 }
 
@@ -1187,7 +1238,7 @@ macro_rules! pkey_getter {
 pub unsafe extern "C" fn EVP_PKEY_get_id(pkey: *const EvpPkey) -> c_int {
     ffi::guard(0, || {
         // SAFETY: contract forwarded.
-        match unsafe { self::pkey(pkey) }.map(|p| (&p.key, p.key.sizes())) {
+        match unsafe { self::pkey(pkey) }.map(|p| (&*p.key, p.key.sizes())) {
             Some((Key::Hmac(_), _)) => lowlevel::NID_HMAC,
             Some((k, Some(_))) => k.kind().map_or(0, Kind::nid),
             _ => 0,
@@ -2457,7 +2508,7 @@ pub unsafe extern "C" fn EVP_PKEY_derive(
             raise!(lib::EVP, reason::EVP_NO_KEY_SET, c"EVP_PKEY_derive");
             return 0;
         };
-        let secret = match (&own.get().key, &peer.get().key) {
+        let secret = match (&*own.get().key, &*peer.get().key) {
             (Key::X25519 { sk: Some(sk), .. }, Key::X25519 { pk, .. }) => sk
                 .diffie_hellman(pk)
                 .ok()
@@ -2830,7 +2881,7 @@ pub(crate) fn item_signer(
         );
         return None;
     };
-    let key = &k.get().key;
+    let key = &*k.get().key;
     let Some(sk) = k.get().store_private() else {
         raise!(
             lib::PROV,
@@ -3022,7 +3073,7 @@ fn ecdsa_state_digest(st: &mut SigState, parts: Option<&[u8]>) -> Option<Vec<u8>
 fn ecdsa_state_sign(st: &mut SigState, parts: Option<&[u8]>) -> Option<Vec<u8>> {
     let d = ecdsa_state_digest(st, parts)?;
     let md = st.md?;
-    let key = &st.pctx.pkey.as_ref()?.get().key;
+    let key = &*st.pctx.pkey.as_ref()?.get().key;
     if matches!(key, Key::Rsa { .. }) {
         return rsa_sign(&st.pctx, key, Some(md), &d);
     }
@@ -3038,7 +3089,7 @@ fn ecdsa_state_verify(st: &mut SigState, parts: Option<&[u8]>, sig: &[u8]) -> c_
     let Some(k) = st.pctx.pkey.as_ref() else {
         return 0;
     };
-    let key = &k.get().key;
+    let key = &*k.get().key;
     if matches!(key, Key::Rsa { .. }) {
         return c_int::from(rsa_verify(&st.pctx, key, st.md, &d, sig));
     }
@@ -3216,7 +3267,7 @@ pub unsafe extern "C" fn EVP_DigestSign(
             raise!(lib::PROV, reason::PROV_OUTPUT_BUFFER_TOO_SMALL, FUNC);
             return 0;
         }
-        let sig = match st.pctx.pkey.as_ref().map(|k| &k.get().key) {
+        let sig = match st.pctx.pkey.as_ref().map(|k| &*k.get().key) {
             Some(Key::Ed25519 { sk: Some(sk), .. }) => {
                 sk.sign(msg, Ed25519Variant::Pure).ok().map(|s| s.to_vec())
             }
@@ -3293,7 +3344,7 @@ pub unsafe extern "C" fn EVP_DigestVerify(
             return 0;
         }
         st.done = true;
-        let ok = match st.pctx.pkey.as_ref().map(|k| &k.get().key) {
+        let ok = match st.pctx.pkey.as_ref().map(|k| &*k.get().key) {
             Some(Key::Ed25519 { pk, .. }) => <&[u8; 64]>::try_from(s)
                 .is_ok_and(|s| pk.verify(msg, s, Ed25519Variant::Pure).is_ok()),
             Some(Key::Ed448 { pk, .. }) => <&[u8; 114]>::try_from(s)
@@ -3636,7 +3687,7 @@ pub unsafe extern "C" fn EVP_PKEY_sign(
             raise!(lib::EVP, reason::PASSED_NULL_PARAMETER, FUNC);
             return 0;
         }
-        let Some(key) = c.pkey.as_ref().map(|k| &k.get().key) else {
+        let Some(key) = c.pkey.as_ref().map(|k| &*k.get().key) else {
             return 0;
         };
         if c.kind != Kind::Ec && !c.kind.is_rsa() {
@@ -3814,7 +3865,7 @@ pub unsafe extern "C" fn EVP_PKEY_encapsulate(
         if c.op != Op::Encaps {
             return not_initialized(c"EVP_PKEY_encapsulate");
         }
-        let Some(key) = c.pkey.as_ref().map(|k| &k.get().key) else {
+        let Some(key) = c.pkey.as_ref().map(|k| &*k.get().key) else {
             return 0;
         };
         if wrappedlen.is_null() || genkeylen.is_null() {
@@ -3903,7 +3954,7 @@ pub unsafe extern "C" fn EVP_PKEY_decapsulate(
         if c.op != Op::Decaps {
             return not_initialized(c"EVP_PKEY_decapsulate");
         }
-        let Some(key) = c.pkey.as_ref().map(|k| &k.get().key) else {
+        let Some(key) = c.pkey.as_ref().map(|k| &*k.get().key) else {
             return 0;
         };
         if unwrappedlen.is_null() {
@@ -4663,7 +4714,7 @@ pub unsafe extern "C" fn EVP_PKEY_encrypt(
         if c.op != Op::Encrypt {
             return not_initialized(c"EVP_PKEY_encrypt");
         }
-        let Some(Key::Rsa { pk, .. }) = c.pkey.as_ref().map(|k| &k.get().key) else {
+        let Some(Key::Rsa { pk, .. }) = c.pkey.as_ref().map(|k| &*k.get().key) else {
             return 0;
         };
         if outlen.is_null() {
@@ -4732,7 +4783,7 @@ pub unsafe extern "C" fn EVP_PKEY_decrypt(
         }
         let Some(Key::Rsa {
             sk: Some(sk), pk, ..
-        }) = c.pkey.as_ref().map(|k| &k.get().key)
+        }) = c.pkey.as_ref().map(|k| &*k.get().key)
         else {
             return 0;
         };
@@ -5080,7 +5131,7 @@ pub unsafe extern "C" fn EVP_PKEY_get_bn_param(
         let Some(k) = (unsafe { self::pkey(pkey) }) else {
             return 0;
         };
-        if let Key::Rsa { sk, pk, .. } = &k.key {
+        if let Key::Rsa { sk, pk, .. } = &*k.key {
             // SAFETY: valid C string (contract).
             let name = unsafe { ffi::cstr(name) };
             let crt = sk.as_ref().and_then(|s| s.crt_components());
@@ -5107,7 +5158,9 @@ pub unsafe extern "C" fn EVP_PKEY_get_bn_param(
             // that of `store`.
             return c_int::from(unsafe { crate::bn::store(bn, v.expose_secret()) });
         }
-        let Key::Ec { sk, pk } = &k.key else { return 0 };
+        let Key::Ec { sk, pk } = &*k.key else {
+            return 0;
+        };
         let n = pk.curve().field_len();
         let point = pk.to_sec1(false);
         // SAFETY: valid C string (contract).
@@ -5201,7 +5254,7 @@ pub(crate) enum Family {
 impl EvpPkey {
     /// Family.
     pub(crate) fn family(&self) -> Family {
-        match &self.key {
+        match &*self.key {
             // Parameters only, HMAC secrets: nothing to encode.
             Key::Empty | Key::EcParams(_) | Key::Hmac(_) => Family::Empty,
             Key::X25519 { .. } | Key::X448 { .. } | Key::Ed25519 { .. } | Key::Ed448 { .. } => {
@@ -5222,7 +5275,7 @@ impl EvpPkey {
     /// or hybrid key.
     pub(crate) fn store_private(&self) -> Option<formats_store::key::PrivateKey> {
         use formats_store::key::PrivateKey as P;
-        Some(match &self.key {
+        Some(match &*self.key {
             Key::X25519 { sk: Some(k), .. } => P::X25519(Box::new(X25519PrivateKey::from_bytes(
                 k.to_bytes().expose_secret(),
             ))),
@@ -5295,7 +5348,7 @@ impl EvpPkey {
     /// or hybrid key.
     pub(crate) fn store_public(&self) -> Option<formats_store::key::PublicKey> {
         use formats_store::key::PublicKey as P;
-        Some(match &self.key {
+        Some(match &*self.key {
             Key::X25519 { pk, .. } => P::X25519(*pk),
             Key::X448 { pk, .. } => P::X448(*pk),
             Key::Ed25519 { pk, .. } => P::Ed25519(*pk),

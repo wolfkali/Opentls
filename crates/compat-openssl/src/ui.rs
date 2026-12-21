@@ -872,22 +872,29 @@ fn tty_out(u: *mut Ui) -> Option<*mut CFile> {
     unsafe { ui(u) }.and_then(|x| x.tty.as_ref().map(|t| t.output))
 }
 
-/// `write_string`: displays the prompt.
-unsafe extern "C" fn tty_write(u: *mut Ui, s: *mut UiString) -> c_int {
-    ffi::guard(0, || {
-        let Some(out) = tty_out(u) else {
-            return 0;
-        };
-        // SAFETY: live string, short borrow.
-        let Some(p) = (unsafe { uis(s) }).map(|x| x.prompt.as_ptr()) else {
-            return 0;
-        };
-        // SAFETY: open stream, NUL-terminated prompt owned by the string.
-        unsafe { fputs(p, out) };
-        // SAFETY: open stream.
-        unsafe { fflush(out) };
-        1
-    })
+/// `write_string`: prompts are displayed by `read_string`, just before
+/// their answer is read (as `ui_openssl.c`: the verifying prompt comes
+/// after the first answer); OpenTLS creates no other kind of string.
+unsafe extern "C" fn tty_write(u: *mut Ui, _s: *mut UiString) -> c_int {
+    ffi::guard(0, || c_int::from(tty_out(u).is_some()))
+}
+
+/// Displays `prefix` then the prompt of `s` on the session's output.
+fn show_prompt(u: *mut Ui, s: *mut UiString, prefix: &CStr) -> bool {
+    let Some(out) = tty_out(u) else {
+        return false;
+    };
+    // SAFETY: live string, short borrow.
+    let Some(p) = (unsafe { uis(s) }).map(|x| x.prompt.as_ptr()) else {
+        return false;
+    };
+    // SAFETY: open stream, NUL-terminated literal.
+    unsafe { fputs(prefix.as_ptr(), out) };
+    // SAFETY: open stream, NUL-terminated prompt owned by the string.
+    unsafe { fputs(p, out) };
+    // SAFETY: open stream.
+    unsafe { fflush(out) };
+    true
 }
 
 /// `flush`: nothing pending.
@@ -922,6 +929,10 @@ fn read_line(u: *mut Ui, echo: bool) -> Option<SecretBytes> {
         let fd = unsafe { fileno(input) };
         // SAFETY: saved attributes.
         unsafe { tcsetattr(fd, 0, s.as_ptr()) };
+    }
+    if !echo {
+        // Line feed after a hidden answer, terminal or not (as
+        // `read_string_inner`).
         // SAFETY: open stream, literal.
         unsafe { fputs(c"\n".as_ptr(), output) };
         // SAFETY: open stream.
@@ -949,19 +960,13 @@ unsafe extern "C" fn tty_read(u: *mut Ui, s: *mut UiString) -> c_int {
         if kind != UIT_PROMPT && kind != UIT_VERIFY {
             return 1;
         }
-        if kind == UIT_VERIFY {
-            let Some(out) = tty_out(u) else {
-                return 0;
-            };
-            // SAFETY: live string, short borrow.
-            if let Some(p) = unsafe { uis(s) }.map(|x| x.prompt.as_ptr()) {
-                // SAFETY: open stream, literal and prompt.
-                unsafe { fputs(c"Verifying - ".as_ptr(), out) };
-                // SAFETY: open stream, prompt owned by the string.
-                unsafe { fputs(p, out) };
-                // SAFETY: open stream.
-                unsafe { fflush(out) };
-            }
+        let prefix = if kind == UIT_VERIFY {
+            c"Verifying - "
+        } else {
+            c""
+        };
+        if !show_prompt(u, s, prefix) {
+            return 0;
         }
         let Some(line) = read_line(u, flags & INPUT_FLAG_ECHO != 0) else {
             return 0;
@@ -1004,6 +1009,77 @@ unsafe extern "C" fn tty_close(u: *mut Ui) -> c_int {
 // EVP_read_pw_string
 // ---------------------------------------------------------------------------
 
+/// Prompts `prompt` through the default method (`EVP_read_pw_string_min`):
+/// a result of `min` to `max` bytes; `verify`: asked a second time and
+/// compared. `Err` carries the `UI_process` code (-1 error, -2 cancelled).
+pub(crate) fn read_pw(
+    prompt: &str,
+    min: usize,
+    max: usize,
+    verify: bool,
+) -> Result<SecretBytes, c_int> {
+    let mut strings = vec![prompt_string(UIT_PROMPT, 0, prompt, min, max)];
+    if verify {
+        let mut v = prompt_string(UIT_VERIFY, 0, prompt, min, max);
+        v.verify_of = Some(0);
+        strings.push(v);
+    }
+    let (ok, strings) = process(default_method(), core::ptr::null_mut(), strings);
+    if ok != 0 {
+        return Err(ok);
+    }
+    Ok(strings
+        .into_iter()
+        .next()
+        .map_or_else(|| SecretBytes::zeroed(0), |s| s.result))
+}
+
+/// `EVP_read_pw_string_min` / `EVP_read_pw_string`: 0 on success, -1 on
+/// error, -2 if cancelled; the result (at most `length - 1` bytes, so that
+/// the terminating NUL always fits) is copied into `buf`.
+///
+/// # Safety
+///
+/// `buf`: writable over `length` bytes; `prompt`: null or a C string.
+unsafe fn read_pw_into(
+    buf: *mut c_char,
+    min: c_int,
+    length: c_int,
+    prompt: *const c_char,
+    verify: c_int,
+) -> c_int {
+    // SAFETY: bounded C string or null (contract).
+    let Some(p) = (unsafe { ffi::cstr(prompt) }) else {
+        raise!(
+            LIB_UI,
+            reason::PASSED_NULL_PARAMETER,
+            c"general_allocate_prompt"
+        );
+        return -1;
+    };
+    let Ok(len) = usize::try_from(length) else {
+        return -1;
+    };
+    if buf.is_null() || len == 0 {
+        raise!(LIB_UI, R_NO_RESULT_BUFFER, c"general_allocate_string");
+        return -1;
+    }
+    let min = usize::try_from(min).unwrap_or(0);
+    let max = (len - 1).min(BUFSIZ - 1);
+    let text = String::from_utf8_lossy(p).into_owned();
+    let r = match read_pw(&text, min, max, verify != 0) {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+    let mut out = SecretBytes::zeroed(r.len() + 1);
+    if let Some(d) = out.expose_secret_mut().get_mut(..r.len()) {
+        d.copy_from_slice(r.expose_secret());
+    }
+    // SAFETY: `buf` writable over `length > r.len()` bytes (contract).
+    unsafe { ffi::write(buf.cast(), out.expose_secret()) };
+    0
+}
+
 /// `EVP_read_pw_string`: prompts with the default method (`verify`: asks
 /// twice); 0 on success, -1 on error, -2 if cancelled. The result (at most
 /// `length - 1` bytes, NUL-terminated) is copied into `buf`.
@@ -1018,46 +1094,29 @@ pub unsafe extern "C" fn EVP_read_pw_string(
     prompt: *const c_char,
     verify: c_int,
 ) -> c_int {
-    ffi::guard(-1, || {
-        // SAFETY: bounded C string or null (contract).
-        let Some(p) = (unsafe { ffi::cstr(prompt) }) else {
-            raise!(
-                LIB_UI,
-                reason::PASSED_NULL_PARAMETER,
-                c"general_allocate_prompt"
-            );
-            return -1;
-        };
-        let Ok(len) = usize::try_from(length) else {
-            return -1;
-        };
-        if buf.is_null() || len == 0 {
-            raise!(LIB_UI, R_NO_RESULT_BUFFER, c"general_allocate_string");
-            return -1;
-        }
-        let max = (len - 1).min(BUFSIZ - 1);
-        let text = String::from_utf8_lossy(p).into_owned();
-        let mut strings = vec![prompt_string(UIT_PROMPT, 0, &text, 0, max)];
-        if verify != 0 {
-            let mut v = prompt_string(UIT_VERIFY, 0, &text, 0, max);
-            v.verify_of = Some(0);
-            strings.push(v);
-        }
-        let (ok, strings) = process(default_method(), core::ptr::null_mut(), strings);
-        if ok != 0 {
-            return ok;
-        }
-        let r = strings
-            .into_iter()
-            .next()
-            .map_or_else(|| SecretBytes::zeroed(0), |s| s.result);
-        let mut out = SecretBytes::zeroed(r.len() + 1);
-        if let Some(d) = out.expose_secret_mut().get_mut(..r.len()) {
-            d.copy_from_slice(r.expose_secret());
-        }
-        // SAFETY: `buf` writable over `length > r.len()` bytes (contract).
-        unsafe { ffi::write(buf.cast(), out.expose_secret()) };
-        0
+    // SAFETY: contract forwarded.
+    ffi::guard(-1, || unsafe {
+        read_pw_into(buf, 0, length, prompt, verify)
+    })
+}
+
+/// `EVP_read_pw_string_min`: as `EVP_read_pw_string`, with a minimum
+/// length `min` (a shorter answer fails: `UI routines::result too small`).
+///
+/// # Safety
+///
+/// `buf`: writable over `len` bytes; `prompt`: null or a C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn EVP_read_pw_string_min(
+    buf: *mut c_char,
+    min: c_int,
+    len: c_int,
+    prompt: *const c_char,
+    verify: c_int,
+) -> c_int {
+    // SAFETY: contract forwarded.
+    ffi::guard(-1, || unsafe {
+        read_pw_into(buf, min, len, prompt, verify)
     })
 }
 

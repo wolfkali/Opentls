@@ -2,7 +2,8 @@
 //! decisions.md §1.28), client and server in memory: request after the
 //! handshake, answer with or without a certificate, application data in
 //! both orders, several requests, deferred signature and verification with
-//! a `KeyUpdate` in between, resumption, and refusals (extension not
+//! a `KeyUpdate` in between, resumption, new session tickets after the
+//! answer (decisions.md §1.29), and refusals (extension not
 //! offered, TLS 1.2, handshake not finished, request already pending,
 //! certificate required, untrusted chain).
 
@@ -312,6 +313,79 @@ fn after_resumption() {
     rc.unwrap();
     rs.unwrap();
     assert_eq!(s.peer_certificates().len(), 1);
+}
+
+#[test]
+fn new_tickets_after_the_answer() {
+    let ca = Ca::new("Test CA");
+    let (cc, sc) = configs(&ca);
+    let cc = cc
+        .with_post_handshake_auth()
+        .with_client_auth(client_id(&ca));
+    // Server verifier (post-handshake only): a resumed session's client
+    // chain is accepted only under its trust generation.
+    let sc = sc
+        .with_client_auth(optional(&ca))
+        .with_post_handshake_client_auth_only()
+        .with_session_tickets(Arc::new(AeadTicketer::new(3600).unwrap()), 2)
+        .unwrap();
+    let (mut c, mut s) = connect(cc.clone(), sc.clone());
+    let before = c.take_sessions();
+    assert_eq!(before.len(), 2, "tickets of the handshake");
+
+    // Optional request answered: as many tickets again (as OpenSSL), after
+    // the client's `Finished` was checked.
+    s.request_client_auth(optional(&ca), &[]).unwrap();
+    let (rc, rs) = pump(&mut c, &mut s);
+    rc.unwrap();
+    rs.unwrap();
+    assert_eq!(s.peer_certificates().len(), 1);
+    c.send(b"x").unwrap();
+    s.send(b"y").unwrap();
+    assert_eq!(read_all(&mut c, &mut s, false, 1), b"y");
+    let after = c.take_sessions();
+    assert_eq!(after.len(), 2, "tickets after the answer");
+
+    // A second request: two more.
+    s.request_client_auth(optional(&ca), &[]).unwrap();
+    let (rc, rs) = pump(&mut c, &mut s);
+    rc.unwrap();
+    rs.unwrap();
+    assert_eq!(c.take_sessions().len(), 2);
+
+    // Resumed with a ticket of the answer: the client certificate comes
+    // with the session, no new request.
+    let resume = |session| {
+        let mut c =
+            ClientConnection::with_session(Arc::new(cc.clone()), HOST, Some(session)).unwrap();
+        let mut s = ServerConnection::new(Arc::new(sc.clone()));
+        let (rc, rs) = pump(&mut c, &mut s);
+        rc.unwrap();
+        rs.unwrap();
+        assert!(s.is_resumed());
+        s.peer_certificates().len()
+    };
+    assert_eq!(resume(after.into_iter().next().unwrap()), 1);
+    // Resumed with a ticket of the handshake: no client certificate.
+    assert_eq!(resume(before.into_iter().next().unwrap()), 0);
+}
+
+#[test]
+fn no_ticket_after_a_failed_answer() {
+    let ca = Ca::new("Test CA");
+    let (cc, sc) = configs(&ca);
+    // No client certificate: the mandatory request fails.
+    let cc = cc.with_post_handshake_auth();
+    let sc = sc
+        .with_session_tickets(Arc::new(AeadTicketer::new(3600).unwrap()), 2)
+        .unwrap();
+    let (mut c, mut s) = connect(cc, sc);
+    assert_eq!(c.take_sessions().len(), 2);
+    s.request_client_auth(required(&ca), &[]).unwrap();
+    let (_, rs) = pump(&mut c, &mut s);
+    assert!(rs.is_err());
+    let _ = pump(&mut c, &mut s);
+    assert!(c.take_sessions().is_empty());
 }
 
 /// Verifier that always defers.

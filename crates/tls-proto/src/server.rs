@@ -204,6 +204,9 @@ pub struct ServerConnection {
     quic_responder: Option<Box<dyn crate::quic::tls::TransportParametersResponder>>,
     /// Post-handshake client authentication (RFC 8446 §4.6.2).
     pha: pha::ServerPha,
+    /// TLS 1.3 tickets issued on this connection (handshake and after a
+    /// post-handshake authentication): source of unique `ticket_nonce`s.
+    tickets_issued: u64,
 }
 
 impl core::fmt::Debug for ServerConnection {
@@ -279,6 +282,7 @@ impl ServerConnection {
             dtls_cookie: false,
             quic_responder: None,
             pha: pha::ServerPha::default(),
+            tickets_issued: 0,
         }
     }
 
@@ -1633,7 +1637,10 @@ impl ServerConnection {
         Ok(State::Connected)
     }
 
-    /// Issues the configured session tickets.
+    /// Issues the configured session tickets (at the end of the handshake,
+    /// and again after each complete post-handshake authentication, as
+    /// OpenSSL: the session of those carries the new peer chain). The
+    /// `ticket_nonce`s stay unique on the connection (RFC 8446 §4.6.1).
     fn send_tickets(&mut self, suite: CipherSuite, resumption: &Secret) -> Result<(), Error> {
         let Some(ticketer) = self.config.ticketer.clone() else {
             return Ok(());
@@ -1664,8 +1671,15 @@ impl ServerConnection {
         } else {
             self.config.ticket_count
         };
-        for i in 0..count {
-            let nonce = [i];
+        for _ in 0..count {
+            let n = self.tickets_issued;
+            self.tickets_issued = n.wrapping_add(1);
+            // One byte while it suffices (as before any post-handshake
+            // authentication), eight beyond.
+            let nonce = match u8::try_from(n) {
+                Ok(b) => vec![b],
+                Err(_) => n.to_be_bytes().to_vec(),
+            };
             let mut age_add = [0u8; 4];
             crypto_core::rand::bytes(&mut age_add)?;
             let age_add = u32::from_be_bytes(age_add);

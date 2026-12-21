@@ -325,7 +325,6 @@ Lot 5 deviations:
 | `EVP_aes_*_cbc()`, `fetch("AES-256-CBC")` | usable cipher | object reserved for PBES2 (§1.12): accepted as `enc`, refused by every `EVP_*Init*` |
 | Constructor of a refused cipher (`EVP_des_ede3_cbc()`…) | usable object | unusable object (never `NULL`), explicit error on the call and on every use: `NULL` would make `PEM_write_bio_PrivateKey(…, EVP_des_ede3_cbc(), …)` write the key **in plaintext** |
 | Legacy PEM encryption (`Proc-Type: 4,ENCRYPTED`), PBES1 | read, written by `PEM_write_bio_PrivateKey_traditional` | refused (`EVP_BytesToKey` with MD5, 3DES) |
-| Password with neither callback nor string | read from the terminal | refused (`problems getting password`, explicit text) |
 | Error stack of a failed decode | decoder error then internal ASN.1 errors (`nested asn1 error`…) | same first errors, without the internal ASN.1 errors |
 | Memory BIO buffer | wiped only for `BIO_s_secmem` | always wiped (free, reset, growth) |
 | `BIO_new_mem_buf` | references the caller's buffer | copies it (`BIO_get_mem_data` points to the copy) |
@@ -1180,8 +1179,10 @@ Deviations from OpenSSL:
   reason seen by a second call is the same).
 - After an empty answer, `SSL_get_peer_cert_chain` returns `NULL` (OpenSSL:
   an empty stack).
-- No new session ticket is sent after a post-handshake authentication
-  (OpenTLS tickets keep the handshake identity).
+- (Aligned with OpenSSL since decisions.md §1.29: after a complete
+  answer the server sends `SSL_CTX_set_num_tickets` new tickets, one after
+  a resumed handshake, whose session carries the client certificate; see
+  `libssl_v1w8_pha_ticket.c`.)
 - The client answers at most 64 requests per connection (anti-DoS) and
   refuses an empty or reused `certificate_request_context`
   (`illegal_parameter`), as RFC 8446 §4.3.2 requires.
@@ -1282,10 +1283,11 @@ Python. Differential programs: `libcrypto_v1w3_bio.c`,
 
 ### Deviations
 
-- `OSSL_STORE_open` without a UI method cannot ask for a passphrase
-  ("No password method specified", as OpenSSL): the default UI method is
-  never used by the store. `PEM_read_bio_*` with a NULL callback still do
-  not read the terminal (see the PEM section).
+- (Not a deviation: `OSSL_STORE_open` without a UI method cannot ask for
+  a passphrase, "No password method specified", exactly as OpenSSL 4.0.4,
+  checked on the system library; with `UI_OpenSSL()` /
+  `UI_get_default_method()` it asks on the terminal. `PEM_read_bio_*` with
+  a NULL callback ask on the terminal, as OpenSSL: decisions.md §1.29.)
 - A failed passphrase prompt in OSSL_STORE is asked three times (as
   OpenSSL 4.0's decoder chain); only the last attempt's errors are kept.
 - Directory URIs list the entries (`OSSL_STORE_INFO_NAME`) but do not
@@ -1352,9 +1354,12 @@ and `ec-lowlevel` in `scripts/ct-audit.sh`.
 
 ### Deviations
 
-- `EC_KEY_set_private_key` checks `1 ≤ d < n` in constant time
-  (`EC_R_INVALID_PRIVATE_KEY`); OpenSSL accepts any value. NULL clears the
-  key and returns 0.
+- `EC_KEY_set_private_key` stores any value, as OpenSSL (decisions.md
+  §1.29), but the scalar is checked (`1 ≤ d < n`, constant time) when the
+  key is used: an `EVP_PKEY` built from such an `EC_KEY` has no usable
+  private key, so `EVP_PKEY_sign`, `EVP_DigestSign*` and `EVP_PKEY_derive`
+  fail (OpenSSL signs with `d = 0`, `n`, `n + 1` or `-1`). Same for a
+  scalar that does not match the public point.
 - `EC_POINT_set_affine_coordinates_GFp` refuses negative or unreduced
   coordinates (`EC_R_POINT_IS_NOT_ON_CURVE`).
 - `EC_GROUP_new_by_curve_name` and `OSSL_EC_curve_nid2name` give NULL for
@@ -1363,9 +1368,9 @@ and `ec-lowlevel` in `scripts/ct-audit.sh`.
   fails later when fetching).
 - `EVP_KEM_fetch` of the DHKEMs (`EC`, `X25519`, `X448`) fails: HPKE is
   internal to ECH only (decisions.md §1.12).
-- `EVP_PKEY_assign` and `EVP_PKEY_copy_parameters` modify a key only while
-  it is unshared (one reference); otherwise they fail with
-  `ERR_R_PASSED_INVALID_ARGUMENT`.
+- (Aligned with OpenSSL since decisions.md §1.29: `EVP_PKEY_assign` and
+  `EVP_PKEY_copy_parameters` modify a shared key in place; the key must
+  not be used concurrently while it is modified, OpenSSL's rule.)
 - An RSA object with `d` but without the CRT factors is accepted as a
   private key (non-CRT private operation).
 - `EVP_Cipher` decryption with a wrong tag fails at the data step
@@ -1437,6 +1442,44 @@ session DER; TLS 1.2 session identifiers).
   recorded only.
 - `SSL_get1_builtin_sigalgs` lists the active-core schemes only (no SHA-1,
   PKCS#1 in TLS 1.3, P-521, brainpool, DSA).
+
+## v1 targets: OpenSSL-aligned deviations (decisions.md §1.29) (2026-12-21)
+
+Worker 8. Four deviations formerly documented above now follow OpenSSL
+4.0.4, each checked first against the system library with small C
+programs.
+
+| Point | OpenSSL 4.0.4 (checked) | OpenTLS now |
+|---|---|---|
+| `EC_KEY_set_private_key` | stores any value (0, `n`, `n + 1`, negative, wider than the order) and returns 1; NULL clears and returns 0; `EVP_PKEY_assign` accepts the key; **signs** with `d = 0`, `n`, `n + 1`, `-1` | stores any value (sign kept), returns 1; `EVP_PKEY_assign` accepts the key and `EVP_PKEY_get0_EC_KEY` gives it back unchanged. The scalar is validated (constant time) when the `EVP_PKEY` material is built: out of range or not matching the public point, the `EVP_PKEY` keeps only the public point (or the curve), so signing and ECDH fail with `provider signature failure` / `failed during derivation`. Never a signature or a shared secret from an invalid scalar (intended remaining difference) |
+| `EVP_PKEY_assign`, `EVP_PKEY_copy_parameters` on a shared key | modify it in place | modify it in place: the material and its `RSA` / `EC_KEY` views live in an interior cell (`pkey::InPlace`) replaced behind the shared handle; the reference counter stays outside it, so `EVP_PKEY_up_ref` / `free` from other threads remain sound. Threading contract, OpenSSL's: nobody uses the key while it is modified. Copies made earlier (an `SSL_CTX` certificate and key) are not updated; an `EVP_PKEY_CTX` created before reads the new material |
+| `PEM_read_bio_PrivateKey` (and `SSL_CTX_use_PrivateKey_file` without a password callback), `PEM_write_bio_*PrivateKey` / `PKCS8PrivateKey` with a cipher, with neither callback nor string | `PEM_def_callback`: `Enter PEM pass phrase:` through the default UI method (`/dev/tty`, echo off; standard input / error without a terminal); writing: at least 4 characters and `Verifying - ` prompt; reading asks twice when the first prompt fails | same, through `UI_OpenSSL` (answers in wiped memory, line feed after a hidden answer, prompts shown just before their answer is read); on failure: `UI routines::processing error`, `PEM routines::problems getting password`, then the caller's cancellation errors (`bad password read` when reading). A failing password callback is also called twice when reading, as OpenSSL |
+| `OSSL_STORE_open` without a UI method | no prompt: "No password method specified" | unchanged (already identical) |
+| TLS 1.3 server after a post-handshake authentication | sends `SSL_CTX_set_num_tickets` new tickets right after the client's `Finished` (before the next application data), the session holding the client certificate | same (`tls-proto`: `ServerConnection` issues them once the answer is verified, unique nonces on the connection, trust generation of the verifier that checked the chain); no ticket after a failed answer |
+
+New exports: `PEM_def_callback` (OpenSSL semantics: user data copied
+without NUL, at most `num` bytes; otherwise the terminal), and
+`EVP_read_pw_string_min`.
+
+Remaining differences: a negative `num` / NULL `buf` for
+`PEM_def_callback` and `EVP_read_pw_string_min` return -1 (OpenSSL
+crashes); a typed password is at most `len - 1` bytes so that the NUL
+always fits (OpenSSL may write one byte past a `len`-byte buffer); when a
+reading prompt fails, OpenTLS's error stack holds each error once
+(OpenSSL repeats some).
+
+Tests: `libcrypto_v1w8_ec_shared.c` (scalars, shared keys, differential),
+`policy_v1w8_ec_scalar.c` (signing / ECDH refused with an invalid scalar),
+`libcrypto_v1w8_pem_prompt.c` (prompts in child processes without a
+controlling terminal, `setsid`, standard input a pipe or `/dev/null`:
+never waits; prompts compared too), `libssl_v1w8_pha_ticket.c` (ticket
+counts and timing, resumption with the post-authentication ticket);
+`policy_lot5.c` and `policy_v1w5_refused.c` updated; `tls-proto` tests
+`post_handshake_auth.rs` (`new_tickets_after_the_answer`,
+`no_ticket_after_a_failed_answer`) and `openssl_interop_pha.rs`
+(`openssl_client_gets_tickets_after_the_answer`: `s_client -enable_pha
+-sess_out` sees 2 + 2 tickets, `-sess_in` resumes with the client
+certificate).
 
 ## v1 targets: SHA-1 plain digest (2026-12-21)
 

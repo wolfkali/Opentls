@@ -15,13 +15,16 @@
 //! built once from the key and cached in the `EVP_PKEY` (as OpenSSL 3+:
 //! changes made to it are not reflected back into the key);
 //! `EVP_PKEY_assign` takes over the caller's reference and keeps the very
-//! same object as the cached view. An `EVP_PKEY` is modified only while it
-//! is unshared (one reference): otherwise `EVP_PKEY_assign` and
-//! `EVP_PKEY_copy_parameters` fail (deviation: OpenSSL modifies a shared
-//! key in place).
+//! same object as the cached view. `EVP_PKEY_assign` and
+//! `EVP_PKEY_copy_parameters` modify the key in place even when it is
+//! shared, as OpenSSL (decisions.md §1.29): every holder of a reference
+//! sees the new material. Threading contract (OpenSSL's): the key must not
+//! be used by anyone during the modification; see `InPlace` (parent module).
+//! Objects that copied the material earlier (an `SSL_CTX` certificate and
+//! key pair) keep their copy; an `EVP_PKEY_CTX` created before reads the
+//! new material but keeps the key type it was created for.
 
 use core::ffi::{CStr, c_char, c_int, c_uchar, c_void};
-use core::sync::atomic::Ordering;
 use std::sync::OnceLock;
 
 use crypto_core::digest::DigestAlgorithm;
@@ -101,7 +104,7 @@ pub(super) struct Legacy {
 
 /// `RSA` view of a key (`None` if it is not an RSA key).
 fn rsa_view(k: &EvpPkey) -> Option<*mut Rsa> {
-    let Key::Rsa { sk, pk, .. } = &k.key else {
+    let Key::Rsa { sk, pk, .. } = &*k.key else {
         return None;
     };
     let h = k.legacy.rsa.get_or_init(|| {
@@ -119,7 +122,7 @@ fn rsa_view(k: &EvpPkey) -> Option<*mut Rsa> {
 
 /// `EC_KEY` view of a key (`None` if it is not an EC key).
 fn ec_view(k: &EvpPkey) -> Option<*mut EcKey> {
-    let obj = || match &k.key {
+    let obj = || match &*k.key {
         Key::Ec { sk, pk } => {
             let d = sk.as_ref().map(EcPrivateKey::d);
             Some(EcKey::from_parts(
@@ -200,26 +203,23 @@ pub unsafe extern "C" fn EVP_PKEY_get0_EC_KEY(p: *const EvpPkey) -> *const EcKey
     })
 }
 
-/// Exclusive access to an unshared key (one reference).
+/// Replaces the material of a key in place, shared or not (as OpenSSL:
+/// decisions.md §1.29); the old material is dropped (its secrets wiped,
+/// its `RSA` / `EC_KEY` views given back) after the replacement.
 ///
 /// # Safety
 ///
-/// `p`: null or a valid key.
-unsafe fn unshared<'a>(p: *mut EvpPkey, func: &CStr) -> Option<&'a mut EvpPkey> {
-    // SAFETY: contract forwarded (shared look at the counter).
-    let k = unsafe { pkey(p) }?;
-    if k.refs.load(Ordering::Acquire) != 1 {
-        raise!(
-            lib::EVP,
-            reason::PASSED_INVALID_ARGUMENT,
-            func,
-            "the key is shared (more than one reference): OpenTLS does not modify it in place"
-        );
-        return None;
-    }
-    // SAFETY: (a)–(b) valid key; (c) a single reference, held by the caller,
-    // who may not use it concurrently (C API rule): exclusive access.
-    unsafe { ffi::handle_mut(p) }
+/// `k`: a valid key that no one uses during the call, in this thread or
+/// another (C API rule, see [`InPlace`](super::InPlace)); no reference to
+/// its material is alive.
+unsafe fn replace_material(k: &EvpPkey, key: Key, legacy: Legacy) {
+    // SAFETY: no reference to the material is alive and no concurrent use
+    // (contract forwarded).
+    let old_key = unsafe { k.key.replace(key) };
+    // SAFETY: as above.
+    let old_legacy = unsafe { k.legacy.replace(legacy) };
+    drop(old_legacy);
+    drop(old_key);
 }
 
 /// Key material of an `RSA` object (refusal recorded).
@@ -254,6 +254,14 @@ fn key_of_rsa(r: &Rsa, func: &CStr) -> Option<Key> {
 }
 
 /// Key material of an `EC_KEY` object (refusal recorded).
+///
+/// A private scalar outside `[1, n − 1]` (or not matching the public
+/// point) is accepted by `EC_KEY_set_private_key`, as OpenSSL
+/// (decisions.md §1.29), but never becomes key material: the `EVP_PKEY`
+/// keeps the public point (or the curve only), so signing and ECDH fail
+/// with "not a private key" instead of using an invalid scalar. The
+/// `EC_KEY` itself, with its scalar, stays reachable through
+/// `EVP_PKEY_get0_EC_KEY`.
 fn key_of_ec(k: &EcKey, func: &CStr) -> Option<Key> {
     let (curve, d, q) = k.parts();
     let pk = match q {
@@ -266,16 +274,15 @@ fn key_of_ec(k: &EcKey, func: &CStr) -> Option<Key> {
         },
         None => None,
     };
-    let key = match (d, pk) {
-        (Some(d), pk) => {
-            let sk = match &pk {
-                Some(pk) => EcPrivateKey::from_parts(curve, d.expose_secret(), pk),
-                None => EcPrivateKey::from_bytes(curve, d.expose_secret()),
-            };
-            let Ok(sk) = sk else {
-                raise!(lib::EVP, reason::EVP_KEY_SETUP_FAILED, func);
-                return None;
-            };
+    let sk = d.and_then(|d| {
+        match &pk {
+            Some(pk) => EcPrivateKey::from_parts(curve, d.expose_secret(), pk),
+            None => EcPrivateKey::from_bytes(curve, d.expose_secret()),
+        }
+        .ok()
+    });
+    let key = match (sk, pk) {
+        (Some(sk), _) => {
             let pk = sk.public_key().clone();
             Key::Ec { sk: Some(sk), pk }
         }
@@ -291,7 +298,8 @@ fn key_of_ec(k: &EcKey, func: &CStr) -> Option<Key> {
 ///
 /// # Safety
 ///
-/// `p`: valid, unshared key; `key`: object of the type `type_`.
+/// `p`: valid key, not used elsewhere during the call (it may be shared:
+/// every holder sees the new material); `key`: object of the type `type_`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn EVP_PKEY_assign(p: *mut EvpPkey, type_: c_int, key: *mut c_void) -> c_int {
     const FUNC: &CStr = c"EVP_PKEY_assign";
@@ -340,14 +348,16 @@ pub unsafe extern "C" fn EVP_PKEY_assign(p: *mut EvpPkey, type_: c_int, key: *mu
                 return 0;
             }
         };
-        // SAFETY: contract forwarded.
-        let Some(target) = (unsafe { unshared(p, FUNC) }) else {
+        // SAFETY: (a) null (gives `None`) or a live key (C contract); (b)
+        // valid; (c) shared borrow, dropped before the call returns.
+        let Some(target) = (unsafe { pkey(p) }) else {
             // The handle in `legacy` must not release the caller's reference.
             core::mem::forget(legacy);
             return 0;
         };
-        target.key = material;
-        target.legacy = legacy;
+        // SAFETY: the key is not used elsewhere during the call (C API rule,
+        // as OpenSSL); no reference to its material is alive here.
+        unsafe { replace_material(target, material, legacy) };
         1
     })
 }
@@ -370,19 +380,18 @@ pub unsafe extern "C" fn EVP_PKEY_copy_parameters(to: *mut EvpPkey, from: *const
             raise!(lib::EVP, EVP_R_MISSING_PARAMETERS, FUNC);
             return 0;
         };
-        match (&t.key, t.key.curve()) {
+        match (&*t.key, t.key.curve()) {
             (_, Some(c)) if c == curve => 1,
             (_, Some(_)) => {
                 raise!(lib::EVP, EVP_R_DIFFERENT_PARAMETERS, FUNC);
                 0
             }
             (Key::Empty, None) => {
-                // SAFETY: contract forwarded.
-                let Some(t) = (unsafe { unshared(to, FUNC) }) else {
-                    return 0;
-                };
-                t.key = Key::EcParams(curve);
-                t.legacy = Legacy::default();
+                // SAFETY: `to` is not used elsewhere during the call (C API
+                // rule, as OpenSSL); the borrow of its material taken by
+                // the `match` is no longer used, and `from` is another key
+                // (an empty key has no curve).
+                unsafe { replace_material(t, Key::EcParams(curve), Legacy::default()) };
                 1
             }
             _ => {
@@ -558,7 +567,7 @@ impl MacState {
 /// `EVP_DigestSignInit*` for an HMAC key: running MAC with `md` (SHA-256
 /// by default). `None` (error recorded) for a refused digest.
 pub(super) fn hmac_state(c: &EvpPkeyCtx, md: Option<DigestAlgorithm>) -> Option<MacState> {
-    let Some(Key::Hmac(k)) = c.pkey.as_ref().map(|r| &r.get().key) else {
+    let Some(Key::Hmac(k)) = c.pkey.as_ref().map(|r| &*r.get().key) else {
         raise!(lib::EVP, reason::EVP_NO_KEY_SET, c"do_sigver_init");
         return None;
     };
