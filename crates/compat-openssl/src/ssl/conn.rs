@@ -1042,7 +1042,8 @@ impl Inner {
             return true;
         }
         let mut versions = self.s.versions();
-        // Only hybrid groups configured (`--curves X25519MLKEM768`): TLS 1.2
+        // Only post-quantum groups configured, hybrid or pure ML-KEM
+        // (`--curves X25519MLKEM768`, `-groups MLKEM768`): TLS 1.2
         // has no usable key exchange, so it is dropped when TLS 1.3 remains,
         // as OpenSSL ends up negotiating TLS 1.3 (instead of refusing).
         if versions.contains(&ProtocolVersion::Tls13)

@@ -45,9 +45,10 @@ This document lists the OpenTLS algorithms, primitives and formats **to keep**: 
   - `X25519MLKEM768` (X25519 + ML-KEM-768), preferred hybrid;
   - `SecP256r1MLKEM768` (P-256 + ML-KEM-768);
   - `SecP384r1MLKEM1024` (P-384 + ML-KEM-1024);
-  - `X448MLKEM1024` (X448 + ML-KEM-1024).
+  - `X448MLKEM1024` (X448 + ML-KEM-1024): the `crypto-core` KEM (OpenSSL's name and layout, ML-KEM part first); in TLS 1.3 it is the group `MLKEM1024X448` (IANA `0x11ef`, draft-preussmattsson-tls-mlkem1024-x448), whose share layout (`ek ‖ x448`, `ct ‖ x448`) and secret order (`K ‖ Z`) are identical. OpenSSL 4.0.4 does not offer this TLS group.
 
   The last three add no primitive: they concatenate two base components. The hybrid secret stays secure as long as either component does.
+- Pure ML-KEM TLS 1.3 groups (draft-ietf-tls-mlkem, IANA `0x0200`–`0x0202`): `MLKEM512`, `MLKEM768`, `MLKEM1024`. No new primitive (FIPS 203 ML-KEM alone); negotiated only when configured, never in the default list (hybrids stay preferred), refused in TLS 1.2 like the hybrids.
 - ML-DSA + classical composite signatures (RFC 10073, decisions.md §1.15), 15 variants: ML-DSA-44 with RSA-2048 (PSS or PKCS#1 v1.5), Ed25519 or ECDSA P-256; ML-DSA-65 with RSA-3072/4096 (PSS or PKCS#1 v1.5), ECDSA P-256/P-384 or Ed25519; ML-DSA-87 with ECDSA P-384, Ed448 or RSA-3072/4096 PSS. No new primitive: the signature is valid only if both components are.
 
 ## 6. CSPRNG
