@@ -254,7 +254,7 @@ Everything runs from the repository root. Durations were measured on the machine
 | `cargo test --workspace` | unit and integration tests of every crate (698 tests), including the differential oracles | `openssl` 4.0, Python `cryptography`, Go (missing oracles are skipped) | 7 min |
 | `cargo test --workspace --release` | same, in release | same | ~10 min |
 | `scripts/verify-math.sh` | mathematical proofs, including the full-domain ones (2³² and 3 × 2³²) ignored by default | — | 21 s + build |
-| `scripts/ct-audit.sh [section]` | constant-time audit (dudect): harness controls, internal ML-KEM / ML-DSA probes, 25 API sections | quiet machine (load < 1.5) | 35 s + build |
+| `scripts/ct-audit.sh [section]` | constant-time audit (dudect): harness controls, internal ML-KEM / ML-DSA / RSA-OAEP probes, 25 API sections | quiet machine (load < 1.5) | 35 s + build |
 | `python3 -I scripts/bench_vs_openssl.py [filter]` | performance against `openssl speed` | `openssl` 4.0 | ~4 min |
 | `cargo bench -p crypto-core --bench primitives` (also `formats-store`, `pki-x509`, `tls-proto`) | fixed-iteration micro-benchmarks | — | ~1 – 3 min each |
 | `scripts/cli-diff.sh` | `opentls` CLI against the `openssl` CLI (588 checks) | `openssl` 4.0 | 103 s |
