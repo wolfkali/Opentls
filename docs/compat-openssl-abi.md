@@ -931,6 +931,15 @@ Decision: decisions.md §1.21 (option "A", 2026-12-06).
 - Intended deviation: the response set by the server callback is stapled as is
   (uninterpreted, like `tls-proto`'s fixed response); OpenSSL 4.0 staples only
   a response it can tie to the certificate.
+- Intended deviation (2026-12-22): must-staple (RFC 7633) is enforced for a
+  client that requested stapling: a server certificate whose TLS Feature
+  extension lists `status_request` and comes without a stapled response fails
+  the handshake (`bad_certificate_status_response`, reason
+  `invalid status response`, 328); OpenSSL 4.0.4 completes it. Policy test
+  `policy_libssl_must_staple.c` (TLS 1.3 and 1.2: no request, no response
+  with and without a callback, response accepted and refused by the callback).
+  Any `bad_certificate_status_response` raised by `tls-proto` now maps to that
+  reason (it was `internal error`).
 
 ## libssl, lot 6j — `SSL_CONF` and signature scheme lists (219 symbols)
 
@@ -1109,6 +1118,8 @@ SHA-256 without failing.
 | `EVP_MD_free`, `EVP_MD_up_ref` | reference counter | no effect (static objects) |
 | Oversized XOF output | bounded by memory | refused beyond 256 MiB per call (`invalid length`) |
 | `SSL_export_keying_material` output in TLS 1.2 | any length | refused beyond 12,240 bytes (255 × 48, the TLS 1.3 HKDF bound that OpenSSL also applies in TLS 1.3) with OpenSSL's TLS 1.3 error (`internal error`); the temporary buffer is wiped (`policy_libssl_export.c`) |
+| GREASE (RFC 8701) in the client `ClientHello` | not sent (OpenSSL has no GREASE) | always sent by every OpenTLS client (TLS 1.3, TLS 1.2, DTLS, QUIC): one reserved cipher suite, group (with a one-byte key share in the first `ClientHello`), signature scheme, version, PSK mode and two extensions, drawn per connection, unchanged after a `HelloRetryRequest`; never ALPN. Servers that ignore unknown values (RFC 8446 §4.1.2, all current stacks) are unaffected; a server receiving an OpenTLS `ClientHello` through `SSL_client_hello_get*` sees the GREASE values as Chrome's are seen. No switch (no new API, user decision 2026-12-22); details in `docs/specs/tls-proto.md` §1.4 |
+| Must-staple (RFC 7633): server certificate with the TLS Feature extension `status_request`, client that called `SSL_set_tlsext_status_type(TLSEXT_STATUSTYPE_ocsp)`, no stapled response | handshake completes (OpenSSL 4.0.4 does not enforce the TLS Feature extension; the status callback, if any, is called with no response) | handshake fails before the status callback: alert `bad_certificate_status_response`, `SSL_R_INVALID_STATUS_RESPONSE` (`invalid status response`), whatever the verify mode (`SSL_VERIFY_NONE` included) and with or without a status callback. A stapled response still goes to the application's callback, which decides as in OpenSSL; a client that did not request stapling is unaffected (RFC 7633 §4.3.3); `status_request_v2` (never offered) binds nothing (`policy_libssl_must_staple.c`) |
 | Session resumption after the trust store changed (`X509_STORE_add_cert`, `X509_STORE_load_file` / `_path` / `_locations` on the context's store) | resumed | not resumed (full handshake): each store carries a trust generation, renewed on every change and recorded in the session; a session verified under another generation is not resumed, on the client side and on the server side with client authentication (decisions.md §1.22, `policy_libssl_trustgen.c`) |
 
 ## Outside the scope of this lot (later lots)

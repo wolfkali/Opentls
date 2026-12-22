@@ -116,6 +116,8 @@ pub(crate) mod reason {
     pub(crate) const CALLBACK_FAILED: c_int = 234;
     /// `SSL_R_ECH_REQUIRED`.
     pub(crate) const ECH_REQUIRED: c_int = 424;
+    /// `SSL_R_INVALID_STATUS_RESPONSE`.
+    pub(crate) const INVALID_STATUS_RESPONSE: c_int = 328;
     /// `SSL_R_TOO_MUCH_EARLY_DATA`.
     pub(crate) const TOO_MUCH_EARLY_DATA: c_int = 164;
     /// `SSL_R_UNSUPPORTED_PROTOCOL`.
@@ -177,6 +179,9 @@ pub(crate) fn raise_tls(e: &Error, func: &CStr) {
             }
             Some(AlertDescription::HandshakeFailure) => reason::NO_SHARED_CIPHER,
             Some(AlertDescription::EchRequired) => reason::ECH_REQUIRED,
+            // Stapled OCSP missing for a must-staple certificate (RFC 7633)
+            // or refused by `tls-proto`'s verifier.
+            Some(AlertDescription::BadCertificateStatusResponse) => reason::INVALID_STATUS_RESPONSE,
             // Server name callback rejection (default alert).
             Some(AlertDescription::UnrecognizedName) => reason::CALLBACK_FAILED,
             Some(

@@ -68,6 +68,7 @@ mod conn;
 pub mod dtls;
 pub mod ech;
 mod error;
+mod grease;
 pub mod handshake;
 pub mod hooks;
 pub mod key_schedule;

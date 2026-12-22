@@ -1,0 +1,29 @@
+extension added 1
+TLS 1.3
+ no stapling request
+  established 1 client callbacks 0 response -1
+ request, no response, no client callback
+  client failure 20/328
+  established 0 client callbacks 0 response -1
+ request, no response, client callback
+  client failure 20/328
+  established 0 client callbacks 0 response -1
+ request, stapled response accepted by the callback
+  established 1 client callbacks 1 response 5
+ request, stapled response refused by the callback
+  client failure 20/328
+  established 0 client callbacks 1 response 5
+TLS 1.2
+ no stapling request
+  established 1 client callbacks 0 response -1
+ request, no response, no client callback
+  client failure 20/328
+  established 0 client callbacks 0 response -1
+ request, no response, client callback
+  client failure 20/328
+  established 0 client callbacks 0 response -1
+ request, stapled response accepted by the callback
+  established 1 client callbacks 1 response 5
+ request, stapled response refused by the callback
+  client failure 20/328
+  established 0 client callbacks 1 response 5
