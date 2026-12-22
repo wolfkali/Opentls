@@ -42,7 +42,7 @@
 //! to 1-RTT) and skipped. When accepted, it is read separately
 //! (`read_early_data`) up to `EndOfEarlyData`.
 //!
-//! ECH (draft-ietf-tls-esni-25, decisions.md §1.20), if keys are
+//! ECH (RFC 9849, decisions.md §1.20), if keys are
 //! configured (`ServerConfig::with_ech_keys`): the decrypted (HPKE)
 //! `ClientHelloInner` becomes the `ClientHello` of the handshake
 //! (transcript, SNI, ALPN…), and acceptance is signalled in the last 8

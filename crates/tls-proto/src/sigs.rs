@@ -1,5 +1,6 @@
 //! Handshake signature schemes (RFC 8446 §4.2.3,
-//! draft-ietf-tls-mldsa, draft-reddy-tls-slhdsa; decisions.md §1.18).
+//! draft-ietf-tls-mldsa, draft-reddy-tls-slhdsa (expired individual draft,
+//! codepoints registered at IANA, not an IETF standard); decisions.md §1.18).
 //!
 //! Accepted: ECDSA P-256/SHA-256 and P-384/SHA-384, RSA-PSS (`rsae` and
 //! `pss`, SHA-256/384/512), Ed25519, Ed448, ML-DSA-44/65/87, the twelve
@@ -384,7 +385,8 @@ mod tests {
             assert_eq!(SignatureScheme::from_u16(v), None);
         }
         assert!(!SignatureScheme::MlDsa65.allowed_in_tls12());
-        // SLH-DSA: IANA codes (draft-reddy-tls-slhdsa), TLS 1.3 only.
+        // SLH-DSA: IANA codes (draft-reddy-tls-slhdsa, expired individual
+        // draft, not an IETF standard), TLS 1.3 only.
         assert_eq!(
             SignatureScheme::SlhDsa(SlhDsaParams::Sha2_128s).to_u16(),
             0x0911

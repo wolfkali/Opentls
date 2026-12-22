@@ -1,4 +1,4 @@
-//! Encrypted Client Hello (draft-ietf-tls-esni-25, decisions.md §1.20), in
+//! Encrypted Client Hello (RFC 9849, decisions.md §1.20), in
 //! memory: acceptance (the real name does not appear on the wire), refusal
 //! with `retry_configs` then a new attempt, `HelloRetryRequest` accepted and
 //! refused, GREASE, session resumption, server without an ECH key.

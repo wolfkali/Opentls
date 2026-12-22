@@ -18,7 +18,7 @@
 
 ### 1.2 Hashing, XOF & MAC
 - **SHA-2** (*FIPS 180-4*): `SHA-256`, `SHA-384`, `SHA-512`. The variants `SHA-224`, `SHA-512/224` and `SHA-512/256` are removed (decision 1.12) and refused with `Error::Prohibited`.
-- **SHA-3 & XOF** (*FIPS 202*, *SP 800-185*): `SHA3-256`, `SHA3-384`, `SHA3-512`, `SHAKE128`, `SHAKE256`.
+- **SHA-3 & XOF** (*FIPS 202*; the SP 800-185 functions cSHAKE, KMAC, TupleHash and ParallelHash are removed, decision 1.12): `SHA3-256`, `SHA3-384`, `SHA3-512`, `SHAKE128`, `SHAKE256`.
 - **MAC**: `HMAC-SHA256`, `HMAC-SHA384`, `HMAC-SHA512` (*FIPS 198-1*, *RFC 2104*). `Poly1305` (*RFC 8439*) is reserved for the AEAD setting (`ChaCha20-Poly1305` / `XChaCha20-Poly1305`), not exposed as a standalone generic MAC.
 - **SHA-1 exception (decision 1.11)**: strictly limited to the dedicated identifier/index API (`Sha1Use`, one-shot `sha1_identifier` or incremental `Sha1IdHasher`), never for signatures, MACs, KDFs or trust validation. Fifth case (decision 1.29): `Sha1Use::CAbiDigest`, the plain digest behind `EVP_sha1()` in the C ABI; SHA-1 is still not a `DigestAlgorithm`.
 
@@ -34,13 +34,13 @@
 ### 1.5 Post-quantum (PQC) & hybrids
 - **KEM**: `ML-KEM-512`, `ML-KEM-768`, `ML-KEM-1024` (*FIPS 203*).
 - **Signatures**: `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87` (*FIPS 204*) and `SLH-DSA` (*FIPS 205*).
-- **Hybrids**: classical + PQC hybrid combinations, notably `X25519MLKEM768`, and ML-DSA + classical composite signatures (RFC 10073, `pqc::composite`, decisions.md §1.15).
+- **Hybrids**: classical + PQC hybrid combinations, notably `X25519MLKEM768`, and ML-DSA + classical composite signatures (RFC 10073, `pqc::composite`, decisions.md §1.15; `crypto-core` only for now: no X.509, PKCS#8, C ABI, CLI or TLS exposure).
 
 ### 1.6 Deferred or optional extensions
 - Building blocks not essential to the v1 base (`BLAKE3`, `SPAKE2` / `OPAQUE`, `VRF`, `HQC`, `McEliece`, `BLS12-381`) stay deferred or optional to keep v1 focused.
 
 ### 1.7 CSPRNG
-- Generation fed by operating-system entropy (`getrandom`) with safe reseeding (*NIST SP 800-90A/B*), including `fork()` handling.
+- Generation fed by operating-system entropy (`getrandom`) with safe reseeding, including `fork()` handling. DRBGs follow *NIST SP 800-90A Rev. 1* (`CTR_DRBG`, `HMAC_DRBG`, `Hash_DRBG`). *SP 800-90B* is **not** implemented: there are no entropy-source health tests (repetition count / adaptive proportion); the operating system's `getrandom` output is trusted as the entropy source.
 
 ### 1.8 Sealed data: secret containers and vault (`secret`, `vault`, decisions.md §1.1 and §1.23)
 
@@ -97,7 +97,7 @@ Three complementary axes; none is a machine-checked proof (no proof assistant in
   - identity with the definition (NTT = evaluation at the roots, product = negacyclic product);
   - generic Montgomery fields and curve parameters checked against Python's exact integer arithmetic (primality by Miller–Rabin with 64 bases, generator on the curve and of exact order, cofactor via the Hasse bound, Edwards constants recomputed and equal to RFC 8032).
 - **Constant time** (`scripts/ct-audit.sh`): dudect (Welch's t-test, threshold 4.5) on the public API (`examples/ct_audit.rs`) and on internal steps over secrets (`ct_probes` modules), with a positive control (an early exit must be detected) and an A/A control. Audits contrast inputs whose difference is not public: valid / invalid only makes sense when the result is masked (ML-KEM implicit rejection, RSA); otherwise two failures are contrasted (wrong tag at the start / at the end, wrong padding / wrong prefix). Argon2id is data-dependent by design. Compiler transformations (masked selects turned into branches) were found this way; secret masks go through `core::hint::black_box`.
-- **Vectors and differential tests**: official vectors (FIPS, RFC, ACVP), comparison with `openssl` (tests in `tests/`, `selftest`), fuzzing (`fuzz/`). The `fuzzing-rng` feature (enabled only by the separate `fuzz/` workspace, never by a shipped build) adds `rand::fuzzing_reset(seed)`: the calling thread's process generators are then seeded from a deterministic stream, so a fuzz input replays the same keys (`tls-session` target).
+- **Vectors and differential tests**: official vectors where the repository carries them (NIST CAVP DRBG vectors and RFC 10073 composite vectors in `tests/data/`, RFC vectors embedded in unit tests and `selftest`; the PBKDF2-HMAC-SHA-256 self-test vector comes from RFC 7914 §11, the scrypt RFC, although scrypt itself is removed), comparison with `openssl` (tests in `tests/`, `selftest`), fuzzing (`fuzz/`). `ML-KEM`, `ML-DSA` and `SLH-DSA` are validated by byte-identical differential tests against OpenSSL 4.0, and `ML-KEM` / `ML-DSA` also against the Go standard library (`tests/go_oracles.rs`); no ACVP, FIPS KAT or Wycheproof vector files are vendored. The `fuzzing-rng` feature (enabled only by the separate `fuzz/` workspace, never by a shipped build) adds `rand::fuzzing_reset(seed)`: the calling thread's process generators are then seeded from a deterministic stream, so a fuzz input replays the same keys (`tls-session` target).
 
 ---
 

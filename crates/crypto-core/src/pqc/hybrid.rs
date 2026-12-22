@@ -2,7 +2,7 @@
 //! OpenSSL ≥ 3.5 (`X25519MLKEM768`, `SecP256r1MLKEM768`,
 //! `SecP384r1MLKEM1024`, `X448MLKEM1024`).
 //!
-//! Construction (draft-ietf-tls-ecdhe-mlkem, OpenSSL's `mlx_kem.c` for
+//! Construction (RFC 10024 for the first three, OpenSSL's `mlx_kem.c` for
 //! `X448MLKEM1024`): plain **concatenation** of the two components, in an
 //! order fixed by the variant:
 //!

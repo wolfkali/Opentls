@@ -1,5 +1,5 @@
 //! Key exchange groups (RFC 8446 §4.2.7–4.2.8, RFC 7748, RFC 8422,
-//! draft-ietf-tls-ecdhe-mlkem).
+//! RFC 10024).
 //!
 //! - Classical: X25519, X448, secp256r1, secp384r1 (**uncompressed** EC
 //!   points only, validated on the curve; all-zero X25519/X448 outputs

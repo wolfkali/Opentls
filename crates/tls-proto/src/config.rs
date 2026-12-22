@@ -135,7 +135,7 @@ pub struct ClientConfig {
 pub(crate) enum EchMode {
     /// Server configurations (the first usable one is used).
     Configs(EchConfigList),
-    /// Extension factice (GREASE, draft-ietf-tls-esni §6.2).
+    /// Extension factice (GREASE, RFC 9849 §6.2).
     Grease,
 }
 

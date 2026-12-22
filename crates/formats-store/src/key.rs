@@ -9,7 +9,7 @@
 //! | RSASSA-PSS (RFC 4055) | absent or `RSASSA-PSS-params` | `RSAPublicKey` | `RSAPrivateKey` |
 //! | EC P-256 / P-384 (RFC 5480) | named-curve OID | SEC 1 point | `ECPrivateKey` without `[0]` |
 //! | X25519, X448, Ed25519, Ed448 (RFC 8410) | absent | raw bytes | OCTET STRING |
-//! | ML-KEM (draft-ietf-lamps-kyber-certificates) | absent | `ek` | seed / expanded / both |
+//! | ML-KEM (RFC 9935) | absent | `ek` | seed / expanded / both |
 //! | ML-DSA (RFC 9881) | absent | `pk` | seed / expanded / both |
 //! | SLH-DSA (RFC 9909) | absent | `pk` | raw `sk` (4n bytes) |
 //!
@@ -483,7 +483,7 @@ const fn bare(oid: Oid) -> AlgId<'static> {
     }
 }
 
-/// ML-KEM / ML-DSA `privateKey` (draft-ietf-lamps-kyber-certificates / RFC 9881): seed only
+/// ML-KEM / ML-DSA `privateKey` (RFC 9935 / RFC 9881): seed only
 /// (`[0] IMPLICIT`), expanded key only, or both.
 enum SeedChoice<'a> {
     /// `seed [0] IMPLICIT OCTET STRING`.

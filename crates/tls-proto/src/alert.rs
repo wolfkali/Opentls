@@ -109,7 +109,7 @@ alerts! {
     CertificateRequired = 116,
     /// No common application protocol.
     NoApplicationProtocol = 120,
-    /// ECH required (refused by the server, draft-ietf-tls-esni §11.2).
+    /// ECH required (refused by the server, RFC 9849 §11.2).
     EchRequired = 121,
 }
 

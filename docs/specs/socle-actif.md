@@ -39,16 +39,16 @@ This document lists the OpenTLS algorithms, primitives and formats **to keep**: 
 - `X25519`, `X448` (RFC 7748).
 - `Ed25519`, `Ed448` (RFC 8032).
 - `RSA-PSS`, `RSA-OAEP` and `MGF1` (RFC 8017), keys **≥ 2048 bits**.
-- `RSASSA-PKCS1-v1_5` signatures (RFC 8017 §8.2) with SHA-256/384/512 or SHA3-256/384/512, keys **≥ 2048 bits**: X.509, RFC 10073 composites, CLI and C ABI; refused in TLS handshakes; added on 2026-12-18 (`decisions.md` §1.25). RSAES-PKCS1-v1_5 encryption stays forbidden.
+- `RSASSA-PKCS1-v1_5` signatures (RFC 8017 §8.2) with SHA-256/384/512 or SHA3-256/384/512, keys **≥ 2048 bits**: X.509, CLI and C ABI, and as a component of the RFC 10073 composites in `crypto-core`; refused in TLS handshakes; added on 2026-12-18 (`decisions.md` §1.25). RSAES-PKCS1-v1_5 encryption stays forbidden.
 - `ML-KEM-512/768/1024` (FIPS 203), `ML-DSA-44/65/87` (FIPS 204), `SLH-DSA` (FIPS 205, all 12 SHA2/SHAKE parameter sets).
-- Classical + ML-KEM hybrids (TLS 1.3 groups, draft-ietf-tls-ecdhe-mlkem):
+- Classical + ML-KEM hybrids (TLS 1.3 groups, RFC 10024):
   - `X25519MLKEM768` (X25519 + ML-KEM-768), preferred hybrid;
   - `SecP256r1MLKEM768` (P-256 + ML-KEM-768);
   - `SecP384r1MLKEM1024` (P-384 + ML-KEM-1024);
   - `X448MLKEM1024` (X448 + ML-KEM-1024).
 
   The last three add no primitive: they concatenate two base components. The hybrid secret stays secure as long as either component does.
-- ML-DSA + classical composite signatures (RFC 10073, decisions.md §1.15), 15 variants: ML-DSA-44 with RSA-2048 (PSS or PKCS#1 v1.5), Ed25519 or ECDSA P-256; ML-DSA-65 with RSA-3072/4096 (PSS or PKCS#1 v1.5), ECDSA P-256/P-384 or Ed25519; ML-DSA-87 with ECDSA P-384, Ed448 or RSA-3072/4096 PSS. No new primitive: the signature is valid only if both components are.
+- ML-DSA + classical composite signatures (RFC 10073, decisions.md §1.15), 15 variants: ML-DSA-44 with RSA-2048 (PSS or PKCS#1 v1.5), Ed25519 or ECDSA P-256; ML-DSA-65 with RSA-3072/4096 (PSS or PKCS#1 v1.5), ECDSA P-256/P-384 or Ed25519; ML-DSA-87 with ECDSA P-384, Ed448 or RSA-3072/4096 PSS. No new primitive: the signature is valid only if both components are. **Available in `crypto-core` only** (`pqc::composite`): no OIDs in `formats-store` / `pki-x509`, so not usable in X.509 certificates, CSRs or PKCS#8 yet, and no exposure in the C ABI, the CLI or TLS (§1.15).
 
 ## 6. CSPRNG
 - SP 800-90A DRBGs: `CTR_DRBG`, `HMAC_DRBG`, `Hash_DRBG` (with SHA-256 or stronger).

@@ -36,7 +36,8 @@
 //! # Vectors
 //!
 //! Official vectors where they exist (SHA-2/SHA-3 "abc", RFC 4231,
-//! RFC 5869, RFC 7914 §11, RFC 7748, RFC 8032, RFC 9106, RFC 8452,
+//! RFC 5869, RFC 7914 §11 (PBKDF2 vector only; scrypt is removed),
+//! RFC 7748, RFC 8032, RFC 9106, RFC 8452,
 //! RFC 5297, RFC 3394, RFC 5649, RFC 9180); otherwise frozen outputs of
 //! the implementation, itself validated byte for byte against OpenSSL (each
 //! module's differential tests); large outputs compared by their SHA-256.

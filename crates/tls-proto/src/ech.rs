@@ -1,6 +1,6 @@
-//! Encrypted Client Hello (draft-ietf-tls-esni-25, OpenSSL 4.0 profile;
-//! decisions.md §1.20): configurations, HPKE encryption of the
-//! `ClientHelloInner`, acceptance confirmation.
+//! Encrypted Client Hello (RFC 9849; implemented from draft-ietf-tls-esni-25,
+//! the OpenSSL 4.0 profile; decisions.md §1.20): configurations, HPKE
+//! encryption of the `ClientHelloInner`, acceptance confirmation.
 //!
 //! - [`EchConfigList`] / [`EchConfig`]: strict parsing (version
 //!   `0xfe0d`, supported HPKE KEMs and suites only, unknown mandatory
@@ -31,7 +31,7 @@ use crypto_core::digest::DigestAlgorithm;
 use crypto_core::hpke::{self, Aead, Kdf, Kem, PrivateKey, Suite};
 use crypto_core::secret::SecretBytes;
 
-/// ECH configuration version (draft-ietf-tls-esni-25).
+/// ECH configuration version (RFC 9849 §4).
 pub const ECH_VERSION: u16 = 0xfe0d;
 
 /// Type of the `encrypted_client_hello` extension.

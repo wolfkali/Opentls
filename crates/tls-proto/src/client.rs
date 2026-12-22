@@ -682,7 +682,7 @@ impl ClientConnection {
 
     /// ECH outcome. `Offered` as long as the server's `ServerHello` has
     /// not confirmed or refused ECH; `Accepted` only once the confirmation
-    /// (draft-ietf-tls-esni-25 §7.2) is verified; `Rejected`: the connection fails
+    /// (RFC 9849 §7.2) is verified; `Rejected`: the connection fails
     /// with `ech_required` after authenticating the public name, and
     /// [`Self::ech_retry_configs`] gives the configurations to retry.
     #[must_use]
