@@ -1001,13 +1001,10 @@ Decision: decisions.md §1.21 (option "A", 2026-12-06).
   listening keeps the state of the first `ClientHello` until its second one
   (an ordinary `HelloRetryRequest`), one client at a time.
 
-**Not provided: `SSL_CTX_set_tlsext_ticket_key_evp_cb`.** The callback
-initialises an `EVP_CIPHER_CTX` (in practice AES-256-CBC, refused outside
-PBES2 by decisions.md §1.12) and an HMAC context to protect tickets itself;
-OpenTLS seals tickets with the context's AEAD key (`tls-proto`
-`AeadTicketer`), and the `Ticketer` trait receives no connection to hand to
-the callback. Sharing ticket keys across processes would need an AEAD key
-import in `tls-proto` (`SSL_CTX_set_tlsext_ticket_keys`-like), to be decided.
+**`SSL_CTX_set_tlsext_ticket_key_evp_cb`**: provided since the v1 targets
+(nginx `ssl_session_ticket_key`); see "Ticket keys" in the v1 targets table
+and decisions.md §1.29 for the AEAD ticket format (tickets are not
+interchangeable with OpenSSL servers).
 
 **Outside these lots (later).** `BIO_s_connect` (blocking connection,
 CLAUDE.md §0.1), info callback events other than start and done, QUIC transport
