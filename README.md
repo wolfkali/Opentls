@@ -1,69 +1,77 @@
 # OpenTLS
 
-**The speed of OpenSSL. The safety of Rust. Zero secret leaks—and drop-in OpenSSL compatibility.**
+**A memory-safe, fail-closed Rust implementation of modern cryptography, X.509 PKI and TLS, with a targeted OpenSSL 4.0 C ABI.**
 
-[![License](https://img.shields.io/badge/Apache--2.0-blue.svg)](#license)
-[![Language](https://img.shields.io/badge/language-Rust-orange.svg)](#workspace-architecture)
-[![Security](https://img.shields.io/badge/security-fail--closed-critical.svg)](#non-negotiable-security-invariants)
-[![Packaging](https://img.shields.io/badge/packaging-.rpm%20%7C%20.deb-informational.svg)](#system-coexistence--packaging)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](#license)
+[![Language](https://img.shields.io/badge/language-Rust%201.96-orange.svg)](#building)
+[![Security](https://img.shields.io/badge/security-fail--closed-critical.svg)](#security-invariants)
+[![Packaging](https://img.shields.io/badge/packaging-.rpm%20%7C%20.deb-informational.svg)](#packaging-and-coexistence)
 
-OpenTLS is a modular, memory-safe, fail-closed implementation of cryptographic primitives, X.509 PKI, TLS 1.3/1.2, and OpenSSL CLI/ABI compatibility written in Rust. Built to coexist cleanly alongside system OpenSSL installations (/usr/lib64/opentls/ and opentls), it combines OpenSSL-class performance with strict secret confinement and zero legacy cryptographic debt. Co-developed with Claude Code v2.1.339 (Opus 5.5 · Claude Pro).
+OpenTLS is a modular Rust workspace covering cryptographic primitives (classical and post-quantum), strict DER/PEM/PKCS#8/PKCS#12 formats, X.509 v3 PKI, TLS 1.3 / DTLS 1.3 (plus a hardened TLS 1.2 profile on explicit request), an `opentls` command-line tool, and `libcrypto.so.4` / `libssl.so.4` libraries exposing **part of the OpenSSL 4.0 C ABI**. It installs next to the system OpenSSL (`/usr/lib64/opentls/`) and never replaces it unless an administrator opts in.
 
----
+Developed with the assistance of Claude Code (Anthropic).
 
-## Why OpenTLS?
-
-Legacy TLS stacks carry decades of memory-safety hazards, permissive fallback modes, and obsolete algorithms. OpenTLS takes an uncompromising security-first approach:
-
-1. **Strict Secret Confinement (`sealed-data` API)**  
-   Private keys, shared secrets, and derivation states are isolated via a `sealed-data` module/API inside the core crates and accessed through a scoped, type-safe interface. All sensitive structures implement `Zeroize` + `ZeroizeOnDrop` and never leak raw bytes via `Debug`.
-2. **Fail-Closed & Zero Legacy Debt**  
-   Obsolete protocols (`SSLv2`, `SSLv3`, `TLS 1.0`, `TLS 1.1`, `DTLS 1.0`), weak hashes (`MD5`, `SHA-1` for signatures/TLS), broken ciphers (`DES`, `3DES`, `RC4`, `ECB`, unauthenticated `CBC`), and non-canonical `BER` are strictly prohibited and rejected with typed errors (`Error::Prohibited`).
-3. **Post-Quantum & Modern Cryptography Ready**  
-   Native support for modern classical primitives alongside NIST PQC (`ML-KEM`, `ML-DSA`, `SLH-DSA`), hybrid key exchanges (`X25519MLKEM768`, `SecP256r1MLKEM768`, etc.), composite signatures (RFC 10073), and signed or encrypted tokens (**PASETO v5** and **v6.public**, algorithm bound to the key; no JWT / JOSE).
-4. **Non-Destructive Drop-In Compatibility**  
-   `compat-openssl` and the `opentls` CLI expose targeted `EVP_*`, `X509_*`, and `SSL_*` C ABI surfaces while distributing as a single `.rpm` or `.deb` package that never overwrites the host system's OpenSSL.
+> **What "compatibility" means here.** OpenTLS is **not** a drop-in replacement for all of OpenSSL. The C libraries export the subset of `EVP_*`, `X509_*`, `SSL_*`, `BN_*`, `PEM_*`… needed by a fixed list of target programs ([below](#what-runs-on-opentls)), with OpenSSL 4.0.4's public structure layouts, error codes and edge-case behaviour, checked by byte-for-byte differential tests. Anything outside that subset is absent; forbidden mechanisms (MD5, DES, TLS 1.0…) are exported only so that programs load, and fail with an explicit error when called. No `ENGINE`, no dynamic provider loading, no `openssl.cnf`.
 
 ---
 
-## Performance Highlights (`x86_64`)
+## Contents
 
-`crypto-core` pairs a constant-time, bit-for-bit verified portable Rust baseline with runtime-dispatched hardware acceleration (`AES-NI`, `VAES`, `PCLMULQDQ`, `VPCLMULQDQ`, `AVX2`, `AVX-512`, `IFMA`, `SHA-NI`, `MULX`/`ADX`).
-
-Measured single-threaded on an **Intel Core i7-11390H** (Tiger Lake) against **OpenSSL 4.0.3** (`openssl speed -evp`, 16 KiB buffers for symmetric ciphers/hashes, ops/s for asymmetric & PQC):
-
-| Category / Algorithm | OpenTLS | OpenSSL 4.0.3 | Ratio (`OpenTLS / OpenSSL`) |
-| :--- | :---: | :---: | :---: |
-| **AES-128-GCM** (stitched VAES + VPCLMULQDQ) | 11,031 – 11,102 MB/s | 11,413 – 11,429 MB/s | **0.97×** |
-| **AES-256-GCM** (stitched VAES + VPCLMULQDQ) | 9,768 – 9,809 MB/s | 9,982 – 10,139 MB/s | **0.97 – 0.98×** |
-| **ChaCha20-Poly1305** (AVX-512 + IFMA) | 3,993 – 4,116 MB/s | 4,539 – 4,610 MB/s | **0.87 – 0.90×** |
-| **AES-SIV-128 / AES-SIV-256** (16 KiB) | 1,724 / 1,321 MB/s | 1,560 / 1,190 MB/s | **1.11×** |
-| **SHA-256 / SHA3-256** (SHA-NI / AVX-512VL) | 1,713 – 1,768 / 654 – 660 MB/s | 1,639 – 1,662 / 440 – 454 MB/s | **1.03 – 1.08× / 1.44 – 1.49×** |
-| **SHA-512 / SHA-384** (AVX-512 + BMI2) | 690 – 717 / 699 – 727 MB/s | 724 – 750 / 717 – 740 MB/s | **0.93 – 1.00×** |
-| **Argon2id** (`m=64 MiB, t=3, p=1`, AVX2) | 94 ms | 130 ms | **1.38× faster** |
-| **X25519** (4-way AVX-512 IFMA ladder) | 47,417 – 49,493 ops/s | 33,787 – 34,207 ops/s | **1.39 – 1.46×** |
-| **Ed25519** (sign\* / verify, 4-way IFMA) | 26,750 – 27,120 / 29,430 – 32,820 ops/s | 30,117 / 10,555 ops/s | **0.89 – 0.90× / 2.8 – 3.1×** |
-| **P-384 ECDH / ECDSA** (sign / verify, MULX/ADX) | 3,555 / 12,176 / 3,530 ops/s | 3,261 / 5,145 / 2,313 ops/s | **1.08× / 2.34× / 1.53×** |
-| **RSA-2048** (sign\* / verify, AVX-512 IFMA) | 3,637 – 3,648 / 117,733 – 120,377 ops/s | 3,479 – 3,550 / 63,197 – 64,532 ops/s | **1.02 – 1.05× / 1.86 – 1.87×** |
-| **RSA-4096** (sign\* / verify, AVX-512 IFMA) | 622 – 648 / 38,171 – 38,880 ops/s | 579 – 597 / 17,432 – 17,746 ops/s | **1.04 – 1.12× / 2.15 – 2.23×** |
-| **ML-KEM-768** (keygen / encaps / decaps) | 32,004 / 93,995 / 56,592 ops/s | 24,182 / 36,827 / 23,625 ops/s | **1.32× / 2.55× / 2.40×** |
-| **X25519MLKEM768** (encaps / decaps) | 20,029 – 20,052 / 21,241 – 21,554 ops/s | 10,948 – 10,982 / 13,281 – 13,413 ops/s | **1.82 – 1.83× / 1.58 – 1.62×** |
-| **ML-DSA-65** (keygen\* / sign / verify) | 4,112 / 8,456 / 69,798 ops/s | 5,895 / 1,144 / 6,258 ops/s | **0.70× / 7.39× / 11.15×** |
-| **SLH-DSA-SHAKE-128f** (sign / verify) | 111 / 658 ops/s | 26.7 / 460 ops/s | **4.15× / 1.43×** |
-
-*\*Note: Private-key signatures (Ed25519, Ed448, RSA) always perform an automatic public-key verification fault-injection countermeasure before returning, and ML-DSA key generation executes a mandatory FIPS 140-3 IG 10.3.A pairwise consistency check. All hardware paths are validated against constant-time `dudect` audits ($\lvert t \rvert < 4.5$).*
-
-See `docs/performance-x86_64.md` for full methodology, microarchitecture port analysis, and per-lot benchmarks.
+- [What runs on OpenTLS](#what-runs-on-opentls)
+- [Design principles](#design-principles)
+- [Workspace architecture](#workspace-architecture)
+- [Security invariants](#security-invariants)
+- [Primitives: verification, constant time, performance](#primitives-verification-constant-time-performance)
+- [Standards implemented](#standards-implemented)
+- [Standards not implemented](#standards-not-implemented)
+- [Building](#building)
+- [Testing](#testing)
+- [Packaging and coexistence](#packaging-and-coexistence)
+- [Documentation](#documentation)
+- [Contributing and security reports](#contributing-and-security-reports)
+- [License](#license)
 
 ---
 
-## Workspace Architecture
+## What runs on OpenTLS
 
-OpenTLS enforces a **strictly acyclic dependency graph** with zero blocking network I/O and zero global `Mutex` locks inside library crates:
+The v1 targets (`docs/specs/decisions.md` §1.28) are unmodified Fedora 45 binaries run against the OpenTLS libraries (`LD_LIBRARY_PATH`, `LD_BIND_NOW=1`), exercised by `scripts/system-integration.sh` on 127.0.0.1 with throw-away certificates. Last full run (2026-12-22): **103 cases ok, 0 failures** on OpenTLS; the same script gives 97/97 on the system OpenSSL 4.0.4 (the extra OpenTLS cases check policy refusals).
+
+| Program | What is exercised |
+| :--- | :--- |
+| **nginx** (4 workers) | TLS 1.3 and TLS 1.2, HTTP/2 (ALPN), SNI virtual host, session resumption across workers (tickets and shared cache), OCSP stapling, mTLS, encrypted PKCS#8 key (`ssl_password_file`), TLS 1.1 refused |
+| **lighttpd** (4 workers) | TLS 1.3 / 1.2, SNI, certificate chain built at run time (`SSL_build_cert_chain`), resumption |
+| **Apache httpd + mod_ssl** (event MPM) | TLS 1.3 / 1.2, SNI, resumption, per-directory client certificate through TLS 1.3 post-handshake authentication |
+| **curl / libcurl** | HTTPS, client session cache and resumption, hybrid post-quantum groups (`--curves X25519MLKEM768`) |
+| **Python** (`ssl`, `hashlib`, `hmac`) | client and server sockets, `SSLContext` options, digests / HMAC / PBKDF2 identical to the system OpenSSL |
+| **wget** (wget2, through libunbound) | HTTPS downloads, unknown CA and wrong host name refused |
+| **sha256sum**, git, rsync, sqlcipher, ldapsearch | load and run their OpenSSL code paths |
+
+Not a target: the `openssl` command-line tool (it needs about 900 symbols outside the v1 subset). Use `opentls` instead.
+
+Operational notes:
+- TLS 1.2 is only enabled on **explicit request** (`SSL_CTX_set_min_proto_version(TLS1_2_VERSION)`, nginx `ssl_conf_command MinProtocol TLSv1.2;`, Python `minimum_version`). OpenSSL's `SSL_OP_NO_*` toggles alone, as set by nginx's `ssl_protocols`, do not enable it.
+- nginx application ticket keys (`ssl_session_ticket_key`) are sealed with AES-256-GCM instead of AES-CBC + HMAC: resumption works between OpenTLS servers sharing a key file, not across a mixed OpenTLS / OpenSSL fleet (decisions.md §1.29).
+
+---
+
+## Design principles
+
+1. **Fail closed, no legacy debt.** SSLv2/3, TLS 1.0/1.1, DTLS 1.0, MD5, SHA-1 signatures, DES/3DES, RC4, ECB, unauthenticated CBC, RSA < 2048, RSAES-PKCS1-v1_5 decryption, explicit curves and non-canonical BER are rejected with a typed error (`Error::Prohibited`). No configuration switch re-enables them (`CLAUDE.md` §0.2).
+2. **Secret confinement.** Private keys, shared secrets and derivation states are zeroized on drop (`Zeroize` + `ZeroizeOnDrop`), never printed by `Debug`, and compared in constant time.
+3. **Post-quantum first.** ML-KEM, ML-DSA and SLH-DSA (FIPS 203/204/205); TLS 1.3 offers hybrid groups by default (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, RFC 10024); composite ML-DSA signatures (RFC 10073) are available in `crypto-core`.
+4. **One validation path.** Every TLS connection goes through the single `pki-x509` chain and RFC 9525 identity validation.
+5. **Non-destructive deployment.** A single `.rpm` / `.deb` that coexists with the system OpenSSL.
+
+---
+
+## Workspace architecture
+
+Strictly acyclic dependencies; no blocking network I/O and no global lock in the library crates.
 
 ```text
 ┌──────────────────────────────────────────────────────────────┐
-│                 Applications & Administration                │
+│                 Applications & administration                │
 │        [ cli (`opentls`) ]       [ compat-openssl (C ABI) ]  │
 └──────────┬───────────────────────────────┬───────────────────┘
            │                               ▼
@@ -90,79 +98,228 @@ OpenTLS enforces a **strictly acyclic dependency graph** with zero blocking netw
 └──────────────────────────────────────────────────────────────┘
 ```
 
-### Core Crates & Responsibilities
-
-| Crate | Scope & Capabilities |
+| Crate | Scope |
 | :--- | :--- |
-| **`crypto-core`** | Constant-time classical & post-quantum primitives: `AES-128/192/256-GCM`, `AES-GCM-SIV`, `ChaCha20-Poly1305`, `AES-KW/KWP`, `SHA-256/384/512`, `SHA3`, `SHAKE`, `HMAC`, `HKDF`, `Argon2id`, `PBKDF2`, `P-256/384`, `X25519/X448`, `Ed25519/Ed448`, `RSA-PSS/OAEP`, `RSASSA-PKCS1-v1_5` signatures (≥2048), `ML-KEM`, `ML-DSA`, `SLH-DSA`, hybrid KEMs, composite signatures (RFC 10073), targeted SIMD acceleration, and `sealed-data` secret confinement API. |
-| **`formats-store`** | Strict `DER` and `PEM` (RFC 7468), modern `PKCS#8` (`PBES2`), modern `PKCS#12`, `AES-KW/KWP`, and **PASETO** tokens (`v5.local`, `v5.public`, `v6.public`; algorithm bound to the key, no JWT / JOSE). |
-| **`pki-x509`** | Strict `X.509 v3` DER parsing, `PKCS#10` CSRs, chain validation, `BasicConstraints`, `KeyUsage`, `EKU`, strict `SAN` (RFC 9525, no CN fallback), `NameConstraints`, `CRL v2`, and local `OCSP` verification. |
-| **`tls-proto`** | Sans-I/O protocol state machine: **TLS 1.3 (RFC 8446)** by default (1-RTT, PQC hybrids, key updates, PSK/tickets, replay-protected 0-RTT), **hardened TLS 1.2** on explicit opt-in (ECDHE + AEAD, mandatory EMS, no renegotiation), **DTLS 1.3**, **ECH**, mTLS, ALPN, and an external **QUIC TLS interface** (RFC 9001 §4, §8). |
-| **`compat-openssl`** | Thin, hardened C FFI/ABI translation layer exposing targeted `EVP_*`, `X509_*`, and `SSL_*` symbols with `catch_unwind` boundaries and strict pointer/length validation. |
-| **`cli`** | Administrative and diagnostic CLI (`opentls`) supporting essential commands (`genpkey`, `pkey`, `pkcs8`, `req`, `x509`, `pkcs12`, `dgst`) and PASETO tokens (`paseto`). |
+| **`crypto-core`** | Primitives (table below), runtime-dispatched SIMD (AES-NI, VAES, (V)PCLMULQDQ, SHA-NI, AVX2, AVX-512, IFMA, MULX/ADX), DRBG, self-tests, sealed secret storage (vault). |
+| **`formats-store`** | Strict DER, PEM (RFC 7468), PKCS#8 (PBES2 only), PKCS#12 (PBES2 + AES, PBMAC1), AES-KW/KWP, PASETO `v5.local`, `v5.public`, `v6.public`. |
+| **`pki-x509`** | X.509 v3 parsing and issuance, PKCS#10, chain validation, BasicConstraints / KeyUsage / EKU / NameConstraints, strict SAN matching (RFC 9525, no CN fallback), CRL v2, local OCSP. |
+| **`tls-proto`** | Sans-I/O TLS 1.3 and DTLS 1.3 written from scratch: 1-RTT, HRR, key update, tickets / PSK, opt-in 0-RTT with anti-replay, post-handshake auth, ECH, mTLS, ALPN, OCSP stapling, exporters, QUIC-TLS interface (RFC 9001 §4/§8, no QUIC transport); hardened TLS 1.2 / DTLS 1.2 on request. |
+| **`compat-openssl`** | Thin C ABI layer (`libcrypto.so.4`, `libssl.so.4`): pointer and length validation, `catch_unwind` at every entry point, no cryptographic or parsing logic of its own. |
+| **`cli`** | `opentls` tool: `genpkey`, `pkey`, `pkcs8`, `req`, `x509`, `pkcs12`, `dgst`, `paseto` (`enc` is refused, decisions.md §1.26). |
 
 ---
 
-## Non-Negotiable Security Invariants
+## Security invariants
 
-* **No `unsafe` in Core Crates:** `#![forbid(unsafe_code)]` in `formats-store`, `pki-x509`, `tls-proto`, and `cli`; `#![deny(unsafe_code)]` in `crypto-core`, where `unsafe` is allowed only in the isolated, audited `arch/` (SIMD intrinsics) and `sys/` (system calls, locked memory, wiping) modules. Elsewhere, `unsafe` appears only in `compat-openssl`. Every `unsafe` block carries a mandatory `// SAFETY:` justification.
-* **Zero-Panic Production Code (`no-panic`):** `unwrap()`, `expect()`, `panic!()`, `todo!()`, `unimplemented!()`, and unchecked slice indexing (`slice[i]`) are forbidden in production paths (enforced via Clippy lints).
-* **Panic-Safe FFI Boundary:** Every `pub unsafe extern "C" fn` in `compat-openssl` wraps execution in `std::panic::catch_unwind`, validates all pointers/lengths/bounds before dereferencing, and converts failures into deterministic error codes.
-* **Constant-Time Execution:** All MAC, AEAD tag, signature, and secret-dependent comparisons execute in constant time (`subtle::ConstantTimeEq`).
-* **Hard Cryptographic Blacklist:** Prohibited primitives and legacy protocol modes cannot be enabled by configuration flags or compatibility switches.
+Enforced by lints, scripts and review (`CLAUDE.md` §0):
+
+- **`unsafe` policy.** `#![forbid(unsafe_code)]` in `formats-store`, `pki-x509`, `tls-proto` and `cli` (cannot be overridden). `crypto-core` uses `#![deny(unsafe_code)]`, which *can* be locally overridden: `#[allow(unsafe_code)]` appears only on the audited `arch/` (SIMD intrinsics) and `sys/` (system calls, locked memory, wiping) modules. `compat-openssl` is the only other crate with `unsafe`. Every `unsafe` block carries a `// SAFETY:` justification.
+- **No panics in production code.** `unwrap`, `expect`, `panic!`, `todo!`, `unimplemented!` and unchecked indexing are denied by Clippy (`unwrap_used`, `expect_used`, `indexing_slicing`, `panic`).
+- **Panic-safe C boundary.** Every `extern "C"` function runs inside `ffi::guard` (`catch_unwind`), checked by `scripts/check-ffi-guard.py`.
+- **Constant time.** MAC / tag / signature comparisons and secret-dependent operations use constant-time code; measured with dudect (below).
+- **No third-party cryptography.** The whole stack is in-repository.
+
+What is **active at run time** in production builds versus **only in tests/CI**:
+
+| At run time (default) | Only in tests / CI |
+| :--- | :--- |
+| Known-answer self-test of each algorithm family before first use, permanent error state on failure | Mathematical proofs (`scripts/verify-math.sh`) |
+| Signature verified before release: Ed25519, Ed448, deterministic (RFC 6979) ECDSA | Constant-time audit, dudect (`scripts/ct-audit.sh`) |
+| RSA: private result re-checked with the public exponent, plus blinding | Fuzzing (`scripts/fuzz.sh`) |
+| EC: points from secret scalar multiplications checked on the curve | Miri on `arch/` and `sys/` |
+| Pairwise consistency test at key generation: RSA, Ed25519, Ed448, ML-DSA, composite keys | Differential tests against OpenSSL, Go and Python `cryptography` |
+| Pairwise test for EC, X25519/X448, ML-KEM, SLH-DSA: only after `selftest::set_full_pairwise_tests(true)` | |
+
+Not done: verify-after-sign for ML-DSA and SLH-DSA, and for ECDSA with random nonces (the default).
 
 ---
 
-## System Coexistence & Packaging
+## Primitives: verification, constant time, performance
 
-OpenTLS is packaged as a single reproducible **`.rpm`** or **`.deb`** artifact designed to run alongside the distribution's native OpenSSL without conflict:
+Columns:
+- **Mathematical verification**: proofs in the `proofs` / `parameter_proofs` modules of `crypto-core` (run by `scripts/verify-math.sh`), published test vectors, and differential tests (byte-for-byte comparison with OpenSSL 4.0, Go's standard library or Python `cryptography`, including hostile inputs). The repository contains **no** NIST ACVP or Wycheproof vector files: for ML-KEM, ML-DSA and SLH-DSA, the reference is byte-identical output with OpenSSL.
+- **Constant time**: maximum |t| of the dudect audit (Welch t-test; |t| < 4.5 means no leak detected, not proof of absence). "Public data" means only public inputs are processed.
+- **OpenTLS / OpenSSL**: ratio against OpenSSL 4.0.4 with its hardware acceleration, one thread on both sides, range over two quiet runs (> 1: OpenTLS faster). Basis: MB/s on 16 KiB buffers for symmetric algorithms, operations/s otherwise. Environment and caveats [below the table](#how-these-numbers-were-measured).
 
-* **Shared Libraries:** `libcrypto.so.4` / `libssl.so.4` in the private directory `/usr/lib64/opentls/` (Debian: `/usr/lib/x86_64-linux-gnu/opentls/`), with no `ld.so.conf.d` entry and no `ldconfig` call
-* **CLI Binary:** `/usr/bin/opentls`
-* **Opt-In Integration:** Existing system binaries keep using the system OpenSSL; `opentls-run <program>` runs one program on OpenTLS (`LD_LIBRARY_PATH`), and the `opentls-devel` / `opentls-dev` package provides `opentls.pc` for programs linked with a `RUNPATH` on the private directory
-* **Build & test:** `scripts/build-packages.sh` (reproducible `.rpm` / `.deb` in `target/packages/`), `scripts/package-test.sh` (install, coexistence and removal checks in clean Fedora / Debian containers); details in `docs/packaging.md`
+| Primitive | Mathematical verification | Constant time (max \|t\|) | OpenTLS / OpenSSL 4.0.4 |
+| :--- | :--- | :---: | :--- |
+| **AES-128/192/256-GCM** | FIPS 197 / SP 800-38D vectors; SIMD paths checked bit for bit against portable code; differential vs `cryptography` and Go (tampered tags) | 2.64 | 128: **0.92 – 0.99**; 256: **0.98 – 1.05** |
+| **AES-GCM-SIV** | RFC 8452 vectors; differential vs `cryptography` | 2.49 | **2.53 – 3.10** (OpenSSL's GCM-SIV path is slow, see note 2) |
+| **AES-SIV** | RFC 5297 vectors; differential vs `cryptography` | 1.84 | **1.11 – 1.26** |
+| **ChaCha20-Poly1305** | RFC 8439 vectors; differential vs `cryptography` | 1.68 | **0.86 – 1.01** |
+| **AES-KW / AES-KWP** | RFC 3394 / 5649 vectors; **exhaustive proof** of the branch-free KWP padding check; differential vs `cryptography` and OpenSSL | 1.82 (unwrap) | no `openssl speed` equivalent |
+| **AES-CBC** (PBES2 only) | FIPS 197; differential vs `openssl enc` | 2.57 | enc **0.90 – 1.03**, dec **1.76 – 2.00** |
+| **SHA-256 / 384 / 512** | FIPS 180-4 vectors; differential vs `openssl dgst` and Go | 1.62 | **1.02 – 1.05** / **0.91 – 0.92** / **0.97** |
+| **SHA3-256/384/512, SHAKE128/256** | FIPS 202 vectors; differential vs `openssl dgst` and Go | 1.24 | SHA3: **1.37 – 1.38** |
+| **HMAC** (SHA-2) | RFC 4231 vectors; differential vs `openssl mac` and Go | 2.58 | HMAC-SHA-256 **0.94 – 1.03** |
+| **HKDF**, TLS 1.2 PRF | RFC 5869 vectors; differential vs `openssl kdf` and Go | 1.36 (PRF not audited) | no `openssl speed` equivalent |
+| **PBKDF2-HMAC** (SHA-256+) | known values; differential vs `openssl kdf` and Go | 0.78 | **0.64 – 0.71** (slower) |
+| **Argon2id / d / i** | RFC 9106 vectors; differential vs `openssl kdf` | Argon2i 1.31; Argon2id/d **data-dependent by design** (RFC 9106 §3.4) | Argon2id 64 MiB, t=3: **1.42 – 1.43** |
+| **DRBG** (CTR / HMAC / Hash) | NIST CAVP 14.3 vectors (`tests/data/drbg_cavp.txt`); fork safety | not audited | not measured |
+| **P-256** ECDH / ECDSA | **Proofs**: field arithmetic vs exact integers, primality of p and n, curve parameters; RFC 6979 signatures byte-identical to OpenSSL; Go oracle with invalid points | 1.66 | sign **0.74**, verify **0.88 – 0.95**, ECDH **0.63 – 0.65** (slower: OpenSSL has dedicated `ecp_nistz256` assembly) |
+| **P-384** ECDH / ECDSA | same as P-256 | 2.22 | sign **2.39 – 2.44**, verify **1.53**, ECDH **1.07 – 1.09** |
+| **X25519** | **Proofs**: limb bounds (no overflow in any composition), exact-integer checks, curve parameters; RFC 7748 vectors; Go oracle with low-order points | 1.68 | **1.46 – 1.47** |
+| **Ed25519** | same proofs; RFC 8032 vectors, signatures byte-identical to OpenSSL; Go oracle | 1.74 (verify: public data) | sign **0.95 – 1.01** (includes verify-after-sign), verify **3.11 – 3.19** |
+| **X448 / Ed448** | **Proofs**: field limb bounds, exact integers, Edwards448 parameters; RFC 7748 / 8032 vectors; differential vs OpenSSL | 2.15 / 2.20 | X448 **1.01 – 1.03**; Ed448 sign **0.74 – 0.75**, verify **0.86 – 0.89** |
+| **RSA 2048–4096** (PSS, OAEP, PKCS#1 v1.5 signatures) | keys pass `openssl pkey -check`; signatures byte-identical; PSS / OAEP cross-verified; Go oracle | PSS 1.38, v1.5 sign 1.44, **OAEP decryption 1.86 – 3.12** (one 5.06 on a loaded machine, see note 4) | 2048: sign **1.06**, verify **1.77 – 1.89**; 4096: sign **1.09 – 1.10**, verify **2.24 – 2.27** |
+| **Bignum** (behind `BN_*`) | Montgomery arithmetic checked on generic odd moduli | 1.63 | not measured |
+| **ML-KEM-512/768/1024** | **Proofs**: Barrett (all 2¹⁶ inputs), `fqmul` on the **full 2³² domain**, Compress/Decompress exhaustive, NTT bounds and equality with the FIPS 203 definition; byte-identical to OpenSSL; Go oracle | 2.78 (9 internal probes), decapsulation 1.18 | ML-KEM-768: keygen **1.33**, encaps **2.52 – 2.57**, decaps **2.44 – 2.66** |
+| **Hybrid KEMs** | differential vs OpenSSL `libcrypto` (both directions) | 1.51 | X25519MLKEM768: encaps **1.80 – 1.96**, decaps **1.56 – 1.63** |
+| **ML-DSA-44/65/87** | **Proofs**: Shoup's lemma on the **full 3 × 2³² domain**, NTT bounds and equality with FIPS 204, Power2Round for all r < q; keys and deterministic signatures byte-identical to OpenSSL; Go oracle | 2.19 (6 internal probes; full signing not audited end to end) | ML-DSA-65: keygen **0.72 – 0.76**, sign **6.85 – 7.28**, verify **10.79 – 10.97** with a reused key, **3.17 – 3.29** with the key decoded on every call (note 3) |
+| **SLH-DSA** (12 FIPS 205 sets) | keys and deterministic signatures byte-identical to OpenSSL (12 sets) | 3.95 (SHAKE-128f only) | single thread: SHAKE-128f sign **1.39 – 1.41**, verify **1.49 – 1.58**; SHA2-128f sign **0.86 – 0.91** (note 5) |
+| **Composite ML-DSA** (RFC 10073, 15 variants) | RFC 10073 appendix E vectors (no OpenSSL implementation to compare with) | built from audited parts, not audited as a whole | no OpenSSL equivalent |
+| **HPKE** (internal to ECH) | RFC 9180 vectors | not audited separately | not measured |
+
+### How these numbers were measured
+
+- **Machine**: Intel Core i7-11390H (Tiger Lake, 4 cores / 8 threads), governor `performance`, turbo on, AC power, Linux 7.3.8 (Fedora 45). **Toolchain**: rustc 1.96.1 (LLVM 22.1.2), release profile `lto = "fat"`, `codegen-units = 1`, **`RUSTFLAGS` empty and no `-C target-cpu`**: SIMD paths are selected at run time from CPUID. **OpenSSL**: 4.0.4, Fedora package. Date: 2026-12-22.
+- **Commands**: `python3 -I scripts/bench_vs_openssl.py > report.md` (runs `cargo run --release -p crypto-core --example speed_all`, then `openssl speed -seconds 1` with and without `OPENSSL_ia32cap=0:0`, and `openssl kdf` for Argon2id / PBKDF2); `scripts/verify-math.sh` (30 passed, 21 s); `scripts/ct-audit.sh` (two full runs, about 35 s each). Full results, the per-run figures and a "Reproducing" section are in `docs/performance-x86_64.md`.
+- **Noise**: ±5 – 10 % between runs is normal on this laptop; a run disturbed by a parallel build was discarded.
+
+Notes:
+1. **Why OpenTLS is ahead on several public-key algorithms.** OpenSSL 4.0.4 gives nearly the same figures with and without `OPENSSL_ia32cap=0:0` for P-384, Ed25519, Ed448, ML-KEM, ML-DSA and SLH-DSA-SHAKE: it has no AVX2/AVX-512 path for them on this CPU. OpenTLS uses AVX-512 IFMA (X25519 4-way ladder, Ed25519, RSA), MULX/ADX (P-384 field), and AVX2/AVX-512 NTT with multi-lane Keccak (ML-KEM, ML-DSA). Where OpenSSL has dedicated assembly (P-256, SHA-NI in SLH-DSA-SHA2, PBKDF2), OpenTLS is at parity or slower.
+2. **AES-GCM-SIV**: OpenSSL runs it about 24 times slower than its own AES-GCM; the ratio says more about OpenSSL's GCM-SIV path than about OpenTLS.
+3. **ML-DSA**: an OpenTLS key object caches the expanded matrix Â and the NTT forms after first use. The cold-key row (public key decoded on every verification) shows the lead without that cache: about 3.2×.
+4. **RSA-OAEP decryption** reached |t| = 5.06 once, when the machine load rose at the end of a run; four re-runs gave 1.86 – 3.12. It is the highest non-Argon2 value of the suite and is being watched. `ct-audit.sh` exits 0 even when it prints "PROBABLE LEAK": read its output.
+5. **SLH-DSA**: OpenTLS signs with up to 8 threads by default (`slhdsa::set_signing_threads`); the table shows the single-thread ratio, the only like-for-like comparison with `openssl speed` (multi-threaded: SHAKE-128f 4.19 – 4.25×).
+6. Not covered by the API-level constant-time audit: DRBG, TLS 1.2 PRF, SHAKE alone, SHA-384, HMAC-SHA-384/512, AES-KW wrapping, RSA and ML-KEM key generation, ML-DSA signing end to end (internal steps only), SLH-DSA sets other than SHAKE-128f, Argon2d, composite signatures as a whole.
 
 ---
 
-## Building & Verification
+## Standards implemented
 
-### Build in Release Mode
+Each line points to tests that exist in the repository. RFC numbers ≥ 9500 were checked against rfc-editor.org, the IETF datatracker and IANA on 2026-12-22.
+
+| Area | Standards (scope) |
+| :--- | :--- |
+| **Symmetric & AEAD** | FIPS 197 (AES, never exposed as ECB); NIST SP 800-38D (GCM, tags ≥ 96 bits); RFC 8439 (ChaCha20-Poly1305); RFC 8452 (AES-GCM-SIV); RFC 5297 (AES-SIV, CMAC internal only); RFC 3394 / RFC 5649 / SP 800-38F (AES-KW / KWP); RFC 8018 §6.2 (AES-CBC inside PBES2 only) |
+| **Hashes, MAC, KDF, DRBG** | FIPS 180-4 (SHA-256/384/512); FIPS 202 (SHA3-256/384/512, SHAKE128/256); FIPS 198-1 / RFC 2104 (HMAC); RFC 5869 (HKDF); RFC 8018 §5.2 / SP 800-132 (PBKDF2, SHA-256+, 600 000 iterations by default); RFC 9106 (Argon2id/d/i); RFC 5246 §5 (TLS 1.2 PRF, hardened profile only); NIST SP 800-90A Rev. 1 (CTR / HMAC / Hash DRBG) |
+| **Classical public key** | RFC 7748 (X25519, X448); RFC 8032 (Ed25519, Ed448, pure variants); FIPS 186-5 / SEC 1 / SP 800-56A (ECDSA, ECDH on P-256 and P-384); RFC 6979 (deterministic ECDSA, optional); RFC 8017 (RSA-PSS, RSA-OAEP, RSASSA-PKCS1-v1_5 signatures; ≥ 2048 bits, two primes) |
+| **Post-quantum** | FIPS 203 (ML-KEM-512/768/1024); FIPS 204 (ML-DSA-44/65/87); FIPS 205 (SLH-DSA, 12 sets); RFC 10024 (hybrid TLS 1.3 groups `X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`); RFC 10073 (composite ML-DSA, 15 variants, **`crypto-core` only for now**); `X448MLKEM1024` as a KEM in `crypto-core` and the C ABI (OpenSSL's construction; IANA lists the pairing as `MLKEM1024X448`; not negotiated in TLS) |
+| **Encodings & formats** | ITU-T X.680 / X.690 (strict DER, BER refused); RFC 4648 / RFC 7468 (Base64, PEM); RFC 5280 SPKI, RFC 5480, RFC 8410, RFC 4055 (key identifiers); RFC 9881 (ML-DSA keys in X.509); RFC 9909 (SLH-DSA keys); RFC 9935 (ML-KEM keys); RFC 5208 / RFC 5958 (PKCS#8); RFC 8018 (PKCS#5 v2.1, PBES2 only); RFC 7292 (PKCS#12) with RFC 9579 (PBMAC1, Informational); RFC 5915 / SEC 1 (`ECPrivateKey`) |
+| **Tokens** | PASETO `v5.local`, `v5.public`, `v6.public` from the community paseto-standard specification (not an IETF standard), validated against its official test vectors |
+| **PKI** | RFC 5280 (X.509 v3, CRL v2, path validation); RFC 2986 (PKCS#10); RFC 6960 (OCSP, local verification, no network); RFC 9525 (service identity, SAN only); RFC 3492 (Punycode), RFC 8398, RFC 7093, RFC 9336, RFC 7633, RFC 4514 |
+| **TLS / DTLS** | RFC 8446 (TLS 1.3: 1-RTT, HRR, key update, tickets / PSK `psk_dhe_ke`, opt-in 0-RTT, post-handshake auth, exporters), checked against the RFC 8448 trace byte for byte; RFC 9147 (DTLS 1.3); RFC 5246 / RFC 6347 hardened profile (ECDHE + AEAD suites of RFC 8422 / 5288 / 7905, RFC 7627 EMS mandatory, RFC 5077 tickets, RFC 7507, no renegotiation); RFC 9849 (Encrypted Client Hello) with RFC 9180 HPKE (base mode, internal to ECH); RFC 9001 §4, §5.4, §8 (QUIC-TLS interface); RFC 6066 (SNI, OCSP stapling); RFC 7301 (ALPN); RFC 8449 (`record_size_limit`); RFC 5705 (exporters); RFC 9257 (external PSKs) |
+| **Drafts, not yet standards** | draft-ietf-tls-mldsa-06 (ML-DSA TLS signature schemes 0x0904–0x0906, in the RFC Editor queue); draft-reddy-tls-slhdsa (SLH-DSA schemes 0x0911–0x091C, expired individual draft, codepoints registered at IANA) |
+| **Methods** | dudect (constant-time testing method, not a standard); FIPS 140-3 IG 10.3.A self-test and pairwise-test model (**not** a FIPS 140-3 validation) |
+
+## Standards not implemented
+
+| Standard | Status |
+| :--- | :--- |
+| MD2/MD4/MD5, SHA-1 for security, RIPEMD-160, DES/3DES, RC2, RC4, Blowfish, IDEA, CAST5, ECB, unauthenticated CBC/CTR/CFB/OFB | **Forbidden** (`CLAUDE.md` §0.2). SHA-1 survives only as an identifier and as a plain C ABI digest (decisions.md §1.11, §1.29) |
+| SSLv2/3, TLS 1.0/1.1 (RFC 8996), DTLS 1.0, TLS 1.2 outside the hardened profile, renegotiation | **Forbidden**, fail-closed |
+| RSAES-PKCS1-v1_5 encryption, RSA < 2048, multi-prime RSA, explicit or binary curves, PBES1, `EVP_BytesToKey`, legacy PEM encryption, BER | **Forbidden** |
+| CCM, OCB, GMAC, public CMAC, KMAC / cSHAKE (SP 800-185), SipHash, SHA-224 family, SHA3-224, BLAKE2 as a digest, scrypt, SM2/3/4, Camellia, ARIA, SEED, P-224, P-521, secp256k1, Brainpool, DSA, finite-field DH, Ed25519ctx/ph, Ed448ph, CMS / PKCS#7, JOSE / JWT / JWK, OpenSSH formats, SPKAC | **Removed** from the project (decisions.md §1.12) |
+| PASETO v1–v4, `v6.local`, PASERK | Refused / out of scope (§1.24) |
+| QUIC transport (RFC 9000 / 9002 / 9369 / 9221), HTTP/3 | Out of scope: only the QUIC-TLS interface is provided (§1.21) |
+| Pure ML-KEM TLS groups (draft-ietf-tls-mlkem), `MLKEM1024X448` as a TLS group | Missing |
+| Composite ML-DSA in X.509 / PKCS#8 / C ABI / CLI / TLS | Deferred (§1.15) |
+| Certificate compression (RFC 8879), `max_fragment_length` (RFC 6066 §4), GREASE for extensions and groups (RFC 8701; only ECH GREASE exists), external PSK importer (RFC 9258), DTLS 1.2 Connection ID (RFC 9146) | Missing / deferred |
+| Certificate Transparency (RFC 6962 / 9162), AIA network fetching, complex delta-CRL processing, RFC 3779 resources | Deferred |
+| NIST SP 800-90B entropy health tests | Missing (the OS `getrandom` is trusted) |
+| NIST ACVP / Wycheproof vector suites | Not vendored |
+| FIPS 140-3 validation | Not validated |
+| BLS12-381, VRF, SPAKE2, OPAQUE, HQC, Classic McEliece, XChaCha20-Poly1305 (code frozen), aarch64 acceleration, BoringSSL ABI | Deferred to v2 / v3 (§1.27) |
+| `ENGINE`, dynamic providers, `openssl.cnf`, `openssl enc` | Out of scope / refused |
+
+---
+
+## Building
+
+Requirements: Rust 1.96.1 (pinned in `rust-toolchain.toml`, installed automatically by `rustup`). Optional: nightly toolchain with Miri and `cargo-fuzz`, OpenSSL 4.0 with its headers (`openssl-devel`), a C compiler, Go and Python `cryptography` for the oracles, `podman` for package tests.
+
+From a checkout of the repository:
 
 ```bash
-git clone https://github.com/<your-org>/opentls.git
-cd opentls
-cargo build --release
+cargo build --release                 # all crates, the opentls binary in target/release/
+scripts/build-libcrypto.sh            # target/opentls/libcrypto.so.4
+scripts/build-libssl.sh               # target/opentls/libssl.so.4
 ```
 
-### Run Tests, Lints & Benchmarks
+Run any program on OpenTLS without installing anything:
 
 ```bash
-# Enforce strict Clippy safety rules
+LD_LIBRARY_PATH=$PWD/target/opentls curl https://localhost:8443/
+```
+
+---
+
+## Testing
+
+Everything runs from the repository root. Durations were measured on the machine above with a warm `target/` (~ marks an estimate).
+
+| Command | What it covers | Prerequisites | Duration |
+| :--- | :--- | :--- | :--- |
+| `cargo test --workspace` | unit and integration tests of every crate (698 tests), including the differential oracles | `openssl` 4.0, Python `cryptography`, Go (missing oracles are skipped) | 7 min |
+| `cargo test --workspace --release` | same, in release | same | ~10 min |
+| `scripts/verify-math.sh` | mathematical proofs, including the full-domain ones (2³² and 3 × 2³²) ignored by default | — | 21 s + build |
+| `scripts/ct-audit.sh [section]` | constant-time audit (dudect): harness controls, internal ML-KEM / ML-DSA probes, 25 API sections | quiet machine (load < 1.5) | 35 s + build |
+| `python3 -I scripts/bench_vs_openssl.py [filter]` | performance against `openssl speed` | `openssl` 4.0 | ~4 min |
+| `cargo bench -p crypto-core --bench primitives` (also `formats-store`, `pki-x509`, `tls-proto`) | fixed-iteration micro-benchmarks | — | ~1 – 3 min each |
+| `scripts/cli-diff.sh` | `opentls` CLI against the `openssl` CLI (588 checks) | `openssl` 4.0 | 103 s |
+| `scripts/compat-openssl-diff.sh` | C ABI: 89 C programs run on the system OpenSSL and on OpenTLS, outputs compared byte for byte (`policy_*.c` against `.expected` files) | OpenSSL 4.0 headers, `cc` | ~3 – 5 min |
+| `scripts/libssl-interop.sh` | OpenTLS `libssl` clients / servers against `openssl s_server` / `s_client` | libraries built, `openssl`, `ss`, `cc` | ~2 min |
+| `scripts/system-integration.sh` | real programs on OpenTLS ([table above](#what-runs-on-opentls)) | libraries built, programs installed | ~5 – 10 min |
+| `scripts/fuzz.sh [seconds] [target…]` | libFuzzer on 40 targets (DER, PEM, PKCS#8/#12, PASETO, X.509, CRL, CSR, OCSP, TLS / DTLS client and server, ECH, QUIC-TLS, AEAD, HPKE, C ABI decoders) | nightly, `cargo-fuzz` | 60 s per target by default |
+| `MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test -p crypto-core --lib -- arch:: sys::` | Miri on the `unsafe` modules of `crypto-core` | nightly + Miri | ~10 – 20 min |
+| `python3 scripts/check-ffi-guard.py` | every C entry point is wrapped in `ffi::guard` | Python 3 | < 1 s |
+| `scripts/package-test.sh [rpm\|deb\|all]` | install, coexistence with the system OpenSSL, removal, in clean containers | `scripts/build-packages.sh` first, `podman` | ~5 – 15 min |
+
+### Common invocations
+
+```bash
+# Everything a pull request must pass (fmt, clippy, ffi guard, docs, tests debug + release,
+# fuzz build check, Miri, cli-diff, compat-openssl-diff, libssl-interop):
+scripts/check.sh
+scripts/check.sh --math --ct-audit --fuzz-smoke     # or: scripts/check.sh --all
+
+# Static checks only
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items
 
-# Run unit and differential test suites
-cargo test --workspace
+# One crate, one integration file, CI mode (a missing oracle fails instead of skipping)
+cargo test -p crypto-core --test pqc_mldsa
+OPENTLS_REQUIRE_ORACLES=1 cargo test --workspace
 
-# Run cryptographic benchmarks against OpenSSL
-python3 -I scripts/bench_vs_openssl.py
+# Integration: OpenTLS libraries, then the same cases on the system OpenSSL (validates the script)
+scripts/build-libcrypto.sh && scripts/build-libssl.sh
+scripts/system-integration.sh
+scripts/system-integration.sh --lib system
+INTEG_ONLY="nginx lighttpd httpd" NGINX_BIN=/usr/sbin/nginx scripts/system-integration.sh
 ```
+
+`system-integration.sh` options: `--lib opentls|system`, `--strict` (a program that does not load fails the run), `--keep` (keep logs and certificates), `--online` (three read-only HTTPS requests to public sites). Environment: `INTEG_ONLY` (groups `curl python server nginx lighttpd httpd other online`), `INTEG_DIR`, `NGINX_BIN`, `LIGHTTPD_BIN`, `LIGHTTPD_MODDIR`, `HTTPD_BIN`, `MOD_SSL`. Each case prints `ok`, `FAIL`, `GAP` (the program does not load on OpenTLS) or `skip` (program not installed).
+
+---
+
+## Packaging and coexistence
+
+One reproducible `.rpm` and one `.deb` (`scripts/build-packages.sh`, output in `target/packages/`):
+
+- `libcrypto.so.4` / `libssl.so.4` in the private directory `/usr/lib64/opentls/` (Debian: `/usr/lib/x86_64-linux-gnu/opentls/`), with no `ld.so.conf.d` entry and no `ldconfig` call: system programs keep using the system OpenSSL.
+- `/usr/bin/opentls`, and `opentls-run <program>` to run one program on OpenTLS.
+- `opentls-devel` / `opentls-dev` provides `opentls.pc` for programs linked with a `RUNPATH` on the private directory.
+- `scripts/build-release.sh` twice gives identical hashes; `scripts/package-test.sh` checks installation, coexistence and removal in clean Fedora 45 and Debian containers. Details: `docs/packaging.md`.
 
 ---
 
 ## Documentation
 
-Detailed architectural decisions, active cryptographic baselines, and RFC specifications live in `docs/specs/`:
-
-* `docs/specs/socle-actif.md` — Active cryptographic primitives and supported formats
-* `docs/specs/decisions.md` — Recorded architectural & security decisions (§1.1–§1.29)
-* `docs/performance-x86_64.md` — Hardware acceleration report and `x86_64` benchmarks vs. OpenSSL 4.0.3
+- `docs/specs/decisions.md`: recorded technical and security decisions (§1.1 – §1.29), including the v1 / v2 / v3 roadmap (§1.27) and the v1 targets (§1.28).
+- `docs/specs/socle-actif.md`: the active set of primitives and formats.
+- `docs/specs/*.md`: per-crate specifications (`crypto-core`, `formats-store`, `pki-x509`, `tls-proto`, `cli`, `compat-openssl`).
+- `docs/compat-openssl-abi.md`: exported symbols, behaviour and every deviation from OpenSSL 4.0.4.
+- `docs/performance-x86_64.md`: hardware acceleration report, full benchmark tables and how to reproduce them.
+- `docs/packaging.md`: packages, coexistence and installation layout.
 
 ---
 
-## Contributing & Security Reporting
+## Contributing and security reports
 
-* **Security Vulnerabilities:** Do not open public GitHub issues for security or cryptographic flaws. Please report them privately to the maintainers.
-* **Contributions:** All pull requests must satisfy the `unsafe` policy above, zero-panic lints, and differential tests where applicable. Project rules are in `CLAUDE.md` and `docs/specs/decisions.md`.
+- **Vulnerabilities**: please do not open a public issue for a security or cryptographic flaw; report it privately to the maintainers.
+- **Contributions**: changes must keep `scripts/check.sh` green, respect the `unsafe` and no-panic rules above, and add differential tests where an OpenSSL equivalent exists. Project rules: `CLAUDE.md` and `docs/specs/decisions.md`.
 
 ---
 
