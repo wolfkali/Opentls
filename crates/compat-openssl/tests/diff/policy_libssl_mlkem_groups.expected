@@ -1,0 +1,16 @@
+MLKEM1024X448 -> 1
+mlkem1024x448 -> 1
+X448MLKEM1024 -> 1
+?MLKEM1024X448:x25519 -> 1
+MLKEM768X448 -> 0
+name of 0x11ef: MLKEM1024X448
+MLKEM1024X448: set 1 1
+  handshake 1 TLSv1.3 group 16781807/16781807 name MLKEM1024X448 MLKEM1024X448
+HRR x25519 -> MLKEM1024X448: set 1 1
+  handshake 1 TLSv1.3 group 16781807/16781807 name MLKEM1024X448 MLKEM1024X448
+TLS 1.2 max, only MLKEM768: set 1 1
+  client failure 1
+  handshake 0
+TLS 1.2 max, only X25519MLKEM768: set 1 1
+  client failure 1
+  handshake 0

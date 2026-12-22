@@ -301,6 +301,25 @@ fn opentls_client_against_openssl_server() {
     assert!(page.starts_with("HTTP/1.0 200 ok"));
     assert_eq!(c.key_exchange_group(), Some(NamedGroup::Secp384r1));
 
+    // Pure ML-KEM groups (draft-ietf-tls-mlkem): direct share, then
+    // HelloRetryRequest from an X25519 share. (OpenSSL 4.0.4 has no
+    // `MLKEM1024X448`: in-memory tests only.)
+    for (name, g) in [
+        ("MLKEM512", NamedGroup::MlKem512),
+        ("MLKEM768", NamedGroup::MlKem768),
+        ("MLKEM1024", NamedGroup::MlKem1024),
+    ] {
+        for shares in [g, NamedGroup::X25519] {
+            let (_p, port) = s_server(&cert, &key, &["-groups", name]);
+            let cfg = client()
+                .with_groups(&[NamedGroup::X25519, g], &[shares])
+                .unwrap();
+            let (c, page) = get_status(cfg, port);
+            assert!(page.starts_with("HTTP/1.0 200 ok"), "{name}: {page}");
+            assert_eq!(c.key_exchange_group(), Some(g), "{name}");
+        }
+    }
+
     // Each suite.
     for suite in CipherSuite::TLS13 {
         let (_p, port) = s_server(&cert, &key, &[]);
@@ -342,11 +361,25 @@ fn openssl_client_against_opentls_server() {
         (Kind::P256, "X25519MLKEM768:x25519"),
         (Kind::Ed25519, "secp256r1"),
         (Kind::MlDsa65, "SecP384r1MLKEM1024"),
+        (Kind::Ed25519, "MLKEM512"),
+        (Kind::P256, "MLKEM768"),
+        // OpenSSL sends an X25519 share first: HelloRetryRequest.
+        (Kind::Ed25519, "x25519/MLKEM1024"),
     ] {
         let cert = ca.certified(kind, &format!("DNS:{HOST}"), "serverAuth");
+        // Pure ML-KEM groups are only accepted when configured.
+        let mut server_groups = NamedGroup::DEFAULT.to_vec();
+        server_groups.retain(|g| groups != "x25519/MLKEM1024" || *g != NamedGroup::X25519);
+        server_groups.extend([
+            NamedGroup::MlKem512,
+            NamedGroup::MlKem768,
+            NamedGroup::MlKem1024,
+        ]);
         let config = Arc::new(
             ServerConfig::new(Arc::new(SingleCert(cert)))
                 .with_alpn(&[b"echo"])
+                .unwrap()
+                .with_groups(&server_groups)
                 .unwrap(),
         );
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -413,6 +446,9 @@ fn openssl_client_against_opentls_server() {
             NamedGroup::from_u16(match groups.split(':').next().unwrap() {
                 "X25519MLKEM768" => 0x11ec,
                 "secp256r1" => 0x17,
+                "MLKEM512" => 0x0200,
+                "MLKEM768" => 0x0201,
+                "x25519/MLKEM1024" => 0x0202,
                 _ => 0x11ed,
             })
             .map(NamedGroup::to_u16)

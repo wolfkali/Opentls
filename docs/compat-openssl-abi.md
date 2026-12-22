@@ -669,6 +669,22 @@ match OpenSSL 4.0, within the supported set.
   (decisions.md §1.18).
 - Suite, group and scheme lists limited to the supported set; other names are
   ignored (`no cipher match` if nothing remains).
+- Post-quantum groups (2026-12-22): `MLKEM512`, `MLKEM768`, `MLKEM1024`
+  (draft-ietf-tls-mlkem) are accepted by `SSL_CTX_set1_groups_list` /
+  `SSL_set1_groups_list` with OpenSSL 4.0.4's names (case-insensitive; not
+  `ML-KEM-768`), are absent from the default list as in OpenSSL, and report
+  `TLSEXT_nid_unknown | 0x0200…0x0202` through `SSL_get_negotiated_group`,
+  `SSL_group_to_name` and `SSL_get0_group_name` exactly as OpenSSL
+  (differential `libssl_mlkem_groups.c`: direct share, `HelloRetryRequest`,
+  server preference, TLS 1.2 fallback with a classical group).
+  `MLKEM1024X448` (IANA `0x11ef`, draft-preussmattsson-tls-mlkem1024-x448;
+  alias `X448MLKEM1024`) is an OpenTLS extension: OpenSSL 4.0.4 refuses both
+  names; negotiated group `TLSEXT_nid_unknown | 0x11ef`, name
+  `MLKEM1024X448` (`policy_libssl_mlkem_groups.c`). A client limited to
+  TLS 1.2 whose list holds only post-quantum groups fails locally (the
+  `tls-proto` configuration is refused: TLS 1.2 without a classical group)
+  where OpenSSL sends a `ClientHello` the server then refuses (same policy
+  file).
 - Server side: resumption by tickets only (no session-id cache);
   `SSL_CTX_set_session_id_context` accepted with no effect.
 - Error texts for local handshake failures: closest OpenSSL reason followed by

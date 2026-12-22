@@ -1,13 +1,21 @@
 //! Key exchange groups (RFC 8446 §4.2.7–4.2.8, RFC 7748, RFC 8422,
-//! RFC 10024).
+//! RFC 10024, draft-ietf-tls-mlkem,
+//! draft-preussmattsson-tls-mlkem1024-x448).
 //!
 //! - Classical: X25519, X448, secp256r1, secp384r1 (**uncompressed** EC
 //!   points only, validated on the curve; all-zero X25519/X448 outputs
 //!   refused by `crypto-core`).
 //! - Post-quantum hybrids: `X25519MLKEM768`, `SecP256r1MLKEM768`,
-//!   `SecP384r1MLKEM1024`. The client sends an encapsulation key, the
-//!   server answers with a ciphertext; the shared secret is the
-//!   concatenation of both components (`crypto-core::pqc::hybrid`).
+//!   `SecP384r1MLKEM1024`, `MLKEM1024X448`. The client sends an
+//!   encapsulation key, the server answers with a ciphertext; the shared
+//!   secret is the concatenation of both components
+//!   (`crypto-core::pqc::hybrid`). `MLKEM1024X448` (IANA `0x11ef`) uses
+//!   the draft's layout `ek ‖ x448` / `ct ‖ x448` / `K ‖ Z`, identical to
+//!   the `crypto-core` `X448MLKEM1024` KEM.
+//! - Pure post-quantum: `MLKEM512`, `MLKEM768`, `MLKEM1024` (IANA
+//!   `0x0200`–`0x0202`): encapsulation key from the client (FIPS 203 §7.2
+//!   modulus check), ciphertext from the server, 32-byte shared secret.
+//!   Never offered by default: only when configured.
 //!
 //! Finite-field groups (`ffdhe*`) and all other values are
 //! unknown (CLAUDE.md §0.2, decisions.md §1.12).
@@ -22,6 +30,7 @@ use crypto_core::curve448::X448PrivateKey;
 use crypto_core::curve25519::X25519PrivateKey;
 use crypto_core::ec::{EcCurve, EcPrivateKey, EcPublicKey};
 use crypto_core::pqc::hybrid::{HybridDecapsKey, HybridEncapsKey, HybridKemParams};
+use crypto_core::pqc::mlkem::{MlKemDecapsKey, MlKemEncapsKey, MlKemParams};
 use crypto_core::secret::SecretBytes;
 
 /// Accepted named group.
@@ -41,6 +50,14 @@ pub enum NamedGroup {
     X25519MlKem768,
     /// `SecP384r1MLKEM1024` (`0x11ed`).
     SecP384r1MlKem1024,
+    /// `MLKEM1024X448` (`0x11ef`, draft-preussmattsson-tls-mlkem1024-x448).
+    MlKem1024X448,
+    /// `MLKEM512` (`0x0200`, draft-ietf-tls-mlkem).
+    MlKem512,
+    /// `MLKEM768` (`0x0201`, draft-ietf-tls-mlkem).
+    MlKem768,
+    /// `MLKEM1024` (`0x0202`, draft-ietf-tls-mlkem).
+    MlKem1024,
 }
 
 impl NamedGroup {
@@ -66,6 +83,10 @@ impl NamedGroup {
             0x11eb => Self::SecP256r1MlKem768,
             0x11ec => Self::X25519MlKem768,
             0x11ed => Self::SecP384r1MlKem1024,
+            0x11ef => Self::MlKem1024X448,
+            0x0200 => Self::MlKem512,
+            0x0201 => Self::MlKem768,
+            0x0202 => Self::MlKem1024,
             _ => return None,
         })
     }
@@ -81,13 +102,28 @@ impl NamedGroup {
             Self::SecP256r1MlKem768 => 0x11eb,
             Self::X25519MlKem768 => 0x11ec,
             Self::SecP384r1MlKem1024 => 0x11ed,
+            Self::MlKem1024X448 => 0x11ef,
+            Self::MlKem512 => 0x0200,
+            Self::MlKem768 => 0x0201,
+            Self::MlKem1024 => 0x0202,
         }
     }
 
-    /// Post-quantum hybrid group? (forbidden in TLS 1.2.)
+    /// Post-quantum group, hybrid or pure ML-KEM? (forbidden in TLS 1.2,
+    /// which only negotiates classical ECDHE.)
     #[must_use]
     pub const fn is_hybrid(self) -> bool {
-        self.hybrid().is_some()
+        self.hybrid().is_some() || self.mlkem().is_some()
+    }
+
+    /// ML-KEM parameters of a pure post-quantum group, if any.
+    const fn mlkem(self) -> Option<MlKemParams> {
+        match self {
+            Self::MlKem512 => Some(MlKemParams::MlKem512),
+            Self::MlKem768 => Some(MlKemParams::MlKem768),
+            Self::MlKem1024 => Some(MlKemParams::MlKem1024),
+            _ => None,
+        }
     }
 
     /// Hybrid parameters, if any.
@@ -96,6 +132,8 @@ impl NamedGroup {
             Self::SecP256r1MlKem768 => Some(HybridKemParams::SecP256r1MlKem768),
             Self::X25519MlKem768 => Some(HybridKemParams::X25519MlKem768),
             Self::SecP384r1MlKem1024 => Some(HybridKemParams::SecP384r1MlKem1024),
+            // Same share layout and secret order as the draft (ML-KEM first).
+            Self::MlKem1024X448 => Some(HybridKemParams::X448MlKem1024),
             _ => None,
         }
     }
@@ -133,6 +171,8 @@ enum Ephemeral {
     Ec(EcPrivateKey),
     /// Hybrid: decapsulation key.
     Hybrid(Box<HybridDecapsKey>),
+    /// Pure ML-KEM: decapsulation key.
+    MlKem(Box<MlKemDecapsKey>),
 }
 
 /// Local ephemeral key share: private secret and public value to send.
@@ -160,6 +200,8 @@ impl KeyShare {
     pub fn generate(group: NamedGroup) -> Result<Self, Error> {
         let secret = if let Some(h) = group.hybrid() {
             Ephemeral::Hybrid(Box::new(HybridDecapsKey::generate(h)?))
+        } else if let Some(p) = group.mlkem() {
+            Ephemeral::MlKem(Box::new(MlKemDecapsKey::generate(p)?))
         } else if let Some(c) = group.ec_curve() {
             Ephemeral::Ec(EcPrivateKey::generate(c)?)
         } else if group == NamedGroup::X448 {
@@ -189,6 +231,7 @@ impl KeyShare {
             Ephemeral::X448(k) => k.public_key().to_vec(),
             Ephemeral::Ec(k) => k.public_key().to_sec1(false),
             Ephemeral::Hybrid(k) => k.encaps_key()?.as_bytes().to_vec(),
+            Ephemeral::MlKem(k) => k.encaps_key().as_bytes().to_vec(),
         };
         Ok(Self {
             group,
@@ -233,6 +276,10 @@ impl KeyShare {
                 k.ecdh(&q).map_err(|_| bad_share())
             }
             Ephemeral::Hybrid(k) => k.decapsulate(peer).map_err(|_| bad_share()),
+            Ephemeral::MlKem(k) => {
+                let ss = k.decapsulate(peer).map_err(|_| bad_share())?;
+                Ok(SecretBytes::from_slice(ss.expose_secret()))
+            }
         }
     }
 }
@@ -249,6 +296,12 @@ pub fn respond(group: NamedGroup, client_share: &[u8]) -> Result<(Vec<u8>, Secre
         let ek = HybridEncapsKey::from_bytes(h, client_share).map_err(|_| bad_share())?;
         return ek.encapsulate().map_err(|_| bad_share());
     }
+    if let Some(p) = group.mlkem() {
+        // FIPS 203 §7.2 size and modulus check: `illegal_parameter`.
+        let ek = MlKemEncapsKey::from_bytes(p, client_share).map_err(|_| bad_share())?;
+        let (ct, ss) = ek.encapsulate().map_err(|_| bad_share())?;
+        return Ok((ct, SecretBytes::from_slice(ss.expose_secret())));
+    }
     let local = KeyShare::generate(group)?;
     let public = local.public.clone();
     let ss = local.complete(client_share)?;
@@ -259,9 +312,24 @@ pub fn respond(group: NamedGroup, client_share: &[u8]) -> Result<(Vec<u8>, Secre
 mod tests {
     use super::*;
 
+    /// Every accepted group (default list plus the configurable ones).
+    const ALL: [NamedGroup; 11] = [
+        NamedGroup::X25519MlKem768,
+        NamedGroup::SecP256r1MlKem768,
+        NamedGroup::SecP384r1MlKem1024,
+        NamedGroup::MlKem1024X448,
+        NamedGroup::MlKem512,
+        NamedGroup::MlKem768,
+        NamedGroup::MlKem1024,
+        NamedGroup::X25519,
+        NamedGroup::Secp256r1,
+        NamedGroup::Secp384r1,
+        NamedGroup::X448,
+    ];
+
     #[test]
     fn every_group_agrees() {
-        for g in NamedGroup::DEFAULT {
+        for g in ALL {
             assert_eq!(NamedGroup::from_u16(g.to_u16()), Some(g));
             let client = KeyShare::generate(g).unwrap();
             let (server_share, s_ss) = respond(g, client.public()).unwrap();
@@ -269,6 +337,78 @@ mod tests {
             assert_eq!(c_ss.expose_secret(), s_ss.expose_secret(), "{g:?}");
         }
         assert_eq!(NamedGroup::from_u16(0x0100), None); // ffdhe2048
+        assert_eq!(NamedGroup::from_u16(0x11ee), None); // curveSM2MLKEM768
+        // Pure ML-KEM groups are never offered by default.
+        assert!(NamedGroup::DEFAULT.iter().all(|g| g.mlkem().is_none()));
+        assert!(!NamedGroup::DEFAULT.contains(&NamedGroup::MlKem1024X448));
+    }
+
+    #[test]
+    fn share_sizes_follow_the_drafts() {
+        // (group, client share, server share, shared secret).
+        let sizes = [
+            (NamedGroup::MlKem512, 800, 768, 32),
+            (NamedGroup::MlKem768, 1184, 1088, 32),
+            (NamedGroup::MlKem1024, 1568, 1568, 32),
+            (NamedGroup::MlKem1024X448, 1624, 1624, 88),
+        ];
+        for (g, c, s, k) in sizes {
+            assert!(g.is_hybrid(), "{g:?} must be refused in TLS 1.2");
+            let client = KeyShare::generate(g).unwrap();
+            assert_eq!(client.public().len(), c, "{g:?}");
+            let (server_share, ss) = respond(g, client.public()).unwrap();
+            assert_eq!(server_share.len(), s, "{g:?}");
+            assert_eq!(ss.expose_secret().len(), k, "{g:?}");
+        }
+    }
+
+    #[test]
+    fn mlkem1024x448_concatenates_mlkem_then_x448() {
+        // Server side by hand: the client's X448 public key is the share's
+        // tail, the ML-KEM secret comes first in the shared secret.
+        let client = KeyShare::generate(NamedGroup::MlKem1024X448).unwrap();
+        let (ek, x448_pub) = client.public().split_at(1568);
+        let ek = MlKemEncapsKey::from_bytes(MlKemParams::MlKem1024, ek).unwrap();
+        let (ct, k) = ek.encapsulate().unwrap();
+        let eph = X448PrivateKey::generate().unwrap();
+        let z = eph
+            .diffie_hellman(<&[u8; 56]>::try_from(x448_pub).unwrap())
+            .unwrap();
+        let mut share = ct;
+        share.extend_from_slice(&eph.public_key());
+        let ss = client.complete(&share).unwrap();
+        let mut expected = k.expose_secret().to_vec();
+        expected.extend_from_slice(z.expose_secret());
+        assert_eq!(ss.expose_secret(), expected.as_slice());
+    }
+
+    #[test]
+    fn invalid_mlkem_shares_are_refused() {
+        let illegal = Some(AlertDescription::IllegalParameter);
+        for g in [
+            NamedGroup::MlKem512,
+            NamedGroup::MlKem768,
+            NamedGroup::MlKem1024,
+        ] {
+            let client = KeyShare::generate(g).unwrap();
+            // Encapsulation key failing the modulus check (coefficient 0xfff).
+            let mut bad = client.public().to_vec();
+            bad[0] = 0xff;
+            bad[1] |= 0x0f;
+            assert_eq!(respond(g, &bad).err().and_then(|e| e.alert()), illegal);
+            // Wrong encapsulation key length.
+            assert!(respond(g, &client.public()[1..]).is_err());
+            // Wrong ciphertext length.
+            assert_eq!(
+                client.complete(&[0; 100]).err().and_then(|e| e.alert()),
+                illegal
+            );
+        }
+        let client = KeyShare::generate(NamedGroup::MlKem1024X448).unwrap();
+        let mut bad = client.public().to_vec();
+        bad[0] = 0xff;
+        bad[1] |= 0x0f;
+        assert!(respond(NamedGroup::MlKem1024X448, &bad).is_err());
     }
 
     #[test]

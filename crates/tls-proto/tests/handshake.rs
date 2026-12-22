@@ -133,6 +133,73 @@ fn hello_retry_request_to_common_group() {
     exchange(&mut c, &mut s, 10);
 }
 
+/// Pure ML-KEM groups (draft-ietf-tls-mlkem) and `MLKEM1024X448`
+/// (draft-preussmattsson-tls-mlkem1024-x448): direct key share, then
+/// `HelloRetryRequest` from a classical share to the configured group.
+#[test]
+fn pure_mlkem_and_x448_hybrid_groups() {
+    let ca = Ca::new("Test CA");
+    for g in [
+        NamedGroup::MlKem512,
+        NamedGroup::MlKem768,
+        NamedGroup::MlKem1024,
+        NamedGroup::MlKem1024X448,
+    ] {
+        // Share sent directly.
+        let (cc, sc) = configs(&ca, Kind::Ed25519);
+        let cc = cc.with_groups(&[g], &[g]).unwrap();
+        let sc = sc.with_groups(&[g]).unwrap();
+        let (mut c, mut s, rc, rs) = connect(cc, sc, HOST);
+        rc.unwrap();
+        rs.unwrap();
+        assert_eq!(c.key_exchange_group(), Some(g));
+        assert_eq!(s.key_exchange_group(), Some(g));
+        exchange(&mut c, &mut s, 10);
+        // `HelloRetryRequest`: the client only sent an X25519 share.
+        let (cc, sc) = configs(&ca, Kind::Ed25519);
+        let cc = cc
+            .with_groups(&[NamedGroup::X25519, g], &[NamedGroup::X25519])
+            .unwrap();
+        let sc = sc.with_groups(&[g]).unwrap();
+        let (mut c, mut s, rc, rs) = connect(cc, sc, HOST);
+        rc.unwrap();
+        rs.unwrap();
+        assert_eq!(c.key_exchange_group(), Some(g), "HRR {g:?}");
+        exchange(&mut c, &mut s, 10);
+    }
+    // Default client against a server restricted to MLKEM768: the
+    // default list does not offer pure ML-KEM, so no common group.
+    let (cc, sc) = configs(&ca, Kind::Ed25519);
+    let sc = sc.with_groups(&[NamedGroup::MlKem768]).unwrap();
+    let (_, _, _, rs) = connect(cc, sc, HOST);
+    assert_eq!(
+        rs.unwrap_err().alert(),
+        Some(AlertDescription::HandshakeFailure)
+    );
+}
+
+/// TLS 1.2 has no post-quantum key exchange: a configuration with only
+/// pure ML-KEM (or X448 hybrid) groups cannot enable it.
+#[test]
+fn tls12_refused_with_only_pure_mlkem_groups() {
+    use tls_proto::suites::ProtocolVersion;
+    let ca = Ca::new("Test CA");
+    let (cc, sc) = configs(&ca, Kind::Ed25519);
+    let both = [ProtocolVersion::Tls12, ProtocolVersion::Tls13];
+    for g in [NamedGroup::MlKem768, NamedGroup::MlKem1024X448] {
+        let c = cc.clone().with_groups(&[g], &[g]).unwrap();
+        assert!(matches!(
+            c.with_protocol_versions(&both),
+            Err(Error::InvalidConfig(_))
+        ));
+        let s = sc.clone().with_groups(&[g]).unwrap();
+        assert!(matches!(
+            s.with_protocol_versions(&both),
+            Err(Error::InvalidConfig(_))
+        ));
+    }
+}
+
 #[test]
 fn no_common_group_fails() {
     let ca = Ca::new("Test CA");

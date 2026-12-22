@@ -616,10 +616,17 @@ pub(crate) const fn group_name(g: NamedGroup) -> &'static CStr {
         NamedGroup::SecP256r1MlKem768 => c"SecP256r1MLKEM768",
         NamedGroup::X25519MlKem768 => c"X25519MLKEM768",
         NamedGroup::SecP384r1MlKem1024 => c"SecP384r1MLKEM1024",
+        // IANA name (OpenSSL 4.0.4 has no X448 hybrid TLS group).
+        NamedGroup::MlKem1024X448 => c"MLKEM1024X448",
+        NamedGroup::MlKem512 => c"MLKEM512",
+        NamedGroup::MlKem768 => c"MLKEM768",
+        NamedGroup::MlKem1024 => c"MLKEM1024",
     }
 }
 
 /// Group from an OpenSSL name (case-insensitive, NIST aliases included).
+/// Pure ML-KEM and `MLKEM1024X448` are accepted here but never part of
+/// [`default_groups`].
 pub(crate) fn group_by_name(name: &str) -> Option<NamedGroup> {
     let n = name.to_ascii_lowercase();
     Some(match n.as_str() {
@@ -630,6 +637,11 @@ pub(crate) fn group_by_name(name: &str) -> Option<NamedGroup> {
         "secp256r1mlkem768" => NamedGroup::SecP256r1MlKem768,
         "x25519mlkem768" => NamedGroup::X25519MlKem768,
         "secp384r1mlkem1024" => NamedGroup::SecP384r1MlKem1024,
+        // IANA name, plus the name of the same KEM in OpenSSL / `crypto-core`.
+        "mlkem1024x448" | "x448mlkem1024" => NamedGroup::MlKem1024X448,
+        "mlkem512" => NamedGroup::MlKem512,
+        "mlkem768" => NamedGroup::MlKem768,
+        "mlkem1024" => NamedGroup::MlKem1024,
         _ => return None,
     })
 }
@@ -799,6 +811,28 @@ mod tests {
         assert!(parse_groups("?ffdhe2048").is_none());
         let (_, s) = parse_groups("*x25519:*secp256r1:x448").unwrap_or_default();
         assert_eq!(s, [NamedGroup::X25519, NamedGroup::Secp256r1]);
+        let (g, s) = parse_groups("MLKEM768:mlkem512:MLKEM1024:MLKEM1024X448:X448MLKEM1024")
+            .unwrap_or_default();
+        assert_eq!(
+            g,
+            [
+                NamedGroup::MlKem768,
+                NamedGroup::MlKem512,
+                NamedGroup::MlKem1024,
+                NamedGroup::MlKem1024X448
+            ]
+        );
+        assert_eq!(s, [NamedGroup::MlKem768]);
+        assert_eq!(group_name(NamedGroup::MlKem1024X448), c"MLKEM1024X448");
+        assert!(parse_groups("ML-KEM-768").is_none());
+        let (d, _) = default_groups();
+        assert!(d.iter().all(|g| !matches!(
+            g,
+            NamedGroup::MlKem512
+                | NamedGroup::MlKem768
+                | NamedGroup::MlKem1024
+                | NamedGroup::MlKem1024X448
+        )));
     }
 
     #[test]
