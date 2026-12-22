@@ -54,7 +54,9 @@ impl CipherInfo {
 }
 
 /// `X509_PKEY` (public layout of `<openssl/x509.h>`): only `dec_pkey` is
-/// set.
+/// set (`enc_algor` / `enc_pkey` stay null for an encrypted key: OpenTLS
+/// does not parse the encrypted data here; its DER is in the entry's
+/// `enc_data`).
 #[repr(C)]
 pub struct X509Pkey {
     /// `version`.
@@ -75,6 +77,22 @@ pub struct X509Pkey {
     cipher: CipherInfo,
 }
 
+impl X509Pkey {
+    /// No key.
+    const fn empty() -> Self {
+        Self {
+            version: 0,
+            enc_algor: core::ptr::null_mut(),
+            enc_pkey: core::ptr::null_mut(),
+            dec_pkey: core::ptr::null_mut(),
+            key_length: 0,
+            key_data: core::ptr::null_mut(),
+            key_free: 0,
+            cipher: CipherInfo::empty(),
+        }
+    }
+}
+
 impl Drop for X509Pkey {
     fn drop(&mut self) {
         // SAFETY: key owned by the structure (null or one reference).
@@ -93,9 +111,10 @@ pub struct X509Info {
     x_pkey: *mut X509Pkey,
     /// `enc_cipher` (unused).
     enc_cipher: CipherInfo,
-    /// `enc_len` (unused).
+    /// `enc_len`: length of `enc_data`.
     enc_len: c_int,
-    /// `enc_data` (unused, always null).
+    /// `enc_data`: DER of an encrypted PKCS#8 key kept undecrypted (libc
+    /// block, owned), or null.
     enc_data: *mut c_char,
 }
 
@@ -130,6 +149,8 @@ impl Drop for X509Info {
         unsafe { crate::crl::X509_CRL_free(self.crl) };
         // SAFETY: allocated by `ffi::into_raw` in this module (or null).
         unsafe { ffi::free(self.x_pkey) };
+        // SAFETY: libc block from `to_c` (or null), owned by the entry.
+        unsafe { crate::mem::CRYPTO_free(self.enc_data.cast(), core::ptr::null(), 0) };
     }
 }
 
@@ -193,7 +214,8 @@ unsafe fn info_step(
     let l = block.label();
     let s = l.as_str();
     if s == "CERTIFICATE" || s == "X509 CERTIFICATE" || s == "TRUSTED CERTIFICATE" {
-        if !cur.x509.is_null() || !cur.crl.is_null() {
+        // A new entry only when this object's own slot is taken (OpenSSL).
+        if !cur.x509.is_null() {
             out.push(core::mem::replace(cur, X509Info::empty()));
         }
         let Ok(der) = block.decode_public() else {
@@ -208,7 +230,7 @@ unsafe fn info_step(
         return !cur.x509.is_null();
     }
     if s == "X509 CRL" {
-        if !cur.x509.is_null() || !cur.crl.is_null() {
+        if !cur.crl.is_null() {
             out.push(core::mem::replace(cur, X509Info::empty()));
         }
         let Ok(der) = block.decode_public() else {
@@ -226,6 +248,31 @@ unsafe fn info_step(
         if !cur.x_pkey.is_null() {
             out.push(core::mem::replace(cur, X509Info::empty()));
         }
+        if l == Label::EncryptedPrivateKey {
+            // As OpenSSL: kept encrypted (DER in `enc_data`), the password
+            // callback is not called, so a CA bundle never prompts.
+            // Private-key label: constant-time decoder (formats-store).
+            let Ok(der) = block.decode_secret() else {
+                raise!(
+                    lib::PEM,
+                    PEM_R_BAD_BASE64_DECODE,
+                    c"PEM_X509_INFO_read_bio_ex"
+                );
+                return false;
+            };
+            let der = der.expose_secret();
+            let Ok(len) = c_int::try_from(der.len()) else {
+                return false;
+            };
+            let data = to_c(der, false);
+            if data.is_null() {
+                return false;
+            }
+            cur.enc_data = data.cast();
+            cur.enc_len = len;
+            cur.x_pkey = ffi::into_raw(X509Pkey::empty());
+            return true;
+        }
         // SAFETY: contract forwarded.
         let k = match unsafe {
             crate::pem::decode_private(block, cb, u, c"PEM_X509_INFO_read_bio_ex", 1)
@@ -237,16 +284,9 @@ unsafe fn info_step(
                 return false;
             }
         };
-        cur.x_pkey = ffi::into_raw(X509Pkey {
-            version: 0,
-            enc_algor: core::ptr::null_mut(),
-            enc_pkey: core::ptr::null_mut(),
-            dec_pkey: k,
-            key_length: 0,
-            key_data: core::ptr::null_mut(),
-            key_free: 0,
-            cipher: CipherInfo::empty(),
-        });
+        let mut xp = X509Pkey::empty();
+        xp.dec_pkey = k;
+        cur.x_pkey = ffi::into_raw(xp);
     }
     true
 }

@@ -1299,7 +1299,13 @@ Python. Differential programs: `libcrypto_v1w3_bio.c`,
   data (OpenTLS keeps none); `PEM_ASN1_read_bio` and
   `PEM_bytes_read_bio_secmem` ignore the password callback (legacy PEM
   encryption is refused).
-- `X509_INFO.enc_data` / `enc_cipher` are never set.
+- An `ENCRYPTED PRIVATE KEY` block is kept undecrypted, as OpenSSL: its DER in
+  `X509_INFO.enc_data` / `enc_len`, an `X509_PKEY` without `dec_pkey`, and the
+  password callback is not called (a CA bundle never prompts). Deviation:
+  `X509_PKEY.enc_algor` / `enc_pkey` stay NULL (OpenSSL parses them; no
+  target reads them). `enc_cipher` is never set (no legacy PEM encryption).
+- Grouping as `pem_info.c`: a new `X509_INFO` only when the slot of the
+  object read (certificate, CRL or key) is already taken.
 - libssl calls `BIO_flush` on the write BIO after handshake flights and
   alerts, not after application data records, as OpenSSL (buffering BIOs
   such as `mod_ssl`'s rely on it).
