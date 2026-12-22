@@ -11,7 +11,10 @@ Measurements:
   the algorithmic gap from the gap due to CPU instructions.
 
 Units: MB/s (16 KiB buffers) for symmetric ciphers and hashing, op/s for
-asymmetric. Ratio = OpenTLS / OpenSSL (> 1: OpenTLS faster).
+asymmetric. Everything is single-threaded on both sides except the
+`sign-mt` rows (SLH-DSA signing with its default thread pool, shown for
+information only). `verify-coldkey` rows (ML-DSA) decode the public key for
+every call, so no per-key precomputation is reused. Ratio = OpenTLS / OpenSSL (> 1: OpenTLS faster).
 Measurements vary by ±15 % between runs on a desktop machine; only large
 gaps are significant.
 """
@@ -152,7 +155,10 @@ def main():
           "OpenSSL (unaccelerated) | ratio |")
     print("|---|---|---|---:|---:|---:|---:|---:|")
     for (alg, op), (v, unit) in o.items():
-        a, n = acc.get((alg, op)), noacc.get((alg, op))
+        # Variants compared with the same OpenSSL operation: "-coldkey" (no
+        # per-key cache), "-mt" (multi-threaded: NOT like for like).
+        base = op.removesuffix("-coldkey").removesuffix("-mt")
+        a, n = acc.get((alg, base)), noacc.get((alg, base))
         ra = f"{v / a:.2f}" if a else "—"
         rn = f"{v / n:.2f}" if n else "—"
         print(f"| {alg} | {op} | {unit} | {fmt(v)} | {fmt(a)} | {ra} | {fmt(n)} | {rn} |")

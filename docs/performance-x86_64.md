@@ -9,14 +9,171 @@ the reference and the fallback, and bit-for-bit equality tests.
 
 | Item | Value |
 |---|---|
-| CPU | Intel Core i7-11390H (Tiger Lake), 4 cores / 8 threads |
+| CPU | Intel Core i7-11390H (Tiger Lake), 4 cores / 8 threads, max 5.0 GHz |
 | Extensions used | AES-NI, PCLMULQDQ, VAES, VPCLMULQDQ, AVX2, AVX-512F/BW/VL/IFMA, BMI1/BMI2, SHA-NI, SSSE3, SSE4.1 |
-| Compiler | rustc 1.96.1, `release` profile, **without** `target-cpu=native` (runtime detection) |
-| Reference | OpenSSL 4.0.3 (`openssl speed -evp`), accelerated and with `OPENSSL_ia32cap=0` |
+| Compiler | rustc 1.96.1 (31fca3adb 2026-06-26, LLVM 22.1.2), `release` profile (`lto = "fat"`, `codegen-units = 1`), `RUSTFLAGS` empty, no `.cargo/config.toml`: **no `-C target-cpu`**, SIMD paths chosen at run time (CPUID) |
+| Reference | OpenSSL 4.0.4 (Fedora 45 package) since 2026-12-22, accelerated and with `OPENSSL_ia32cap=0:0`; batches 1 to 15 below were measured against OpenSSL 4.0.3 |
+| System | Linux 7.3.8-300.fc45.x86_64, governor `performance` (all CPUs), EPP `performance`, turbo **on** (`intel_pstate/no_turbo` = 0), AC power |
 | Tool | `python3 -I scripts/bench_vs_openssl.py [filter]` (16 KiB buffers, one thread; op/s for asymmetric) |
 
-Throughput varies by a few percent from one run to the next (turbo,
-temperature); only orders of magnitude and ratios are meaningful.
+Throughput varies by 5 – 10 % from one run to the next (turbo,
+temperature, background load); only ratios well away from 1 are
+meaningful.
+
+## Current results (2026-12-22, OpenSSL 4.0.4)
+
+Range over two quiet runs (1-minute load 1.0 – 1.2, the benchmark itself
+using one core). An earlier run, started while another build was running, gave
+OpenTLS figures 15 – 50 % lower on some lines and is not used. Ratio =
+OpenTLS / OpenSSL (> 1: OpenTLS faster). Everything is single-threaded
+except `sign-mt` (SLH-DSA signing with its default thread pool, up to 8
+threads; **not** comparable with `openssl speed`, shown for information).
+`verify-coldkey` (ML-DSA) decodes the public key for every call, so the
+cached `Â` and `t₁·2^d` are rebuilt each time.
+
+| algorithm | operation | unit | OpenTLS | OpenSSL 4.0.4 (accelerated) | ratio | OpenSSL 4.0.4 (`OPENSSL_ia32cap=0:0`) | ratio |
+|---|---|---|---:|---:|---:|---:|---:|
+| aes-128-gcm | enc | MB/s | 11 510 – 12 552 | 12 564 – 12 743 | 0.92 – 0.99 | 146 – 156 | 73.58 – 85.76 |
+| aes-192-gcm | enc | MB/s | 10 931 – 11 743 | 10 820 – 11 590 | 1.01 | 127 – 130 | 84.03 – 92.34 |
+| aes-256-gcm | enc | MB/s | 9 831 – 11 057 | 10 047 – 10 535 | 0.98 – 1.05 | 111 – 113 | 88.47 – 98.18 |
+| aes-128-gcm-siv | enc | MB/s | 1 352 – 1 515 | 489 – 534 | 2.53 – 3.10 | 116 – 117 | 11.67 – 12.96 |
+| aes-256-gcm-siv | enc | MB/s | 1 144 – 1 253 | 442 – 443 | 2.59 – 2.83 | 96.8 – 97.4 | 11.74 – 12.95 |
+| aes-128-siv | enc | MB/s | 1 824 – 1 953 | 1 553 – 1 638 | 1.11 – 1.26 | 123 | 14.88 – 15.93 |
+| aes-256-siv | enc | MB/s | 1 320 – 1 428 | 1 167 – 1 273 | 1.12 – 1.13 | 90.5 – 97.4 | 14.59 – 14.67 |
+| chacha20-poly1305 | enc | MB/s | 4 244 – 4 686 | 4 646 – 4 942 | 0.86 – 1.01 | 622 – 672 | 6.32 – 7.54 |
+| aes-128-cbc | enc | MB/s | 2 077 – 2 250 | 2 193 – 2 316 | 0.90 – 1.03 | 447 – 467 | 4.65 – 4.81 |
+| aes-128-cbc | dec | MB/s | 22 574 – 24 644 | 12 316 – 12 815 | 1.76 – 2.00 | 437 – 460 | 51.71 – 53.56 |
+| aes-256-cbc | enc | MB/s | 1 486 – 1 626 | 1 565 – 1 650 | 0.95 – 0.99 | 323 – 352 | 4.60 – 4.62 |
+| aes-256-cbc | dec | MB/s | 16 463 – 17 598 | 8 939 – 9 210 | 1.84 – 1.91 | 330 – 335 | 49.14 – 53.25 |
+| sha256 | hash | MB/s | 1 738 – 1 908 | 1 697 – 1 820 | 1.02 – 1.05 | 398 – 430 | 4.37 – 4.43 |
+| sha512 | hash | MB/s | 732 – 763 | 755 – 785 | 0.97 | 640 – 649 | 1.13 – 1.19 |
+| sha384 | hash | MB/s | 737 – 739 | 805 – 813 | 0.91 – 0.92 | 607 – 619 | 1.19 – 1.22 |
+| sha3-256 | hash | MB/s | 663 – 672 | 483 – 489 | 1.37 – 1.38 | 452 – 490 | 1.37 – 1.47 |
+| sha3-384 | hash | MB/s | 518 – 519 | 374 – 379 | 1.37 – 1.38 | 340 – 368 | 1.41 – 1.53 |
+| sha3-512 | hash | MB/s | 359 – 362 | 260 – 263 | 1.37 – 1.38 | 239 – 259 | 1.39 – 1.50 |
+| shake128 | hash | MB/s | 826 – 828 | — | — | — | — |
+| shake256 | hash | MB/s | 672 – 678 | — | — | — | — |
+| hmac-sha256 | mac | MB/s | 1 684 – 1 705 | 1 661 – 1 795 | 0.94 – 1.03 | 411 – 426 | 4.00 – 4.10 |
+| hkdf-sha256 | derive-64 | op/s | 877 257 – 881 256 | — | — | — | — |
+| aes-128-kw | wrap-32 | op/s | 4 480 474 – 4 874 462 | — | — | — | — |
+| aes-128-kw | unwrap-32 | op/s | 4 285 778 – 4 503 488 | — | — | — | — |
+| aes-256-kw | wrap-32 | op/s | 3 495 791 – 3 732 302 | — | — | — | — |
+| aes-256-kw | unwrap-32 | op/s | 3 289 253 – 3 462 660 | — | — | — | — |
+| rsa2048 | sign | op/s | 4 040 – 4 049 | 3 822 – 3 836 | 1.06 | 1 487 – 1 508 | 2.68 – 2.72 |
+| rsa2048 | verify | op/s | 124 033 – 132 759 | 69 992 – 70 408 | 1.77 – 1.89 | 48 272 – 50 535 | 2.57 – 2.63 |
+| rsa3072 | sign | op/s | 1 388 – 1 550 | 1 279 – 1 282 | 1.08 – 1.21 | 445 – 477 | 3.12 – 3.25 |
+| rsa3072 | verify | op/s | 63 440 – 64 695 | 30 323 – 30 938 | 2.05 – 2.13 | 22 233 – 22 483 | 2.85 – 2.88 |
+| rsa4096 | sign | op/s | 647 – 648 | 591 – 593 | 1.09 – 1.10 | 198 – 203 | 3.19 – 3.27 |
+| rsa4096 | verify | op/s | 40 086 – 40 340 | 17 733 – 17 863 | 2.24 – 2.27 | 12 826 – 13 779 | 2.93 – 3.13 |
+| p256 | ecdsa-sign | op/s | 40 143 – 40 504 | 54 361 – 54 531 | 0.74 | 50 987 – 52 177 | 0.78 – 0.79 |
+| p256 | ecdsa-verify | op/s | 15 498 – 16 864 | 17 563 – 17 659 | 0.88 – 0.95 | 17 677 – 17 867 | 0.87 – 0.95 |
+| p256 | ecdh | op/s | 14 794 – 15 045 | 22 983 – 23 602 | 0.63 – 0.65 | 22 022 – 23 710 | 0.63 – 0.67 |
+| p384 | ecdsa-sign | op/s | 12 625 – 12 736 | 5 166 – 5 336 | 2.39 – 2.44 | 5 519 – 5 697 | 2.24 – 2.29 |
+| p384 | ecdsa-verify | op/s | 3 594 – 3 610 | 2 346 – 2 366 | 1.53 | 2 343 – 2 501 | 1.44 – 1.53 |
+| p384 | ecdh | op/s | 3 632 – 3 653 | 3 352 – 3 386 | 1.07 – 1.09 | 3 538 – 3 600 | 1.01 – 1.03 |
+| ed25519 | sign | op/s | 28 836 – 30 359 | 29 975 – 30 466 | 0.95 – 1.01 | 30 427 – 32 960 | 0.92 – 0.95 |
+| ed25519 | verify | op/s | 34 457 – 34 617 | 10 855 – 11 083 | 3.11 – 3.19 | 11 123 – 11 936 | 2.90 – 3.10 |
+| ed448 | sign | op/s | 3 933 – 3 972 | 5 318 – 5 350 | 0.74 – 0.75 | 5 210 – 5 701 | 0.70 – 0.75 |
+| ed448 | verify | op/s | 4 840 – 4 864 | 5 421 – 5 654 | 0.86 – 0.89 | 5 532 – 5 907 | 0.82 – 0.88 |
+| x25519 | derive | op/s | 51 064 – 51 107 | 34 778 – 34 895 | 1.46 – 1.47 | 29 687 – 31 987 | 1.60 – 1.72 |
+| x25519 | keygen | op/s | 118 662 – 118 918 | — | — | — | — |
+| x448 | derive | op/s | 5 621 – 5 640 | 5 452 – 5 555 | 1.01 – 1.03 | 5 239 – 6 201 | 0.91 – 1.07 |
+| ml-kem-512 | keygen | op/s | 47 807 – 48 093 | 37 957 – 38 070 | 1.26 | 36 793 – 36 966 | 1.30 |
+| ml-kem-512 | encaps | op/s | 124 935 – 125 888 | 51 436 – 52 526 | 2.40 – 2.43 | 49 222 – 52 720 | 2.39 – 2.54 |
+| ml-kem-512 | decaps | op/s | 78 325 – 78 539 | 32 655 – 32 850 | 2.38 – 2.41 | 32 265 – 35 250 | 2.22 – 2.43 |
+| ml-kem-768 | keygen | op/s | 33 056 – 33 183 | 24 783 – 24 915 | 1.33 – 1.34 | 24 466 – 25 987 | 1.28 – 1.35 |
+| ml-kem-768 | encaps | op/s | 96 343 – 96 919 | 37 720 – 38 201 | 2.52 – 2.57 | 37 185 – 39 597 | 2.43 – 2.61 |
+| ml-kem-768 | decaps | op/s | 59 144 – 64 086 | 24 064 – 24 232 | 2.44 – 2.66 | 24 161 – 25 892 | 2.28 – 2.65 |
+| ml-kem-1024 | keygen | op/s | 24 652 – 26 233 | 16 705 – 17 298 | 1.48 – 1.52 | 16 125 – 17 561 | 1.40 – 1.63 |
+| ml-kem-1024 | encaps | op/s | 70 970 – 76 936 | 27 982 – 28 172 | 2.52 – 2.75 | 28 413 – 29 434 | 2.41 – 2.71 |
+| ml-kem-1024 | decaps | op/s | 43 818 – 43 985 | 18 542 – 18 650 | 2.36 | 18 627 – 19 643 | 2.24 – 2.35 |
+| x25519mlkem768 | encaps | op/s | 21 884 – 23 218 | 11 873 – 12 146 | 1.80 – 1.96 | 11 079 – 11 267 | 1.98 – 2.06 |
+| x25519mlkem768 | decaps | op/s | 22 872 – 23 428 | 14 358 – 14 691 | 1.56 – 1.63 | 13 815 – 14 136 | 1.62 – 1.70 |
+| secp256r1mlkem768 | encaps | op/s | 9 536 – 9 944 | 10 833 – 11 601 | 0.82 – 0.92 | 10 961 – 11 135 | 0.86 – 0.91 |
+| secp256r1mlkem768 | decaps | op/s | 11 638 – 11 730 | 10 584 – 10 607 | 1.10 – 1.11 | 10 547 – 11 102 | 1.05 – 1.11 |
+| secp384r1mlkem1024 | encaps | op/s | 2 895 – 2 903 | — | — | — | — |
+| secp384r1mlkem1024 | decaps | op/s | 3 327 – 3 483 | — | — | — | — |
+| x448mlkem1024 | encaps | op/s | 2 786 – 2 794 | — | — | — | — |
+| x448mlkem1024 | decaps | op/s | 4 958 – 5 084 | — | — | — | — |
+| ml-dsa-44 | keygen | op/s | 6 870 – 6 938 | 10 652 – 11 021 | 0.63 – 0.64 | 10 848 – 11 107 | 0.62 – 0.64 |
+| ml-dsa-44 | sign | op/s | 12 113 – 13 183 | 1 954 – 1 973 | 6.20 – 6.68 | 1 913 – 2 113 | 6.24 – 6.33 |
+| ml-dsa-44 | verify | op/s | 85 988 – 92 547 | 9 838 – 9 852 | 8.74 – 9.39 | 9 928 – 10 641 | 8.66 – 8.70 |
+| ml-dsa-44 | verify-coldkey | op/s | 32 434 – 32 920 | 9 838 – 9 852 | 3.30 – 3.34 | 9 928 – 10 641 | 3.09 – 3.27 |
+| ml-dsa-65 | keygen | op/s | 4 286 – 4 593 | 5 993 – 6 054 | 0.72 – 0.76 | 6 187 – 6 452 | 0.69 – 0.71 |
+| ml-dsa-65 | sign | op/s | 8 369 – 8 904 | 1 221 – 1 223 | 6.85 – 7.28 | 1 271 – 1 339 | 6.58 – 6.65 |
+| ml-dsa-65 | verify | op/s | 68 996 – 69 736 | 6 290 – 6 465 | 10.79 – 10.97 | 6 401 – 6 861 | 10.16 – 10.78 |
+| ml-dsa-65 | verify-coldkey | op/s | 20 522 – 20 698 | 6 290 – 6 465 | 3.17 – 3.29 | 6 401 – 6 861 | 2.99 – 3.23 |
+| ml-dsa-87 | keygen | op/s | 3 633 – 3 720 | 4 193 – 4 423 | 0.84 – 0.87 | 4 421 – 4 495 | 0.82 – 0.83 |
+| ml-dsa-87 | sign | op/s | 8 134 – 8 872 | 1 056 – 1 081 | 7.70 – 8.21 | 1 009 – 1 111 | 7.32 – 8.79 |
+| ml-dsa-87 | verify | op/s | 51 905 – 56 630 | 4 022 – 4 357 | 12.91 – 13.00 | 4 014 – 4 136 | 12.55 – 14.11 |
+| ml-dsa-87 | verify-coldkey | op/s | 12 582 – 13 906 | 4 022 – 4 357 | 3.13 – 3.19 | 4 014 – 4 136 | 3.04 – 3.46 |
+| slh-dsa-sha2-128f | sign | op/s | 124 – 132 | 144 | 0.86 – 0.91 | 49.0 – 50.0 | 2.48 – 2.68 |
+| slh-dsa-sha2-128f | sign-mt | op/s | 409 – 412 | 144 | 2.84 – 2.86 | 49.0 – 50.0 | 8.23 – 8.34 |
+| slh-dsa-sha2-128f | verify | op/s | 2 420 – 2 487 | 2 323 – 2 386 | 1.01 – 1.07 | 777 – 780 | 3.10 – 3.20 |
+| slh-dsa-shake-128f | sign | op/s | 39.6 | 28.0 – 28.4 | 1.39 – 1.41 | 26.9 – 30.1 | 1.32 – 1.47 |
+| slh-dsa-shake-128f | sign-mt | op/s | 117 – 121 | 28.0 – 28.4 | 4.19 – 4.25 | 26.9 – 30.1 | 3.89 – 4.49 |
+| slh-dsa-shake-128f | verify | op/s | 716 – 748 | 473 – 482 | 1.49 – 1.58 | 482 – 488 | 1.47 – 1.55 |
+| argon2id | derive | op/s | 11.2 – 11.3 | 7.9 | 1.42 – 1.43 | 7.8 – 7.9 | 1.42 – 1.44 |
+| pbkdf2-sha256 | derive | op/s | 7.5 | 10.5 – 11.7 | 0.64 – 0.71 | 4.1 – 4.2 | 1.80 – 1.81 |
+
+Reading the table:
+
+- When the OpenSSL columns with and without `OPENSSL_ia32cap=0:0` are close
+  (P-384, Ed25519, Ed448, X448, ML-KEM, ML-DSA, SLH-DSA-SHAKE), OpenSSL 4.0.4
+  has no CPU-specific path for that algorithm on this machine; OpenTLS uses
+  AVX-512 IFMA (X25519, Ed25519, RSA), MULX/ADX (P-384) or AVX2/AVX-512 NTT
+  with multi-lane Keccak (ML-KEM, ML-DSA). This explains the large ML-DSA
+  ratios, together with the per-key caches (`verify` vs `verify-coldkey`).
+- SLH-DSA: single-threaded signing is 0.86 – 0.91 (SHA2-128f, where OpenSSL
+  uses SHA-NI) and 1.39 – 1.41 (SHAKE-128f). Earlier figures of about 4×
+  for SHAKE-128f signing were measured with the default multi-threaded
+  signing.
+- OpenTLS is behind on P-256 (OpenSSL's `ecp_nistz256` assembly), Ed448,
+  ML-DSA key generation (pairwise test, intended) and PBKDF2.
+- Rows without an OpenSSL figure have no `openssl speed` equivalent.
+
+## Reproducing
+
+1. Record the environment:
+
+   ```sh
+   rustc -Vv; cargo -V; openssl version -a
+   lscpu | grep -E 'Model name|^CPU\(s\)|MHz'
+   echo "RUSTFLAGS=$RUSTFLAGS"; cat .cargo/config.toml 2>/dev/null
+   cat /sys/devices/system/cpu/cpufreq/policy*/scaling_governor | sort | uniq -c
+   cat /sys/devices/system/cpu/intel_pstate/no_turbo
+   uname -r; cat /proc/loadavg
+   ```
+
+2. Quiet the machine: AC power, governor `performance`
+   (`sudo cpupower frequency-set -g performance`), no build or test running
+   (1-minute load below 1.5 before starting). Turbo was left on for the
+   figures above; turning it off (`echo 1 | sudo tee
+   /sys/devices/system/cpu/intel_pstate/no_turbo`) lowers both sides and
+   reduces the spread.
+3. Build once, then run the comparison at least twice and keep the range:
+
+   ```sh
+   cargo build --release -p crypto-core --example speed_all
+   python3 -I scripts/bench_vs_openssl.py > report-1.md   # about 4 min
+   python3 -I scripts/bench_vs_openssl.py > report-2.md
+   ```
+
+   A filter restricts the algorithms, e.g.
+   `python3 -I scripts/bench_vs_openssl.py ml-dsa`. OpenTLS alone:
+   `cargo run --release -p crypto-core --example speed_all -- [filter]`
+   (600 ms per measurement, `category;algorithm;operation;value;unit`
+   lines).
+4. What the script runs on the OpenSSL side: `openssl speed -mr -seconds 1
+   -bytes 16384 -evp <cipher>` (and `-hmac sha256`), `openssl speed -seconds
+   1 rsa2048 … ecdsap256 ecdhp256 …`, `openssl speed -kem-algorithms …`,
+   `openssl speed -signature-algorithms …`, each once as is and once with
+   `OPENSSL_ia32cap=0:0`; `openssl kdf` (best of 3, process start-up
+   included) for Argon2id (m = 64 MiB, t = 3, p = 1) and PBKDF2-SHA-256
+   (600 000 iterations).
+5. Micro-benchmarks with a fixed iteration count (comparable by
+   instruction count with `perf stat -e instructions`):
+   `cargo bench -p crypto-core --bench primitives -- [FILTER] [SCALE]`.
 
 ## Batch 1 — AES, AES-GCM, GHASH/POLYVAL (2026-11-30)
 
