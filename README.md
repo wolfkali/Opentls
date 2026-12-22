@@ -51,6 +51,7 @@ Not a target: the `openssl` command-line tool (it needs about 900 symbols outsid
 
 Operational notes:
 - TLS 1.2 is only enabled on **explicit request** (`SSL_CTX_set_min_proto_version(TLS1_2_VERSION)`, nginx `ssl_conf_command MinProtocol TLSv1.2;`, Python `minimum_version`). OpenSSL's `SSL_OP_NO_*` toggles alone, as set by nginx's `ssl_protocols`, do not enable it.
+- OpenTLS clients send GREASE values (RFC 8701) and enforce must-staple certificates when they requested OCSP stapling; OpenSSL does neither (decisions.md §1.30).
 - nginx application ticket keys (`ssl_session_ticket_key`) are sealed with AES-256-GCM instead of AES-CBC + HMAC: resumption works between OpenTLS servers sharing a key file, not across a mixed OpenTLS / OpenSSL fleet (decisions.md §1.29).
 
 ---
@@ -59,7 +60,7 @@ Operational notes:
 
 1. **Fail closed, no legacy debt.** SSLv2/3, TLS 1.0/1.1, DTLS 1.0, MD5, SHA-1 signatures, DES/3DES, RC4, ECB, unauthenticated CBC, RSA < 2048, RSAES-PKCS1-v1_5 decryption, explicit curves and non-canonical BER are rejected with a typed error (`Error::Prohibited`). No configuration switch re-enables them (`CLAUDE.md` §0.2).
 2. **Secret confinement.** Private keys, shared secrets and derivation states are zeroized on drop (`Zeroize` + `ZeroizeOnDrop`), never printed by `Debug`, and compared in constant time.
-3. **Post-quantum first.** ML-KEM, ML-DSA and SLH-DSA (FIPS 203/204/205); TLS 1.3 offers hybrid groups by default (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, RFC 10024); composite ML-DSA signatures (RFC 10073) are available in `crypto-core`.
+3. **Post-quantum first.** ML-KEM, ML-DSA and SLH-DSA (FIPS 203/204/205); TLS 1.3 offers hybrid groups by default (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, RFC 10024), and pure ML-KEM groups and `MLKEM1024X448` on request; composite ML-DSA signatures (RFC 10073) are available in `crypto-core`.
 4. **One validation path.** Every TLS connection goes through the single `pki-x509` chain and RFC 9525 identity validation.
 5. **Non-destructive deployment.** A single `.rpm` / `.deb` that coexists with the system OpenSSL.
 
@@ -195,12 +196,12 @@ Each line points to tests that exist in the repository. RFC numbers ≥ 9500 wer
 | **Symmetric & AEAD** | FIPS 197 (AES, never exposed as ECB); NIST SP 800-38D (GCM, tags ≥ 96 bits); RFC 8439 (ChaCha20-Poly1305); RFC 8452 (AES-GCM-SIV); RFC 5297 (AES-SIV, CMAC internal only); RFC 3394 / RFC 5649 / SP 800-38F (AES-KW / KWP); RFC 8018 §6.2 (AES-CBC inside PBES2 only) |
 | **Hashes, MAC, KDF, DRBG** | FIPS 180-4 (SHA-256/384/512); FIPS 202 (SHA3-256/384/512, SHAKE128/256); FIPS 198-1 / RFC 2104 (HMAC); RFC 5869 (HKDF); RFC 8018 §5.2 / SP 800-132 (PBKDF2, SHA-256+, 600 000 iterations by default); RFC 9106 (Argon2id/d/i); RFC 5246 §5 (TLS 1.2 PRF, hardened profile only); NIST SP 800-90A Rev. 1 (CTR / HMAC / Hash DRBG) |
 | **Classical public key** | RFC 7748 (X25519, X448); RFC 8032 (Ed25519, Ed448, pure variants); FIPS 186-5 / SEC 1 / SP 800-56A (ECDSA, ECDH on P-256 and P-384); RFC 6979 (deterministic ECDSA, optional); RFC 8017 (RSA-PSS, RSA-OAEP, RSASSA-PKCS1-v1_5 signatures; ≥ 2048 bits, two primes) |
-| **Post-quantum** | FIPS 203 (ML-KEM-512/768/1024); FIPS 204 (ML-DSA-44/65/87); FIPS 205 (SLH-DSA, 12 sets); RFC 10024 (hybrid TLS 1.3 groups `X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`); RFC 10073 (composite ML-DSA, 15 variants, **`crypto-core` only for now**); `X448MLKEM1024` as a KEM in `crypto-core` and the C ABI (OpenSSL's construction; IANA lists the pairing as `MLKEM1024X448`; not negotiated in TLS) |
+| **Post-quantum** | FIPS 203 (ML-KEM-512/768/1024); FIPS 204 (ML-DSA-44/65/87); FIPS 205 (SLH-DSA, 12 sets); RFC 10024 (hybrid TLS 1.3 groups `X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`); RFC 10073 (composite ML-DSA, 15 variants, **`crypto-core` only for now**); `X448MLKEM1024` KEM (OpenSSL's construction), negotiated in TLS 1.3 as the IANA group `MLKEM1024X448` (`0x11EF`, an OpenTLS addition: OpenSSL 4.0.4 has no X448 hybrid group) |
 | **Encodings & formats** | ITU-T X.680 / X.690 (strict DER, BER refused); RFC 4648 / RFC 7468 (Base64, PEM); RFC 5280 SPKI, RFC 5480, RFC 8410, RFC 4055 (key identifiers); RFC 9881 (ML-DSA keys in X.509); RFC 9909 (SLH-DSA keys); RFC 9935 (ML-KEM keys); RFC 5208 / RFC 5958 (PKCS#8); RFC 8018 (PKCS#5 v2.1, PBES2 only); RFC 7292 (PKCS#12) with RFC 9579 (PBMAC1, Informational); RFC 5915 / SEC 1 (`ECPrivateKey`) |
 | **Tokens** | PASETO `v5.local`, `v5.public`, `v6.public` from the community paseto-standard specification (not an IETF standard), validated against its official test vectors |
 | **PKI** | RFC 5280 (X.509 v3, CRL v2, path validation); RFC 2986 (PKCS#10); RFC 6960 (OCSP, local verification, no network); RFC 9525 (service identity, SAN only); RFC 3492 (Punycode), RFC 8398, RFC 7093, RFC 9336, RFC 7633, RFC 4514 |
-| **TLS / DTLS** | RFC 8446 (TLS 1.3: 1-RTT, HRR, key update, tickets / PSK `psk_dhe_ke`, opt-in 0-RTT, post-handshake auth, exporters), checked against the RFC 8448 trace byte for byte; RFC 9147 (DTLS 1.3); RFC 5246 / RFC 6347 hardened profile (ECDHE + AEAD suites of RFC 8422 / 5288 / 7905, RFC 7627 EMS mandatory, RFC 5077 tickets, RFC 7507, no renegotiation); RFC 9849 (Encrypted Client Hello) with RFC 9180 HPKE (base mode, internal to ECH); RFC 9001 §4, §5.4, §8 (QUIC-TLS interface); RFC 6066 (SNI, OCSP stapling); RFC 7301 (ALPN); RFC 8449 (`record_size_limit`); RFC 5705 (exporters); RFC 9257 (external PSKs) |
-| **Drafts, not yet standards** | draft-ietf-tls-mldsa-06 (ML-DSA TLS signature schemes 0x0904–0x0906, in the RFC Editor queue); draft-reddy-tls-slhdsa (SLH-DSA schemes 0x0911–0x091C, expired individual draft, codepoints registered at IANA) |
+| **TLS / DTLS** | RFC 8446 (TLS 1.3: 1-RTT, HRR, key update, tickets / PSK `psk_dhe_ke`, opt-in 0-RTT, post-handshake auth, exporters), checked against the RFC 8448 trace byte for byte; RFC 9147 (DTLS 1.3); RFC 5246 / RFC 6347 hardened profile (ECDHE + AEAD suites of RFC 8422 / 5288 / 7905, RFC 7627 EMS mandatory, RFC 5077 tickets, RFC 7507, no renegotiation); RFC 9849 (Encrypted Client Hello) with RFC 9180 HPKE (base mode, internal to ECH); RFC 9001 §4, §5.4, §8 (QUIC-TLS interface); RFC 6066 (SNI, OCSP stapling); RFC 7301 (ALPN); RFC 8449 (`record_size_limit`); RFC 5705 (exporters); RFC 9257 (external PSKs); RFC 8701 (GREASE, client side, always on); RFC 7633 (must-staple enforced when stapling was requested); automatic rotation of the internal ticket key |
+| **Drafts, not yet standards** | draft-ietf-tls-mlkem (pure ML-KEM groups `MLKEM512` / `MLKEM768` / `MLKEM1024`, `0x0200`–`0x0202`, only when configured); draft-preussmattsson-tls-mlkem1024-x448 (`MLKEM1024X448`); draft-ietf-tls-mldsa-06 (ML-DSA TLS signature schemes 0x0904–0x0906, in the RFC Editor queue); draft-reddy-tls-slhdsa (SLH-DSA schemes 0x0911–0x091C, expired individual draft, codepoints registered at IANA) |
 | **Methods** | dudect (constant-time testing method, not a standard); FIPS 140-3 IG 10.3.A self-test and pairwise-test model (**not** a FIPS 140-3 validation) |
 
 ## Standards not implemented
@@ -213,9 +214,8 @@ Each line points to tests that exist in the repository. RFC numbers ≥ 9500 wer
 | CCM, OCB, GMAC, public CMAC, KMAC / cSHAKE (SP 800-185), SipHash, SHA-224 family, SHA3-224, BLAKE2 as a digest, scrypt, SM2/3/4, Camellia, ARIA, SEED, P-224, P-521, secp256k1, Brainpool, DSA, finite-field DH, Ed25519ctx/ph, Ed448ph, CMS / PKCS#7, JOSE / JWT / JWK, OpenSSH formats, SPKAC | **Removed** from the project (decisions.md §1.12) |
 | PASETO v1–v4, `v6.local`, PASERK | Refused / out of scope (§1.24) |
 | QUIC transport (RFC 9000 / 9002 / 9369 / 9221), HTTP/3 | Out of scope: only the QUIC-TLS interface is provided (§1.21) |
-| Pure ML-KEM TLS groups (draft-ietf-tls-mlkem), `MLKEM1024X448` as a TLS group | Missing |
 | Composite ML-DSA in X.509 / PKCS#8 / C ABI / CLI / TLS | Deferred (§1.15) |
-| Certificate compression (RFC 8879), `max_fragment_length` (RFC 6066 §4), GREASE for extensions and groups (RFC 8701; only ECH GREASE exists), external PSK importer (RFC 9258), DTLS 1.2 Connection ID (RFC 9146) | Missing / deferred |
+| Certificate compression (RFC 8879), Raw Public Keys (RFC 7250), Delegated Credentials (RFC 9345), Exported Authenticators (RFC 9261), `max_fragment_length` (RFC 6066 §4), external PSK importer (RFC 9258), DTLS Connection ID (RFC 9146), LMS / XMSS | Missing / deferred: each needs a new API (decisions.md §1.30) |
 | Certificate Transparency (RFC 6962 / 9162), AIA network fetching, complex delta-CRL processing, RFC 3779 resources | Deferred |
 | NIST SP 800-90B entropy health tests | Missing (the OS `getrandom` is trusted) |
 | NIST ACVP / Wycheproof vector suites | Not vendored |
@@ -307,7 +307,7 @@ One reproducible `.rpm` and one `.deb` (`scripts/build-packages.sh`, output in `
 
 ## Documentation
 
-- `docs/specs/decisions.md`: recorded technical and security decisions (§1.1 – §1.29), including the v1 / v2 / v3 roadmap (§1.27) and the v1 targets (§1.28).
+- `docs/specs/decisions.md`: recorded technical and security decisions (§1.1 – §1.30), including the v1 / v2 / v3 roadmap (§1.27) and the v1 targets (§1.28).
 - `docs/specs/socle-actif.md`: the active set of primitives and formats.
 - `docs/specs/*.md`: per-crate specifications (`crypto-core`, `formats-store`, `pki-x509`, `tls-proto`, `cli`, `compat-openssl`).
 - `docs/compat-openssl-abi.md`: exported symbols, behaviour and every deviation from OpenSSL 4.0.4.
