@@ -1,4 +1,4 @@
-//! Benchmark of all algorithms (portable), in a format comparable to
+//! Benchmark of all algorithms (single thread unless stated), in a format comparable to
 //! `openssl speed`: MB/s on 16 KiB buffers for symmetric ciphers and
 //! hashing, operations per second for asymmetric.
 //!
@@ -19,8 +19,8 @@ use crypto_core::ec::{EcCurve, EcPrivateKey, EcdsaNonce};
 use crypto_core::kdf::{Argon2Params, Argon2Variant, argon2, hkdf, pbkdf2_hmac};
 use crypto_core::mac::HmacAny;
 use crypto_core::pqc::{
-    HybridDecapsKey, HybridKemParams, MlDsaParams, MlDsaPrivateKey, MlKemDecapsKey, MlKemParams,
-    SlhDsaParams, SlhDsaPrivateKey,
+    HybridDecapsKey, HybridKemParams, MlDsaParams, MlDsaPrivateKey, MlDsaPublicKey, MlKemDecapsKey,
+    MlKemParams, SlhDsaParams, SlhDsaPrivateKey, slhdsa,
 };
 use crypto_core::rsa::RsaPrivateKey;
 
@@ -313,6 +313,14 @@ fn post_quantum(want: &dyn Fn(&str) -> bool) -> Result<(), Error> {
             ops("pqc", name, "verify", || {
                 black_box(pk.verify(&msg, &[], &sig).ok());
             });
+            // Cache-free verification: the public key is decoded for each
+            // call, so `Â` (ExpandA) and `t₁·2^d` are recomputed every time.
+            let pk_bytes = pk.as_bytes().to_vec();
+            ops("pqc", name, "verify-coldkey", || {
+                if let Ok(cold) = MlDsaPublicKey::from_bytes(p, &pk_bytes) {
+                    black_box(cold.verify(&msg, &[], &sig).ok());
+                }
+            });
         }
     }
     for (name, p) in [
@@ -322,7 +330,14 @@ fn post_quantum(want: &dyn Fn(&str) -> bool) -> Result<(), Error> {
         if want(name) {
             let k = SlhDsaPrivateKey::generate(p)?;
             let sig = k.sign(&msg, &[], false)?;
+            // `sign`: single-threaded, comparable with `openssl speed`;
+            // `sign-mt`: default setting (up to 8 signing threads).
+            slhdsa::set_signing_threads(1);
             ops("pqc", name, "sign", || {
+                black_box(k.sign(&msg, &[], false).ok());
+            });
+            slhdsa::set_signing_threads(0);
+            ops("pqc", name, "sign-mt", || {
                 black_box(k.sign(&msg, &[], false).ok());
             });
             let pk = k.public_key();
