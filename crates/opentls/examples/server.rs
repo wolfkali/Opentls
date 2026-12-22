@@ -29,7 +29,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let config = opentls::ServerConfig::builder(identity)
         .alpn_protocols(["echo"])
-        .session_tickets(true)
         .build()?;
     let addr = std::env::var("OPENTLS_ADDR").unwrap_or_else(|_| "127.0.0.1:8443".to_owned());
     let listener = TcpListener::bind(&addr)?;

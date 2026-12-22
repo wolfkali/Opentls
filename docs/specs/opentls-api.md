@@ -10,9 +10,13 @@ packages keep carrying the C libraries only.
 
 - **Thin façade.** No protocol, PKI or cryptographic logic: every operation
   forwards to `tls-proto`, `pki-x509`, `formats-store` or `crypto-core`. The
-  only checks of its own are argument and consistency checks (for example an
-  identity's private key must be the certificate's, as
-  `SSL_CTX_check_private_key` requires).
+  only checks of its own are argument checks. Consistency checks live in the
+  core: an identity's private key must be the end-entity certificate's
+  (`tls_proto::sign::CertifiedKey::new`, family and public value, as
+  OpenSSL's `X509_check_private_key`; `tls_proto::Error::KeyMismatch`), and
+  certificate refusals carry a typed reason (`tls_proto::Error::Certificate`
+  with `tls_proto::CertificateError`) that the façade translates without
+  looking at message texts.
 - **Dependencies.** The four core crates only; never `compat-openssl` nor
   `cli` (CLAUDE.md §0.1); no third-party crate (§1.3).
 - **Hygiene.** `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, workspace
@@ -52,9 +56,10 @@ packages keep carrying the C libraries only.
 | `Error`, `ErrorKind`, `CertificateError`, `Result` | single error type; categories `Io`, `Protocol`, `AlertReceived`, `Certificate(reason)`, `Prohibited`, `Config`, `InvalidInput`, `Decryption`, `Crypto`, `Closed`; `alert()` gives the TLS alert code; `From<std::io::Error>` restores the category of TLS errors returned through `Read` / `Write` | `tls_proto::Error`, `formats_store::Error`, `pki_x509::Error` (private conversions) |
 | `Certificate` | DER certificate: `from_der`, `from_pem`, `all_from_pem`, `der`, `to_pem`, `subject`, `issuer` (RFC 2253), `serial_hex`, `not_before`, `not_after` | `pki_x509::X509`, `pki_x509::display` |
 | `TrustAnchors` | `new`, `from_pem`, `from_pem_file`, `add_pem`, `add`, `len`, `is_empty`, `certificates` | `pki_x509::verify::TrustStore` |
+| `SharedTrustAnchors` | hot-reloadable anchors shared by configurations: `new(anchors)`, `replace(anchors)`, `current()`; each handshake that starts after `replace` verifies against the new set, connections already verified are unaffected, a ticket verified under replaced anchors is not resumed | `tls_proto::verify::SharedTrustStore`, `WebPkiVerifier::with_shared_store` |
 | `Identity` | chain + private key: `from_pem`, `from_pem_with_password` (PBES2 `ENCRYPTED PRIVATE KEY`), `from_pem_files`, `from_pkcs8_der`, `from_encrypted_pkcs8_der`, `certificates` | `formats_store::key::PrivateKey`, `tls_proto::sign::{LocalSigningKey, CertifiedKey}` |
-| `ClientConfig::builder()` | `trust_anchors` (required), `alpn_protocols`, `client_identity`, `protocol_versions`, `key_exchange_groups`, `ech_config_list`, `enable_early_data`, `request_ocsp_stapling`, `build` | `tls_proto::config::ClientConfig`, `tls_proto::verify::WebPkiVerifier` |
-| `ServerConfig::builder(identity)` | `alpn_protocols`, `client_auth(ClientAuth::{Required, Optional})`, `session_tickets`, `early_data(max)`, `protocol_versions`, `key_exchange_groups`, `ech_keys`, `build` | `tls_proto::config::ServerConfig`, `SingleCert`, `AeadTicketer` (rotating key, 2 h), `StrikeRegister` |
+| `ClientConfig::builder()` | `trust_anchors` or `shared_trust_anchors` (one required), `alpn_protocols`, `client_identity`, `protocol_versions`, `key_exchange_groups`, `ech_config_list`, `enable_early_data`, `request_ocsp_stapling`, `build` | `tls_proto::config::ClientConfig`, `tls_proto::verify::WebPkiVerifier` |
+| `ServerConfig::builder(identity)` | `add_sni_identity(name, identity)`, `alpn_protocols`, `client_auth(ClientAuth::{Required, Optional, RequiredShared, OptionalShared})`, `session_tickets(bool)` (on by default), `early_data(max)`, `protocol_versions`, `key_exchange_groups`, `ech_keys`, `build` | `tls_proto::config::ServerConfig`, `SingleCert` or a private `ResolvesServerCert` (SNI lookup), `AeadTicketer` (rotating key, 2 h), `StrikeRegister` |
 | `EchKey` | `generate`, `from_pem` (`openssl ech` format), `config_list` | `tls_proto::ech::EchKey` |
 | `ProtocolVersions`, `ProtocolVersion`, `CipherSuite`, `KeyExchangeGroup` | parameters, with names and IANA code points | `tls_proto::suites`, `tls_proto::kx` |
 | `ClientConnection`, `ServerConnection` | I/O-free connections: `read_tls`, `process`, `take_tls` / `write_tls`, `send`, `recv`, `close`, `key_update`, negotiated version / suite / group / ALPN, `peer_certificates`, `is_resumed`, `export_keying_material`; client: `new`, `resume`, `take_sessions`, `write_early_data`, `ech_status`; server: `server_name`, `read_early_data` | `tls_proto::client`, `tls_proto::server` |
@@ -68,16 +73,56 @@ Defaults (from the core): TLS 1.3 only; groups `X25519MLKEM768`,
 `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, `X25519`, `secp256r1`,
 `secp384r1`, `X448` with key shares for `X25519MLKEM768` and `X25519`; the
 three TLS 1.3 AEAD suites (the six hardened TLS 1.2 suites when TLS 1.2 is
-enabled); GREASE; no session tickets, no 0-RTT, no ECH. With a custom group
-list the client sends a key share for the first group, plus one for the
-first classical group when the first is post-quantum.
+enabled); GREASE; no 0-RTT, no ECH. With a custom group list the client
+sends a key share for the first group, plus one for the first classical
+group when the first is post-quantum.
+
+One façade default differs from the core's: **a server issues session
+tickets** (two per full handshake, key rotating every 2 hours) unless
+`session_tickets(false)` is set. The core's own default (no tickets) and
+the C ABI (`SSL_OP_NO_TICKET` semantics of OpenSSL) are unchanged. Clients
+resume only when the application passes a `Session` back, so the default
+costs nothing to programs that never resume.
+
+### 3.1 Server identities chosen by SNI
+
+`ServerConfig::builder(default).add_sni_identity(name, identity)` serves
+`identity` to clients whose SNI is `name`; any other client (other name, no
+SNI) gets `default`. `name` is an exact DNS name (ASCII case ignored) or a
+wildcard `*.example.com` standing for exactly one label. Resolution is a
+lookup only: the exact entry, then the `*.` entry of the parent domain; an
+identity whose signature schemes the client does not accept falls back to
+the default. `build()` checks with `pki-x509`'s RFC 9525 matching
+(`hostname::check_dns`) that each identity's certificate covers its name;
+the client still verifies the served certificate as usual.
+
+### 3.2 Hot-reloadable trust anchors
+
+`SharedTrustAnchors` wraps the core's `SharedTrustStore` (decisions.md
+§1.22). Clones share one store; `replace` swaps it atomically (the lock is
+never held during a verification). Usable by
+`ClientConfigBuilder::shared_trust_anchors` and by
+`ClientAuth::RequiredShared` / `OptionalShared` on the server. The
+authorities named in a server's `CertificateRequest` are taken from the
+anchors current when the configuration is built. `build()` refuses shared
+anchors that are empty at that time; a later `replace` with an empty set is
+allowed (every peer is then refused until the next replacement).
+
+### 3.3 Typed certificate errors
+
+`ErrorKind::Certificate(CertificateError)` comes from the core's typed
+reason (`tls_proto::CertificateError`: `UnknownIssuer`, `Expired`,
+`Revoked`, `NameMismatch`, `BadUsage`, `BadStatusResponse`, `Required`,
+`Invalid`). The alert is unchanged (an RFC 9525 name mismatch is still
+`bad_certificate`, 42). Refusals that the core does not type (custom
+verifiers, alerts chosen by the peer) are categorised by alert, never by
+message text.
 
 ## 4. Not exposed yet (existing in the core)
 
 Kept out of the first version to stay small; each can be added without a
-new decision since the core already implements it: hot-swappable trust
-anchors (`SharedTrustStore`), CRLs in verification, several server
-certificates chosen by SNI, custom certificate verifiers and signing keys
+new decision since the core already implements it: CRLs in verification,
+custom certificate verifiers and signing keys
 (HSM, deferred operations), external PSKs, post-handshake client
 authentication, OCSP stapling on the server side, key log, record size
 limit, cipher suite selection, DTLS and the QUIC-TLS interface. A system
@@ -97,7 +142,69 @@ API, with OpenSSL's names and semantics. Exclusions recorded earlier (public
 HPKE §1.12, CMS §1.12, QUIC transport and HTTP/3 §1.21) are not lifted by the
 crate.
 
-## 6. Validation
+## 6. Asynchronous runtimes (Tokio example)
+
+`AsyncTlsStream` depends on no executor: a runtime's socket is adapted by
+implementing `AsyncTransport` in user code. With Tokio (a dependency of the
+application, not of `opentls`), a newtype is needed because of the orphan
+rule:
+
+```rust,ignore
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+/// Any Tokio byte stream (`TcpStream`, `UnixStream`…) as an `opentls`
+/// transport.
+pub struct TokioIo<T>(pub T);
+
+impl<T: AsyncRead + AsyncWrite + Unpin> opentls::AsyncTransport for TokioIo<T> {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+        let mut rb = ReadBuf::new(buf);
+        match Pin::new(&mut self.0).poll_read(cx, &mut rb) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(rb.filled().len())),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+async fn fetch(config: &opentls::ClientConfig) -> opentls::Result<Vec<u8>> {
+    let tcp = tokio::net::TcpStream::connect("example.org:443").await?;
+    let mut tls = opentls::AsyncTlsStream::connect(config, "example.org", TokioIo(tcp))?;
+    tls.handshake().await?;
+    tls.write_all(b"GET / HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n")
+        .await?;
+    let (mut page, mut buf) = (Vec::new(), [0u8; 4096]);
+    loop {
+        // 0 after the server's close_notify; an end of the TCP stream
+        // without it is an error (possible truncation).
+        let n = tls.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        page.extend_from_slice(&buf[..n]);
+    }
+    tls.shutdown().await?;
+    Ok(page)
+}
+```
+
+A server does the same with `AsyncTlsStream::accept(&config,
+TokioIo(tcp))` for each accepted `TcpStream`. The snippet is not compiled
+in this workspace (no Tokio dependency).
+
+## 7. Validation
 
 - Unit tests of each module (error categories, parameter round trips with
   the core, configuration checks, `Send` / `Sync`).
@@ -105,9 +212,13 @@ crate.
   TCP sockets (`TlsStream`, threads) and through `AsyncTlsStream` with a
   minimal executor: TLS 1.3 handshake and data both ways, ALPN, exporter,
   key update, wrong host name, untrusted root, mTLS (required, optional,
-  wrong CA, missing certificate), hardened TLS 1.2 only when opted in (against
+  wrong CA, missing certificate), shared trust anchors replaced in service
+  (client side and client authentication, existing connection unaffected),
+  identities chosen by SNI (exact, case, wildcard, default fallback, one
+  label only), hardened TLS 1.2 only when opted in (against
   core TLS 1.2-only peers), configured groups (pure ML-KEM, `MLKEM1024X448`,
-  `secp384r1`), invalid configurations, ticket resumption, 0-RTT, ECH,
+  `secp384r1`), invalid configurations, ticket resumption (tickets on by
+  default, off on request), 0-RTT, ECH,
   identities from every key form (wrong password, mismatched key, legacy PEM
   encryption prohibited), files, certificates, chain verification outside TLS.
 - `tests/openssl_interop.rs`: façade client against `openssl s_server`

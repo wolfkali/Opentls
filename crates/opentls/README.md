@@ -35,6 +35,10 @@ cargo run -p opentls --example server
 cargo run -p opentls --example client
 ```
 
+Asynchronous use: `AsyncTlsStream` works with any runtime once its socket
+implements the four-method `AsyncTransport` trait; a Tokio adapter (user code,
+no dependency added here) is shown in `docs/specs/opentls-api.md` §6.
+
 Tests: `cargo test -p opentls` (unit tests, `tests/loopback.rs`,
 `tests/openssl_interop.rs`, which is skipped without `openssl` 4).
 API surface, stability rules and mapping to the core: `docs/specs/opentls-api.md`.

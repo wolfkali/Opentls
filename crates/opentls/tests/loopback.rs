@@ -17,7 +17,8 @@ use common::{Ca, HOST, PASSWORD, pump};
 use opentls::{
     AsyncTlsStream, AsyncTransport, Certificate, CertificateError, ClientAuth, ClientConfig,
     ClientConnection, EarlyDataStatus, EchKey, EchStatus, ErrorKind, Identity, KeyExchangeGroup,
-    ProtocolVersion, ProtocolVersions, ServerConfig, ServerConnection, TlsStream, TrustAnchors,
+    ProtocolVersion, ProtocolVersions, ServerConfig, ServerConnection, SharedTrustAnchors,
+    TlsStream, TrustAnchors,
 };
 use std::cell::RefCell;
 use std::io::{self, Read, Write};
@@ -361,7 +362,10 @@ fn invalid_configurations_are_refused() {
         .ech_config_list(b"\x00\x01")
         .build();
     assert_eq!(bad_ech.unwrap_err().kind(), ErrorKind::Config);
-    let no_tickets = ServerConfig::builder(ca.server()).early_data(1024).build();
+    let no_tickets = ServerConfig::builder(ca.server())
+        .session_tickets(false)
+        .early_data(1024)
+        .build();
     assert_eq!(no_tickets.unwrap_err().kind(), ErrorKind::Config);
     let zero = ServerConfig::builder(ca.server())
         .session_tickets(true)
@@ -372,6 +376,21 @@ fn invalid_configurations_are_refused() {
         .client_auth(ClientAuth::Required(TrustAnchors::new()))
         .build();
     assert_eq!(empty_auth.unwrap_err().kind(), ErrorKind::Config);
+    let empty_shared = ClientConfig::builder()
+        .shared_trust_anchors(SharedTrustAnchors::new(TrustAnchors::new()))
+        .build();
+    assert_eq!(empty_shared.unwrap_err().kind(), ErrorKind::Config);
+    let empty_shared_auth = ServerConfig::builder(ca.server())
+        .client_auth(ClientAuth::OptionalShared(SharedTrustAnchors::new(
+            TrustAnchors::new(),
+        )))
+        .build();
+    assert_eq!(empty_shared_auth.unwrap_err().kind(), ErrorKind::Config);
+    // SNI identity whose certificate does not carry the name.
+    let wrong_sni = ServerConfig::builder(ca.server())
+        .add_sni_identity("other.example", ca.server())
+        .build();
+    assert_eq!(wrong_sni.unwrap_err().kind(), ErrorKind::Config);
 }
 
 /// Full handshake, then reads the server's tickets on the client.
@@ -389,10 +408,8 @@ fn full_handshake_sessions(client: &ClientConfig, server: &ServerConfig) -> Vec<
 fn resumption_with_session_tickets() {
     let ca = Ca::new("Test CA");
     let client = client_config(&ca);
-    let server = ServerConfig::builder(ca.server())
-        .session_tickets(true)
-        .build()
-        .unwrap();
+    // Session tickets are on by default in the façade.
+    let server = server_config(&ca);
     let mut sessions = full_handshake_sessions(&client, &server);
     assert!(!sessions.is_empty());
     let session = sessions.pop().unwrap();
@@ -408,8 +425,144 @@ fn resumption_with_session_tickets() {
     assert!(c.is_resumed() && s.is_resumed());
     transfer_c2s(&mut c, &mut s, b"resumed");
 
-    // Without tickets on the server, nothing to resume.
-    assert!(full_handshake_sessions(&client, &server_config(&ca)).is_empty());
+    // Tickets turned off on the server: nothing to resume.
+    let no_tickets = ServerConfig::builder(ca.server())
+        .session_tickets(false)
+        .build()
+        .unwrap();
+    assert!(full_handshake_sessions(&client, &no_tickets).is_empty());
+}
+
+#[test]
+fn shared_trust_anchors_are_replaced_in_service() {
+    let (old, new) = (Ca::new("Old CA"), Ca::new("New CA"));
+    let shared = SharedTrustAnchors::new(old.anchors());
+    let client = ClientConfig::builder()
+        .shared_trust_anchors(shared.clone())
+        .build()
+        .unwrap();
+    let server_new = server_config(&new);
+    // Server of the new CA: refused under the old anchors.
+    let mut c = ClientConnection::new(&client, HOST).unwrap();
+    let mut s = ServerConnection::new(&server_new);
+    let _ = pump(&mut c, &mut s);
+    assert_eq!(
+        c.process().unwrap_err().certificate_error(),
+        Some(CertificateError::UnknownIssuer)
+    );
+    // Connection established under the old anchors (old CA server).
+    let server_old = server_config(&old);
+    let mut c_old = ClientConnection::new(&client, HOST).unwrap();
+    let mut s_old = ServerConnection::new(&server_old);
+    let (rc, rs) = pump(&mut c_old, &mut s_old);
+    rc.unwrap();
+    rs.unwrap();
+    // Replacement: the same configuration now accepts the new CA only.
+    shared.replace(new.anchors());
+    assert_eq!(shared.current().len(), 1);
+    assert_eq!(
+        shared.current().certificates()[0].subject(),
+        new.anchors().certificates()[0].subject()
+    );
+    let mut c = ClientConnection::new(&client, HOST).unwrap();
+    let mut s = ServerConnection::new(&server_new);
+    let (rc, rs) = pump(&mut c, &mut s);
+    rc.unwrap();
+    rs.unwrap();
+    // The connection verified before the replacement is unaffected.
+    transfer_c2s(&mut c_old, &mut s_old, b"still up");
+    let mut c = ClientConnection::new(&client, HOST).unwrap();
+    let mut s = ServerConnection::new(&server_old);
+    let _ = pump(&mut c, &mut s);
+    assert_eq!(
+        c.process().unwrap_err().certificate_error(),
+        Some(CertificateError::UnknownIssuer)
+    );
+    assert!(format!("{shared:?}").contains("generation"));
+}
+
+#[test]
+fn shared_client_auth_anchors_are_replaced_in_service() {
+    let ca = Ca::new("Server CA");
+    let (old, new) = (Ca::new("Client CA 1"), Ca::new("Client CA 2"));
+    let shared = SharedTrustAnchors::new(old.anchors());
+    let server = ServerConfig::builder(ca.server())
+        .client_auth(ClientAuth::RequiredShared(shared.clone()))
+        .build()
+        .unwrap();
+    let client = ClientConfig::builder()
+        .trust_anchors(ca.anchors())
+        .client_identity(new.client())
+        .build()
+        .unwrap();
+    let mut c = ClientConnection::new(&client, HOST).unwrap();
+    let mut s = ServerConnection::new(&server);
+    let _ = pump(&mut c, &mut s);
+    assert_eq!(
+        s.process().unwrap_err().certificate_error(),
+        Some(CertificateError::UnknownIssuer)
+    );
+    shared.replace(new.anchors());
+    let mut c = ClientConnection::new(&client, HOST).unwrap();
+    let mut s = ServerConnection::new(&server);
+    let (rc, rs) = pump(&mut c, &mut s);
+    rc.unwrap();
+    rs.unwrap();
+    transfer_c2s(&mut c, &mut s, b"authenticated");
+    assert_eq!(s.peer_certificates().len(), 1);
+}
+
+#[test]
+fn identities_chosen_by_sni() {
+    let ca = Ca::new("Test CA");
+    let id = |san: &str| {
+        let p = ca.issue(san, "serverAuth");
+        Identity::from_pem(p.chain.as_bytes(), p.key.as_bytes()).unwrap()
+    };
+    let server = ServerConfig::builder(ca.server())
+        .add_sni_identity("a.example", id("DNS:a.example"))
+        .add_sni_identity("*.wild.example", id("DNS:*.wild.example"))
+        .add_sni_identity("exact.wild.example", id("DNS:exact.wild.example"))
+        .build()
+        .unwrap();
+    let client = client_config(&ca);
+    for (name, expected) in [
+        ("a.example", "a.example"),
+        ("A.Example", "a.example"),
+        ("x.wild.example", "*.wild.example"),
+        ("exact.wild.example", "exact.wild.example"),
+        (HOST, HOST),
+    ] {
+        let mut c = ClientConnection::new(&client, name).unwrap();
+        let mut s = ServerConnection::new(&server);
+        let (rc, rs) = pump(&mut c, &mut s);
+        rc.unwrap_or_else(|e| panic!("{name}: {e}"));
+        rs.unwrap();
+        let der = c.peer_certificates()[0].der().to_vec();
+        let x = pki_x509::Certificate::parse(&der).unwrap();
+        assert_eq!(
+            pki_x509::hostname::check_dns(&x, name.as_bytes(), 0).as_deref(),
+            Some(expected),
+            "{name}"
+        );
+    }
+    // A name without an identity gets the default one (which does not carry
+    // it: the client refuses it).
+    let mut c = ClientConnection::new(&client, "b.example").unwrap();
+    let mut s = ServerConnection::new(&server);
+    let _ = pump(&mut c, &mut s);
+    assert_eq!(
+        c.process().unwrap_err().certificate_error(),
+        Some(CertificateError::NameMismatch)
+    );
+    // The wildcard covers one label only.
+    let mut c = ClientConnection::new(&client, "a.b.wild.example").unwrap();
+    let mut s = ServerConnection::new(&server);
+    let _ = pump(&mut c, &mut s);
+    assert_eq!(
+        c.process().unwrap_err().certificate_error(),
+        Some(CertificateError::NameMismatch)
+    );
 }
 
 #[test]

@@ -4,6 +4,8 @@
 //!   construction), with a few read-only accessors.
 //! - [`TrustAnchors`]: the certificates trusted to issue peer chains
 //!   (PEM bundles, DER certificates).
+//! - [`SharedTrustAnchors`]: anchors shared by configurations and replaceable
+//!   while they serve (hot reload).
 //! - [`Identity`]: a certificate chain and its private key, presented to the
 //!   peer (server certificate, client certificate for mTLS). The key is
 //!   held by `formats-store` / `crypto-core` structures that wipe it on
@@ -25,6 +27,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tls_proto::sign::{CertifiedKey, LocalSigningKey};
+use tls_proto::verify::SharedTrustStore;
 
 /// An X.509 certificate (DER).
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -175,8 +178,8 @@ impl Certificate {
 
 /// Certificates trusted to issue the peer's chain.
 ///
-/// Cheap to clone (shared). Hot replacement of the anchors of a running
-/// configuration is not exposed yet: build a new configuration.
+/// Cheap to clone (shared); fixed once given to a configuration. To replace
+/// the anchors of running configurations, use [`SharedTrustAnchors`].
 #[derive(Clone, Default)]
 pub struct TrustAnchors {
     /// `pki-x509` store.
@@ -281,6 +284,67 @@ impl TrustAnchors {
     /// `pki-x509` store (shared).
     pub(crate) fn store(&self) -> &TrustStore {
         &self.store
+    }
+
+    /// Owned `pki-x509` store (copied only if still shared).
+    fn into_store(self) -> TrustStore {
+        Arc::try_unwrap(self.store).unwrap_or_else(|shared| (*shared).clone())
+    }
+}
+
+/// Trust anchors that can be replaced while configurations use them (hot
+/// reload of a CA bundle).
+///
+/// Give a clone to [`ClientConfigBuilder::shared_trust_anchors`](crate::ClientConfigBuilder::shared_trust_anchors)
+/// or to [`ClientAuth::RequiredShared`](crate::ClientAuth::RequiredShared) /
+/// [`ClientAuth::OptionalShared`](crate::ClientAuth::OptionalShared), then call
+/// [`Self::replace`]: every verification that starts afterwards, in every
+/// configuration sharing the anchors, uses the new set. Connections already
+/// verified are not affected; a session (ticket) verified under replaced
+/// anchors is not resumed (full handshake instead). Cheap to clone (all
+/// clones share the same anchors).
+#[derive(Clone)]
+pub struct SharedTrustAnchors {
+    /// Store of the TLS stack (its lock is never held during a
+    /// verification).
+    inner: Arc<SharedTrustStore>,
+}
+
+impl core::fmt::Debug for SharedTrustAnchors {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SharedTrustAnchors")
+            .field("certificates", &self.current().len())
+            .field("generation", &self.inner.generation())
+            .finish()
+    }
+}
+
+impl SharedTrustAnchors {
+    /// Shared anchors initialised to `anchors`.
+    #[must_use]
+    pub fn new(anchors: TrustAnchors) -> Self {
+        Self {
+            inner: Arc::new(SharedTrustStore::new(anchors.into_store())),
+        }
+    }
+
+    /// Replaces the anchors for every verification that starts from now on
+    /// (an empty set refuses every peer until the next replacement).
+    pub fn replace(&self, anchors: TrustAnchors) {
+        self.inner.replace(anchors.into_store());
+    }
+
+    /// The current anchors (snapshot).
+    #[must_use]
+    pub fn current(&self) -> TrustAnchors {
+        TrustAnchors {
+            store: self.inner.snapshot(),
+        }
+    }
+
+    /// Store of the TLS stack.
+    pub(crate) fn shared(&self) -> Arc<SharedTrustStore> {
+        Arc::clone(&self.inner)
     }
 }
 
@@ -389,24 +453,13 @@ impl Identity {
         )
     }
 
-    /// Binds `chain` and `key`. The TLS stack checks only that the key
-    /// family suits the certificate; the façade also requires the key to be
-    /// the certificate's (same `subjectPublicKey` bytes; RSA and RSA-PSS
-    /// share them, the family being checked by the stack), as
-    /// OpenSSL's `SSL_CTX_check_private_key` does.
+    /// Binds `chain` and `key`. The TLS stack checks that the key is the
+    /// end-entity certificate's (family and public value, as OpenSSL's
+    /// `X509_check_private_key`): a mismatch is
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput).
     fn assemble(chain: Vec<Vec<u8>>, key: PrivateKey) -> Result<Self> {
-        let leaf = chain
-            .first()
-            .ok_or_else(|| Error::invalid("empty certificate chain"))?;
-        let cert_key = pki_x509::Certificate::parse(leaf)
-            .facade()?
-            .public_key()
-            .facade()?;
-        let own = key.public_key();
-        if cert_key.key_bytes().facade()? != own.key_bytes().facade()? {
-            return Err(Error::invalid(
-                "the private key does not match the certificate",
-            ));
+        if chain.is_empty() {
+            return Err(Error::invalid("empty certificate chain"));
         }
         let signer = LocalSigningKey::new(key).facade()?;
         let certified = CertifiedKey::new(chain, Arc::new(signer)).facade()?;

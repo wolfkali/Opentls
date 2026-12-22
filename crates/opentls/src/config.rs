@@ -7,17 +7,25 @@
 //!
 //! Defaults are `tls-proto`'s (decisions.md §1.18, §1.30): TLS 1.3 only,
 //! hybrid post-quantum groups first, the three TLS 1.3 AEAD suites, GREASE,
-//! no session tickets, no 0-RTT. The peer's chain is always verified
-//! against the configured [`TrustAnchors`] with the RFC 9525 host name check:
-//! there is no setting that disables verification.
+//! no 0-RTT. One façade default differs: a server issues session tickets
+//! unless [`ServerConfigBuilder::session_tickets`] turns them off. The peer's
+//! chain is always verified against the configured [`TrustAnchors`] (or
+//! [`SharedTrustAnchors`], replaceable while in service) with the RFC 9525
+//! host name check: there is no setting that disables verification.
+//!
+//! A server can hold several identities chosen by the name the client asks
+//! for (SNI, [`ServerConfigBuilder::add_sni_identity`]).
 //!
 //! Validation: this module's tests; `tests/loopback.rs`.
 
 use crate::error::{Error, Facade, Result};
 use crate::params::{KeyExchangeGroup, ProtocolVersions};
-use crate::pki::{Identity, TrustAnchors};
+use crate::pki::{Identity, SharedTrustAnchors, TrustAnchors};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tls_proto::kx::NamedGroup;
+use tls_proto::sign::{CertifiedKey, ResolvesServerCert, SingleCert};
+use tls_proto::sigs::SignatureScheme;
 use tls_proto::ticket::{AeadTicketer, StrikeRegister};
 use tls_proto::verify::WebPkiVerifier;
 
@@ -53,6 +61,37 @@ fn core_groups(groups: &[KeyExchangeGroup]) -> Result<Vec<NamedGroup>> {
     Ok(groups.iter().map(|g| g.to_core()).collect())
 }
 
+/// Anchors of a verifier: fixed or shared (hot-swappable).
+#[derive(Debug, Clone)]
+enum Anchors {
+    /// Fixed when the configuration is built.
+    Fixed(TrustAnchors),
+    /// Replaceable while in service.
+    Shared(SharedTrustAnchors),
+}
+
+impl Anchors {
+    /// Current set of anchors.
+    fn current(&self) -> TrustAnchors {
+        match self {
+            Self::Fixed(a) => a.clone(),
+            Self::Shared(s) => s.current(),
+        }
+    }
+
+    /// Verifier of the core over these anchors; `what` names them in the
+    /// error for an empty set.
+    fn verifier(&self, what: &'static str) -> Result<WebPkiVerifier> {
+        if self.current().is_empty() {
+            return Err(Error::config(what));
+        }
+        Ok(match self {
+            Self::Fixed(a) => WebPkiVerifier::new(a.store().clone()),
+            Self::Shared(s) => WebPkiVerifier::with_shared_store(s.shared()),
+        })
+    }
+}
+
 /// Client configuration (shared, cheap to clone).
 #[derive(Clone)]
 pub struct ClientConfig {
@@ -78,7 +117,7 @@ impl ClientConfig {
 #[must_use]
 pub struct ClientConfigBuilder {
     /// Anchors used to verify the server (required).
-    anchors: Option<TrustAnchors>,
+    anchors: Option<Anchors>,
     /// Offered ALPN protocols.
     alpn: Vec<Vec<u8>>,
     /// Client certificate for mTLS.
@@ -98,7 +137,16 @@ pub struct ClientConfigBuilder {
 impl ClientConfigBuilder {
     /// Anchors that the server's chain must lead to (required).
     pub fn trust_anchors(mut self, anchors: TrustAnchors) -> Self {
-        self.anchors = Some(anchors);
+        self.anchors = Some(Anchors::Fixed(anchors));
+        self
+    }
+
+    /// Like [`Self::trust_anchors`], with anchors that can be replaced while
+    /// the configuration serves ([`SharedTrustAnchors::replace`]): each new
+    /// handshake verifies the server against the anchors current at that
+    /// time. Replaces any [`Self::trust_anchors`] setting.
+    pub fn shared_trust_anchors(mut self, anchors: SharedTrustAnchors) -> Self {
+        self.anchors = Some(Anchors::Shared(anchors));
         self
     }
 
@@ -164,17 +212,15 @@ impl ClientConfigBuilder {
     /// # Errors
     ///
     /// [`ErrorKind::Config`](crate::ErrorKind::Config): no or empty trust
-    /// anchors, empty group list, TLS 1.2 enabled with only post-quantum
+    /// anchors (shared anchors: empty when `build` runs), empty group list, TLS 1.2 enabled with only post-quantum
     /// groups, invalid ALPN name (empty or longer than 255 bytes), malformed
     /// or unsupported `ECHConfigList`.
     pub fn build(self) -> Result<ClientConfig> {
-        let anchors = self
+        let verifier = self
             .anchors
-            .ok_or_else(|| Error::config("no trust anchors configured"))?;
-        if anchors.is_empty() {
-            return Err(Error::config("empty trust anchors"));
-        }
-        let verifier = WebPkiVerifier::new(anchors.store().clone());
+            .as_ref()
+            .ok_or_else(|| Error::config("no trust anchors configured"))?
+            .verifier("empty trust anchors")?;
         let mut c = tls_proto::config::ClientConfig::new(Arc::new(verifier))
             .with_protocol_versions(&self.versions.to_core())
             .map_err(config_error)?;
@@ -218,6 +264,27 @@ pub enum ClientAuth {
     /// A client certificate is requested and, if presented, verified
     /// against these anchors; a client without one is accepted.
     Optional(TrustAnchors),
+    /// As [`Self::Required`], with anchors replaceable while the
+    /// configuration serves. The authorities named in the
+    /// `CertificateRequest` are those current when the configuration is
+    /// built.
+    RequiredShared(SharedTrustAnchors),
+    /// As [`Self::Optional`], with anchors replaceable while the
+    /// configuration serves (authority names as for
+    /// [`Self::RequiredShared`]).
+    OptionalShared(SharedTrustAnchors),
+}
+
+impl ClientAuth {
+    /// Anchors and whether a certificate is required.
+    fn parts(&self) -> (Anchors, bool) {
+        match self {
+            Self::Required(a) => (Anchors::Fixed(a.clone()), true),
+            Self::Optional(a) => (Anchors::Fixed(a.clone()), false),
+            Self::RequiredShared(s) => (Anchors::Shared(s.clone()), true),
+            Self::OptionalShared(s) => (Anchors::Shared(s.clone()), false),
+        }
+    }
 }
 
 /// A server's Encrypted Client Hello key (HPKE X25519): its private key and
@@ -286,13 +353,15 @@ impl core::fmt::Debug for ServerConfig {
 }
 
 impl ServerConfig {
-    /// Starts a server configuration serving `identity`.
+    /// Starts a server configuration serving `identity` (the default
+    /// identity when SNI identities are added).
     pub fn builder(identity: Identity) -> ServerConfigBuilder {
         ServerConfigBuilder {
             identity,
+            sni: Vec::new(),
             alpn: Vec::new(),
             client_auth: None,
-            tickets: false,
+            tickets: true,
             early_data: None,
             versions: ProtocolVersions::default(),
             groups: None,
@@ -305,13 +374,15 @@ impl ServerConfig {
 #[derive(Debug, Clone)]
 #[must_use]
 pub struct ServerConfigBuilder {
-    /// Served certificate chain and key.
+    /// Served certificate chain and key (default).
     identity: Identity,
+    /// Identities chosen by server name (SNI).
+    sni: Vec<(String, Identity)>,
     /// Accepted ALPN protocols.
     alpn: Vec<Vec<u8>>,
     /// Client authentication.
     client_auth: Option<ClientAuth>,
-    /// Issue session tickets.
+    /// Issue session tickets (on by default).
     tickets: bool,
     /// Maximum 0-RTT bytes accepted.
     early_data: Option<u32>,
@@ -344,8 +415,9 @@ impl ServerConfigBuilder {
     }
 
     /// Issues session tickets after each full handshake and accepts
-    /// resumption with them (off by default). Tickets are sealed with an
-    /// internal key that rotates every ticket lifetime (2 hours).
+    /// resumption with them (on by default; `false` turns them off). Tickets
+    /// are sealed with an internal key that rotates every ticket lifetime
+    /// (2 hours), so a ticket is accepted for at most twice that time.
     pub const fn session_tickets(mut self, enabled: bool) -> Self {
         self.tickets = enabled;
         self
@@ -371,6 +443,19 @@ impl ServerConfigBuilder {
         self
     }
 
+    /// Serves `identity` to clients that ask for `server_name` (SNI);
+    /// other clients, and clients without SNI, get the default identity.
+    ///
+    /// `server_name` is a DNS name (`www.example.com`, matched exactly,
+    /// ignoring ASCII case) or a wildcard `*.example.com` (matching any
+    /// single label in its place, as in certificates). An exact name wins
+    /// over a wildcard; adding a name twice keeps the last identity.
+    /// `build()` checks that the identity's certificate covers the name.
+    pub fn add_sni_identity(mut self, server_name: impl Into<String>, identity: Identity) -> Self {
+        self.sni.push((server_name.into(), identity));
+        self
+    }
+
     /// Accepts Encrypted Client Hello with these keys.
     pub fn ech_keys(mut self, keys: Vec<EchKey>) -> Self {
         self.ech_keys = keys;
@@ -384,11 +469,15 @@ impl ServerConfigBuilder {
     /// [`ErrorKind::Config`](crate::ErrorKind::Config): empty group list,
     /// TLS 1.2 enabled with only post-quantum groups, invalid ALPN name,
     /// empty client-authentication anchors, early data without session
-    /// tickets or with a zero size; random generator failure for the
-    /// ticket key.
+    /// tickets or with a zero size, SNI identity whose certificate does not
+    /// cover its name; random generator failure for the ticket key.
     pub fn build(self) -> Result<ServerConfig> {
-        let resolver = tls_proto::sign::SingleCert(self.identity.certified);
-        let mut c = tls_proto::config::ServerConfig::new(Arc::new(resolver))
+        let resolver: Arc<dyn ResolvesServerCert> = if self.sni.is_empty() {
+            Arc::new(SingleCert(self.identity.certified))
+        } else {
+            Arc::new(SniCerts::new(self.identity, &self.sni)?)
+        };
+        let mut c = tls_proto::config::ServerConfig::new(resolver)
             .with_protocol_versions(&self.versions.to_core())
             .map_err(config_error)?;
         if let Some(groups) = &self.groups {
@@ -398,18 +487,12 @@ impl ServerConfigBuilder {
             c = c.with_alpn(&alpn_refs(&self.alpn)).map_err(config_error)?;
         }
         if let Some(auth) = &self.client_auth {
-            let (anchors, required) = match auth {
-                ClientAuth::Required(a) => (a, true),
-                ClientAuth::Optional(a) => (a, false),
-            };
-            if anchors.is_empty() {
-                return Err(Error::config("empty client authentication anchors"));
-            }
-            let mut verifier = WebPkiVerifier::new(anchors.store().clone());
+            let (anchors, required) = auth.parts();
+            let mut verifier = anchors.verifier("empty client authentication anchors")?;
             if !required {
                 verifier = verifier.optional();
             }
-            let names = anchor_subjects(anchors)?;
+            let names = anchor_subjects(&anchors.current())?;
             c = c
                 .with_client_auth(Arc::new(verifier))
                 .with_client_ca_names(&names.iter().map(Vec::as_slice).collect::<Vec<_>>())
@@ -434,6 +517,74 @@ impl ServerConfigBuilder {
                 .with_shared_ech_keys(self.ech_keys.iter().map(|k| Arc::clone(&k.inner)).collect());
         }
         Ok(ServerConfig { inner: Arc::new(c) })
+    }
+}
+
+/// Server identities chosen by SNI: a lookup by name, the default identity
+/// otherwise (the names were checked against the certificates by the core's
+/// RFC 9525 matching when the configuration was built).
+struct SniCerts {
+    /// Identity for clients without a matching name.
+    default: Arc<CertifiedKey>,
+    /// Identities by lower-case name (`www.example.com`, `*.example.com`).
+    by_name: HashMap<String, Arc<CertifiedKey>>,
+}
+
+impl SniCerts {
+    /// Resolver over `default` and the `(name, identity)` pairs.
+    fn new(default: Identity, sni: &[(String, Identity)]) -> Result<Self> {
+        let mut by_name = HashMap::with_capacity(sni.len());
+        for (name, identity) in sni {
+            let name = name.to_ascii_lowercase();
+            if !covers(&identity.certified, &name)? {
+                return Err(Error::config(
+                    "the SNI identity's certificate does not cover its server name",
+                ));
+            }
+            by_name.insert(name, Arc::clone(&identity.certified));
+        }
+        Ok(Self {
+            default: default.certified,
+            by_name,
+        })
+    }
+
+    /// Identity for `server_name`: exact entry, then the wildcard entry of
+    /// its parent domain.
+    fn lookup(&self, server_name: &str) -> Option<&Arc<CertifiedKey>> {
+        let name = server_name.to_ascii_lowercase();
+        self.by_name.get(&name).or_else(|| {
+            let (_, parent) = name.split_once('.')?;
+            self.by_name.get(&format!("*.{parent}"))
+        })
+    }
+}
+
+/// Does the end-entity certificate of `certified` carry `name` (DNS name,
+/// possibly the wildcard `*.example.com`)? `pki-x509`'s matching.
+fn covers(certified: &CertifiedKey, name: &str) -> Result<bool> {
+    if name.is_empty() || pki_x509::hostname::parse_ip(name.as_bytes()).is_some() {
+        return Ok(false);
+    }
+    let leaf = certified
+        .chain()
+        .first()
+        .ok_or_else(|| Error::config("empty certificate chain"))?;
+    let cert = pki_x509::Certificate::parse(leaf).facade()?;
+    Ok(pki_x509::hostname::check_dns(&cert, name.as_bytes(), 0).is_some())
+}
+
+impl ResolvesServerCert for SniCerts {
+    fn resolve(
+        &self,
+        server_name: Option<&str>,
+        schemes: &[SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>> {
+        server_name
+            .and_then(|n| self.lookup(n))
+            .filter(|c| c.choose_scheme(schemes).is_some())
+            .or_else(|| Some(&self.default).filter(|c| c.choose_scheme(schemes).is_some()))
+            .map(Arc::clone)
     }
 }
 

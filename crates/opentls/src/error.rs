@@ -188,16 +188,10 @@ impl std::error::Error for Error {
     }
 }
 
-/// Exact text of the host name mismatch refusal of `tls-proto`'s default
-/// verifier (`verify.rs`); the only `bad_certificate` refusal told apart.
-const NAME_MISMATCH: &str = "the certificate does not match the server name";
-
-/// Certificate refusal reason carried by alert `alert`, if it is one.
-fn certificate_reason(alert: AlertDescription, reason: &str) -> Option<CertificateError> {
+/// Certificate refusal reason carried by alert `alert`, for refusals that
+/// the core does not type (custom verifiers, alerts of the peer's choice).
+const fn certificate_reason(alert: AlertDescription) -> Option<CertificateError> {
     Some(match alert {
-        AlertDescription::BadCertificate if reason == NAME_MISMATCH => {
-            CertificateError::NameMismatch
-        }
         AlertDescription::UnknownCa => CertificateError::UnknownIssuer,
         AlertDescription::CertificateExpired => CertificateError::Expired,
         AlertDescription::CertificateRevoked => CertificateError::Revoked,
@@ -211,21 +205,40 @@ fn certificate_reason(alert: AlertDescription, reason: &str) -> Option<Certifica
     })
 }
 
+/// Reason typed by the core.
+const fn typed_reason(e: tls_proto::CertificateError) -> CertificateError {
+    match e {
+        tls_proto::CertificateError::UnknownIssuer => CertificateError::UnknownIssuer,
+        tls_proto::CertificateError::Expired => CertificateError::Expired,
+        tls_proto::CertificateError::Revoked => CertificateError::Revoked,
+        tls_proto::CertificateError::NameMismatch => CertificateError::NameMismatch,
+        tls_proto::CertificateError::BadUsage => CertificateError::BadUsage,
+        tls_proto::CertificateError::BadStatusResponse => CertificateError::BadStatusResponse,
+        tls_proto::CertificateError::Required => CertificateError::Required,
+        // `Invalid` and future reasons of the core.
+        _ => CertificateError::Invalid,
+    }
+}
+
 impl Error {
     /// Translates a `tls-proto` error (a private conversion: the core type
     /// never appears in the public API).
     pub(crate) fn tls(e: tls_proto::Error) -> Self {
         let message = e.to_string();
         let (kind, alert) = match e {
-            tls_proto::Error::Protocol { alert, reason } => (
-                certificate_reason(alert, reason)
-                    .map_or(ErrorKind::Protocol, ErrorKind::Certificate),
+            tls_proto::Error::Certificate { alert, error, .. } => {
+                (ErrorKind::Certificate(typed_reason(error)), Some(alert))
+            }
+            tls_proto::Error::Protocol { alert, .. } => (
+                certificate_reason(alert).map_or(ErrorKind::Protocol, ErrorKind::Certificate),
                 Some(alert),
             ),
             tls_proto::Error::AlertReceived(alert) => (ErrorKind::AlertReceived, Some(alert)),
             tls_proto::Error::Prohibited { alert, .. } => (ErrorKind::Prohibited, Some(alert)),
             tls_proto::Error::Crypto(c) => (crypto_kind(c), None),
-            tls_proto::Error::InvalidConfig(_) => (ErrorKind::InvalidInput, None),
+            tls_proto::Error::InvalidConfig(_) | tls_proto::Error::KeyMismatch => {
+                (ErrorKind::InvalidInput, None)
+            }
             tls_proto::Error::ConnectionClosed => (ErrorKind::Closed, None),
             // Future variants of the core: a local protocol failure.
             _ => (ErrorKind::Protocol, e.alert()),
@@ -356,11 +369,24 @@ mod tests {
             ErrorKind::Certificate(CertificateError::UnknownIssuer)
         );
         assert_eq!(e.alert(), Some(48));
-        let e = Error::tls(tls_proto::Error::protocol(
+        let e = Error::tls(tls_proto::Error::certificate(
             AlertDescription::BadCertificate,
-            NAME_MISMATCH,
+            tls_proto::CertificateError::NameMismatch,
+            "the certificate does not match the server name",
         ));
         assert_eq!(e.certificate_error(), Some(CertificateError::NameMismatch));
+        assert_eq!(e.alert(), Some(42));
+        // An untyped `bad_certificate` (custom verifier) stays `Invalid`,
+        // whatever its text.
+        let e = Error::tls(tls_proto::Error::protocol(
+            AlertDescription::BadCertificate,
+            "the certificate does not match the server name",
+        ));
+        assert_eq!(e.certificate_error(), Some(CertificateError::Invalid));
+        assert_eq!(
+            Error::tls(tls_proto::Error::KeyMismatch).kind(),
+            ErrorKind::InvalidInput
+        );
         let e = Error::tls(tls_proto::Error::AlertReceived(
             AlertDescription::CertificateRequired,
         ));
