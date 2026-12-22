@@ -1,9 +1,10 @@
-//! Hybrid classical + post-quantum KEMs, like the TLS 1.3 groups of
-//! OpenSSL ≥ 3.5 (`X25519MLKEM768`, `SecP256r1MLKEM768`,
-//! `SecP384r1MLKEM1024`, `X448MLKEM1024`).
+//! Hybrid classical + post-quantum KEMs: the TLS 1.3 groups of RFC 10024
+//! (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`) and
+//! `X448MLKEM1024`, OpenSSL's KEM (`mlx_kem.c`; not a TLS group in OpenSSL),
+//! negotiated by `tls-proto` as the IANA group `MLKEM1024X448`
+//! (draft-preussmattsson-tls-mlkem1024-x448, same share and secret order).
 //!
-//! Construction (RFC 10024 for the first three, OpenSSL's `mlx_kem.c` for
-//! `X448MLKEM1024`): plain **concatenation** of the two components, in an
+//! Construction: plain **concatenation** of the two components, in an
 //! order fixed by the variant:
 //!
 //! | variant | public key | ciphertext | shared secret |
