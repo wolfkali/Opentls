@@ -25,7 +25,20 @@
 //! (decapsulation), RSA-PSS, SLH-DSA (keygen and signing): all |t| < 4.5.
 //! Argon2id exceeds the threshold, as expected (data-dependent addressing by
 //! design, RFC 9106 §3.4).
-//! ML-KEM and ML-DSA internal steps are audited by the `ct_probes` modules
+//!
+//! RSA-OAEP (2026-12-22): the former row compared ONE fixed valid ciphertext
+//! with random invalid ones and mixed several effects. Every row now uses a
+//! fresh ciphertext per measurement: valid / invalid (informational: the
+//! API returns success or failure anyway), valid / valid (A/A), fixed /
+//! fresh valid ciphertext (public input only), fixed / random message and
+//! 1-byte / 190-byte message (secret plaintext and its length). The failure
+//! causes (Manger 2001: `Y ≠ 0` vs bad lHash vs missing separator vs bad
+//! padding vs message too long for `out`) need chosen encoded messages and
+//! are audited by `rsa::ct_probes`. Those probes found the intermittent
+//! leak: LLVM compiled the masked shift of `ct_extract` into branches on
+//! the 0x01 separator position, i.e. on the plaintext length; fixed with
+//! `black_box` barriers on the masks.
+//! ML-KEM, ML-DSA and RSA-OAEP internal steps are audited by the `ct_probes` modules
 //! (ignored tests); everything runs via `scripts/ct-audit.sh`, which also
 //! runs the harness controls (deliberate leak detected, A/A control).
 
@@ -521,31 +534,96 @@ fn main() {
             return;
         };
         let k = key.public_key().size();
-        // Valid OAEP ciphertext (class 0) / random ciphertext, hence invalid
-        // decoding (class 1): OAEP decoding must hide the difference.
         let sha256 = DigestAlgorithm::Sha256;
-        let mut valid = vec![0u8; k];
-        let _ = key
-            .public_key()
-            .encrypt_oaep(sha256, sha256, &[], b"secret", &mut valid);
+        // RSA-OAEP rows. Every ciphertext is FRESH (one per measurement,
+        // encrypted during preparation) unless the label says "fixed": the
+        // ciphertext is public, and a fixed input against random inputs
+        // measures cache / predictor effects on public data, not a leak.
+        // What must not leak (Manger 2001): the plaintext, its length and the
+        // failure cause; the success / failure bit itself is returned by the
+        // API. Failure causes on chosen encoded messages are audited by the
+        // `rsa::ct_probes` module (needs the internal raw public operation).
+        let oaep_ct = |msg: &[u8]| {
+            let mut c = vec![0u8; k];
+            let _ = key
+                .public_key()
+                .encrypt_oaep(sha256, sha256, &[], msg, &mut c);
+            c
+        };
+        let fresh_valid = |r: &mut Rng, len: usize| {
+            let mut m = vec![0u8; len];
+            r.fill(&mut m);
+            oaep_ct(&m)
+        };
+        let fresh_invalid = |r: &mut Rng| {
+            let mut x = vec![0u8; k];
+            r.fill(&mut x);
+            x[0] = 0;
+            x
+        };
+        let decrypt = |ct: &Vec<u8>| {
+            let mut out = [0u8; 256];
+            black_box(key.decrypt_oaep(sha256, sha256, &[], ct, &mut out).is_ok());
+        };
+        // Informational: success vs failure (revealed by the API anyway).
         audit(
             "RSA-2048 OAEP (valid / invalid)",
             4_000,
             1,
             |c, r| {
                 if c == 0 {
-                    valid.clone()
+                    fresh_valid(r, 32)
                 } else {
-                    let mut x = vec![0u8; k];
-                    r.fill(&mut x);
-                    x[0] = 0;
-                    x
+                    fresh_invalid(r)
                 }
             },
-            |ct| {
-                let mut out = vec![0u8; k];
-                black_box(key.decrypt_oaep(sha256, sha256, &[], ct, &mut out).is_ok());
+            decrypt,
+        );
+        // A/A: two classes of distinct fresh valid ciphertexts.
+        audit(
+            "RSA-2048 OAEP (valid / valid, A/A)",
+            4_000,
+            1,
+            |_, r| fresh_valid(r, 32),
+            decrypt,
+        );
+        // Diagnostic: the same ciphertext every time vs fresh ones (both
+        // valid): only public input varies.
+        let fixed = fresh_valid(&mut Rng(7), 32);
+        audit(
+            "RSA-2048 OAEP (fixed / fresh valid ct)",
+            4_000,
+            1,
+            |c, r| {
+                if c == 0 {
+                    fixed.clone()
+                } else {
+                    fresh_valid(r, 32)
+                }
             },
+            decrypt,
+        );
+        // Secret plaintext: fixed vs random content (same length), then
+        // short vs long (1 vs 190 bytes, the SHA-256 maximum for 2048 bits).
+        audit(
+            "RSA-2048 OAEP (fixed / random message)",
+            4_000,
+            1,
+            |c, r| {
+                if c == 0 {
+                    oaep_ct(&[0x42; 32])
+                } else {
+                    fresh_valid(r, 32)
+                }
+            },
+            decrypt,
+        );
+        audit(
+            "RSA-2048 OAEP (1 B / 190 B message)",
+            4_000,
+            1,
+            |c, r| fresh_valid(r, if c == 0 { 1 } else { k - 66 }),
+            decrypt,
         );
         audit(
             "RSA-2048 PKCS#1 v1.5 signature (fixed / random digest)",

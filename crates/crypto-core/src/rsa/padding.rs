@@ -13,18 +13,29 @@ use crate::secret::SecretBuf;
 use crate::secret::Wiped;
 use crate::util::SliceExt;
 use crate::util::{copy_at, prefix};
+use core::hint::black_box;
 
-/// Mask `0xFF` if `a == b`.
+/// Mask `0xFF` if `a == b`. The result goes through a `black_box` value
+/// barrier, so that LLVM cannot prove it is all-zero / all-one and turn
+/// the selects that use it back into branches (see [`ct_extract`]).
 #[inline]
 fn eq8(a: u8, b: u8) -> u8 {
     let x = u32::from(a ^ b);
-    (((x.wrapping_sub(1)) >> 8) & 0xff) as u8
+    black_box((((x.wrapping_sub(1)) >> 8) & 0xff) as u8)
 }
 
 /// `a` if `mask`, otherwise `b`.
 #[inline]
 fn sel32(mask: u32, a: u32, b: u32) -> u32 {
     (a & mask) | (b & !mask)
+}
+
+/// Mask `0xFF` if `a < b`, else `0`, without a comparison instruction the
+/// compiler could turn into a branch (`a`, `b` < 2^63, true for buffer
+/// lengths and indexes).
+#[inline]
+fn lt8(a: usize, b: usize) -> u8 {
+    black_box((0u64.wrapping_sub((a as u64).wrapping_sub(b as u64) >> 63)) as u8)
 }
 
 // ---------------------------------------------------------------------------
@@ -125,6 +136,13 @@ fn m32(x: u8) -> u32 {
 /// Copies `src[from..]` to the start of `dst` without branches or memory
 /// accesses depending on `from` (masked logarithmic shift). Returns the
 /// message length (revealed by the result anyway).
+///
+/// Every mask goes through a `black_box` barrier: without it, LLVM saw that
+/// the per-pass mask is `0` or `0xFF` (derived from one bit of `from`) and
+/// compiled `(moved & m) | (b & !m)` into "skip the pass if the bit is
+/// clear", a branch on the separator position (secret plaintext length, and
+/// a failure-cause oracle on invalid ciphertexts), found by the
+/// `rsa::ct_probes` audit.
 fn ct_extract(src: &[u8], from: usize, good: u8, dst: &mut [u8]) -> usize {
     let len = src.len();
     let mut buf = SecretBuf::from_slice(src);
@@ -132,7 +150,7 @@ fn ct_extract(src: &[u8], from: usize, good: u8, dst: &mut [u8]) -> usize {
     let mut k = 0;
     while (1usize << k) < len {
         let step = 1usize << k;
-        let m = 0u8.wrapping_sub(((shift >> k) & 1) as u8);
+        let m = black_box(0u8.wrapping_sub(((shift >> k) & 1) as u8));
         for i in 0..len {
             let moved = buf.get(i + step).copied().unwrap_or(0);
             if let Some(b) = buf.get_mut(i) {
@@ -143,7 +161,7 @@ fn ct_extract(src: &[u8], from: usize, good: u8, dst: &mut [u8]) -> usize {
     }
     let n = len - shift;
     for (i, d) in dst.iter_mut().enumerate() {
-        let keep = 0u8.wrapping_sub(u8::from(i < n)) & good;
+        let keep = lt8(i, n) & good;
         *d = buf.get(i).copied().unwrap_or(0) & keep;
     }
     n
@@ -227,11 +245,12 @@ pub(crate) fn oaep_decode(
     let mut lhash = [0u8; MAX_OUTPUT_LEN];
     hash(alg, label, &mut lhash)?;
     let mut good = eq8(first.first().copied().unwrap_or(1), 0);
-    good &= if ct::eq(prefix(db, h), prefix(&lhash, h)) {
-        0xff
-    } else {
-        0
-    };
+    // lHash' == lHash, accumulated as a mask (no early exit, no branch).
+    let mut diff = 0u8;
+    for (x, y) in prefix(db, h).iter().zip(prefix(&lhash, h)) {
+        diff |= x ^ y;
+    }
+    good &= eq8(diff, 0);
     let mut found = 0u8;
     let mut one_index = 0u32;
     for (i, &b) in db.iter().enumerate().skip(h) {
@@ -246,12 +265,16 @@ pub(crate) fn oaep_decode(
     good &= found;
     let msg_index = one_index as usize + 1;
     let mlen = db.len().wrapping_sub(msg_index);
-    good &= if mlen <= out.len() { 0xff } else { 0 };
+    // mlen <= out.len(), i.e. !(out.len() < mlen); `mlen` wraps to a huge
+    // value only when `found == 0` (then `good` is already 0).
+    good &= !lt8(out.len(), mlen.min(db.len()));
+    // `ct_extract` writes every byte of `out`, masked by `good`: on failure
+    // `out` is already all zero, the same work is done on both paths, and
+    // only the returned value (success / failure, public) differs.
     let n = ct_extract(db, msg_index.min(db.len()), good, out);
     if good == 0xff {
         Ok(n)
     } else {
-        out.iter_mut().for_each(|b| *b = 0);
         Err(Error::VerificationFailed)
     }
 }
@@ -405,5 +428,55 @@ pub(crate) fn pss_verify(
         Ok(s)
     } else {
         Err(fail)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masks() {
+        for (a, b) in [
+            (0usize, 0usize),
+            (0, 1),
+            (1, 0),
+            (5, 255),
+            (255, 5),
+            (222, 223),
+        ] {
+            assert_eq!(lt8(a, b), if a < b { 0xff } else { 0 });
+        }
+        for a in 0..=255u8 {
+            assert_eq!(eq8(a, 0), if a == 0 { 0xff } else { 0 });
+        }
+    }
+
+    /// Round trip at every message length, `out` exact or one byte short
+    /// (failure), and `out` all zero after any failure.
+    #[test]
+    fn oaep_round_trip_and_failures() {
+        let alg = DigestAlgorithm::Sha256;
+        let k = 256;
+        for len in 0..=k - 66 {
+            let msg: Vec<u8> = (0..len).map(|i| (i * 7 + 1) as u8).collect();
+            let mut em = vec![0u8; k];
+            oaep_encode(alg, alg, b"L", &msg, &mut em).unwrap();
+            let mut out = vec![0xaau8; len];
+            assert_eq!(oaep_decode(alg, alg, b"L", &em, &mut out).unwrap(), len);
+            assert_eq!(out, msg);
+            if len > 0 {
+                let mut short = vec![0xaau8; len - 1];
+                assert!(oaep_decode(alg, alg, b"L", &em, &mut short).is_err());
+                assert!(short.iter().all(|&b| b == 0));
+            }
+            let mut out = vec![0xaau8; k];
+            assert!(oaep_decode(alg, alg, b"M", &em, &mut out).is_err());
+            assert!(out.iter().all(|&b| b == 0));
+            em[0] = 1;
+            assert!(oaep_decode(alg, alg, b"L", &em, &mut out).is_err());
+            assert!(out.iter().all(|&b| b == 0));
+        }
     }
 }

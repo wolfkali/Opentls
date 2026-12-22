@@ -990,3 +990,187 @@ mod tests {
         }
     }
 }
+
+/// *dudect* probes on RSA-OAEP decryption with **chosen** encoded messages
+/// (built with the internal raw public operation, which the public API does
+/// not expose): the failure causes must be indistinguishable from one
+/// another (Manger 2001: first byte `Y ≠ 0` vs a later check), and the
+/// separator position (secret plaintext length) must not show. The
+/// success / failure bit itself is returned by the API (informational row
+/// in `examples/ct_audit.rs`). Ignored by default: `scripts/ct-audit.sh`
+/// (release).
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used)]
+mod ct_probes {
+    use super::*;
+    use crate::testkit::{Rng, assert_constant_time};
+    use std::hint::black_box;
+
+    /// Modulus size (RSA-2048) and SHA-256 digest size.
+    const K: usize = 256;
+    /// SHA-256 output size.
+    const H: usize = 32;
+    /// SHA-256 everywhere (digest and MGF1).
+    const ALG: DigestAlgorithm = DigestAlgorithm::Sha256;
+
+    /// Shape of a crafted encoded message.
+    #[derive(Clone, Copy)]
+    enum Em {
+        /// Well-formed, message of the given length.
+        Valid(usize),
+        /// First byte `Y` non-zero, otherwise well-formed (16-byte message).
+        YNonZero,
+        /// lHash' ≠ lHash (16-byte message).
+        BadLHash,
+        /// No 0x01 separator (padding all zero).
+        NoSeparator,
+        /// A byte other than 0x00 / 0x01 in PS (16-byte message).
+        BadPadding,
+    }
+
+    /// Builds `Y ‖ maskedSeed ‖ maskedDB` (empty label) of the given shape.
+    fn craft(shape: Em, r: &mut Rng) -> Vec<u8> {
+        let mut db = vec![0u8; K - H - 1];
+        crate::digest::hash(ALG, &[], &mut db[..H]).unwrap();
+        let mlen = match shape {
+            Em::Valid(n) => n,
+            Em::NoSeparator => 0,
+            _ => 16,
+        };
+        let dlen = db.len();
+        if !matches!(shape, Em::NoSeparator) {
+            db[dlen - mlen - 1] = 1;
+            for b in &mut db[dlen - mlen..] {
+                *b = r.next() as u8;
+            }
+        }
+        match shape {
+            Em::BadLHash => db[(r.next() as usize) % H] ^= 0x40,
+            Em::BadPadding => db[H + 8] = 0x02,
+            _ => {}
+        }
+        let mut seed = [0u8; H];
+        seed.iter_mut().for_each(|b| *b = r.next() as u8);
+        padding::mgf1_xor(ALG, &seed, &mut db).unwrap();
+        padding::mgf1_xor(ALG, &db, &mut seed).unwrap();
+        let mut em = vec![0u8; K];
+        if matches!(shape, Em::YNonZero) {
+            // 1..=0x7f: still below the modulus (top bit set).
+            em[0] = 1 + (r.next() % 0x7f) as u8;
+        }
+        em[1..=H].copy_from_slice(&seed);
+        em[H + 1..].copy_from_slice(&db);
+        em
+    }
+
+    /// OAEP decoding alone (synthetic EMs, `out` of `out_len` bytes).
+    fn decode(label: &str, a: Em, b: Em, out_len: usize) {
+        assert_constant_time(
+            label,
+            200_000,
+            1,
+            |c, r| craft(if c == 0 { a } else { b }, r),
+            |em| {
+                let mut out = [0u8; K];
+                black_box(padding::oaep_decode(ALG, ALG, &[], em, &mut out[..out_len]).is_ok());
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "dudect: scripts/ct-audit.sh"]
+    fn ct_rsa_oaep_decode() {
+        decode(
+            "RSA-OAEP decode: Y ≠ 0 / bad lHash",
+            Em::YNonZero,
+            Em::BadLHash,
+            K,
+        );
+        decode(
+            "RSA-OAEP decode: bad lHash / no separator",
+            Em::BadLHash,
+            Em::NoSeparator,
+            K,
+        );
+        decode(
+            "RSA-OAEP decode: bad lHash / bad PS byte",
+            Em::BadLHash,
+            Em::BadPadding,
+            K,
+        );
+        decode(
+            "RSA-OAEP decode: bad lHash / too long for out",
+            Em::BadLHash,
+            Em::Valid(64),
+            32,
+        );
+        decode(
+            "RSA-OAEP decode: 1 B / 190 B message",
+            Em::Valid(1),
+            Em::Valid(K - 2 * H - 2),
+            K,
+        );
+        decode(
+            "RSA-OAEP decode: 16 B message / bad lHash",
+            Em::Valid(16),
+            Em::BadLHash,
+            K,
+        );
+    }
+
+    /// Complete decryption (raw private operation included) of crafted EMs.
+    fn decrypt(key: &RsaPrivateKey, label: &str, a: Em, b: Em, out_len: usize) {
+        assert_constant_time(
+            label,
+            4_000,
+            1,
+            |c, r| {
+                let em = craft(if c == 0 { a } else { b }, r);
+                let mut ct = vec![0u8; K];
+                key.public_key().raw_public(&em, &mut ct).unwrap();
+                ct
+            },
+            |ct| {
+                let mut out = [0u8; K];
+                black_box(
+                    key.decrypt_oaep(ALG, ALG, &[], ct, &mut out[..out_len])
+                        .is_ok(),
+                );
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "dudect: scripts/ct-audit.sh"]
+    fn ct_rsa_oaep_decrypt() {
+        let key = RsaPrivateKey::generate(2048, &[1, 0, 1]).unwrap();
+        decrypt(
+            &key,
+            "RSA-2048 OAEP decrypt: Y ≠ 0 / bad lHash",
+            Em::YNonZero,
+            Em::BadLHash,
+            K,
+        );
+        decrypt(
+            &key,
+            "RSA-2048 OAEP decrypt: bad lHash / no separator",
+            Em::BadLHash,
+            Em::NoSeparator,
+            K,
+        );
+        decrypt(
+            &key,
+            "RSA-2048 OAEP decrypt: bad lHash / too long",
+            Em::BadLHash,
+            Em::Valid(64),
+            32,
+        );
+        decrypt(
+            &key,
+            "RSA-2048 OAEP decrypt: 1 B / 190 B message",
+            Em::Valid(1),
+            Em::Valid(K - 2 * H - 2),
+            K,
+        );
+    }
+}

@@ -1152,6 +1152,90 @@ little or not accelerated.
 | Argon2: AVX-512VL variant (`VPRORQ` rotations instead of `VPSHUFB`) | 92.5 – 95.2 versus 93.6 – 97.2 ms | Discarded (≤ 2 %): the computation is memory-bound |
 | AES-KW: first kernel with byte-by-byte copies of `A ‖ R` at each step | 406 ns | Replaced by `A` in a register (188 ns) |
 
+## Batch 16 — RSA-OAEP decoding: constant-time audit and fix (2026-12-22)
+
+The former audit row "RSA-2048 OAEP (valid / invalid)" compared one fixed
+valid ciphertext with random invalid ones and reached |t| = 5.06, 7.19 and
+5.24 in about 12 runs (Δ ≈ +1.3 to +1.7 %). It mixed three effects (fixed /
+random public input, success / failure, secret plaintext), so the rows were
+split. Every row of `examples/ct_audit.rs` now uses a **fresh** ciphertext
+per measurement, prepared before timing:
+
+| Row (`ct_audit`, `rsa`) | Classes | What it shows |
+|---|---|---|
+| `valid / invalid` | fresh valid (32-byte message) / random bytes | informational: success or failure is returned by the API anyway |
+| `valid / valid, A/A` | fresh valid / fresh valid | control: same distribution |
+| `fixed / fresh valid ct` | the same ciphertext / fresh ones | public input only (cache, predictors) |
+| `fixed / random message` | fresh ciphertexts of a fixed / random 32-byte message | secret plaintext content |
+| `1 B / 190 B message` | fresh ciphertexts, 1-byte / 190-byte messages | secret plaintext length (separator position) |
+
+The failure causes need chosen encoded messages `EM = Y ‖ maskedSeed ‖
+maskedDB`, encrypted with the internal raw public operation, so they live in
+`rsa::ct_probes` (ignored tests run by `scripts/ct-audit.sh`): OAEP decoding
+alone (200 000 samples) and full decryption (4 000 samples) for `Y ≠ 0` /
+bad lHash (Manger 2001), bad lHash / no 0x01 separator, bad lHash / non-zero
+padding byte, bad lHash / message too long for `out`, 1-byte / 190-byte
+message, and valid / bad lHash (decoding alone).
+
+**Root cause.** In `padding::ct_extract`, the masked logarithmic shift
+`(moved & m) | (b & !m)` used a per-pass mask `m = 0 - ((shift >> k) & 1)`.
+LLVM proved `m ∈ {0, 0xFF}` and compiled each pass into "skip if bit k of
+`shift` is clear" (`test $0x1, %r8b; je`): the work done depended on the
+popcount of the separator position, i.e. on the decrypted plaintext length
+for valid ciphertexts and on the position of the first 0x01 byte of the
+decoded DB for invalid ones. The explicit zeroing of `out` on failure also
+added a small success / failure difference. The Manger case (`Y ≠ 0`) was
+not distinguishable, and the lHash / length checks were compiled to `cmov`.
+
+**Exploitability.** Each skipped pass saves one 223-byte masked copy (eight
+passes in all); the measured mean difference reached 1.4 – 2.0 % of a
+2048-bit decryption at the cropped percentiles. For valid ciphertexts it leaks bits
+of the plaintext length to a local timing observer. For chosen invalid
+ciphertexts it is a plaintext-dependent timing signal on `c^d mod n` (the
+popcount of the first 0x01 position), the kind of side channel that
+Bleichenbacher / Manger-style attacks turn into a decryption oracle given
+enough precise measurements. No practical attack was built, but it is a
+secret-dependent difference and was fixed.
+
+**Fix** (`rsa/padding.rs`, results unchanged): `black_box` value barriers
+on every mask (`eq8`, the per-pass shift mask, the new `lt8` length mask),
+lHash' compared by OR-accumulation into a mask instead of
+`if ct::eq(…) {0xff} else {0}`, `mlen ≤ out.len()` as an arithmetic mask,
+and no separate zeroing on failure (`ct_extract` already writes every byte
+of `out`, masked by `good`). The generated code of the shift is now
+`and`/`or` only; the remaining branches depend on public indexes. New unit
+tests: `rsa::padding::tests` (masks; round trip at every message length,
+`out` one byte short, wrong label, `Y ≠ 0`, `out` all zero after failure).
+
+**Measurements** (|t|, threshold 4.5, five runs each, load < 1.5):
+
+| Row | Before the fix | After the fix |
+|---|---|---|
+| decode: `Y ≠ 0` / bad lHash | 1.99, 0.78, 1.64, 1.76, 1.09 | 1.04, 1.42, 1.51, 0.49, 0.98 |
+| decode: bad lHash / no separator | 1 018 – 3 312 (every run) | 1.53, 1.62, 2.74, 1.23, 1.14 |
+| decode: bad lHash / bad PS byte | 1.68, 1.41, 1.41, 1.76, 1.77 | 0.90, 2.11, 1.34, 1.75, 2.02 |
+| decode: bad lHash / too long for `out` | 12 – 70 (every run) | 0.78, 1.77, 1.22, 2.09, 0.88 |
+| decode: 1 B / 190 B message | 598 – 2 602 (every run) | 0.87, 0.71, 1.59, 0.68, 2.19 |
+| decode: valid / bad lHash | 7.3 – 23.0 (every run) | 1.35, 1.13, 1.97, 1.45, 2.14 |
+| decrypt: `Y ≠ 0` / bad lHash | 0.77, 1.64, 1.56, 0.42, 3.84 | 1.27, 0.95, 1.69, 0.83, 0.80 |
+| decrypt: bad lHash / no separator | 4.02, 3.21, 16.49, 4.29, 2.97 | 1.88, 1.52, 0.36, 1.52, 0.70 |
+| decrypt: bad lHash / too long | 0.71, 1.42, 0.88, 1.22, 1.95 | 2.01, 1.57, 1.36, 1.49, 2.12 |
+| decrypt: 1 B / 190 B message | 7.10, 3.89, 1.49, 3.59, 2.05 | 0.83, 0.39, 1.45, 1.77, 2.12 |
+| API: valid / invalid | 6.07, 5.42, 5.11, 5.54, 4.03 | 2.01, 1.98, 0.59, 1.91, 1.59 |
+| API: valid / valid, A/A | 0.74, 1.47, 1.66, 1.34, 0.85 | 0.56, 1.55, 1.60, 2.30, 1.86 |
+| API: fixed / fresh valid ct | 3.55, 3.02, 2.52, 0.99, 1.48 | 1.05, 1.14, 2.01, 0.31, 1.11 |
+| API: fixed / random message | 1.48, 1.59, 1.79, 1.16, 0.65 | 1.44, 1.54, 1.89, 2.00, 1.13 |
+| API: 1 B / 190 B message | 9.55, 4.41, 4.72, 3.15, 8.79 | 1.86, 1.83, 1.90, 2.18, 2.81 |
+
+Five earlier runs of the API rows on the unfixed code gave the same
+picture (valid / invalid 2.43 – 9.16, 1 B / 190 B 2.26 – 8.01, fixed /
+fresh 0.57 – 1.82). The fixed / random public input was therefore not the
+cause; the separator-position branch was. Two full `scripts/ct-audit.sh`
+runs after the fix: every RSA-OAEP row 0.32 – 2.63, except decode valid /
+bad lHash 3.60 and 4.15 (success / failure, returned by the API; the probe
+replays up to twice before failing); every other section below 4.5 except
+Argon2id (4.70 once, data-dependent by design).
+
 ## Remaining (next batches)
 
 | Primitive | Current ratio | Lead |
