@@ -82,6 +82,17 @@ pub mod sigs;
 pub mod step;
 pub mod stream;
 pub mod suites;
+/// In-memory test PKI and helpers shared by the in-crate handshake tests.
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+#[allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::expect_used,
+    missing_docs
+)]
+pub(crate) mod test_common;
 pub mod ticket;
 mod tls12;
 pub mod transcript;

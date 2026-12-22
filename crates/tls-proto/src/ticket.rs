@@ -4,10 +4,12 @@
 //!
 //! - Stateless server: the session state (suite, resumption PSK,
 //!   date, SNI, ALPN, client certificates) is encrypted into the ticket
-//!   by a [`Ticketer`]. [`AeadTicketer`] encrypts with AES-256-GCM under a
-//!   random key drawn at its creation (16-byte key name in plaintext,
-//!   96-bit random nonce); rotation consists of installing a
-//!   new configuration.
+//!   by a [`Ticketer`]. [`AeadTicketer`] encrypts with AES-256-GCM
+//!   (16-byte key name in plaintext, 96-bit random nonce) under internal
+//!   random keys rotated automatically every ticket lifetime, the
+//!   previous key still opening for one more lifetime; keys supplied by
+//!   the application ([`AeadTicketer::derived`], external [`Ticketer`])
+//!   are never rotated by the library.
 //! - Client: each `NewSessionTicket` received yields a [`StoredSession`],
 //!   which the application retrieves and keeps itself (no shared
 //!   cache and no lock in the library), then passes back to
@@ -37,6 +39,8 @@
 //! Validation: this module's tests; `tests/resumption.rs`.
 
 mod der;
+#[cfg(test)]
+mod rotation_tests;
 
 pub use der::MAX_SESSION_DER_LEN;
 
@@ -171,14 +175,121 @@ const NONCE_LEN: usize = 12;
 /// Tag length.
 const TAG_LEN: usize = 16;
 
-/// Tickets encrypted with AES-256-GCM under a random key.
-pub struct AeadTicketer {
-    /// Key name (at the start of the ticket).
+/// One ticket protection key: its public name (at the start of every
+/// ticket it seals) and its AES-256-GCM key (wiped on release by
+/// `crypto-core`).
+struct TicketKey {
+    /// Key name (plaintext prefix of the ticket, authenticated as AAD).
     name: [u8; KEY_NAME_LEN],
-    /// AES-256-GCM key (wiped on release by `crypto-core`).
+    /// AES-256-GCM key.
     aead: Box<AesGcm>,
-    /// Advertised lifetime.
+}
+
+impl TicketKey {
+    /// Fresh random key and name from the crate DRBG.
+    fn random() -> Result<Self, Error> {
+        let mut name = [0u8; KEY_NAME_LEN];
+        crypto_core::rand::bytes(&mut name)?;
+        let mut key = SecretBytes::zeroed(32);
+        crypto_core::rand::bytes(key.expose_secret_mut())?;
+        Ok(Self {
+            name,
+            aead: Box::new(AesGcm::new(Aes::new(key.expose_secret())?)),
+        })
+    }
+
+    /// Does the ticket name `name` designate this key? Constant time.
+    fn named(&self, name: &[u8]) -> bool {
+        crypto_core::ct::eq(name, &self.name)
+    }
+
+    /// Seals `plain`: `name || nonce || ciphertext || tag`.
+    fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut nonce = [0u8; NONCE_LEN];
+        crypto_core::rand::bytes(&mut nonce)?;
+        let mut out = Vec::with_capacity(KEY_NAME_LEN + NONCE_LEN + plain.len() + TAG_LEN);
+        out.extend_from_slice(&self.name);
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(plain);
+        let body = out
+            .get_mut(KEY_NAME_LEN + NONCE_LEN..)
+            .ok_or(Error::internal("ticket"))?;
+        let tag = self.aead.seal_in_place(&nonce, &self.name, body)?;
+        out.extend_from_slice(&tag);
+        Ok(out)
+    }
+
+    /// Opens a ticket whose name was matched against this key.
+    fn open(&self, ticket: &[u8]) -> Option<SecretBytes> {
+        let (name, rest) = ticket.split_at_checked(KEY_NAME_LEN)?;
+        let (nonce, rest) = rest.split_at_checked(NONCE_LEN)?;
+        let (ct, tag) = rest.split_at_checked(rest.len().checked_sub(TAG_LEN)?)?;
+        let mut plain = SecretBytes::from_slice(ct);
+        self.aead
+            .open_in_place(nonce, name, plain.expose_secret_mut(), tag)
+            .ok()?;
+        Some(plain)
+    }
+}
+
+/// Internal keys of a rotating [`AeadTicketer`]: the current key, which
+/// seals, and the previous one, which still opens the tickets it sealed
+/// until they have all expired.
+struct KeyRing {
+    /// Key sealing new tickets.
+    current: TicketKey,
+    /// Date the current key started sealing (ms since the epoch).
+    current_since_ms: u64,
+    /// Previous key and the date it stopped sealing (ms since the epoch).
+    previous: Option<(TicketKey, u64)>,
+}
+
+impl KeyRing {
+    /// Is a rotation due at `now_ms` (current key older than `period_ms`)?
+    const fn rotation_due(&self, now_ms: u64, period_ms: u64) -> bool {
+        now_ms.saturating_sub(self.current_since_ms) > period_ms
+    }
+
+    /// Does the previous key still open tickets at `now_ms` (retired at
+    /// most `period_ms` ago: tickets it sealed may still be valid)?
+    const fn previous_live(retired_ms: u64, now_ms: u64, period_ms: u64) -> bool {
+        now_ms.saturating_sub(retired_ms) <= period_ms
+    }
+}
+
+/// Keys of an [`AeadTicketer`].
+enum TicketKeys {
+    /// Key derived from application key material: never rotated here
+    /// (the application controls the rotation).
+    Fixed(TicketKey),
+    /// Internal random keys, rotated automatically. The lock is private
+    /// to the ticketer (one instance per configuration, like
+    /// [`StrikeRegister`]), not a global lock; it is held only for the
+    /// AEAD operation or the swap of keys.
+    Rotating(std::sync::RwLock<KeyRing>),
+}
+
+/// Tickets encrypted with AES-256-GCM.
+///
+/// - [`AeadTicketer::new`]: internal random keys from the crate DRBG,
+///   **rotated automatically**: a new key seals the tickets once the
+///   current one has sealed for `lifetime` seconds; the previous key keeps
+///   opening for one more `lifetime` (every ticket it sealed stays valid
+///   until its own expiry), then is erased. A ticket sealed under a key
+///   that has left the ring, or by another ticketer, is not recognised
+///   (full handshake).
+/// - [`AeadTicketer::derived`]: one key derived from application key
+///   material, never rotated (the application rotates).
+///
+/// The ticket starts with the 16-byte public key name, which selects the
+/// key (constant-time comparison), followed by a 96-bit random nonce.
+pub struct AeadTicketer {
+    /// Keys.
+    keys: TicketKeys,
+    /// Advertised lifetime (s), also the rotation period of internal keys.
     lifetime: u32,
+    /// Clock driving the rotation.
+    clock: Clock,
 }
 
 impl core::fmt::Debug for AeadTicketer {
@@ -187,27 +298,40 @@ impl core::fmt::Debug for AeadTicketer {
     }
 }
 
+/// Checks a ticket lifetime (1 s to 7 days).
+const fn check_lifetime(lifetime: u32) -> Result<(), Error> {
+    if lifetime == 0 || lifetime > crate::handshake::msgs::NewSessionTicket::MAX_LIFETIME {
+        return Err(Error::InvalidConfig(
+            "ticket lifetime zero or longer than 7 days",
+        ));
+    }
+    Ok(())
+}
+
 impl AeadTicketer {
-    /// New random key; tickets valid for `lifetime` seconds.
+    /// Internal random keys rotated every `lifetime` seconds (see the type
+    /// docs); tickets valid for `lifetime` seconds.
     ///
     /// # Errors
     ///
     /// [`Error::InvalidConfig`] for a zero lifetime or one longer than 7 days;
     /// random generator error.
     pub fn new(lifetime: u32) -> Result<Self, Error> {
-        if lifetime == 0 || lifetime > crate::handshake::msgs::NewSessionTicket::MAX_LIFETIME {
-            return Err(Error::InvalidConfig(
-                "ticket lifetime zero or longer than 7 days",
-            ));
-        }
-        let mut name = [0u8; KEY_NAME_LEN];
-        crypto_core::rand::bytes(&mut name)?;
-        let mut key = SecretBytes::zeroed(32);
-        crypto_core::rand::bytes(key.expose_secret_mut())?;
+        Self::with_clock(lifetime, system_clock)
+    }
+
+    /// Like [`AeadTicketer::new`], with the rotation driven by `clock`
+    /// (tests).
+    pub(crate) fn with_clock(lifetime: u32, clock: Clock) -> Result<Self, Error> {
+        check_lifetime(lifetime)?;
         Ok(Self {
-            name,
-            aead: Box::new(AesGcm::new(Aes::new(key.expose_secret())?)),
+            keys: TicketKeys::Rotating(std::sync::RwLock::new(KeyRing {
+                current: TicketKey::random()?,
+                current_since_ms: clock(),
+                previous: None,
+            })),
             lifetime,
+            clock,
         })
     }
 
@@ -215,7 +339,8 @@ impl AeadTicketer {
     /// `key_material` (HKDF-SHA-256, salt `name`): server-side rotation of
     /// keys shared between processes or machines (`libssl`'s ticket key
     /// callback). The tickets keep the [`AeadTicketer`] format
-    /// (AES-256-GCM, `name` in plaintext at the start).
+    /// (AES-256-GCM, `name` in plaintext at the start). This key is never
+    /// rotated by the ticketer.
     ///
     /// # Errors
     ///
@@ -226,11 +351,7 @@ impl AeadTicketer {
         key_material: &[u8],
         lifetime: u32,
     ) -> Result<Self, Error> {
-        if lifetime == 0 || lifetime > crate::handshake::msgs::NewSessionTicket::MAX_LIFETIME {
-            return Err(Error::InvalidConfig(
-                "ticket lifetime zero or longer than 7 days",
-            ));
-        }
+        check_lifetime(lifetime)?;
         if key_material.len() < 16 {
             return Err(Error::InvalidConfig(
                 "ticket key material shorter than 16 bytes",
@@ -245,10 +366,83 @@ impl AeadTicketer {
             key.expose_secret_mut(),
         )?;
         Ok(Self {
-            name,
-            aead: Box::new(AesGcm::new(Aes::new(key.expose_secret())?)),
+            keys: TicketKeys::Fixed(TicketKey {
+                name,
+                aead: Box::new(AesGcm::new(Aes::new(key.expose_secret())?)),
+            }),
             lifetime,
+            clock: system_clock,
         })
+    }
+
+    /// Rotation period (ms).
+    fn period_ms(&self) -> u64 {
+        u64::from(self.lifetime) * 1000
+    }
+
+    /// Rotates the internal keys when due at `now_ms` (no-op for a derived
+    /// key). The key retired at the previous rotation is dropped, hence
+    /// wiped, at the same time: it stopped sealing when the key now
+    /// retiring started, more than one period ago, so every ticket it
+    /// sealed has expired.
+    ///
+    /// # Errors
+    ///
+    /// Random generator error (the keys are then left unchanged).
+    fn maintain(&self, now_ms: u64) -> Result<(), Error> {
+        let TicketKeys::Rotating(lock) = &self.keys else {
+            return Ok(());
+        };
+        let period = self.period_ms();
+        // Fast path under the shared lock.
+        if !lock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .rotation_due(now_ms, period)
+        {
+            return Ok(());
+        }
+        let mut ring = lock
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Re-checked: another connection may have rotated meanwhile.
+        if ring.rotation_due(now_ms, period) {
+            let fresh = TicketKey::random()?;
+            let old = core::mem::replace(&mut ring.current, fresh);
+            ring.current_since_ms = now_ms;
+            ring.previous = Some((old, now_ms));
+        }
+        Ok(())
+    }
+
+    /// Name of the key sealing new tickets now (tests).
+    #[cfg(test)]
+    pub(crate) fn current_key_name(&self) -> [u8; KEY_NAME_LEN] {
+        match &self.keys {
+            TicketKeys::Fixed(k) => k.name,
+            TicketKeys::Rotating(lock) => {
+                lock.read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .current
+                    .name
+            }
+        }
+    }
+
+    /// Number of keys still opening tickets (tests).
+    #[cfg(test)]
+    pub(crate) fn live_keys(&self) -> usize {
+        match &self.keys {
+            TicketKeys::Fixed(_) => 1,
+            TicketKeys::Rotating(lock) => {
+                1 + usize::from(
+                    lock.read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .previous
+                        .is_some(),
+                )
+            }
+        }
     }
 }
 
@@ -409,32 +603,42 @@ impl Ticketer for AeadTicketer {
     }
 
     fn encrypt(&self, plain: &[u8]) -> Result<Vec<u8>, Error> {
-        let mut nonce = [0u8; NONCE_LEN];
-        crypto_core::rand::bytes(&mut nonce)?;
-        let mut out = Vec::with_capacity(KEY_NAME_LEN + NONCE_LEN + plain.len() + TAG_LEN);
-        out.extend_from_slice(&self.name);
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(plain);
-        let body = out
-            .get_mut(KEY_NAME_LEN + NONCE_LEN..)
-            .ok_or(Error::internal("ticket"))?;
-        let tag = self.aead.seal_in_place(&nonce, &self.name, body)?;
-        out.extend_from_slice(&tag);
-        Ok(out)
+        self.maintain((self.clock)())?;
+        match &self.keys {
+            TicketKeys::Fixed(k) => k.seal(plain),
+            TicketKeys::Rotating(lock) => lock
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .current
+                .seal(plain),
+        }
     }
 
     fn decrypt(&self, ticket: &[u8]) -> Option<SecretBytes> {
-        let (name, rest) = ticket.split_at_checked(KEY_NAME_LEN)?;
-        if name != self.name {
-            return None;
+        let name = ticket.get(..KEY_NAME_LEN)?;
+        match &self.keys {
+            TicketKeys::Fixed(k) => k.named(name).then(|| k.open(ticket)).flatten(),
+            TicketKeys::Rotating(lock) => {
+                let now = (self.clock)();
+                // A failed rotation (random generator) leaves the keys as
+                // they are: they still open what they sealed.
+                let _ = self.maintain(now);
+                let ring = lock
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Both names compared in constant time, whatever matches.
+                let current = ring.current.named(name);
+                let previous = ring.previous.as_ref().filter(|&&(ref k, r)| {
+                    let named = k.named(name);
+                    named && KeyRing::previous_live(r, now, self.period_ms())
+                });
+                if current {
+                    ring.current.open(ticket)
+                } else {
+                    previous.and_then(|(k, _)| k.open(ticket))
+                }
+            }
         }
-        let (nonce, rest) = rest.split_at_checked(NONCE_LEN)?;
-        let (ct, tag) = rest.split_at_checked(rest.len().checked_sub(TAG_LEN)?)?;
-        let mut plain = SecretBytes::from_slice(ct);
-        self.aead
-            .open_in_place(nonce, name, plain.expose_secret_mut(), tag)
-            .ok()?;
-        Some(plain)
     }
 }
 
@@ -726,6 +930,104 @@ mod tests {
         assert!(AeadTicketer::new(60).unwrap().decrypt(&ticket).is_none());
         assert!(AeadTicketer::new(0).is_err());
         assert!(AeadTicketer::new(604_801).is_err());
+    }
+
+    /// Mock clock of `rotation_ring_and_grace` (ms).
+    static ROTATION_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn rotation_clock() -> u64 {
+        ROTATION_NOW.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn set_rotation_clock(ms: u64) {
+        ROTATION_NOW.store(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn rotation_ring_and_grace() {
+        // Lifetime 10 s: rotation once the current key has sealed for more
+        // than 10 s, previous key kept for 10 s more.
+        set_rotation_clock(1_000_000);
+        let t = AeadTicketer::with_clock(10, rotation_clock).unwrap();
+        let k0 = t.current_key_name();
+        let a = t.encrypt(b"a").unwrap();
+        assert_eq!(ticket_key_name(&a), Some(k0));
+        // Still the first key at exactly one period.
+        set_rotation_clock(1_010_000);
+        let b = t.encrypt(b"b").unwrap();
+        assert_eq!(ticket_key_name(&b), Some(k0));
+        assert_eq!(t.live_keys(), 1);
+        // Rotation: new tickets under a new key, old ones still open.
+        set_rotation_clock(1_010_001);
+        let c = t.encrypt(b"c").unwrap();
+        let k1 = t.current_key_name();
+        assert_ne!(k0, k1);
+        assert_eq!(ticket_key_name(&c), Some(k1));
+        assert_eq!(t.live_keys(), 2);
+        assert_eq!(t.decrypt(&b).unwrap().expose_secret(), b"b");
+        assert_eq!(t.decrypt(&c).unwrap().expose_secret(), b"c");
+        // End of the grace period of k0: `b` (sealed at 1_010_000) may
+        // be valid until 1_020_000 included.
+        set_rotation_clock(1_020_001);
+        assert_eq!(t.decrypt(&a).unwrap().expose_secret(), b"a");
+        assert_eq!(t.current_key_name(), k1);
+        // One period later: k1 is due for rotation (done by the lookup
+        // itself), k0 is erased and its tickets refused.
+        set_rotation_clock(1_020_002);
+        assert!(t.decrypt(&a).is_none());
+        assert!(t.decrypt(&b).is_none());
+        let k2 = t.current_key_name();
+        assert!(k2 != k1 && k2 != k0);
+        assert_eq!(t.live_keys(), 2);
+        assert_eq!(t.decrypt(&c).unwrap().expose_secret(), b"c");
+        let d = t.encrypt(b"d").unwrap();
+        assert_eq!(ticket_key_name(&d), Some(k2));
+        // Long idle period: the next use rotates; k2 stays readable for one
+        // period after it retires (`d` itself expired long ago: the server
+        // refuses it on its age), then is erased at the next rotation.
+        set_rotation_clock(1_100_000);
+        let e0 = t.encrypt(b"e0").unwrap();
+        let k3 = t.current_key_name();
+        assert!(k3 != k2 && k3 != k1);
+        assert!(t.decrypt(&c).is_none());
+        assert_eq!(t.decrypt(&d).unwrap().expose_secret(), b"d");
+        set_rotation_clock(1_110_000);
+        assert_eq!(t.decrypt(&d).unwrap().expose_secret(), b"d");
+        assert_eq!(t.current_key_name(), k3);
+        set_rotation_clock(1_110_001);
+        assert!(t.decrypt(&d).is_none());
+        assert_eq!(t.decrypt(&e0).unwrap().expose_secret(), b"e0");
+        let k4 = t.current_key_name();
+        // A clock going backwards never rotates nor fails.
+        set_rotation_clock(0);
+        let e = t.encrypt(b"e").unwrap();
+        assert_eq!(ticket_key_name(&e), Some(k4));
+        assert_eq!(t.decrypt(&e).unwrap().expose_secret(), b"e");
+        // Ticket of another ticketer with the same clock: refused.
+        let other = AeadTicketer::with_clock(10, rotation_clock).unwrap();
+        assert!(other.decrypt(&e).is_none());
+        assert!(t.decrypt(&other.encrypt(b"x").unwrap()).is_none());
+    }
+
+    #[test]
+    fn derived_key_never_rotates() {
+        let t = AeadTicketer::derived([5; 16], &[9; 32], 1).unwrap();
+        let a = t.encrypt(b"a").unwrap();
+        assert_eq!(ticket_key_name(&a), Some([5; 16]));
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        let b = t.encrypt(b"b").unwrap();
+        assert_eq!(ticket_key_name(&b), Some([5; 16]));
+        assert_eq!(t.current_key_name(), [5; 16]);
+        assert_eq!(t.decrypt(&a).unwrap().expose_secret(), b"a");
+        // Same material, same name: same key (shared between servers).
+        let twin = AeadTicketer::derived([5; 16], &[9; 32], 1).unwrap();
+        assert_eq!(twin.decrypt(&b).unwrap().expose_secret(), b"b");
+        assert!(
+            AeadTicketer::derived([6; 16], &[9; 32], 1)
+                .unwrap()
+                .decrypt(&b)
+                .is_none()
+        );
     }
 
     #[test]
