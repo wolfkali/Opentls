@@ -1,0 +1,570 @@
+//! I/O-free connections.
+//!
+//! A connection opens no socket and never blocks: the application passes
+//! it the bytes received from the network ([`ClientConnection::read_tls`] then
+//! [`ClientConnection::process`]) and sends the bytes it produces
+//! ([`ClientConnection::take_tls`]). Plaintext goes through
+//! [`ClientConnection::send`] / [`ClientConnection::recv`]. This is the model
+//! of `tls-proto` (`docs/specs/tls-proto.md` §2), for event loops and custom
+//! transports; [`TlsStream`](crate::TlsStream) and
+//! [`AsyncTlsStream`](crate::AsyncTlsStream) drive it over a byte stream.
+//!
+//! Validation: `tests/loopback.rs` (in-memory handshakes, ALPN, failures,
+//! resumption, 0-RTT, ECH).
+
+use crate::config::{ClientConfig, ServerConfig};
+use crate::error::{Facade, Result};
+use crate::params::{CipherSuite, KeyExchangeGroup, ProtocolVersion};
+use crate::pki::Certificate;
+use std::sync::Arc;
+
+/// A resumable client session (TLS 1.3 ticket or TLS 1.2 ticket), received
+/// from a server after a handshake. Holds secret material, wiped on drop
+/// and never printed. A session should be used for one resumption only.
+pub struct Session {
+    /// Session of the TLS stack.
+    inner: tls_proto::ticket::StoredSession,
+}
+
+impl core::fmt::Debug for Session {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Session")
+            .field("server_name", &self.inner.server_name())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Session {
+    /// Server name the session was established with.
+    #[must_use]
+    pub fn server_name(&self) -> &str {
+        self.inner.server_name()
+    }
+
+    /// Is the session still within its lifetime?
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.inner.is_valid_at(tls_proto::ticket::system_clock())
+    }
+}
+
+/// Outcome of early data (0-RTT).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum EarlyDataStatus {
+    /// No early data offered.
+    #[default]
+    NotOffered,
+    /// Client: offered, server answer not received yet.
+    Offered,
+    /// Accepted by the server.
+    Accepted,
+    /// Refused by the server: the client must send the data again after
+    /// the handshake if it still matters.
+    Rejected,
+}
+
+impl EarlyDataStatus {
+    /// Status of the core.
+    const fn from_core(s: tls_proto::EarlyDataStatus) -> Self {
+        match s {
+            tls_proto::EarlyDataStatus::NotOffered => Self::NotOffered,
+            tls_proto::EarlyDataStatus::Offered => Self::Offered,
+            tls_proto::EarlyDataStatus::Accepted => Self::Accepted,
+            tls_proto::EarlyDataStatus::Rejected => Self::Rejected,
+        }
+    }
+}
+
+/// Outcome of Encrypted Client Hello, client side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum EchStatus {
+    /// ECH not configured.
+    #[default]
+    NotOffered,
+    /// Offered, server answer not processed yet.
+    Offered,
+    /// Accepted: the real `ClientHello` was encrypted end to end.
+    Accepted,
+    /// Refused by the server: the connection fails (`ech_required`) after
+    /// authenticating the public name; see
+    /// [`ClientConnection::ech_retry_configs`].
+    Rejected,
+    /// A dummy ECH extension was sent (GREASE).
+    Grease,
+}
+
+impl EchStatus {
+    /// Status of the core.
+    const fn from_core(s: tls_proto::ech::EchStatus) -> Self {
+        match s {
+            tls_proto::ech::EchStatus::NotOffered => Self::NotOffered,
+            tls_proto::ech::EchStatus::Offered => Self::Offered,
+            tls_proto::ech::EchStatus::Accepted => Self::Accepted,
+            tls_proto::ech::EchStatus::Rejected => Self::Rejected,
+            tls_proto::ech::EchStatus::Grease => Self::Grease,
+        }
+    }
+}
+
+/// Methods shared by [`ClientConnection`] and [`ServerConnection`]; the type
+/// has an `inner` field holding the core connection.
+macro_rules! common_api {
+    ($t:ty) => {
+        impl $t {
+            /// Passes bytes received from the network; returns how many were
+            /// accepted (pass the rest again after [`Self::process`]).
+            pub fn read_tls(&mut self, data: &[u8]) -> usize {
+                self.inner.read_tls(data)
+            }
+
+            /// Processes the received bytes: advances the handshake,
+            /// decrypts application data, handles alerts.
+            ///
+            /// # Errors
+            ///
+            /// Fatal error: the matching alert is queued (send it with
+            /// [`Self::take_tls`]) and the connection stays unusable.
+            pub fn process(&mut self) -> Result<()> {
+                self.inner.process().facade()
+            }
+
+            /// Are bytes waiting to be sent to the peer?
+            #[must_use]
+            pub fn wants_write(&self) -> bool {
+                self.inner.wants_write()
+            }
+
+            /// Removes and returns the bytes to send to the peer.
+            pub fn take_tls(&mut self) -> Vec<u8> {
+                self.inner.take_tls()
+            }
+
+            /// Copies bytes to send into `buf`; returns how many.
+            pub fn write_tls(&mut self, buf: &mut [u8]) -> usize {
+                self.inner.write_tls(buf)
+            }
+
+            /// Is the handshake still in progress?
+            #[must_use]
+            pub fn is_handshaking(&self) -> bool {
+                self.inner.is_handshaking()
+            }
+
+            /// Encrypts application data for the peer (then call
+            /// [`Self::take_tls`]).
+            ///
+            /// # Errors
+            ///
+            /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput)
+            /// before the end of the handshake; connection closed or failed.
+            pub fn send(&mut self, data: &[u8]) -> Result<()> {
+                self.inner.send(data).facade()
+            }
+
+            /// Reads decrypted application data; returns how many bytes
+            /// (0: nothing pending).
+            pub fn recv(&mut self, buf: &mut [u8]) -> usize {
+                self.inner.recv(buf)
+            }
+
+            /// Number of decrypted bytes not read yet.
+            #[must_use]
+            pub fn pending_plaintext(&self) -> usize {
+                self.inner.pending_plaintext()
+            }
+
+            /// Has the peer closed the connection (`close_notify`)?
+            #[must_use]
+            pub fn peer_has_closed(&self) -> bool {
+                self.inner.peer_has_closed()
+            }
+
+            /// Queues `close_notify`.
+            ///
+            /// # Errors
+            ///
+            /// Failure to protect the alert.
+            pub fn close(&mut self) -> Result<()> {
+                self.inner.close().facade()
+            }
+
+            /// Updates the sending keys (TLS 1.3 `KeyUpdate`) and, if
+            /// `request_peer`, asks the peer to update its own.
+            ///
+            /// # Errors
+            ///
+            /// Handshake not finished, TLS 1.2, connection failed.
+            pub fn key_update(&mut self, request_peer: bool) -> Result<()> {
+                self.inner.key_update(request_peer).facade()
+            }
+
+            /// Negotiated protocol version (after the `ServerHello`).
+            #[must_use]
+            pub fn protocol_version(&self) -> Option<ProtocolVersion> {
+                self.inner
+                    .protocol_version()
+                    .map(ProtocolVersion::from_core)
+            }
+
+            /// Negotiated cipher suite.
+            #[must_use]
+            pub fn cipher_suite(&self) -> Option<CipherSuite> {
+                self.inner.cipher_suite().map(CipherSuite::from_core)
+            }
+
+            /// Negotiated key exchange group (`None` for a resumption
+            /// without key exchange, which OpenTLS never does).
+            #[must_use]
+            pub fn key_exchange_group(&self) -> Option<KeyExchangeGroup> {
+                self.inner
+                    .key_exchange_group()
+                    .map(KeyExchangeGroup::from_core)
+            }
+
+            /// Negotiated ALPN protocol.
+            #[must_use]
+            pub fn alpn_protocol(&self) -> Option<&[u8]> {
+                self.inner.alpn_protocol()
+            }
+
+            /// The peer's certificate chain, end entity first (empty
+            /// before verification, or when the peer sent none).
+            #[must_use]
+            pub fn peer_certificates(&self) -> Vec<Certificate> {
+                self.inner
+                    .peer_certificates()
+                    .iter()
+                    .map(|d| Certificate::from_trusted_der(d))
+                    .collect()
+            }
+
+            /// Was the session resumed from a ticket?
+            #[must_use]
+            pub fn is_resumed(&self) -> bool {
+                self.inner.is_resumed()
+            }
+
+            /// Early data (0-RTT) outcome.
+            #[must_use]
+            pub fn early_data_status(&self) -> EarlyDataStatus {
+                EarlyDataStatus::from_core(self.inner.early_data_status())
+            }
+
+            /// Derives keying material bound to this connection (RFC 8446
+            /// §7.5; TLS 1.2: RFC 5705 with the Extended Master Secret) into
+            /// `out`.
+            ///
+            /// # Errors
+            ///
+            /// Handshake not finished; reserved label; output too long.
+            pub fn export_keying_material(
+                &self,
+                label: &[u8],
+                context: Option<&[u8]>,
+                out: &mut [u8],
+            ) -> Result<()> {
+                self.inner
+                    .export_keying_material(label, context, out)
+                    .facade()
+            }
+        }
+    };
+}
+
+/// Client side of a TLS connection, without I/O.
+pub struct ClientConnection {
+    /// Connection of the TLS stack.
+    pub(crate) inner: tls_proto::client::ClientConnection,
+}
+
+impl core::fmt::Debug for ClientConnection {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ClientConnection")
+            .field("handshaking", &self.is_handshaking())
+            .finish_non_exhaustive()
+    }
+}
+
+common_api!(ClientConnection);
+
+impl ClientConnection {
+    /// Opens a connection to `server_name` and queues the `ClientHello`.
+    ///
+    /// `server_name` is a DNS name (sent as SNI and checked against the
+    /// certificate's `subjectAltName`) or an IP address (checked, never
+    /// sent).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for an
+    /// invalid server name; random generator failure.
+    pub fn new(config: &ClientConfig, server_name: &str) -> Result<Self> {
+        Self::open(config, server_name, None)
+    }
+
+    /// Like [`Self::new`], offering to resume `session` (a full handshake
+    /// takes place if the server declines, or if the session has expired
+    /// or belongs to another server name).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`].
+    pub fn resume(config: &ClientConfig, server_name: &str, session: Session) -> Result<Self> {
+        Self::open(config, server_name, Some(session))
+    }
+
+    /// Common constructor.
+    fn open(config: &ClientConfig, server_name: &str, session: Option<Session>) -> Result<Self> {
+        let inner = tls_proto::client::ClientConnection::with_session(
+            Arc::clone(&config.inner),
+            server_name,
+            session.map(|s| s.inner),
+        )
+        .facade()?;
+        Ok(Self { inner })
+    }
+
+    /// Removes the sessions (tickets) received so far, oldest first, for
+    /// later resumption with [`Self::resume`]. TLS 1.3 tickets arrive after
+    /// the handshake, with the first application data read.
+    pub fn take_sessions(&mut self) -> Vec<Session> {
+        self.inner
+            .take_sessions()
+            .into_iter()
+            .map(|inner| Session { inner })
+            .collect()
+    }
+
+    /// Queues early data (0-RTT) while resuming a session that allows it
+    /// (see [`ClientConfigBuilder::enable_early_data`](crate::ClientConfigBuilder::enable_early_data));
+    /// returns how many bytes were accepted (bounded by the server's
+    /// limit). Check [`Self::early_data_status`] after the handshake: if
+    /// it is `Rejected`, send the data again.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) when no
+    /// early data can be sent (not resuming, ticket without 0-RTT, option
+    /// not enabled, handshake too far along).
+    pub fn write_early_data(&mut self, data: &[u8]) -> Result<usize> {
+        self.inner.write_early_data(data).facade()
+    }
+
+    /// Encrypted Client Hello outcome.
+    #[must_use]
+    pub fn ech_status(&self) -> EchStatus {
+        EchStatus::from_core(self.inner.ech_status())
+    }
+
+    /// `ECHConfigList` sent back by a server that refused ECH, to retry
+    /// with a new configuration.
+    #[must_use]
+    pub fn ech_retry_configs(&self) -> Option<&[u8]> {
+        self.inner.ech_retry_configs()
+    }
+}
+
+/// Server side of a TLS connection, without I/O.
+pub struct ServerConnection {
+    /// Connection of the TLS stack.
+    pub(crate) inner: tls_proto::server::ServerConnection,
+}
+
+impl core::fmt::Debug for ServerConnection {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ServerConnection")
+            .field("handshaking", &self.is_handshaking())
+            .finish_non_exhaustive()
+    }
+}
+
+common_api!(ServerConnection);
+
+impl ServerConnection {
+    /// New connection waiting for a `ClientHello`.
+    #[must_use]
+    pub fn new(config: &ServerConfig) -> Self {
+        Self {
+            inner: tls_proto::server::ServerConnection::new(Arc::clone(&config.inner)),
+        }
+    }
+
+    /// Server name requested by the client (SNI), once the `ClientHello`
+    /// has been processed.
+    #[must_use]
+    pub fn server_name(&self) -> Option<&str> {
+        self.inner.server_name()
+    }
+
+    /// Reads accepted early data (0-RTT); returns how many bytes. Early
+    /// data may be replayed by an attacker and is not forward secret: use
+    /// it only for idempotent operations.
+    pub fn read_early_data(&mut self, buf: &mut [u8]) -> usize {
+        self.inner.read_early_data(buf)
+    }
+}
+
+/// Either side of a connection, as held by the streams.
+#[derive(Debug)]
+pub enum Connection {
+    /// Client side.
+    Client(ClientConnection),
+    /// Server side.
+    Server(ServerConnection),
+}
+
+/// Forwards a call to the side held by a [`Connection`].
+macro_rules! either {
+    ($self:expr, $c:ident => $e:expr) => {
+        match $self {
+            Connection::Client($c) => $e,
+            Connection::Server($c) => $e,
+        }
+    };
+}
+
+impl Connection {
+    /// Client side, if this is one.
+    #[must_use]
+    pub const fn as_client(&self) -> Option<&ClientConnection> {
+        match self {
+            Self::Client(c) => Some(c),
+            Self::Server(_) => None,
+        }
+    }
+
+    /// Client side, if this is one (to take sessions, for example).
+    pub const fn as_client_mut(&mut self) -> Option<&mut ClientConnection> {
+        match self {
+            Self::Client(c) => Some(c),
+            Self::Server(_) => None,
+        }
+    }
+
+    /// Server side, if this is one.
+    #[must_use]
+    pub const fn as_server(&self) -> Option<&ServerConnection> {
+        match self {
+            Self::Server(s) => Some(s),
+            Self::Client(_) => None,
+        }
+    }
+
+    /// Server side, if this is one.
+    pub const fn as_server_mut(&mut self) -> Option<&mut ServerConnection> {
+        match self {
+            Self::Server(s) => Some(s),
+            Self::Client(_) => None,
+        }
+    }
+
+    /// See [`ClientConnection::is_handshaking`].
+    #[must_use]
+    pub fn is_handshaking(&self) -> bool {
+        either!(self, c => c.is_handshaking())
+    }
+
+    /// See [`ClientConnection::protocol_version`].
+    #[must_use]
+    pub fn protocol_version(&self) -> Option<ProtocolVersion> {
+        either!(self, c => c.protocol_version())
+    }
+
+    /// See [`ClientConnection::cipher_suite`].
+    #[must_use]
+    pub fn cipher_suite(&self) -> Option<CipherSuite> {
+        either!(self, c => c.cipher_suite())
+    }
+
+    /// See [`ClientConnection::key_exchange_group`].
+    #[must_use]
+    pub fn key_exchange_group(&self) -> Option<KeyExchangeGroup> {
+        either!(self, c => c.key_exchange_group())
+    }
+
+    /// See [`ClientConnection::alpn_protocol`].
+    #[must_use]
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        either!(self, c => c.alpn_protocol())
+    }
+
+    /// See [`ClientConnection::peer_certificates`].
+    #[must_use]
+    pub fn peer_certificates(&self) -> Vec<Certificate> {
+        either!(self, c => c.peer_certificates())
+    }
+
+    /// See [`ClientConnection::is_resumed`].
+    #[must_use]
+    pub fn is_resumed(&self) -> bool {
+        either!(self, c => c.is_resumed())
+    }
+
+    /// See [`ClientConnection::export_keying_material`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ClientConnection::export_keying_material`].
+    pub fn export_keying_material(
+        &self,
+        label: &[u8],
+        context: Option<&[u8]>,
+        out: &mut [u8],
+    ) -> Result<()> {
+        either!(self, c => c.export_keying_material(label, context, out))
+    }
+
+    /// See [`ClientConnection::key_update`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ClientConnection::key_update`].
+    pub fn key_update(&mut self, request_peer: bool) -> Result<()> {
+        either!(self, c => c.key_update(request_peer))
+    }
+}
+
+/// Drives a [`Connection`] for the core's stream adapters (private type:
+/// the core trait never appears in the public API).
+pub(crate) struct Driver(pub(crate) Connection);
+
+impl tls_proto::stream::Connection for Driver {
+    fn read_tls(&mut self, data: &[u8]) -> usize {
+        either!(&mut self.0, c => c.inner.read_tls(data))
+    }
+    fn process(&mut self) -> core::result::Result<(), tls_proto::Error> {
+        either!(&mut self.0, c => c.inner.process())
+    }
+    fn wants_write(&self) -> bool {
+        either!(&self.0, c => c.inner.wants_write())
+    }
+    fn write_tls(&mut self, buf: &mut [u8]) -> usize {
+        either!(&mut self.0, c => c.inner.write_tls(buf))
+    }
+    fn send(&mut self, data: &[u8]) -> core::result::Result<(), tls_proto::Error> {
+        either!(&mut self.0, c => c.inner.send(data))
+    }
+    fn recv(&mut self, buf: &mut [u8]) -> usize {
+        either!(&mut self.0, c => c.inner.recv(buf))
+    }
+    fn is_handshaking(&self) -> bool {
+        either!(&self.0, c => c.inner.is_handshaking())
+    }
+    fn peer_has_closed(&self) -> bool {
+        either!(&self.0, c => c.inner.peer_has_closed())
+    }
+    fn close(&mut self) -> core::result::Result<(), tls_proto::Error> {
+        either!(&mut self.0, c => c.inner.close())
+    }
+    fn pending_operation(&self) -> Option<tls_proto::step::PendingOperation<'_>> {
+        either!(&self.0, c => c.inner.pending_operation())
+    }
+    fn complete_operation(
+        &mut self,
+        completion: tls_proto::step::Completion,
+    ) -> core::result::Result<(), tls_proto::Error> {
+        either!(&mut self.0, c => c.inner.complete_operation(completion))
+    }
+}

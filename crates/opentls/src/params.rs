@@ -1,0 +1,341 @@
+//! Protocol parameters: versions, cipher suites, key exchange groups.
+//!
+//! The façade's own enums, mapped one to one onto `tls-proto`'s (decisions.md
+//! §1.31: no core type in public signatures). They list only what the core
+//! negotiates: forbidden versions and algorithms (CLAUDE.md §0.2) have no
+//! variant at all.
+//!
+//! Validation: this module's tests (round trip with the core, names).
+
+use tls_proto::kx::NamedGroup;
+use tls_proto::suites::{CipherSuite as CoreSuite, ProtocolVersion as CoreVersion};
+
+/// Negotiated protocol version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum ProtocolVersion {
+    /// TLS 1.2, hardened profile (ECDHE + AEAD, Extended Master Secret,
+    /// no renegotiation; decisions.md §1.18).
+    Tls12,
+    /// TLS 1.3 (RFC 8446).
+    Tls13,
+}
+
+impl ProtocolVersion {
+    /// Conventional name (`TLSv1.3`, `TLSv1.2`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Tls12 => "TLSv1.2",
+            Self::Tls13 => "TLSv1.3",
+        }
+    }
+
+    /// Version of the core.
+    pub(crate) const fn from_core(v: CoreVersion) -> Self {
+        match v {
+            CoreVersion::Tls12 => Self::Tls12,
+            CoreVersion::Tls13 => Self::Tls13,
+        }
+    }
+}
+
+impl core::fmt::Display for ProtocolVersion {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Versions a configuration accepts.
+///
+/// TLS 1.3 only by default; the hardened TLS 1.2 profile is enabled only by
+/// choosing [`ProtocolVersions::Tls13AndHardenedTls12`] explicitly
+/// (decisions.md §1.18), downgrade protection staying active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum ProtocolVersions {
+    /// TLS 1.3 only (default).
+    #[default]
+    Tls13Only,
+    /// TLS 1.3, falling back to the hardened TLS 1.2 profile when the peer
+    /// does not support TLS 1.3.
+    Tls13AndHardenedTls12,
+}
+
+impl ProtocolVersions {
+    /// Versions of the core, the most recent first.
+    pub(crate) fn to_core(self) -> Vec<CoreVersion> {
+        match self {
+            Self::Tls13Only => vec![CoreVersion::Tls13],
+            Self::Tls13AndHardenedTls12 => vec![CoreVersion::Tls13, CoreVersion::Tls12],
+        }
+    }
+}
+
+/// Negotiated cipher suite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CipherSuite {
+    /// `TLS_AES_128_GCM_SHA256` (TLS 1.3).
+    Tls13Aes128GcmSha256,
+    /// `TLS_AES_256_GCM_SHA384` (TLS 1.3).
+    Tls13Aes256GcmSha384,
+    /// `TLS_CHACHA20_POLY1305_SHA256` (TLS 1.3).
+    Tls13ChaCha20Poly1305Sha256,
+    /// `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256` (hardened TLS 1.2).
+    EcdheEcdsaAes128GcmSha256,
+    /// `TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384` (hardened TLS 1.2).
+    EcdheEcdsaAes256GcmSha384,
+    /// `TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256` (hardened TLS 1.2).
+    EcdheEcdsaChaCha20Poly1305Sha256,
+    /// `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` (hardened TLS 1.2).
+    EcdheRsaAes128GcmSha256,
+    /// `TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384` (hardened TLS 1.2).
+    EcdheRsaAes256GcmSha384,
+    /// `TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256` (hardened TLS 1.2).
+    EcdheRsaChaCha20Poly1305Sha256,
+}
+
+impl CipherSuite {
+    /// IANA name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Tls13Aes128GcmSha256 => "TLS_AES_128_GCM_SHA256",
+            Self::Tls13Aes256GcmSha384 => "TLS_AES_256_GCM_SHA384",
+            Self::Tls13ChaCha20Poly1305Sha256 => "TLS_CHACHA20_POLY1305_SHA256",
+            Self::EcdheEcdsaAes128GcmSha256 => "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+            Self::EcdheEcdsaAes256GcmSha384 => "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+            Self::EcdheEcdsaChaCha20Poly1305Sha256 => {
+                "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"
+            }
+            Self::EcdheRsaAes128GcmSha256 => "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+            Self::EcdheRsaAes256GcmSha384 => "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+            Self::EcdheRsaChaCha20Poly1305Sha256 => "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+        }
+    }
+
+    /// IANA code point.
+    #[must_use]
+    pub const fn code(self) -> u16 {
+        self.to_core().to_u16()
+    }
+
+    /// Protocol version the suite belongs to.
+    #[must_use]
+    pub const fn version(self) -> ProtocolVersion {
+        ProtocolVersion::from_core(self.to_core().version())
+    }
+
+    /// Suite of the core.
+    pub(crate) const fn from_core(s: CoreSuite) -> Self {
+        match s {
+            CoreSuite::Tls13Aes128GcmSha256 => Self::Tls13Aes128GcmSha256,
+            CoreSuite::Tls13Aes256GcmSha384 => Self::Tls13Aes256GcmSha384,
+            CoreSuite::Tls13ChaCha20Poly1305Sha256 => Self::Tls13ChaCha20Poly1305Sha256,
+            CoreSuite::EcdheEcdsaAes128GcmSha256 => Self::EcdheEcdsaAes128GcmSha256,
+            CoreSuite::EcdheEcdsaAes256GcmSha384 => Self::EcdheEcdsaAes256GcmSha384,
+            CoreSuite::EcdheEcdsaChaCha20Poly1305Sha256 => Self::EcdheEcdsaChaCha20Poly1305Sha256,
+            CoreSuite::EcdheRsaAes128GcmSha256 => Self::EcdheRsaAes128GcmSha256,
+            CoreSuite::EcdheRsaAes256GcmSha384 => Self::EcdheRsaAes256GcmSha384,
+            CoreSuite::EcdheRsaChaCha20Poly1305Sha256 => Self::EcdheRsaChaCha20Poly1305Sha256,
+        }
+    }
+
+    /// Suite of the core.
+    const fn to_core(self) -> CoreSuite {
+        match self {
+            Self::Tls13Aes128GcmSha256 => CoreSuite::Tls13Aes128GcmSha256,
+            Self::Tls13Aes256GcmSha384 => CoreSuite::Tls13Aes256GcmSha384,
+            Self::Tls13ChaCha20Poly1305Sha256 => CoreSuite::Tls13ChaCha20Poly1305Sha256,
+            Self::EcdheEcdsaAes128GcmSha256 => CoreSuite::EcdheEcdsaAes128GcmSha256,
+            Self::EcdheEcdsaAes256GcmSha384 => CoreSuite::EcdheEcdsaAes256GcmSha384,
+            Self::EcdheEcdsaChaCha20Poly1305Sha256 => CoreSuite::EcdheEcdsaChaCha20Poly1305Sha256,
+            Self::EcdheRsaAes128GcmSha256 => CoreSuite::EcdheRsaAes128GcmSha256,
+            Self::EcdheRsaAes256GcmSha384 => CoreSuite::EcdheRsaAes256GcmSha384,
+            Self::EcdheRsaChaCha20Poly1305Sha256 => CoreSuite::EcdheRsaChaCha20Poly1305Sha256,
+        }
+    }
+}
+
+impl core::fmt::Display for CipherSuite {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Key exchange group (TLS `NamedGroup`).
+///
+/// Default preference of the core: hybrid post-quantum groups first
+/// (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`), then
+/// `X25519`, `secp256r1`, `secp384r1`, `X448`. Pure ML-KEM groups and
+/// `MLKEM1024X448` are used only when configured. Post-quantum groups are
+/// never used with TLS 1.2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum KeyExchangeGroup {
+    /// `X25519MLKEM768` (hybrid, default first choice).
+    X25519MlKem768,
+    /// `SecP256r1MLKEM768` (hybrid).
+    SecP256r1MlKem768,
+    /// `SecP384r1MLKEM1024` (hybrid).
+    SecP384r1MlKem1024,
+    /// `MLKEM1024X448` (hybrid; OpenTLS addition, decisions.md §1.30).
+    MlKem1024X448,
+    /// `MLKEM512` (pure ML-KEM).
+    MlKem512,
+    /// `MLKEM768` (pure ML-KEM).
+    MlKem768,
+    /// `MLKEM1024` (pure ML-KEM).
+    MlKem1024,
+    /// `x25519` (classical).
+    X25519,
+    /// `x448` (classical).
+    X448,
+    /// `secp256r1` (classical).
+    Secp256r1,
+    /// `secp384r1` (classical).
+    Secp384r1,
+}
+
+impl KeyExchangeGroup {
+    /// Default preference list of the core, best first.
+    #[must_use]
+    pub fn defaults() -> Vec<Self> {
+        NamedGroup::DEFAULT
+            .into_iter()
+            .map(Self::from_core)
+            .collect()
+    }
+
+    /// Name as used by OpenSSL group lists (`X25519MLKEM768`, `x25519`…).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::X25519MlKem768 => "X25519MLKEM768",
+            Self::SecP256r1MlKem768 => "SecP256r1MLKEM768",
+            Self::SecP384r1MlKem1024 => "SecP384r1MLKEM1024",
+            Self::MlKem1024X448 => "MLKEM1024X448",
+            Self::MlKem512 => "MLKEM512",
+            Self::MlKem768 => "MLKEM768",
+            Self::MlKem1024 => "MLKEM1024",
+            Self::X25519 => "x25519",
+            Self::X448 => "x448",
+            Self::Secp256r1 => "secp256r1",
+            Self::Secp384r1 => "secp384r1",
+        }
+    }
+
+    /// IANA code point.
+    #[must_use]
+    pub const fn code(self) -> u16 {
+        self.to_core().to_u16()
+    }
+
+    /// Post-quantum group (hybrid or pure ML-KEM)?
+    #[must_use]
+    pub const fn is_post_quantum(self) -> bool {
+        self.to_core().is_hybrid()
+    }
+
+    /// Group of the core.
+    pub(crate) const fn from_core(g: NamedGroup) -> Self {
+        match g {
+            NamedGroup::X25519MlKem768 => Self::X25519MlKem768,
+            NamedGroup::SecP256r1MlKem768 => Self::SecP256r1MlKem768,
+            NamedGroup::SecP384r1MlKem1024 => Self::SecP384r1MlKem1024,
+            NamedGroup::MlKem1024X448 => Self::MlKem1024X448,
+            NamedGroup::MlKem512 => Self::MlKem512,
+            NamedGroup::MlKem768 => Self::MlKem768,
+            NamedGroup::MlKem1024 => Self::MlKem1024,
+            NamedGroup::X25519 => Self::X25519,
+            NamedGroup::X448 => Self::X448,
+            NamedGroup::Secp256r1 => Self::Secp256r1,
+            NamedGroup::Secp384r1 => Self::Secp384r1,
+        }
+    }
+
+    /// Group of the core.
+    pub(crate) const fn to_core(self) -> NamedGroup {
+        match self {
+            Self::X25519MlKem768 => NamedGroup::X25519MlKem768,
+            Self::SecP256r1MlKem768 => NamedGroup::SecP256r1MlKem768,
+            Self::SecP384r1MlKem1024 => NamedGroup::SecP384r1MlKem1024,
+            Self::MlKem1024X448 => NamedGroup::MlKem1024X448,
+            Self::MlKem512 => NamedGroup::MlKem512,
+            Self::MlKem768 => NamedGroup::MlKem768,
+            Self::MlKem1024 => NamedGroup::MlKem1024,
+            Self::X25519 => NamedGroup::X25519,
+            Self::X448 => NamedGroup::X448,
+            Self::Secp256r1 => NamedGroup::Secp256r1,
+            Self::Secp384r1 => NamedGroup::Secp384r1,
+        }
+    }
+}
+
+impl core::fmt::Display for KeyExchangeGroup {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groups_round_trip() {
+        for g in NamedGroup::DEFAULT.into_iter().chain([
+            NamedGroup::MlKem512,
+            NamedGroup::MlKem768,
+            NamedGroup::MlKem1024,
+            NamedGroup::MlKem1024X448,
+        ]) {
+            let own = KeyExchangeGroup::from_core(g);
+            assert_eq!(own.to_core(), g);
+            assert_eq!(own.code(), g.to_u16());
+        }
+        assert_eq!(
+            KeyExchangeGroup::defaults().first(),
+            Some(&KeyExchangeGroup::X25519MlKem768)
+        );
+        assert!(KeyExchangeGroup::MlKem768.is_post_quantum());
+        assert!(!KeyExchangeGroup::X25519.is_post_quantum());
+        assert_eq!(
+            KeyExchangeGroup::X25519MlKem768.to_string(),
+            "X25519MLKEM768"
+        );
+    }
+
+    #[test]
+    fn suites_round_trip() {
+        for s in CoreSuite::TLS13.into_iter().chain(CoreSuite::TLS12) {
+            let own = CipherSuite::from_core(s);
+            assert_eq!(own.to_core(), s);
+            assert_eq!(own.code(), s.to_u16());
+        }
+        assert_eq!(CipherSuite::Tls13Aes128GcmSha256.code(), 0x1301);
+        assert_eq!(
+            CipherSuite::EcdheRsaAes128GcmSha256.version(),
+            ProtocolVersion::Tls12
+        );
+        assert_eq!(
+            CipherSuite::Tls13ChaCha20Poly1305Sha256.to_string(),
+            "TLS_CHACHA20_POLY1305_SHA256"
+        );
+    }
+
+    #[test]
+    fn versions_default_to_tls13_only() {
+        assert_eq!(ProtocolVersions::default(), ProtocolVersions::Tls13Only);
+        assert_eq!(
+            ProtocolVersions::default().to_core(),
+            vec![CoreVersion::Tls13]
+        );
+        assert_eq!(
+            ProtocolVersions::Tls13AndHardenedTls12.to_core(),
+            vec![CoreVersion::Tls13, CoreVersion::Tls12]
+        );
+        assert_eq!(ProtocolVersion::Tls13.to_string(), "TLSv1.3");
+    }
+}

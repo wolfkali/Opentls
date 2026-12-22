@@ -7,6 +7,7 @@ members = [
     "crates/tls-proto",
     "crates/compat-openssl",
     "crates/cli",
+    "crates/opentls",
 ]
 
 [workspace.package]

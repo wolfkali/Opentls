@@ -73,7 +73,8 @@ Strictly acyclic dependencies; no blocking network I/O and no global lock in the
 ```text
 ┌──────────────────────────────────────────────────────────────┐
 │                 Applications & administration                │
-│        [ cli (`opentls`) ]       [ compat-openssl (C ABI) ]  │
+│  [ cli (`opentls`) ]  [ compat-openssl (C ABI) ]  [ opentls ]│
+│                                         (native Rust API)    │
 └──────────┬───────────────────────────────┬───────────────────┘
            │                               ▼
            │             ┌───────────────────────────────────┐
@@ -106,6 +107,7 @@ Strictly acyclic dependencies; no blocking network I/O and no global lock in the
 | **`pki-x509`** | X.509 v3 parsing and issuance, PKCS#10, chain validation, BasicConstraints / KeyUsage / EKU / NameConstraints, strict SAN matching (RFC 9525, no CN fallback), CRL v2, local OCSP. |
 | **`tls-proto`** | Sans-I/O TLS 1.3 and DTLS 1.3 written from scratch: 1-RTT, HRR, key update, tickets / PSK, opt-in 0-RTT with anti-replay, post-handshake auth, ECH, mTLS, ALPN, OCSP stapling, exporters, QUIC-TLS interface (RFC 9001 §4/§8, no QUIC transport); hardened TLS 1.2 / DTLS 1.2 on request. |
 | **`compat-openssl`** | Thin C ABI layer (`libcrypto.so.4`, `libssl.so.4`): pointer and length validation, `catch_unwind` at every entry point, no cryptographic or parsing logic of its own. |
+| **`opentls`** | Native Rust API (decisions.md §1.31, `docs/specs/opentls-api.md`): a thin semver façade over the core crates, own types only. `ClientConfig` / `ServerConfig` builders, `TlsStream` (blocking), `AsyncTlsStream` (no executor dependency), I/O-free connections, identities (PEM, DER, encrypted PKCS#8), trust anchors, chain verification. Never depends on `compat-openssl`. |
 | **`cli`** | `opentls` tool: `genpkey`, `pkey`, `pkcs8`, `req`, `x509`, `pkcs12`, `dgst`, `paseto` (`enc` is refused, decisions.md §1.26). |
 
 ---
@@ -114,7 +116,7 @@ Strictly acyclic dependencies; no blocking network I/O and no global lock in the
 
 Enforced by lints, scripts and review (`CLAUDE.md` §0):
 
-- **`unsafe` policy.** `#![forbid(unsafe_code)]` in `formats-store`, `pki-x509`, `tls-proto` and `cli` (cannot be overridden). `crypto-core` uses `#![deny(unsafe_code)]`, which *can* be locally overridden: `#[allow(unsafe_code)]` appears only on the audited `arch/` (SIMD intrinsics) and `sys/` (system calls, locked memory, wiping) modules. `compat-openssl` is the only other crate with `unsafe`. Every `unsafe` block carries a `// SAFETY:` justification.
+- **`unsafe` policy.** `#![forbid(unsafe_code)]` in `formats-store`, `pki-x509`, `tls-proto`, `opentls` and `cli` (cannot be overridden). `crypto-core` uses `#![deny(unsafe_code)]`, which *can* be locally overridden: `#[allow(unsafe_code)]` appears only on the audited `arch/` (SIMD intrinsics) and `sys/` (system calls, locked memory, wiping) modules. `compat-openssl` is the only other crate with `unsafe`. Every `unsafe` block carries a `// SAFETY:` justification.
 - **No panics in production code.** `unwrap`, `expect`, `panic!`, `todo!`, `unimplemented!` and unchecked indexing are denied by Clippy (`unwrap_used`, `expect_used`, `indexing_slicing`, `panic`).
 - **Panic-safe C boundary.** Every `extern "C"` function runs inside `ffi::guard` (`catch_unwind`), checked by `scripts/check-ffi-guard.py`.
 - **Constant time.** MAC / tag / signature comparisons and secret-dependent operations use constant-time code; measured with dudect (below).
@@ -253,6 +255,7 @@ Everything runs from the repository root. Durations were measured on the machine
 | :--- | :--- | :--- | :--- |
 | `cargo test --workspace` | unit and integration tests of every crate (698 tests), including the differential oracles | `openssl` 4.0, Python `cryptography`, Go (missing oracles are skipped) | 7 min |
 | `cargo test --workspace --release` | same, in release | same | ~10 min |
+| `cargo test -p opentls` | native Rust API: loopback client ↔ server (I/O-free, TCP, async), failures by category, resumption, 0-RTT, ECH, interop with `openssl s_server` / `s_client`; `cargo run -p opentls --example server` / `--example client` run against each other | `openssl` 4.0 for interop (skipped otherwise) | ~5 s |
 | `scripts/verify-math.sh` | mathematical proofs, including the full-domain ones (2³² and 3 × 2³²) ignored by default | — | 21 s + build |
 | `scripts/ct-audit.sh [section]` | constant-time audit (dudect): harness controls, internal ML-KEM / ML-DSA / RSA-OAEP probes, 25 API sections | quiet machine (load < 1.5) | 35 s + build |
 | `python3 -I scripts/bench_vs_openssl.py [filter]` | performance against `openssl speed` | `openssl` 4.0 | ~4 min |
@@ -307,9 +310,9 @@ One reproducible `.rpm` and one `.deb` (`scripts/build-packages.sh`, output in `
 
 ## Documentation
 
-- `docs/specs/decisions.md`: recorded technical and security decisions (§1.1 – §1.30), including the v1 / v2 / v3 roadmap (§1.27) and the v1 targets (§1.28).
+- `docs/specs/decisions.md`: recorded technical and security decisions (§1.1 – §1.31), including the v1 / v2 / v3 roadmap (§1.27) and the v1 targets (§1.28).
 - `docs/specs/socle-actif.md`: the active set of primitives and formats.
-- `docs/specs/*.md`: per-crate specifications (`crypto-core`, `formats-store`, `pki-x509`, `tls-proto`, `cli`, `compat-openssl`).
+- `docs/specs/*.md`: per-crate specifications (`crypto-core`, `formats-store`, `pki-x509`, `tls-proto`, `cli`, `compat-openssl`) and the native Rust API (`opentls-api.md`).
 - `docs/compat-openssl-abi.md`: exported symbols, behaviour and every deviation from OpenSSL 4.0.4.
 - `docs/performance-x86_64.md`: hardware acceleration report, full benchmark tables and how to reproduce them.
 - `docs/packaging.md`: packages, coexistence and installation layout.

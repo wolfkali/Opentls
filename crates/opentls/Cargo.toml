@@ -1,0 +1,20 @@
+[package]
+name = "opentls"
+description = "OpenTLS — native Rust API: TLS 1.3 client and server, identities, trust anchors and chain verification"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+# Thin semver façade over the core crates (decisions.md §1.31): never
+# depends on compat-openssl nor cli; no third-party dependency (§1.3).
+[dependencies]
+crypto-core = { path = "../crypto-core" }
+formats-store = { path = "../formats-store" }
+pki-x509 = { path = "../pki-x509" }
+tls-proto = { path = "../tls-proto" }
+
+[lints]
+workspace = true

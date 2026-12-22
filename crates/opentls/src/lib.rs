@@ -1,0 +1,127 @@
+//! # opentls
+//!
+//! The native Rust API of OpenTLS (decisions.md §1.31): TLS 1.3 clients and
+//! servers (hardened TLS 1.2 on explicit request), identities, trust anchors
+//! and certificate chain verification, with strong types and one error type.
+//!
+//! This crate is a thin façade: the protocol, PKI and cryptography live in
+//! the OpenTLS core crates (`tls-proto`, `pki-x509`, `formats-store`,
+//! `crypto-core`), written in Rust without third-party dependencies and
+//! without `unsafe` outside audited `crypto-core` modules. Their policy
+//! applies unchanged: TLS 1.3 by default, post-quantum hybrid key exchange
+//! first, no legacy algorithm (MD5, SHA-1 signatures, RSA key exchange, CBC,
+//! TLS 1.1 and older…), the peer's chain always verified with the RFC 9525
+//! host name rules. No option relaxes it.
+//!
+//! ## Quick start: client
+//!
+//! ```no_run
+//! use std::io::{Read, Write};
+//! use std::net::TcpStream;
+//!
+//! fn main() -> opentls::Result<()> {
+//!     let anchors = opentls::TrustAnchors::from_pem_file("ca.pem")?;
+//!     let config = opentls::ClientConfig::builder()
+//!         .trust_anchors(anchors)
+//!         .alpn_protocols(["http/1.1"])
+//!         .build()?;
+//!     let tcp = TcpStream::connect("example.org:443")?;
+//!     let mut tls = opentls::TlsStream::connect(&config, "example.org", tcp)?;
+//!     tls.write_all(b"GET / HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n")?;
+//!     let mut response = Vec::new();
+//!     tls.read_to_end(&mut response)?;
+//!     println!("{:?}", tls.connection().protocol_version());
+//!     Ok(())
+//! }
+//! ```
+//!
+//! ## Quick start: server
+//!
+//! ```no_run
+//! use std::io::{Read, Write};
+//! use std::net::TcpListener;
+//!
+//! fn main() -> opentls::Result<()> {
+//!     let identity = opentls::Identity::from_pem_files("chain.pem", "key.pem", None)?;
+//!     let config = opentls::ServerConfig::builder(identity)
+//!         .alpn_protocols(["http/1.1"])
+//!         .session_tickets(true)
+//!         .build()?;
+//!     let listener = TcpListener::bind("127.0.0.1:8443")?;
+//!     for tcp in listener.incoming() {
+//!         let mut tls = opentls::TlsStream::accept(&config, tcp?)?;
+//!         let mut buf = [0u8; 1024];
+//!         let n = tls.read(&mut buf)?;
+//!         tls.write_all(&buf[..n])?;
+//!         tls.shutdown()?;
+//!     }
+//!     Ok(())
+//! }
+//! ```
+//!
+//! ## Organisation
+//!
+//! - [`ClientConfig`], [`ServerConfig`] and their builders: immutable,
+//!   shared configurations.
+//! - [`TrustAnchors`], [`Identity`], [`Certificate`]: PKI inputs (PEM, DER,
+//!   PKCS#8 including PBES2-encrypted keys).
+//! - [`TlsStream`] (blocking, `std::io`), [`AsyncTlsStream`] (`Poll` based,
+//!   no executor dependency), [`ClientConnection`] / [`ServerConnection`]
+//!   (I/O-free core for event loops and custom transports).
+//! - [`verify`]: chain and host name verification outside TLS.
+//! - [`Error`], [`ErrorKind`], [`Result`]: the single error type.
+//!
+//! ## Stability
+//!
+//! The public API follows semver. Public enums that may grow are
+//! `#[non_exhaustive]`; no type of the internal crates appears in a public
+//! signature (`docs/specs/opentls-api.md`). Features that need a new API
+//! are added here first, each by its own decision (decisions.md §1.31).
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+mod config;
+mod conn;
+mod error;
+mod params;
+mod pki;
+mod stream;
+pub mod verify;
+
+pub use config::{
+    ClientAuth, ClientConfig, ClientConfigBuilder, EchKey, ServerConfig, ServerConfigBuilder,
+};
+pub use conn::{
+    ClientConnection, Connection, EarlyDataStatus, EchStatus, ServerConnection, Session,
+};
+pub use error::{CertificateError, Error, ErrorKind, Result};
+pub use params::{CipherSuite, KeyExchangeGroup, ProtocolVersion, ProtocolVersions};
+pub use pki::{Certificate, Identity, TrustAnchors};
+pub use stream::{AsyncTlsStream, AsyncTransport, TlsStream};
+
+#[cfg(test)]
+mod tests {
+    /// Compiles only for `Send + Sync` types.
+    fn send_sync<T: Send + Sync>() {}
+
+    /// Configurations, identities and connections can move between threads;
+    /// configurations are shared.
+    #[test]
+    fn public_types_are_send_and_sync() {
+        send_sync::<crate::ClientConfig>();
+        send_sync::<crate::ServerConfig>();
+        send_sync::<crate::Identity>();
+        send_sync::<crate::TrustAnchors>();
+        send_sync::<crate::Certificate>();
+        send_sync::<crate::EchKey>();
+        send_sync::<crate::Error>();
+        send_sync::<crate::Session>();
+        send_sync::<crate::ClientConnection>();
+        send_sync::<crate::ServerConnection>();
+        send::<crate::TlsStream<std::net::TcpStream>>();
+    }
+
+    /// Compiles only for `Send` types.
+    fn send<T: Send>() {}
+}
