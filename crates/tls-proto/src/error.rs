@@ -10,6 +10,35 @@
 use crate::alert::AlertDescription;
 use core::fmt;
 
+/// Reason why a peer certificate chain was refused locally (carried by
+/// [`Error::Certificate`], whose alert stays the one of RFC 8446 §6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CertificateError {
+    /// No path to a trust anchor (`unknown_ca`).
+    UnknownIssuer,
+    /// A certificate of the chain is expired or not yet valid
+    /// (`certificate_expired`).
+    Expired,
+    /// A certificate of the chain is revoked (`certificate_revoked`).
+    Revoked,
+    /// The end-entity certificate does not carry the expected server name
+    /// (RFC 9525, `subjectAltName` only; `bad_certificate`).
+    NameMismatch,
+    /// Key usage, extended key usage or basic constraints forbid this use
+    /// (`unsupported_certificate`).
+    BadUsage,
+    /// Missing or unusable stapled OCSP response
+    /// (`bad_certificate_status_response`).
+    BadStatusResponse,
+    /// A client certificate was required but none was presented
+    /// (`certificate_required`).
+    Required,
+    /// Any other defect (unreadable certificate, bad signature, path length
+    /// exceeded…; `bad_certificate`).
+    Invalid,
+}
+
 /// Error returned by the TLS stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -34,11 +63,24 @@ pub enum Error {
         /// Reason for the refusal.
         reason: &'static str,
     },
+    /// The peer's certificate chain (or its absence) was refused locally;
+    /// the connection ends with the fatal alert `alert`.
+    Certificate {
+        /// Alert to send (`bad_certificate`, `unknown_ca`, …).
+        alert: AlertDescription,
+        /// Typed reason of the refusal.
+        error: CertificateError,
+        /// Explanation (constant).
+        reason: &'static str,
+    },
     /// Failure of a `crypto-core` primitive (alert `internal_error`).
     Crypto(crypto_core::Error),
     /// Invalid parameter supplied by the application (no alert: the
     /// fault is local and the connection has not started).
     InvalidConfig(&'static str),
+    /// The private key does not match the end-entity certificate's public
+    /// key (OpenSSL's `KEY_VALUES_MISMATCH`; no alert, local fault).
+    KeyMismatch,
     /// The connection is closed or has already failed.
     ConnectionClosed,
 }
@@ -68,6 +110,29 @@ impl Error {
         Self::protocol(AlertDescription::UnexpectedMessage, reason)
     }
 
+    /// Refused peer certificate: alert `alert`, typed reason `error`.
+    #[must_use]
+    pub const fn certificate(
+        alert: AlertDescription,
+        error: CertificateError,
+        reason: &'static str,
+    ) -> Self {
+        Self::Certificate {
+            alert,
+            error,
+            reason,
+        }
+    }
+
+    /// Typed reason of a refused peer certificate, if this is one.
+    #[must_use]
+    pub const fn certificate_error(&self) -> Option<CertificateError> {
+        match self {
+            Self::Certificate { error, .. } => Some(*error),
+            _ => None,
+        }
+    }
+
     /// Internal error (`internal_error`).
     #[must_use]
     pub const fn internal(reason: &'static str) -> Self {
@@ -78,9 +143,14 @@ impl Error {
     #[must_use]
     pub const fn alert(&self) -> Option<AlertDescription> {
         match self {
-            Self::Protocol { alert, .. } | Self::Prohibited { alert, .. } => Some(*alert),
+            Self::Protocol { alert, .. }
+            | Self::Prohibited { alert, .. }
+            | Self::Certificate { alert, .. } => Some(*alert),
             Self::Crypto(_) => Some(AlertDescription::InternalError),
-            Self::AlertReceived(_) | Self::InvalidConfig(_) | Self::ConnectionClosed => None,
+            Self::AlertReceived(_)
+            | Self::InvalidConfig(_)
+            | Self::KeyMismatch
+            | Self::ConnectionClosed => None,
         }
     }
 }
@@ -94,13 +164,19 @@ impl From<crypto_core::Error> for Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Protocol { alert, reason } => write!(f, "TLS: {reason} (alert {alert:?})"),
+            Self::Protocol { alert, reason } | Self::Certificate { alert, reason, .. } => {
+                write!(f, "TLS: {reason} (alert {alert:?})")
+            }
             Self::AlertReceived(a) => write!(f, "TLS: fatal alert received from the peer ({a:?})"),
             Self::Prohibited { what, reason, .. } => {
                 write!(f, "TLS: {what} refused by the OpenTLS policy: {reason}")
             }
             Self::Crypto(e) => write!(f, "TLS: cryptographic failure: {e}"),
             Self::InvalidConfig(m) => write!(f, "TLS: invalid configuration: {m}"),
+            Self::KeyMismatch => write!(
+                f,
+                "TLS: invalid configuration: the private key does not match the certificate"
+            ),
             Self::ConnectionClosed => write!(f, "TLS: connection closed"),
         }
     }
@@ -124,5 +200,18 @@ mod tests {
         );
         assert_eq!(Error::ConnectionClosed.alert(), None);
         assert!(Error::illegal("champ").to_string().contains("champ"));
+        let e = Error::certificate(
+            AlertDescription::BadCertificate,
+            CertificateError::NameMismatch,
+            "name",
+        );
+        assert_eq!(e.alert(), Some(AlertDescription::BadCertificate));
+        assert_eq!(e.certificate_error(), Some(CertificateError::NameMismatch));
+        assert_eq!(
+            e.to_string(),
+            Error::protocol(AlertDescription::BadCertificate, "name").to_string()
+        );
+        assert_eq!(Error::decode("x").certificate_error(), None);
+        assert_eq!(Error::KeyMismatch.alert(), None);
     }
 }

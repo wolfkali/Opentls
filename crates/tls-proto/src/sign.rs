@@ -15,7 +15,7 @@
 use crate::Error;
 use crate::sigs::SignatureScheme;
 use crate::step::Step;
-use formats_store::key::PrivateKey;
+use formats_store::key::{PrivateKey, PublicKey};
 use std::sync::Arc;
 
 /// Handshake signing key.
@@ -29,6 +29,14 @@ pub trait SigningKey: Send + Sync {
     ///
     /// Signing error (alert `internal_error`).
     fn sign(&self, scheme: SignatureScheme, message: &[u8]) -> Result<Step<Vec<u8>>, Error>;
+
+    /// Public key of the signing key, when it is known locally: lets
+    /// [`CertifiedKey::new`] check that the key is the certificate's (as
+    /// OpenSSL's `X509_check_private_key` does). Default `None` (external
+    /// key, HSM): only the key family is checked then.
+    fn public_key(&self) -> Option<PublicKey> {
+        None
+    }
 }
 
 /// In-memory private key.
@@ -77,6 +85,10 @@ impl SigningKey for LocalSigningKey {
             .map(Step::Ready)
             .map_err(|_| Error::internal("signing failed"))
     }
+
+    fn public_key(&self) -> Option<PublicKey> {
+        Some(self.key.public_key())
+    }
 }
 
 /// Certificate chain and associated key.
@@ -102,7 +114,10 @@ impl CertifiedKey {
     ///
     /// [`Error::InvalidConfig`] for an empty chain, an unreadable
     /// certificate or a key none of whose schemes suits the certificate's
-    /// public key.
+    /// public key; [`Error::KeyMismatch`] when the key's public key
+    /// ([`SigningKey::public_key`], if known) differs from the end-entity
+    /// certificate's `subjectPublicKey` (OpenSSL's
+    /// `X509_check_private_key`, `KEY_VALUES_MISMATCH`).
     pub fn new(chain: Vec<Vec<u8>>, key: Arc<dyn SigningKey>) -> Result<Self, Error> {
         let leaf = chain
             .first()
@@ -116,6 +131,16 @@ impl CertifiedKey {
             return Err(Error::InvalidConfig(
                 "the key does not match the certificate",
             ));
+        }
+        if let Some(own) = key.public_key() {
+            // Public values only: an ordinary comparison is enough.
+            let same = matches!(
+                (public.key_bytes(), own.key_bytes()),
+                (Ok(a), Ok(b)) if a == b
+            );
+            if !same {
+                return Err(Error::KeyMismatch);
+            }
         }
         Ok(Self {
             chain,

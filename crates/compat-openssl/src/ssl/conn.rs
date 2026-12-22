@@ -869,6 +869,10 @@ impl SigningKey for RestrictedKey {
         }
         self.inner.sign(scheme, message)
     }
+
+    fn public_key(&self) -> Option<formats_store::key::PublicKey> {
+        self.inner.public_key()
+    }
 }
 
 /// `X509_STORE_CTX` application data index where libssl stores the verified

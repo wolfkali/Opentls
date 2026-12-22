@@ -26,6 +26,7 @@
 
 use crate::Error;
 use crate::alert::AlertDescription;
+use crate::error::CertificateError;
 use crate::sigs::{SignatureScheme, verify_with_certificate, verify_with_certificate_tls12};
 use crate::step::Step;
 use pki_x509::X509;
@@ -284,7 +285,13 @@ impl WebPkiVerifier {
         purpose: Purpose,
         ocsp: Option<&[u8]>,
     ) -> Result<(), Error> {
-        let bad = |_| Error::protocol(AlertDescription::BadCertificate, "unreadable certificate");
+        let bad = |_| {
+            Error::certificate(
+                AlertDescription::BadCertificate,
+                CertificateError::Invalid,
+                "unreadable certificate",
+            )
+        };
         let leaf = X509::from_der(end_entity.to_vec()).map_err(bad)?;
         let untrusted = intermediates
             .iter()
@@ -295,8 +302,9 @@ impl WebPkiVerifier {
         params.purpose = Some(purpose);
         if let Some(der) = ocsp {
             let resp = pki_x509::ocsp::OcspResponse::from_der(der.to_vec()).map_err(|_| {
-                Error::protocol(
+                Error::certificate(
                     AlertDescription::BadCertificateStatusResponse,
+                    CertificateError::BadStatusResponse,
                     "unreadable stapled OCSP response",
                 )
             })?;
@@ -317,13 +325,15 @@ impl WebPkiVerifier {
             // unusable response (RFC 8446 §4.4.2.1, RFC 6066 §8).
             Some(der) if outcome.error == VerifyError::OCSP_VERIFY_FAILED => {
                 if stapled_revoked(der, &leaf) {
-                    Err(Error::protocol(
+                    Err(Error::certificate(
                         AlertDescription::CertificateRevoked,
+                        CertificateError::Revoked,
                         "certificate revoked (stapled OCSP response)",
                     ))
                 } else {
-                    Err(Error::protocol(
+                    Err(Error::certificate(
                         AlertDescription::BadCertificateStatusResponse,
+                        CertificateError::BadStatusResponse,
                         "stapled OCSP response unusable",
                     ))
                 }
@@ -367,20 +377,27 @@ pub(crate) fn check_must_staple(
     if !requested || stapled {
         return Ok(());
     }
-    let cert = pki_x509::Certificate::parse(end_entity)
-        .map_err(|_| Error::protocol(AlertDescription::BadCertificate, "unreadable certificate"))?;
+    let cert = pki_x509::Certificate::parse(end_entity).map_err(|_| {
+        Error::certificate(
+            AlertDescription::BadCertificate,
+            CertificateError::Invalid,
+            "unreadable certificate",
+        )
+    })?;
     let Some(ext) = cert.extension(pki_x509::extension::TLS_FEATURE) else {
         return Ok(());
     };
     let features = pki_x509::extension::tls_features(ext.value).map_err(|_| {
-        Error::protocol(
+        Error::certificate(
             AlertDescription::BadCertificate,
+            CertificateError::Invalid,
             "malformed TLS Feature extension (RFC 7633)",
         )
     })?;
     if features.iter().any(|f| *f == [5u8]) {
-        return Err(Error::protocol(
+        return Err(Error::certificate(
             AlertDescription::BadCertificateStatusResponse,
+            CertificateError::BadStatusResponse,
             "must-staple certificate without a stapled OCSP response (RFC 7633)",
         ));
     }
@@ -389,35 +406,49 @@ pub(crate) fn check_must_staple(
 
 /// Alert associated with a path validation failure.
 fn chain_error(e: VerifyError) -> Error {
-    let (alert, reason) = match e {
+    let (alert, error, reason) = match e {
         VerifyError::CERT_HAS_EXPIRED | VerifyError::CERT_NOT_YET_VALID => (
             AlertDescription::CertificateExpired,
+            CertificateError::Expired,
             "certificate expired or not yet valid",
         ),
-        VerifyError::CERT_REVOKED => (AlertDescription::CertificateRevoked, "certificate revoked"),
+        VerifyError::CERT_REVOKED => (
+            AlertDescription::CertificateRevoked,
+            CertificateError::Revoked,
+            "certificate revoked",
+        ),
         VerifyError::UNABLE_TO_GET_ISSUER_CERT
         | VerifyError::UNABLE_TO_GET_ISSUER_CERT_LOCALLY
         | VerifyError::DEPTH_ZERO_SELF_SIGNED_CERT
         | VerifyError::SELF_SIGNED_CERT_IN_CHAIN
-        | VerifyError::UNABLE_TO_VERIFY_LEAF_SIGNATURE => {
-            (AlertDescription::UnknownCa, "unknown certificate authority")
-        }
+        | VerifyError::UNABLE_TO_VERIFY_LEAF_SIGNATURE => (
+            AlertDescription::UnknownCa,
+            CertificateError::UnknownIssuer,
+            "unknown certificate authority",
+        ),
         VerifyError::INVALID_PURPOSE => (
             AlertDescription::UnsupportedCertificate,
+            CertificateError::BadUsage,
             "unsuitable certificate usage",
         ),
         _ => (
             AlertDescription::BadCertificate,
+            CertificateError::Invalid,
             "invalid certificate chain",
         ),
     };
-    Error::protocol(alert, reason)
+    Error::certificate(alert, error, reason)
 }
 
 /// Does the certificate `end_entity` carry the name `name` (DNS or IP)?
 fn name_matches(end_entity: &[u8], name: &str) -> Result<bool, Error> {
-    let cert = pki_x509::Certificate::parse(end_entity)
-        .map_err(|_| Error::protocol(AlertDescription::BadCertificate, "unreadable certificate"))?;
+    let cert = pki_x509::Certificate::parse(end_entity).map_err(|_| {
+        Error::certificate(
+            AlertDescription::BadCertificate,
+            CertificateError::Invalid,
+            "unreadable certificate",
+        )
+    })?;
     Ok(match pki_x509::hostname::parse_ip(name.as_bytes()) {
         Some(ip) => pki_x509::hostname::check_ip(&cert, &ip),
         None => pki_x509::hostname::check_dns(&cert, name.as_bytes(), 0).is_some(),
@@ -436,8 +467,9 @@ impl ServerCertVerifier for WebPkiVerifier {
         if name_matches(end_entity, server_name)? {
             Ok(Step::Ready(()))
         } else {
-            Err(Error::protocol(
+            Err(Error::certificate(
                 AlertDescription::BadCertificate,
+                CertificateError::NameMismatch,
                 "the certificate does not match the server name",
             ))
         }

@@ -585,7 +585,12 @@ impl ServerConnection {
         let Some((leaf, rest)) = cert.certs.split_first() else {
             if verifier.mandatory() {
                 // TLS 1.2 has no certificate_required alert.
-                return Err(no_common("client certificate required"));
+                // `handshake_failure` (RFC 5246 §7.4.6), typed reason kept.
+                return Err(Error::certificate(
+                    AlertDescription::HandshakeFailure,
+                    crate::CertificateError::Required,
+                    "client certificate required",
+                ));
             }
             h.transcript.raw = None;
             return Ok(State12::KeyExchange(h));

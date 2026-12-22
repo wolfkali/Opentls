@@ -322,8 +322,9 @@ impl ServerConnection {
         o.transcript.add(msg)?;
         let Some((leaf, rest)) = cert.entries.split_first() else {
             if o.verifier.mandatory() {
-                return Err(Error::protocol(
+                return Err(Error::certificate(
                     AlertDescription::CertificateRequired,
+                    crate::CertificateError::Required,
                     "client certificate required",
                 ));
             }

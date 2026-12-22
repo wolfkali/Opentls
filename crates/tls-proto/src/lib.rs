@@ -100,4 +100,4 @@ pub mod transcript;
 pub mod verify;
 
 pub use conn::{ConnectionState, EarlyDataStatus};
-pub use error::Error;
+pub use error::{CertificateError, Error};

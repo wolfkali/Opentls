@@ -10,7 +10,6 @@ mod common;
 
 use common::{Ca, Kind, pump};
 use std::sync::Arc;
-use tls_proto::Error;
 use tls_proto::alert::AlertDescription;
 use tls_proto::client::ClientConnection;
 use tls_proto::config::{ClientConfig, ServerConfig};
@@ -19,6 +18,7 @@ use tls_proto::server::ServerConnection;
 use tls_proto::sign::SingleCert;
 use tls_proto::suites::CipherSuite;
 use tls_proto::verify::WebPkiVerifier;
+use tls_proto::{CertificateError, Error};
 
 const HOST: &str = "serveur.example";
 const SERVER_AUTH: &str = "serverAuth";
@@ -248,7 +248,9 @@ fn certificate_failures() {
     let cc = ClientConfig::new(Arc::new(WebPkiVerifier::new(ca.store())));
     let sc = ServerConfig::new(Arc::new(SingleCert(cert)));
     let (_, _, rc, rs) = connect(cc.clone(), sc, HOST);
-    assert_eq!(rc.unwrap_err().alert(), Some(AlertDescription::UnknownCa));
+    let e = rc.unwrap_err();
+    assert_eq!(e.alert(), Some(AlertDescription::UnknownCa));
+    assert_eq!(e.certificate_error(), Some(CertificateError::UnknownIssuer));
     assert_eq!(
         rs.unwrap_err(),
         Error::AlertReceived(AlertDescription::UnknownCa)
@@ -256,10 +258,10 @@ fn certificate_failures() {
     // Mismatched name.
     let (cc2, sc2) = configs(&ca, Kind::P256);
     let (_, _, rc, _) = connect(cc2, sc2, "autre.example");
-    assert_eq!(
-        rc.unwrap_err().alert(),
-        Some(AlertDescription::BadCertificate)
-    );
+    let e = rc.unwrap_err();
+    // Typed reason; the alert stays `bad_certificate` (42).
+    assert_eq!(e.alert(), Some(AlertDescription::BadCertificate));
+    assert_eq!(e.certificate_error(), Some(CertificateError::NameMismatch));
     // Expired certificate.
     let (x, k) = ca.issue(
         Kind::P256,
@@ -274,15 +276,43 @@ fn certificate_failures() {
     .unwrap();
     let sc = ServerConfig::new(Arc::new(SingleCert(Arc::new(ck))));
     let (_, _, rc, _) = connect(cc.clone(), sc, HOST);
-    assert_eq!(
-        rc.unwrap_err().alert(),
-        Some(AlertDescription::CertificateExpired)
-    );
+    let e = rc.unwrap_err();
+    assert_eq!(e.alert(), Some(AlertDescription::CertificateExpired));
+    assert_eq!(e.certificate_error(), Some(CertificateError::Expired));
     // Client usage only.
     let cert = ca.certified(Kind::P256, &format!("DNS:{HOST}"), "clientAuth");
     let sc = ServerConfig::new(Arc::new(SingleCert(cert)));
     let (_, _, rc, _) = connect(cc, sc, HOST);
-    assert!(rc.is_err());
+    assert_eq!(
+        rc.unwrap_err().certificate_error(),
+        Some(CertificateError::BadUsage)
+    );
+}
+
+/// `CertifiedKey::new` refuses a key that is not the certificate's, even of
+/// the same family (OpenSSL's `X509_check_private_key`).
+#[test]
+fn certified_key_requires_the_certificate_key() {
+    let ca = Ca::new("Test CA");
+    let (x, _) = ca.issue(Kind::P256, &format!("DNS:{HOST}"), SERVER_AUTH, (-60, 3600));
+    let (_, other) = ca.issue(Kind::P256, &format!("DNS:{HOST}"), SERVER_AUTH, (-60, 3600));
+    let r = tls_proto::sign::CertifiedKey::new(
+        vec![x.der().to_vec()],
+        Arc::new(tls_proto::sign::LocalSigningKey::new(other).unwrap()),
+    );
+    assert_eq!(r.unwrap_err(), Error::KeyMismatch);
+    // Other family: still the family error.
+    let (_, ed) = ca.issue(
+        Kind::Ed25519,
+        &format!("DNS:{HOST}"),
+        SERVER_AUTH,
+        (-60, 3600),
+    );
+    let r = tls_proto::sign::CertifiedKey::new(
+        vec![x.der().to_vec()],
+        Arc::new(tls_proto::sign::LocalSigningKey::new(ed).unwrap()),
+    );
+    assert!(matches!(r, Err(Error::InvalidConfig(_))));
 }
 
 #[test]
