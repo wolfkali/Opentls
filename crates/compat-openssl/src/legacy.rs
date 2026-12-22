@@ -5,6 +5,7 @@
 //!   (coreutils `sha256sum`, libfido2): the state lives in the caller's
 //!   `SHA256_CTX`, exported and resumed through
 //!   `crypto_core::digest::Sha256State`;
+//! - one-shot `SHA384` (libunbound, loaded by wget2);
 //! - **exported and refused** (the program loads, the call fails with the
 //!   policy text): `MD5_Init` / `MD5_Update` / `MD5_Final`,
 //!   `DES_ecb_encrypt`, `DES_set_key_unchecked`, `DES_set_odd_parity`,
@@ -19,7 +20,7 @@
 
 use core::ffi::{CStr, c_int, c_uchar, c_void};
 
-use crypto_core::digest::{Sha256, Sha256State};
+use crypto_core::digest::{Sha256, Sha256State, Sha384};
 
 use crate::err::{self, lib, raise, reason};
 use crate::ffi;
@@ -202,6 +203,49 @@ pub unsafe extern "C" fn SHA256(d: *const c_uchar, n: usize, md: *mut c_uchar) -
     })
 }
 
+std::thread_local! {
+    /// Output of `SHA384(…, NULL)` (OpenSSL uses a static buffer; here one
+    /// per thread).
+    static SHA384_STATIC: core::cell::UnsafeCell<[u8; 48]> =
+        const { core::cell::UnsafeCell::new([0; 48]) };
+}
+
+/// `SHA384`: one-shot digest; `md` null: per-thread buffer (like
+/// OpenSSL 4.0.4, which returns its static buffer).
+///
+/// # Safety
+///
+/// `d`: `n` readable bytes; `md`: null or 48 writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn SHA384(d: *const c_uchar, n: usize, md: *mut c_uchar) -> *mut c_uchar {
+    ffi::guard(core::ptr::null_mut(), || {
+        // Null with `n == 0`: empty message.
+        let data = if n == 0 {
+            Some(&[][..])
+        } else {
+            // SAFETY: (a)–(c) `n` readable bytes (contract), read only during
+            // the call.
+            unsafe { ffi::bytes(d, n) }
+        };
+        let Some(data) = data else {
+            return core::ptr::null_mut();
+        };
+        let out = Sha384::digest(data);
+        let dst = if md.is_null() {
+            SHA384_STATIC.with(|b| b.get().cast::<u8>())
+        } else {
+            md
+        };
+        // SAFETY: (a)–(c) `dst`: 48 writable bytes (caller's buffer or the
+        // per-thread buffer, which lives as long as the thread).
+        if unsafe { ffi::write(dst, &out) } {
+            dst
+        } else {
+            core::ptr::null_mut()
+        }
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Refused: MD5, DES, one-shot SHA-1
 // ---------------------------------------------------------------------------
@@ -356,6 +400,23 @@ mod tests {
             assert_eq!(out, want);
             let p = SHA256(msg.as_ptr(), msg.len(), core::ptr::null_mut());
             assert_eq!(core::slice::from_raw_parts(p, 32), &want);
+        }
+    }
+
+    #[test]
+    fn sha384_one_shot() {
+        let want = Sha384::digest(b"abc");
+        assert_eq!(want.first(), Some(&0xcb));
+        unsafe {
+            let mut md = [0u8; 48];
+            let p = SHA384(b"abc".as_ptr(), 3, md.as_mut_ptr());
+            assert_eq!(p, md.as_mut_ptr());
+            assert_eq!(md, want);
+            let p = SHA384(b"abc".as_ptr(), 3, core::ptr::null_mut());
+            assert_eq!(core::slice::from_raw_parts(p, 48), &want);
+            let q = SHA384(core::ptr::null(), 0, core::ptr::null_mut());
+            assert_eq!(p, q);
+            assert_eq!(core::slice::from_raw_parts(q, 48), &Sha384::digest(b""));
         }
     }
 

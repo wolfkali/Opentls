@@ -336,7 +336,8 @@ Decision of 2026-12-21, taken by the user. It answers the open points of section
   - servers: **nginx**, **lighttpd** (`mod_openssl`), **Apache httpd** (`mod_ssl`);
   - clients: **curl** and the libraries it loads (libcurl, libldap, libssh, libfido2, libk5crypto; `git-remote-https` and `ldapsearch` follow), **Python** `ssl` and `hashlib`, coreutils **`sha256sum`**;
   - already loading: rsync, sqlcipher.
-  - Not targets: the `openssl` CLI (replaced by `opentls`), wget2 (TLS through GnuTLS).
+  - **wget** (wget2; added on 2026-12-22 at the user's request): its TLS goes through GnuTLS, but the OpenSSL symbols imported by its libraries (libunbound: `SHA384`, `SSL_get0_peername`) are exported and it gets functional cases.
+  - Not a target: the `openssl` CLI (replaced by `opentls`).
   - On 2026-12-21, 302 symbols are missing for this set (measured with `nm -D` against the Fedora 45 packages). Loading is necessary, not sufficient: each program gets functional cases in `scripts/system-integration.sh`.
 - **Forbidden mechanisms imported by these programs: exported and refused**, following the existing rule (`docs/compat-openssl-abi.md`: refused constructors stay exported, the program loads and the call fails with a readable error, never a silent fallback):
   - SRP (`SRP_*`, `SSL_*_srp_*`), renegotiation (`SSL_renegotiate`), compression (`COMP_*`, `SSL_COMP_*`, `SSL_get_current_compression` returns `NULL`);

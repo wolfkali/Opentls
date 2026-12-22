@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Integration tests of the OpenTLS libraries with REAL system programs
-# (curl, Python's `ssl` / `hashlib`, the `openssl` CLI, nginx, rsync, sqlcipher…),
+# (curl, Python's `ssl` / `hashlib`, the `openssl` CLI, nginx, wget, rsync, sqlcipher…),
 # loaded against target/opentls/libcrypto.so.4 + libssl.so.4 through
 # LD_LIBRARY_PATH, with LD_BIND_NOW=1 so that a missing symbol fails at load
 # time instead of at the first call. Fedora builds its programs with
@@ -1054,11 +1054,48 @@ other_cases() {
         can_load git-remote-https /usr/libexec/git-core/git-remote-https \
             /usr/libexec/git-core/git-remote-https
     fi
-    if have wget2; then
-        # wget2 does its TLS with GnuTLS; OpenSSL only comes through
-        # libunbound / ngtcp2.
-        can_load "wget2 (TLS by GnuTLS)" /usr/bin/wget2 wget2 --version
-    fi
+    have wget && wget_cases
+}
+
+# wget (Fedora: wget2) does its TLS with GnuTLS; OpenSSL only comes through
+# libunbound (SHA384, SSL_get0_peername) and ngtcp2, loaded with BIND_NOW:
+# every symbol they import must be exported. Host names resolve through the
+# system resolver (no DNSSEC validation by unbound: the library is only
+# loaded). Downloads from the system s_server and from the Python HTTPS
+# server under test (OpenTLS on the server side).
+wget_cases() {
+    local bin p out sl
+    bin=$(readlink -f "$(command -v wget)")
+    can_load wget "$bin" wget --version || return
+    mkdir -p "$work/wget"
+    wg() {
+        HOME=$work/wget ut timeout 20 wget --no-config --no-hsts --no-ocsp -q -O - "$@"
+    }
+    p=$(free_port)
+    s_server "$p" -cert "$pki/ec.pem" -key "$pki/ec.key"
+    out=$(wg --ca-certificate "$pki/ca.pem" "https://localhost:$p/" 2>&1)
+    grep -q 'TLSv1.3' <<< "$out" && ok "wget -> s_server HTTPS (--ca-certificate)" \
+        || fail "wget -> s_server HTTPS (--ca-certificate)" "$(tail -2 <<< "$out")"
+    out=$(wg --ca-certificate "$pki/rogue.pem" "https://localhost:$p/" 2>&1)
+    grep -q 'TLSv1.3' <<< "$out" && fail "wget refuses an unknown CA" "page downloaded" \
+        || ok "wget refuses an unknown CA"
+    stop "$SPID"
+    p=$(free_port)
+    s_server "$p" -cert "$pki/wronghost.pem" -key "$pki/wronghost.key"
+    out=$(wg --ca-certificate "$pki/ca.pem" "https://localhost:$p/" 2>&1)
+    grep -q 'TLSv1.3' <<< "$out" && fail "wget refuses a wrong host name" "page downloaded" \
+        || ok "wget refuses a wrong host name"
+    stop "$SPID"
+    have python3 || return
+    sl=$(spy -c 'import _ssl;print(_ssl.__file__)')
+    can_load "python _ssl" "$sl" python3 -I -c 'import ssl' || return
+    p=$(free_port)
+    httpsd ut "$p" ec
+    out=$(wg --ca-certificate "$pki/ca.pem" "https://localhost:$p/wget" 2>&1)
+    grep -q 'path=/wget version=TLSv1.3' <<< "$out" \
+        && ok "wget -> python server under test HTTPS" \
+        || fail "wget -> python server under test HTTPS" "$out"
+    stop "$HPID"
 }
 
 online_cases() {

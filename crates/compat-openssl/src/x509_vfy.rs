@@ -86,6 +86,10 @@ pub struct Param {
     email: Option<Vec<u8>>,
     /// Expected IP address (4 or 16 bytes).
     ip: Option<Vec<u8>>,
+    /// DNS name of the certificate that matched `host` during the last
+    /// verification (`X509_VERIFY_PARAM_get0_peername`, read by
+    /// `SSL_get0_peername`); not inherited by `param_overlay`.
+    peername: Option<Vec<u8>>,
 }
 
 impl Param {
@@ -101,6 +105,11 @@ impl Param {
     /// `X509_check_host` flags (`X509_VERIFY_PARAM_get_hostflags`).
     pub(crate) const fn hostflags(&self) -> c_uint {
         self.hostflags
+    }
+
+    /// Certificate DNS name matched by the last host check, if any.
+    pub(crate) fn peername(&self) -> Option<&[u8]> {
+        self.peername.as_deref()
     }
 
     /// Expected IP address (`X509_VERIFY_PARAM_set1_ip`; `None` clears it).
@@ -1439,12 +1448,16 @@ pub unsafe extern "C" fn X509_verify_cert(c: *mut StoreCtx) -> c_int {
         // Expected identity (RFC 9525): checked like OpenSSL's `check_id`,
         // after building the chain and before verifying the
         // signatures (first `ok` event).
+        // Certificate DNS name matching the expected host: the peer name
+        // recorded by OpenSSL's `check_hosts` (`X509_VERIFY_PARAM_get0_peername`).
+        let matched = params.host.as_ref().and_then(|h| {
+            leaf_pki
+                .cert()
+                .ok()
+                .and_then(|c| hostname::check_dns(&c, h, params.hostflags))
+        });
         let id_mismatch = leaf_pki.cert().ok().and_then(|c| {
-            if params
-                .host
-                .as_ref()
-                .is_some_and(|h| hostname::check_dns(&c, h, params.hostflags).is_none())
-            {
+            if params.host.is_some() && matched.is_none() {
                 Some(ERR_HOSTNAME_MISMATCH)
             } else if params
                 .email
@@ -1540,6 +1553,15 @@ pub unsafe extern "C" fn X509_verify_cert(c: *mut StoreCtx) -> c_int {
         cx.current_issuer = core::ptr::null_mut();
         cx.error = outcome.error.0;
         cx.error_depth = c_int::try_from(outcome.error_depth).unwrap_or(0);
+        // Like OpenSSL's `check_hosts`: reset when a host is expected, set
+        // only if the identity check ran (chain built) and a name matched.
+        if params.host.is_some() {
+            cx.param.peername = if id_checked {
+                matched.map(String::into_bytes)
+            } else {
+                None
+            };
+        }
         // Identity error: sticky if nothing has replaced it, or if the
         // verification stopped on it.
         if let Some(code) = id_error

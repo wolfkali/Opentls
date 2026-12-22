@@ -529,6 +529,9 @@ pub(crate) struct Inner {
     /// Identity expected in the certificate (`SSL_set1_dnsname`,
     /// `SSL_set1_ipaddr`, `SSL_set1_host`): text, and is it an IP address?
     verify_host: Option<(Vec<u8>, bool)>,
+    /// Certificate DNS name that matched the expected host during the last
+    /// peer verification (`SSL_get0_peername`).
+    peername: Option<CString>,
     /// Session to resume (client) and verification result of the original
     /// session.
     session_in: Option<(tls_proto::ticket::StoredSession, c_long)>,
@@ -1687,6 +1690,15 @@ impl Inner {
             }
             // SAFETY: initialized context.
             let ok = unsafe { crate::x509_vfy::X509_verify_cert(sc) };
+            // SAFETY: (a)–(c) initialized context owned by this function;
+            // the parameters it returns live as long as the context and are
+            // only read here.
+            let vp = unsafe { crate::x509_vfy::X509_STORE_CTX_get0_param(sc) };
+            // SAFETY: (a)–(c) `vp`: null or the context's parameters (above),
+            // shared borrow while the context is alive.
+            self.peername = unsafe { vp.as_ref() }
+                .and_then(crate::x509_vfy::Param::peername)
+                .and_then(|n| CString::new(n).ok());
             // SAFETY: context after verification (`SSL_get0_verified_chain`).
             unsafe { self.v1.keep_chain(sc) };
             // SAFETY: (a)–(c) the pointer arguments come unchanged from this
@@ -2066,6 +2078,7 @@ pub unsafe extern "C" fn SSL_new(ctx: *mut SslCtx) -> *mut Ssl {
                 s,
                 host: None,
                 verify_host: None,
+                peername: None,
                 session_in: None,
                 resume_verify: 0,
                 resume_offer: None,
@@ -3366,6 +3379,28 @@ pub unsafe extern "C" fn SSL_set1_host(s: *mut Ssl, name: *const c_char) -> c_in
         // for their lengths, exclusive access for the call) covers that of
         // `set_expected`.
         unsafe { set_expected(s, name, None) }
+    })
+}
+
+/// `SSL_get0_peername`: DNS name of the peer certificate that matched the
+/// expected host (`SSL_set1_host`, `SSL_set1_dnsname`, `SSL_get0_param`)
+/// during the last verification; null if none matched or no host was set.
+/// The string belongs to the connection.
+///
+/// # Safety
+///
+/// `s`: null or a valid connection.
+#[unsafe(export_name = "opentls_libssl_SSL_get0_peername")]
+pub unsafe extern "C" fn SSL_get0_peername(s: *mut Ssl) -> *const c_char {
+    crate::ffi::guard(core::ptr::null(), || {
+        // SAFETY: (a) `s`: null (gives `None`) or a live object handed out by
+        // this library (C contract), aligned by its `Box`; (b) valid for the
+        // whole object; (c) shared borrow, no write to it during the call.
+        unsafe { ssl_ref(s) }.map_or(core::ptr::null(), |s| {
+            s.peername
+                .as_ref()
+                .map_or(core::ptr::null(), |n| n.as_ptr())
+        })
     })
 }
 

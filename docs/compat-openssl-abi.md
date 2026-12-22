@@ -1044,7 +1044,7 @@ makes it a failure). State on 2026-12-18:
 | curl, git-remote-https (libcurl) | no | libcurl 79, libldap 30, libssh 47, libfido2 37, libk5crypto 5 |
 | `openssl` CLI | no | 1,045 |
 | ldapsearch, coreutils `sha256sum` (`SHA256_Init`…) | no | 30, 3 |
-| wget2 / wget | no (libunbound: 12) | TLS is done with GnuTLS anyway |
+| wget2 / wget | no (libunbound: 12) | TLS is done with GnuTLS anyway (loads since 2026-12-22, see "v1 targets: wget") |
 
 Added for this integration: `EVP_MD_do_all_provided` (lists the 8 provided
 digests of the active set), `EVP_default_properties_is_fips_enabled` (0: no
@@ -1535,3 +1535,27 @@ Not provided: `ASN1_item_digest` (listed by §1.29, but OpenTLS has no
 `OCSP_basic_sign`, `PKCS12_set_mac`, `EVP_SignFinal` are not exported, so
 they cannot receive SHA-1.
 
+
+## v1 targets: wget (wget2) through libunbound (2026-12-22)
+
+wget (Fedora: wget2, `/usr/bin/wget` → `wget2`) does its TLS with GnuTLS,
+but links `libunbound.so.8` (and `libngtcp2_crypto_ossl.so.0`), which import
+OpenSSL; with `BIND_NOW` it did not load until these two symbols were
+exported. wget is a v1 target since 2026-12-22 (decisions.md §1.28).
+
+Implemented (differential test `libssl_v1w9_wget.c`, identical to OpenSSL
+4.0.4):
+
+| Function | Symbols | Notes |
+|---|---|---|
+| SHA-384 | `SHA384` | one-shot through `crypto_core::digest::Sha384`; `SHA384(…, NULL)` returns a per-thread buffer (OpenSSL 4.0.4 returns its static buffer, so the same pointer on every call of a thread); `d` null with `n == 0` hashes the empty message |
+| peer name | `SSL_get0_peername` | DNS name **of the certificate** that matched the expected host (`SSL_set1_host`, `SSL_set1_dnsname`, or `X509_VERIFY_PARAM_set1_host` on `SSL_get0_param`) during the last peer verification, as OpenSSL's `check_hosts` / `X509_VERIFY_PARAM_move_peername`: `*.wild.example` for host `www.wild.example`, the certificate spelling for a host given in another case. `NULL` before the handshake, without an expected host, for an IP address, on a mismatch (even with `SSL_VERIFY_NONE`), when the chain is not built (untrusted certificate), on the server side and for a `NULL` connection. The string belongs to the connection |
+
+The matched name is recorded by `X509_verify_cert` in the context's
+`X509_VERIFY_PARAM` (only when the identity check runs, like OpenSSL) and
+copied into the connection after the verification of the peer chain.
+`scripts/system-integration.sh` (group `other`): wget loads, downloads over
+HTTPS from the system `openssl s_server` and from the Python HTTPS server
+running on OpenTLS (`--ca-certificate`), and refuses an unknown CA and a
+wrong host name; host names resolve through the system resolver (libunbound
+is loaded, no DNSSEC validation path is used).
