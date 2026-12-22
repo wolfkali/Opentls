@@ -206,7 +206,8 @@ pub(crate) struct ServerTicketer {
     pub(crate) stateful: bool,
     /// Ticket lifetime (s).
     pub(crate) lifetime: u32,
-    /// Context ticket key (stateless tickets without a key callback).
+    /// Context ticket keys (stateless tickets without a key callback),
+    /// rotated automatically by `tls-proto` (`SSL_CTX_new`).
     pub(crate) default: Option<Arc<AeadTicketer>>,
     /// Verification result recorded in the sessions.
     pub(crate) verify_result: core::ffi::c_long,

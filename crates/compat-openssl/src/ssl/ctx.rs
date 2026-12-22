@@ -521,6 +521,10 @@ pub(crate) unsafe fn up_ref(p: *mut SslCtx) {
     }
 }
 
+/// Rotation period of the internal ticket key of a context (s): the
+/// longest ticket lifetime, 7 days.
+const TICKET_KEY_ROTATION: u32 = 604_800;
+
 /// `SSL_CTX_new`.
 ///
 /// # Safety
@@ -541,9 +545,13 @@ pub unsafe extern "C" fn SSL_CTX_new(meth: *const SslMethod) -> *mut SslCtx {
                 );
                 return core::ptr::null_mut();
             };
-            let ticketer = AeadTicketer::new(tls_proto::ticket::DEFAULT_LIFETIME)
-                .ok()
-                .map(Arc::new);
+            // Internal ticket key, rotated automatically by `tls-proto`
+            // every 7 days (previous key kept 7 more days): longer than any
+            // session timeout (clamped to 7 days), so a ticket stays
+            // valid until its own expiry whatever `SSL_CTX_set_timeout`
+            // says. Unused once the application installs its ticket key
+            // callback (it controls the rotation then).
+            let ticketer = AeadTicketer::new(TICKET_KEY_ROTATION).ok().map(Arc::new);
             let p = ffi::into_raw(SslCtx {
                 refs: AtomicU32::new(1),
                 ex: crate::ex_data::Attached::empty(crate::ex_data::CLASS_SSL_CTX),

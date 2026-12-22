@@ -1450,6 +1450,19 @@ session DER; TLS 1.2 session identifiers).
   HKDF-SHA-256(AES key ‖ HMAC(label), salt = key name). Tickets issued by
   OpenSSL with the same key file are not accepted (full handshake) and
   conversely; servers sharing a key file must all run OpenTLS.
+- **Internal ticket key rotation** (2026-12-22): without a ticket key
+  callback, each `SSL_CTX` seals its tickets under internal keys that
+  `tls-proto` rotates automatically every 7 days, the previous key still
+  opening for 7 more days (session timeouts are clamped to 7 days, so
+  every ticket stays valid until its own expiry). OpenSSL 4.0 draws one
+  internal key per `SSL_CTX` and never rotates it (BoringSSL rotates every
+  2 days); the difference is not observable through the C ABI apart from
+  a ticket older than two periods being refused (full handshake).
+  `SSL_CTX_get_tlsext_ticket_keys` / `SSL_CTX_set_tlsext_ticket_keys`
+  (`SSL_CTRL_GET/SET_TLSEXT_TICKET_KEYS`) are not provided, so the
+  internal keys cannot be read or replaced; with a ticket key callback
+  (nginx `ssl_session_ticket_key`, Apache `SSLSessionTicketKeyFile`) the
+  internal keys are unused and the application controls the rotation.
 - `SSL_CLIENT_HELLO_RETRY` from the `ClientHello` callback and a negative
   certificate callback result (retry) abort the handshake (no suspension).
 - The message callback reports handshake messages, alerts and

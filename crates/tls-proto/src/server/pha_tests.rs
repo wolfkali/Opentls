@@ -9,9 +9,6 @@
     clippy::expect_used
 )]
 
-#[path = "../../tests/common/mod.rs"]
-mod common;
-
 use crate::Error;
 use crate::alert::AlertDescription;
 use crate::client::ClientConnection;
@@ -21,8 +18,8 @@ use crate::handshake::ext::{self, Extensions, typ};
 use crate::handshake::msgs::{Certificate, CertificateRequest, encode_key_update};
 use crate::server::ServerConnection;
 use crate::sign::SingleCert;
+use crate::test_common::{Ca, Kind, pump};
 use crate::verify::WebPkiVerifier;
-use common::{Ca, Kind, pump};
 use std::sync::Arc;
 
 const HOST: &str = "serveur.example";
