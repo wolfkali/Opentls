@@ -104,6 +104,19 @@ impl Ca {
         eku: &str,
         validity: (i64, i64),
     ) -> (X509, PrivateKey) {
+        self.issue_with(kind, san, eku, validity, &[])
+    }
+
+    /// Like [`Self::issue`], with the extra extensions `extra` (name,
+    /// `X509V3_EXT_conf` value).
+    pub(crate) fn issue_with(
+        &self,
+        kind: Kind,
+        san: &str,
+        eku: &str,
+        validity: (i64, i64),
+        extra: &[(&str, &str)],
+    ) -> (X509, PrivateKey) {
         let key = key(kind);
         let now = Time::now().unwrap().unix();
         let ca = self.cert.cert().unwrap();
@@ -128,6 +141,8 @@ impl Ca {
             Issuer::Ca(&self.cert),
         )
         .unwrap();
+        b.add_extensions(&entries(extra), Issuer::Ca(&self.cert))
+            .unwrap();
         (b.sign(&self.key, None).unwrap(), key)
     }
 

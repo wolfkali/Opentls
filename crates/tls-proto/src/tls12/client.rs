@@ -438,6 +438,7 @@ impl ClientConnection {
             .peer_certs
             .split_first()
             .ok_or(Error::internal("server certificate absent"))?;
+        crate::verify::check_must_staple(leaf, self.config.request_ocsp, h.ocsp.is_some())?;
         let intermediates: Vec<&[u8]> = rest.iter().map(Vec::as_slice).collect();
         let step = self.config.verifier.verify_server_cert(
             leaf,

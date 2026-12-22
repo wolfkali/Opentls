@@ -1491,3 +1491,59 @@ fn ocsp_stapling_with_openssl() {
         );
     }
 }
+
+/// Must-staple (RFC 7633) against `s_server`: a certificate whose TLS
+/// Feature extension lists `status_request`, served without
+/// `-status_file`, is refused by an OpenTLS client that requested stapling
+/// (`bad_certificate_status_response`); with a `good` stapled response it
+/// is accepted. (Every OpenTLS client `ClientHello` of this file carries
+/// GREASE values, RFC 8701, which OpenSSL ignores.)
+#[test]
+fn must_staple_with_openssl() {
+    use pki_x509::ocsp::CertStatus;
+    if !have_openssl() {
+        eprintln!("openssl 4.x absent: test skipped");
+        return;
+    }
+    let ca = Ca::new("Interop CA");
+    let dir = TempDir::new("must-staple");
+    let (x, k) = ca.issue_with(
+        Kind::P256,
+        &format!("DNS:{HOST}"),
+        "serverAuth",
+        (-60, 86_400),
+        &[("tlsfeature", "DER:3003020105")],
+    );
+    let cert = dir.path("leaf.pem");
+    let key = dir.path("leaf.key");
+    std::fs::write(&cert, x.to_pem().unwrap()).unwrap();
+    std::fs::write(&key, k.to_pem().unwrap().expose_secret()).unwrap();
+    let good = dir.path("good.der");
+    std::fs::write(&good, ocsp_response(&ca, &x, CertStatus::Good)).unwrap();
+    for (version, versions) in [
+        ("-tls1_3", &[ProtocolVersion::Tls13][..]),
+        ("-tls1_2", &[ProtocolVersion::Tls12]),
+    ] {
+        let config = || {
+            ClientConfig::new(Arc::new(WebPkiVerifier::new(ca.store())))
+                .with_protocol_versions(versions)
+                .unwrap()
+                .with_ocsp_stapling()
+        };
+        let g = good.to_str().unwrap();
+        let (_p, port) = s_server_v(&cert, &key, 1, version, &["-status_file", g]);
+        let (_, page) = get_status(config(), port);
+        assert!(page.starts_with("HTTP/1.0 200 ok"), "{version}: {page}");
+        let (_p, port) = s_server_v(&cert, &key, 1, version, &[]);
+        let mut sock = connect_retry(port);
+        sock.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut c = ClientConnection::new(Arc::new(config()), HOST).unwrap();
+        let e = handshake(&mut c, &mut sock).unwrap_err();
+        assert_eq!(
+            e.alert(),
+            Some(tls_proto::alert::AlertDescription::BadCertificateStatusResponse),
+            "{version}: {e:?}"
+        );
+    }
+}

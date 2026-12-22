@@ -34,6 +34,7 @@
   - **No fallback to the `CommonName` (`CN`)** for host/service identity.
 - **`Name Constraints`**: apply `permittedSubtrees` and `excludedSubtrees` (DNS, IP, email, DN) to certificates issued by a constrained CA.
 - **Key identifiers (`SKI` / `AKI`)**: check `AKI` / `SKI` matching when present.
+- **`TLS Feature` (*RFC 7633*, must-staple)**: decoded by `extension::tls_features` (`SEQUENCE OF INTEGER`, malformed → `InvalidExtension`) and printed like OpenSSL (`status_request`, `status_request_v2`, otherwise the number); not a path-validation constraint in `pki-x509`: `tls-proto` enforces `status_request` against the stapled OCSP response of the handshake (`docs/specs/tls-proto.md` §1.4).
 
 ---
 

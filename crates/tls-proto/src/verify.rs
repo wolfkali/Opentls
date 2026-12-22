@@ -347,6 +347,46 @@ fn stapled_revoked(der: &[u8], leaf: &X509) -> bool {
     })
 }
 
+/// Must-staple (RFC 7633 §4.3.3): a client that sent `status_request`
+/// refuses a server end-entity certificate whose TLS Feature extension
+/// lists `status_request` (5) when no stapled OCSP response came with it
+/// (`bad_certificate_status_response`, the alert of RFC 6066 §8 and
+/// RFC 8446 §4.4.2.1 for a missing or unusable status). A stapled response
+/// that is present is judged by the verifier (bad, expired or revoked:
+/// refused). Applied by the state machine whatever the verifier, so a
+/// replaced [`ServerCertVerifier`] (the C ABI's) is covered too.
+/// `status_request_v2` (17, RFC 6961) is never offered by OpenTLS, so it
+/// binds nothing (§4.3.3 covers only the features of both the
+/// `ClientHello` and the certificate). A malformed TLS Feature extension
+/// refuses the certificate (`bad_certificate`).
+pub(crate) fn check_must_staple(
+    end_entity: &[u8],
+    requested: bool,
+    stapled: bool,
+) -> Result<(), Error> {
+    if !requested || stapled {
+        return Ok(());
+    }
+    let cert = pki_x509::Certificate::parse(end_entity)
+        .map_err(|_| Error::protocol(AlertDescription::BadCertificate, "unreadable certificate"))?;
+    let Some(ext) = cert.extension(pki_x509::extension::TLS_FEATURE) else {
+        return Ok(());
+    };
+    let features = pki_x509::extension::tls_features(ext.value).map_err(|_| {
+        Error::protocol(
+            AlertDescription::BadCertificate,
+            "malformed TLS Feature extension (RFC 7633)",
+        )
+    })?;
+    if features.iter().any(|f| *f == [5u8]) {
+        return Err(Error::protocol(
+            AlertDescription::BadCertificateStatusResponse,
+            "must-staple certificate without a stapled OCSP response (RFC 7633)",
+        ));
+    }
+    Ok(())
+}
+
 /// Alert associated with a path validation failure.
 fn chain_error(e: VerifyError) -> Error {
     let (alert, reason) = match e {

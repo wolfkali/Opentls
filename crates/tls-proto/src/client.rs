@@ -19,7 +19,13 @@
 //! (`unsupported_extension`), a single `HelloRetryRequest`, certificate
 //! verified by the configuration's
 //! [`ServerCertVerifier`](crate::verify::ServerCertVerifier),
-//! `Finished` compared in constant time.
+//! `Finished` compared in constant time; must-staple (RFC 7633): a
+//! certificate requiring `status_request` without a stapled response is
+//! refused when stapling was requested
+//! (`verify::check_must_staple`).
+//!
+//! Every `ClientHello` carries GREASE values (RFC 8701, module `grease`),
+//! the same in a second `ClientHello`.
 //!
 //! Resumption (module [`ticket`](crate::ticket)): each `NewSessionTicket`
 //! yields a [`StoredSession`] ([`ClientConnection::take_sessions`]);
@@ -135,6 +141,9 @@ pub(crate) struct WaitServerHello {
     ech: Option<Box<ClientEchState>>,
     /// DTLS 1.2: *cookie* from the `HelloVerifyRequest`.
     dtls_cookie: Option<Vec<u8>>,
+    /// GREASE values (RFC 8701), the same in every `ClientHello` of the
+    /// connection.
+    grease: crate::grease::Grease,
 }
 
 /// Server's TLS 1.3 `CertificateRequest`.
@@ -568,6 +577,7 @@ impl ClientConnection {
             early: None,
             ech: None,
             dtls_cookie: None,
+            grease: crate::grease::Grease::generate()?,
         };
         let tls13 = conn.config.versions.contains(&ProtocolVersion::Tls13);
         match &conn.config.ech {
@@ -796,6 +806,9 @@ impl ClientConnection {
         let outer = matches!(kind, Hello::Outer(_));
         let mut e = Extensions::new();
         let st = wait.ech.as_deref();
+        let grease = wait.grease;
+        // GREASE (RFC 8701, module `grease`): empty extension first.
+        e.push_empty(grease.ext_first)?;
         match (outer, st) {
             (true, Some(st)) => {
                 let name = st.ech.config.public_name.as_bytes();
@@ -811,12 +824,15 @@ impl ClientConnection {
         let dtls = self.core.is_dtls();
         if tls13 {
             let versions: Vec<u16> = if dtls {
-                vec![ProtocolVersion::DTLS13_WIRE]
+                vec![grease.version, ProtocolVersion::DTLS13_WIRE]
             } else {
-                cfg.versions
-                    .iter()
-                    .filter(|v| tls12 || **v == ProtocolVersion::Tls13)
-                    .map(|v| v.to_u16())
+                core::iter::once(grease.version)
+                    .chain(
+                        cfg.versions
+                            .iter()
+                            .filter(|v| tls12 || **v == ProtocolVersion::Tls13)
+                            .map(|v| v.to_u16()),
+                    )
                     .collect()
             };
             e.push_with(typ::SUPPORTED_VERSIONS, |w| {
@@ -841,23 +857,30 @@ impl ClientConnection {
                 Ok(())
             })?;
         }
-        let groups: Vec<u16> = cfg.groups.iter().map(|g| g.to_u16()).collect();
+        let groups: Vec<u16> = core::iter::once(grease.group)
+            .chain(cfg.groups.iter().map(|g| g.to_u16()))
+            .collect();
         e.push_with(typ::SUPPORTED_GROUPS, |w| {
             ext::write_u16_list(w, LenPrefix::U16, &groups)
         })?;
-        let schemes: Vec<u16> = cfg.schemes.iter().map(|s| s.to_u16()).collect();
+        let schemes: Vec<u16> = core::iter::once(grease.sigalg)
+            .chain(cfg.schemes.iter().map(|s| s.to_u16()))
+            .collect();
         e.push_with(typ::SIGNATURE_ALGORITHMS, |w| {
             ext::write_u16_list(w, LenPrefix::U16, &schemes)
         })?;
         if tls13 {
-            let shares: Vec<(u16, &[u8])> = wait
-                .shares
-                .iter()
-                .map(|s| (s.group().to_u16(), s.public()))
+            // GREASE key share (one byte): first ClientHello only; the
+            // second holds only the share the HelloRetryRequest asked for
+            // (RFC 8446 §4.1.2).
+            let grease_share: Option<(u16, &[u8])> = initial.then_some((grease.group, &[0u8]));
+            let shares: Vec<(u16, &[u8])> = grease_share
+                .into_iter()
+                .chain(wait.shares.iter().map(|s| (s.group().to_u16(), s.public())))
                 .collect();
             e.push_with(typ::KEY_SHARE, |w| ext::write_key_shares(w, &shares))?;
             e.push_with(typ::PSK_KEY_EXCHANGE_MODES, |w| {
-                w.vec(LenPrefix::U8, &[ext::PSK_DHE_KE])
+                w.vec(LenPrefix::U8, &[ext::PSK_DHE_KE, grease.psk_mode])
             })?;
         }
         if !cfg.alpn.is_empty() {
@@ -911,6 +934,11 @@ impl ClientConnection {
         if early.is_some() {
             e.push_empty(typ::EARLY_DATA)?;
         }
+        // GREASE: one-byte extension, before those that must end the message.
+        e.push_with(grease.ext_last, |w| {
+            w.u8(0);
+            Ok(())
+        })?;
         match kind {
             Hello::Inner => e.push_with(crate::ech::ECH_EXT, |w| {
                 w.u8(crate::ech::INNER);
@@ -978,14 +1006,16 @@ impl ClientConnection {
             random,
             session_id: &wait.session_id,
             cookie: dtls.then_some(wait.dtls_cookie.as_deref().unwrap_or_default()),
-            cipher_suites: cfg
-                .suites
-                .iter()
-                .filter(|s| {
-                    cfg.versions.contains(&s.version())
-                        && (tls12 || s.version() == ProtocolVersion::Tls13)
-                })
-                .map(|s| s.to_u16())
+            cipher_suites: core::iter::once(grease.suite)
+                .chain(
+                    cfg.suites
+                        .iter()
+                        .filter(|s| {
+                            cfg.versions.contains(&s.version())
+                                && (tls12 || s.version() == ProtocolVersion::Tls13)
+                        })
+                        .map(|s| s.to_u16()),
+                )
                 .collect(),
             compression_methods: &[0],
             extensions: e,
@@ -1504,6 +1534,7 @@ impl ClientConnection {
         for e in rest {
             e.extensions.check_only(&[])?;
         }
+        crate::verify::check_must_staple(leaf.cert, self.config.request_ocsp, ocsp.is_some())?;
         let intermediates: Vec<&[u8]> = rest.iter().map(|e| e.cert).collect();
         let step = self.config.verifier.verify_server_cert(
             leaf.cert,
@@ -1697,7 +1728,8 @@ impl ClientConnection {
         if t.lifetime == 0 {
             return Ok(());
         }
-        t.extensions.check_only(&[typ::EARLY_DATA])?;
+        // Unknown extensions (GREASE included) ignored: RFC 8446 §4.6.1,
+        // RFC 8701 §4.2.
         let max_early_data = match t.extensions.get(typ::EARLY_DATA) {
             Some(d) => {
                 let mut r = Reader::new(d);
