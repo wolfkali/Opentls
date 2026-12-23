@@ -7,7 +7,9 @@
 //! *Confidentiality*
 //! - constant-time secret scalar multiplications: 5-bit signed Booth
 //!   (`ecp_nistz256`, BoringSSL), tables read in full, negation by
-//!   mask; inversions by public exponent (fixed sequence of operations);
+//!   mask; inversions by Bernstein–Yang *safegcd* (fixed number of
+//!   *divsteps*, masks only, `modinv`) for P-256, by Pornin's binary GCD
+//!   for P-384;
 //! - scalar recoded to a **fixed length** (`k + n` or `k + 2n`, top bit
 //!   always set): no zero leading windows and no extended computations
 //!   on the point at infinity;
@@ -40,8 +42,8 @@
 //! - `k·G` through a fixed affine Booth table (one aligned row of 16 points
 //!   per window, batched inversion at construction), mixed addition;
 //! - ECDSA verification in **variable time on public data**
-//!   only (width-5 NAF) and projective comparison `X = r·Z`
-//!   without inversion;
+//!   only (interleaved width-7 / width-5 NAFs, Jacobian–affine additions)
+//!   and projective comparison `X = r·Z` without inversion;
 //! - public-exponent exponentiation with a 5-bit sliding window.
 //!
 //! - runs of doublings in Jacobian coordinates, complete homogeneous
@@ -63,6 +65,7 @@
 
 mod curves;
 pub(crate) mod field;
+mod modinv;
 mod point;
 pub(crate) mod recode;
 
@@ -460,8 +463,8 @@ fn ecdsa_verify<const L: usize>(
     let w = fnn.inv(&fnn.enter(&s));
     let u1 = fnn.leave(&fnn.mul(&w, &fnn.enter(&e)));
     let u2 = fnn.leave(&fnn.mul(&w, &fnn.enter(&r)));
-    // Public data: variable-time NAF, projective comparison.
-    let sum = c.add(&c.mul_g_vartime(&u1), &c.mul_vartime(&q, &u2));
+    // Public data: variable-time interleaved NAFs, projective comparison.
+    let sum = c.mul2_vartime(&u1, &q, &u2);
     if c.x_mod_n_equals(&sum, &r) {
         Ok(())
     } else {

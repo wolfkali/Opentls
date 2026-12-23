@@ -761,6 +761,31 @@ pub(crate) fn modexp_hw(jobs: &mut [ModexpJob<'_>]) -> bool {
     }
 }
 
+/// Register-only optimisation barrier: returns `x` unchanged, but the
+/// compiler can no longer reason about the value (e.g. that it is a 0 / all-ones
+/// mask), so it cannot turn mask arithmetic on secrets into a branch. Unlike
+/// [`core::hint::black_box`], the value does not go through memory (no
+/// store/load on the critical path of tight loops such as the *divsteps* of
+/// `ec::modinv`). Portable fallback: `black_box`.
+#[inline(always)]
+#[allow(unsafe_code)]
+pub(crate) fn opaque_u64(mut x: u64) -> u64 {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        // SAFETY: empty assembly template: no instruction is executed, no
+        // memory is accessed, the stack and the flags are untouched; the only
+        // effect is that `x` is seen as an opaque register value.
+        unsafe {
+            core::arch::asm!("/* {0} */", inout(reg) x, options(pure, nomem, nostack, preserves_flags));
+        }
+        x
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        core::hint::black_box(x)
+    }
+}
+
 /// P-256 addition and subtraction modulo `p` in assembly (base x86_64
 /// instructions, always available).
 #[cfg(target_arch = "x86_64")]

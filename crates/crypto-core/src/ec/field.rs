@@ -12,8 +12,9 @@
 //! On x86_64 with BMI2 and ADX, selected once in [`Field::new`]:
 //! P-256 product, square, addition and subtraction, and product for an
 //! arbitrary 4-word modulus (P-256 order) in inlinable MULX/ADCX/ADOX
-//! assembly (`arch::x86_64::p256_adx`); P-256 inversion by addition
-//! chain (Fermat), faster than the GCD with these kernels.
+//! assembly (`arch::x86_64::p256_adx`). Inversion modulo any 4-word modulus
+//! (`p` and `n` of P-256): Bernstein–Yang *safegcd* on 62-bit signed limbs
+//! (`ec::modinv`), constant time, on every architecture.
 //!
 //! On x86_64 with BMI2 and ADX, P-384 (`p` and `n`) uses a 6-word
 //! MULX/ADX Montgomery product (`arch::x86_64::mont6_adx`).
@@ -310,6 +311,25 @@ impl<const L: usize> Field<L> {
         d
     }
 
+    /// `a/2 mod m` (`a < m`): `(a + m)/2` if `a` is odd, `a/2` otherwise,
+    /// over `64·L + 1` bits; the parity mask is opaque to the optimiser.
+    #[inline(always)]
+    pub(crate) fn half(&self, a: &Fe<L>) -> Fe<L> {
+        let mask = crate::arch::opaque_u64((a.first().copied().unwrap_or(0) & 1).wrapping_neg());
+        let mut s = [0u64; L];
+        let mut c = 0;
+        for ((o, &x), &y) in s.iter_mut().zip(a).zip(&self.m) {
+            (*o, c) = adc(x, y & mask, c);
+        }
+        let mut out = [0u64; L];
+        let mut hi = c;
+        for (o, &w) in out.iter_mut().zip(s.iter()).rev() {
+            *o = (w >> 1) | (hi << 63);
+            hi = w & 1;
+        }
+        out
+    }
+
     /// `−a mod m`.
     #[inline(always)]
     pub(crate) fn neg(&self, a: &Fe<L>) -> Fe<L> {
@@ -402,17 +422,29 @@ impl<const L: usize> Field<L> {
 
     /// Constant-time modular inverse; 0 ↦ 0 (like Fermat).
     ///
-    /// Pornin's optimised binary GCD (*safegcd*, [`crate::bigint::inv_odd`])
-    /// instead of Fermat exponentiation `a^(m−2)`: 1.2 times
-    /// faster for P-256, 2.4 times for P-384 (measured). On the Montgomery
-    /// form `aR`, the GCD yields `a⁻¹R⁻¹`; a product by `R³` gives
-    /// `a⁻¹R`.
+    /// 4-word moduli (`p` and `n` of P-256): Bernstein–Yang *safegcd* on
+    /// 62-bit signed limbs ([`super::modinv::inv256`]), faster than the
+    /// Fermat addition chain for `p` (latency-bound sequence of 255
+    /// squarings) and than the generic binary GCD for `n` (wave 1,
+    /// `docs/performance-x86_64.md`). Other sizes: Pornin's optimised
+    /// binary GCD (*safegcd*, [`crate::bigint::inv_odd`]), 2.4 times faster
+    /// than Fermat for P-384 (measured). On the Montgomery form `aR`, the
+    /// GCD yields `a⁻¹R⁻¹`; a product by `R³` gives `a⁻¹R`.
     pub(crate) fn inv(&self, a: &Fe<L>) -> Fe<L> {
-        // P-256: Fermat by addition chain (255 squarings, 12 products),
-        // faster than the GCD with the MULX/ADX kernels (measured:
-        // 3.2 µs versus 6.4 µs). 0 ↦ 0 like Fermat.
-        if matches!(self.kind, Kind::P256 | Kind::P256Adx(_)) {
-            return self.inv_p256(a);
+        if let (Ok(a4), Ok(m4)) = (
+            <&[u64; 4]>::try_from(a.as_slice()),
+            <&[u64; 4]>::try_from(self.m.as_slice()),
+        ) {
+            let mut g4 = super::modinv::inv256(a4, m4);
+            let mut g = [0u64; L];
+            for (o, x) in g.iter_mut().zip(g4) {
+                *o = x;
+            }
+            // 0 ↦ 0 without selection: the GCD already returns 0.
+            let r = self.mul(&g, &self.rrr);
+            crate::sys::zeroize(&mut g4);
+            crate::sys::zeroize(&mut g);
+            return r;
         }
         let mut g = [0u64; L];
         let zero = self.is_zero(a);
@@ -420,36 +452,6 @@ impl<const L: usize> Field<L> {
         let r = self.mul(&g, &self.rrr);
         crate::sys::zeroize(&mut g);
         self.select(&r, &[0; L], zero)
-    }
-
-    /// `a^(p−2)` for the `p` of P-256, addition chain from BoringSSL /
-    /// fiat-crypto: `p − 2 = 1³² 0³¹ 1 0⁹⁶ 1⁹⁴ 0 1` (in binary, most significant
-    /// first), obtained from `x³²`, `x³⁰` and `x²` (where `xᵏ` denotes
-    /// `a^(2ᵏ−1)`). Fixed sequence of operations (constant time).
-    fn inv_p256(&self, a: &Fe<L>) -> Fe<L> {
-        let sqn = |x: &Fe<L>, n: usize| {
-            let mut y = *x;
-            for _ in 0..n {
-                y = self.sqr(&y);
-            }
-            y
-        };
-        let x2 = self.mul(&self.sqr(a), a);
-        let x3 = self.mul(&self.sqr(&x2), a);
-        let x6 = self.mul(&sqn(&x3, 3), &x3);
-        let x12 = self.mul(&sqn(&x6, 6), &x6);
-        let x15 = self.mul(&sqn(&x12, 3), &x3);
-        let x30 = self.mul(&sqn(&x15, 15), &x15);
-        let x32 = self.mul(&sqn(&x30, 2), &x2);
-        // 1³² 0³¹ 1
-        let mut t = self.mul(&sqn(&x32, 32), a);
-        // 0⁹⁶ then 1³² 1³⁰ 1³² (94 ones)
-        t = sqn(&t, 96);
-        t = self.mul(&sqn(&t, 32), &x32);
-        t = self.mul(&sqn(&t, 30), &x30);
-        t = self.mul(&sqn(&t, 32), &x32);
-        // 0 1
-        self.mul(&sqn(&t, 2), a)
     }
 
     /// Inverse by Fermat (`a^(m−2)`), reference for the tests.
@@ -754,6 +756,10 @@ mod tests {
                     assert_eq!(f.sqr(a), g.sqr(a));
                     assert_eq!(f.add(a, b), g.add(a, b));
                     assert_eq!(f.sub(a, b), g.sub(a, b));
+                    if f.lt_modulus(a) != 0 {
+                        let h = f.half(a);
+                        assert_eq!(f.add(&h, &h), *a);
+                    }
                 }
             }
         }
@@ -769,7 +775,7 @@ mod tests {
 /// for every modulus in use (p and n of P-256 and P-384, orders
 /// of Ed25519 and Ed448) and random odd moduli of 4, 6 and 7
 /// words: product (`a·b·R⁻¹`), conversion into and out of Montgomery form,
-/// addition, subtraction, negation, inverse (`0 ↦ 0`), public
+/// addition, subtraction, negation, halving, inverse (`0 ↦ 0`), public
 /// exponentiation, square root (flag = quadratic character), comparison
 /// with the modulus; extreme values (`0`, `1`, `m − 1`, `m − 2`, words `2⁶⁴ − 1`)
 /// and random ones. The kernel selected at run time (ADX, IFMA or portable) is
@@ -807,6 +813,7 @@ for line in sys.stdin:
     elif op == 'add': r = (v[0] + v[1]) % m
     elif op == 'sub': r = (v[0] - v[1]) % m
     elif op == 'neg': r = -v[0] % m
+    elif op == 'half': r = v[0] * pow(2, -1, m) % m
     elif op == 'inv': r = pow(v[0], -1, m) if v[0] % m else 0
     elif op == 'pow': r = pow(v[0], v[1], m)
     elif op == 'qr': r = 1 if v[0] % m == 0 or pow(v[0], (m - 1) // 2, m) == 1 else 0
@@ -880,6 +887,7 @@ for line in sys.stdin:
             q("add", &[a, b], words_hex(&f.add(a, b)));
             q("sub", &[a, b], words_hex(&f.sub(a, b)));
             q("neg", &[a], words_hex(&f.neg(a)));
+            q("half", &[a], words_hex(&f.half(a)));
             q("enter", &[a], words_hex(&f.enter(a)));
             q("leave", &[a], words_hex(&f.leave(a)));
             let e = [b[0], b[L - 1]];
