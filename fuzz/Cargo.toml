@@ -203,6 +203,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "dane-tlsa"
+path = "fuzz_targets/dane_tlsa.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "dtls-client"
 path = "fuzz_targets/dtls_client.rs"
 test = false

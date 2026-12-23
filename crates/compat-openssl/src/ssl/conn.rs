@@ -249,6 +249,13 @@ mod pha;
 pub use pha::{
     SSL_CTX_set_post_handshake_auth, SSL_set_post_handshake_auth, SSL_verify_client_post_handshake,
 };
+/// DANE TLSA (RFC 6698, RFC 7671): `SSL_dane_*`, `SSL_add1_host`.
+pub(crate) mod dane;
+pub use dane::{
+    SSL_CTX_dane_clear_flags, SSL_CTX_dane_enable, SSL_CTX_dane_mtype_set, SSL_CTX_dane_set_flags,
+    SSL_add1_host, SSL_dane_clear_flags, SSL_dane_enable, SSL_dane_set_flags, SSL_dane_tlsa_add,
+    SSL_get0_dane, SSL_get0_dane_authority, SSL_get0_dane_tlsa,
+};
 mod rpk;
 pub(crate) use rpk::{RpkSettings, SessionRpk};
 pub use rpk::{
@@ -610,6 +617,8 @@ pub(crate) struct Inner {
     v1: hooks_v1::ConnV1,
     /// Raw public keys (RFC 7250): the peer key as an `EVP_PKEY`.
     rpk: rpk::ConnRpk,
+    /// DANE TLSA records and match (`SSL_DANE`).
+    dane: dane::ConnDane,
 }
 
 impl Drop for Inner {
@@ -1758,6 +1767,9 @@ impl Inner {
                     };
                 }
             }
+            // Hosts of `SSL_add1_host`, DANE records (`X509_STORE_CTX_set0_dane`).
+            // SAFETY: initialized context, owned by this function.
+            unsafe { self.dane_prepare(sc) };
             // `SSL_get0_param` / `SSL_CTX_get0_param` (Python sets the host
             // and flags there).
             // SAFETY: initialized context.
@@ -1772,6 +1784,8 @@ impl Inner {
             }
             // SAFETY: initialized context.
             let ok = unsafe { crate::x509_vfy::X509_verify_cert(sc) };
+            // SAFETY: context after verification, owned by this function.
+            unsafe { self.dane_finish(sc) };
             // SAFETY: (a)–(c) initialized context owned by this function;
             // the parameters it returns live as long as the context and are
             // only read here.
@@ -2201,6 +2215,7 @@ pub unsafe extern "C" fn SSL_new(ctx: *mut SslCtx) -> *mut Ssl {
                 status_wait: None,
                 v1: hooks_v1::ConnV1::new(c),
                 rpk: rpk::ConnRpk::default(),
+                dane: dane::ConnDane::new(c.dane.flags),
             }),
             sh: Shared {
                 ctx: Cell::new(ctx),
@@ -3446,7 +3461,9 @@ unsafe fn set_expected(s: *mut Ssl, name: *const c_char, ip: Option<bool>) -> c_
     // SAFETY: (a)–(b) `name`: null (refused) or a NUL-terminated C string (C
     // contract), read at most up to the `ffi` bound; (c) read only during the
     // call.
-    let Some(n) = (unsafe { ffi::cstr(name) }) else {
+    let n = unsafe { ffi::cstr(name) };
+    x.dane.hosts.clear();
+    let Some(n) = n else {
         x.verify_host = None;
         return 1;
     };

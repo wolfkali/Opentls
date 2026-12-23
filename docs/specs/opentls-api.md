@@ -114,7 +114,7 @@ allowed (every peer is then refused until the next replacement).
 `ErrorKind::Certificate(CertificateError)` comes from the core's typed
 reason (`tls_proto::CertificateError`: `UnknownIssuer`, `Expired`,
 `Revoked`, `NameMismatch`, `BadUsage`, `BadStatusResponse`, `Required`,
-`Invalid`). The alert is unchanged (an RFC 9525 name mismatch is still
+`DaneMismatch`, `Invalid`). The alert is unchanged (an RFC 9525 name mismatch is still
 `bad_certificate`, 42). Refusals that the core does not type (custom
 verifiers, alerts chosen by the peer) are categorised by alert, never by
 message text.
@@ -139,6 +139,21 @@ non-exhaustive). Refusal: `CertificateError::UntrustedRawPublicKey`. A raw
 key carries no name: it is trusted for any server name. Validation:
 `tests/raw_public_keys.rs`.
 
+### 3.5 DANE / TLSA (RFC 6698, RFC 7671)
+
+decisions.md §1.32. `TlsaRecord` (`new(usage, selector, mtype, data)`,
+`from_rdata` returning `Ok(None)` for an unusable record so callers ignore
+it as RFC 7671 §4 requires, `to_rdata`, accessors) with the façade's own
+non-exhaustive enums `TlsaUsage`, `TlsaSelector`, `TlsaMatchingType`
+(Full, SHA2-256, SHA2-512). Records are given per connection:
+`ClientConnection::with_dane(config, server_name, &records)` (records come
+from a DNSSEC-validated lookup done by the application: no DNS in the
+library); the configuration's trust anchors still serve PKIX usages, and
+none are needed for DANE-TA / DANE-EE. DANE-EE(3) skips the name check
+(RFC 7671 §5.1); resumption is off for such connections. Refusal:
+`CertificateError::DaneMismatch`. Validation: `tests/loopback.rs`
+(`dane_tlsa_records_per_connection`).
+
 ## 4. Not exposed yet (existing in the core)
 
 Kept out of the first version to stay small; each can be added without a
@@ -154,7 +169,7 @@ trust store loader does not exist in the core; the C ABI's default paths are
 
 As decided in §1.31: a feature that needs a new API (Exported
 Authenticators RFC 9261, Raw Public Keys RFC 7250 (done, §3.4), certificate compression
-RFC 8879, Delegated Credentials RFC 9345, LMS / XMSS, DANE / TLSA without I/O,
+RFC 8879, Delegated Credentials RFC 9345, LMS / XMSS, DANE / TLSA without I/O (done, §3.5),
 Certificate Transparency, batch APIs, named validation profiles) is promoted
 by its own entry in `decisions.md`, implemented in the core crate that owns
 it, then exposed **first** in `opentls` (new builder method or type, the

@@ -46,8 +46,21 @@
 //! - Bounded building: at most `MAX_ISSUER_CANDIDATES` (4096) issuer
 //!   candidates are examined per verification; beyond, the chain fails with
 //!   `X509_V_ERR_CERT_CHAIN_TOO_LONG` (OpenSSL has no such bound).
-//! - Auxiliary trust settings (`TRUSTED CERTIFICATE`), DANE, proxy
-//!   certificates and RFC 3779: not supported (see `info.rs`).
+//! - Auxiliary trust settings (`TRUSTED CERTIFICATE`), proxy certificates
+//!   and RFC 3779: not supported (see `info.rs`).
+//!
+//! ## DANE (RFC 6698, RFC 7671, [`VerifyParams::dane`])
+//!
+//! With a non-empty TLSA set, verification follows OpenSSL's `dane_verify`:
+//! a DANE-EE(3) match of the leaf ends it at once (one success callback at
+//! depth 0, no chain, no dates; the name check is the caller's); otherwise
+//! the chain is built with the records matched in line (DANE-TA(2) on the
+//! untrusted certificates, PKIX-TA(0) / PKIX-EE(1) recorded and then
+//! completed by ordinary PKIX trust, a `2 1 0` bare key signing the topmost
+//! certificate as a last resort), and `X509_V_ERR_DANE_NO_MATCH` (65)
+//! reports a set that nothing matched. The match is returned in
+//! [`VerifyOutcome::dane`]. Deviation: policy checking does not account for
+//! a bare trust anchor key (OpenSSL pushes a placeholder anchor).
 //!
 //! ## Guarantees
 //!
@@ -270,6 +283,9 @@ pub struct VerifyParams {
     /// OCSP responses by depth (`X509_STORE_CTX_set_ocsp_resp`: the index is
     /// the depth of the target certificate; `None`: none).
     pub ocsp_responses: Vec<Option<crate::ocsp::OcspResponse>>,
+    /// TLSA records of the peer (`X509_STORE_CTX_set0_dane`); `None` or an
+    /// empty set: no DANE (module documentation).
+    pub dane: Option<std::sync::Arc<crate::dane::Dane>>,
 }
 
 impl Default for VerifyParams {
@@ -282,6 +298,7 @@ impl Default for VerifyParams {
             policies: Vec::new(),
             crls: Vec::new(),
             ocsp_responses: Vec::new(),
+            dane: None,
         }
     }
 }
@@ -560,6 +577,9 @@ pub struct VerifyOutcome {
     pub num_untrusted: usize,
     /// Policy evaluation, if it took place.
     pub policy: Option<policy::PolicyResult>,
+    /// DANE match recorded during verification (OpenSSL's `mdpth`,
+    /// `mtlsa`, `mcert`); meaningful when the verification succeeded.
+    pub dane: Option<crate::dane::DaneMatch>,
 }
 
 impl VerifyOutcome {
@@ -634,6 +654,16 @@ struct Ctx<'c> {
     candidates_left: usize,
     /// The candidate budget ran out during chain building.
     budget_exhausted: bool,
+    /// TLSA records (`DANETLS_ENABLED`: present and not empty; never in a
+    /// nested CRL path context).
+    dane: Option<&'c crate::dane::Dane>,
+    /// DANE match: depth (`mdpth`), record index (`mtlsa`), certificate
+    /// (`mcert`, pool index; `None` for a bare key).
+    dane_match: Option<(usize, usize, Option<usize>)>,
+    /// Depth of PKIX trust under DANE (`pdpth`).
+    pdpth: Option<usize>,
+    /// The top certificate is signed by a bare DANE-TA key.
+    bare_ta_signed: bool,
 }
 
 /// Maximum number of issuer candidates examined while building one chain
@@ -676,6 +706,14 @@ impl<'c> Ctx<'c> {
             current_reasons: 0,
             candidates_left: MAX_ISSUER_CANDIDATES,
             budget_exhausted: false,
+            dane: if parent {
+                None
+            } else {
+                params.dane.as_deref().filter(|d| !d.is_empty())
+            },
+            dane_match: None,
+            pdpth: None,
+            bare_ta_signed: false,
         }
     }
 
@@ -690,6 +728,8 @@ impl<'c> Ctx<'c> {
                 let weak = !self.info(i).is_some_and(CertInfo::key_level_ok);
                 if weak && !self.fail(Some(i), Some(0), VerifyError::EE_KEY_TOO_SMALL) {
                     false
+                } else if self.dane.is_some() {
+                    matches!(self.dane_verify(untrusted), Ok(true))
                 } else {
                     matches!(self.verify_chain(untrusted), Ok(true))
                 }
@@ -855,16 +895,24 @@ impl<'c> Ctx<'c> {
     /// `check_trust(ctx, num_untrusted)`.
     fn check_trust(&mut self, num_untrusted: usize) -> Trust {
         let num = self.chain.len();
+        // DANE-TA(2) issuer at depth 1 or more: done on a match.
+        if self.dane_has(crate::dane::TA_MASK)
+            && num_untrusted > 0
+            && num_untrusted < num
+            && self.check_dane_issuer(num_untrusted) == Trust::Trusted
+        {
+            return Trust::Trusted;
+        }
         for i in num_untrusted..num {
             if let Some(x) = self.at(i)
                 && self.trust_of(x) == Trust::Trusted
             {
-                return Trust::Trusted;
+                return self.pkix_trusted(num_untrusted);
             }
         }
         if num_untrusted < num {
             return if self.params.flags.partial_chain {
-                Trust::Trusted
+                self.pkix_trusted(num_untrusted)
             } else {
                 Trust::Untrusted
             };
@@ -881,10 +929,118 @@ impl<'c> Ctx<'c> {
             let found = self.store.by_subject(&canon);
             if found.iter().any(|c| Some(c.der()) == der.as_deref()) {
                 self.num_untrusted = 0;
-                return Trust::Trusted;
+                return self.pkix_trusted(num_untrusted);
             }
         }
         Trust::Untrusted
+    }
+
+    /// End of `check_trust` for a PKIX-trusted chain: under DANE, trusted
+    /// only once a TLSA record has matched as well.
+    fn pkix_trusted(&mut self, num_untrusted: usize) -> Trust {
+        if self.dane.is_none() {
+            return Trust::Trusted;
+        }
+        if self.pdpth.is_none() {
+            self.pdpth = Some(num_untrusted);
+        }
+        if self.dane_match.is_some() {
+            Trust::Trusted
+        } else {
+            Trust::Untrusted
+        }
+    }
+
+    /// Does the TLSA set have a usage in `mask` (`DANETLS_HAS_*`)?
+    fn dane_has(&self, mask: u8) -> bool {
+        self.dane.is_some_and(|d| d.has(mask))
+    }
+
+    /// `dane_match_cert(ctx, cert, depth)`: `true` for a DANE-TA / DANE-EE
+    /// match; a PKIX-?? match is only recorded.
+    fn dane_match_cert(&mut self, x: usize, depth: usize) -> bool {
+        use crate::dane::{EE_MASK, PKIX_MASK, TA_MASK};
+        let Some(dane) = self.dane else {
+            return false;
+        };
+        let mut mask = if depth == 0 { EE_MASK } else { TA_MASK };
+        // The trust store is not applicable with DANE-TA(2).
+        if depth >= self.num_untrusted {
+            mask &= PKIX_MASK;
+        }
+        if self.dane_match.is_some() {
+            mask &= !PKIX_MASK;
+        }
+        let Some(node) = self.pool.get(x) else {
+            return false;
+        };
+        let Ok(cert) = node.x.cert() else {
+            return false;
+        };
+        let Some((i, is_dane)) = dane.find(node.x.der(), cert.spki, mask) else {
+            return false;
+        };
+        if is_dane || self.dane_match.is_none() {
+            self.dane_match = Some((depth, i, Some(x)));
+        }
+        is_dane
+    }
+
+    /// `check_dane_issuer(ctx, depth)`.
+    fn check_dane_issuer(&mut self, depth: usize) -> Trust {
+        if !self.dane_has(crate::dane::TA_MASK) || depth == 0 {
+            return Trust::Untrusted;
+        }
+        if let Some(x) = self.at(depth)
+            && self.dane_match_cert(x, depth)
+        {
+            // OpenSSL's value (`depth - 1`), kept for identical results.
+            self.num_untrusted = depth - 1;
+            return Trust::Trusted;
+        }
+        Trust::Untrusted
+    }
+
+    /// `check_dane_pkeys`: is the topmost untrusted certificate signed by
+    /// the bare key of a DANE-TA(2) SPKI(1) Full(0) record?
+    fn check_dane_pkeys(&mut self) -> Trust {
+        let Some(dane) = self.dane else {
+            return Trust::Untrusted;
+        };
+        let ix = self.num_untrusted.saturating_sub(1);
+        let Some(x) = self.at(ix) else {
+            return Trust::Untrusted;
+        };
+        let Some(Ok(cert)) = self.pool.get(x).map(|n| n.x.cert()) else {
+            return Trust::Untrusted;
+        };
+        for (i, key) in dane.bare_keys() {
+            if cert.verify_signature(key).is_err() {
+                continue;
+            }
+            self.bare_ta_signed = true;
+            self.dane_match = Some((ix, i, None));
+            self.chain.truncate(ix + 1);
+            return Trust::Trusted;
+        }
+        Trust::Untrusted
+    }
+
+    /// `dane_verify`: a DANE-EE(3) match of the leaf is enough (no chain,
+    /// no dates); otherwise the chain is verified with the TA records.
+    fn dane_verify(&mut self, untrusted: &[X509]) -> Result<bool, Internal> {
+        let leaf = self.at(0).ok_or(Internal)?;
+        let matched = self.dane_match_cert(leaf, 0);
+        let done = matched || (!self.dane_has(crate::dane::TA_MASK) && self.dane_match.is_none());
+        if matched {
+            // The name check (`check_id`) belongs to the caller.
+            self.error_depth = 0;
+            return Ok(self.call(true, 0, Some(leaf)));
+        }
+        if done {
+            return Ok(self.fail(Some(leaf), Some(0), VerifyError::DANE_NO_MATCH));
+        }
+        self.verify_chain(untrusted)
     }
 
     /// `build_chain`.
@@ -893,20 +1049,29 @@ impl<'c> Ctx<'c> {
         const S_DOTRUSTED: u8 = 2;
         const S_DOALTERNATE: u8 = 4;
         let flags = self.params.flags;
-        let mut sk_untrusted: Vec<usize> =
-            untrusted.iter().filter_map(|x| self.intern(x)).collect();
-        let mut search = if untrusted.is_empty() {
+        // DANE: certificates of `x 0 0` trust anchor records first.
+        let dane_certs = self.dane.map_or(&[][..], crate::dane::Dane::certs);
+        let mut sk_untrusted: Vec<usize> = dane_certs
+            .iter()
+            .chain(untrusted)
+            .filter_map(|x| self.intern(x))
+            .collect();
+        let mut search = if untrusted.is_empty() && dane_certs.is_empty() {
             0
         } else {
             S_DOUNTRUSTED
         };
         let mut may_alternate = false;
-        if search == 0 || flags.trusted_first {
-            search |= S_DOTRUSTED;
-        } else if !flags.no_alt_chains {
-            may_alternate = true;
+        let mut may_trusted = false;
+        // With only DANE usages, the trust store is never consulted.
+        if self.dane_has(crate::dane::PKIX_MASK) || !self.dane_has(crate::dane::DANE_MASK) {
+            if search == 0 || flags.trusted_first {
+                search |= S_DOTRUSTED;
+            } else if !flags.no_alt_chains {
+                may_alternate = true;
+            }
+            may_trusted = true;
         }
-        let may_trusted = true;
         let mut trust = Trust::Untrusted;
         let mut alt_untrusted = 0usize;
         // A trusted issuer already in the chain: cycle (deliberate deviation:
@@ -955,6 +1120,14 @@ impl<'c> Ctx<'c> {
                         self.chain.truncate(i);
                         num = i;
                         self.num_untrusted = num;
+                        // A PKIX-TA match thrown away with the pruned
+                        // certificates no longer counts.
+                        if self.dane_match.is_some_and(|m| m.0 >= num) {
+                            self.dane_match = None;
+                        }
+                        if self.pdpth.is_some_and(|d| d >= num) {
+                            self.pdpth = None;
+                        }
                     }
                     if !self_signed {
                         self.chain.push(issuer);
@@ -1027,12 +1200,22 @@ impl<'c> Ctx<'c> {
                 }
                 self.chain.push(issuer);
                 self.num_untrusted += 1;
+                // DANE-TA trust of the topmost untrusted certificate.
+                trust = self.check_dane_issuer(self.num_untrusted - 1);
+                if trust == Trust::Trusted {
+                    break;
+                }
             }
         }
 
         let num = self.chain.len();
-        if num <= max_depth && trust == Trust::Untrusted && num == self.num_untrusted {
-            trust = self.check_trust(num);
+        if num <= max_depth {
+            if trust == Trust::Untrusted && self.dane_has(crate::dane::DANE_TA_MASK) {
+                trust = self.check_dane_pkeys();
+            }
+            if trust == Trust::Untrusted && num == self.num_untrusted {
+                trust = self.check_trust(num);
+            }
         }
         match trust {
             Trust::Trusted => Ok(true),
@@ -1050,6 +1233,12 @@ impl<'c> Ctx<'c> {
                 }
                 if (num > max_depth || self.budget_exhausted)
                     && !self.fail(None, Some(num - 1), VerifyError::CERT_CHAIN_TOO_LONG)
+                {
+                    return Ok(false);
+                }
+                if self.dane.is_some()
+                    && (!self.dane_has(crate::dane::PKIX_MASK) || self.pdpth.is_some())
+                    && !self.fail(None, Some(num - 1), VerifyError::DANE_NO_MATCH)
                 {
                     return Ok(false);
                 }
@@ -1231,10 +1420,13 @@ impl<'c> Ctx<'c> {
         };
         let mut xs = xi;
         self.error_depth = n;
+        // With a bare DANE-TA key, the top certificate's signature was
+        // checked by `check_dane_pkeys`: only its dates remain.
+        let mut bare = self.bare_ta_signed;
         let top_ok = self
             .info(xi)
             .is_some_and(|i| info::likely_issued(i, i, true).is_ok());
-        if !top_ok && !self.params.flags.partial_chain {
+        if !bare && !top_ok && !self.params.flags.partial_chain {
             if n > 0 {
                 n -= 1;
                 self.error_depth = n;
@@ -1253,7 +1445,9 @@ impl<'c> Ctx<'c> {
                 return false;
             };
             let si_proxy_ca = si.clone();
-            if xs != xi || (self.params.flags.check_ss_signature && ii.ss) {
+            if !core::mem::take(&mut bare)
+                && (xs != xi || (self.params.flags.check_ss_signature && ii.ss))
+            {
                 let issuer_depth = n + usize::from(xs != xi);
                 let ret = if xs == xi && !ii.ca {
                     VerifyError::OK
@@ -1456,6 +1650,17 @@ pub fn verify_with_callback(
         error_depth: ctx.error_depth,
         chain,
         num_untrusted: ctx.num_untrusted,
+        dane: ctx
+            .dane
+            .zip(ctx.dane_match)
+            .and_then(|(d, (depth, index, x))| {
+                Some(crate::dane::DaneMatch {
+                    depth,
+                    index,
+                    record: d.record(index)?.clone(),
+                    certificate: x.and_then(|i| ctx.pool.get(i)).map(|n| n.x.clone()),
+                })
+            }),
         policy: ctx.policy,
     }
 }
@@ -1618,5 +1823,128 @@ mod tests {
         ctx.candidates_left = 2;
         assert!(ctx.run(&leaf, core::slice::from_ref(&int)));
         assert!(ctx.error.is_ok());
+    }
+
+    /// Association data of `x` (selector 0 / 1, matching type 0 / 1 / 2).
+    fn tlsa(x: &X509, selector: u8, mtype: u8) -> Vec<u8> {
+        let c = x.cert().unwrap();
+        let input = if selector == 0 { x.der() } else { c.spki };
+        let alg = match mtype {
+            0 => return input.to_vec(),
+            1 => crypto_core::digest::DigestAlgorithm::Sha256,
+            _ => crypto_core::digest::DigestAlgorithm::Sha512,
+        };
+        let mut out = vec![0; alg.output_len()];
+        crypto_core::digest::hash(alg, input, &mut out).unwrap();
+        out
+    }
+
+    /// Verification with the records `recs` (usage, selector, mtype, data).
+    fn with_dane(
+        leaf: &X509,
+        untrusted: &[X509],
+        st: &TrustStore,
+        recs: &[(u8, u8, u8, Vec<u8>)],
+    ) -> VerifyOutcome {
+        let mut d = crate::dane::Dane::new();
+        for (u, s, m, data) in recs {
+            d.add(*u, *s, *m, data).unwrap();
+        }
+        let p = VerifyParams {
+            dane: Some(std::sync::Arc::new(d)),
+            ..VerifyParams::default()
+        };
+        verify(leaf, untrusted, st, &p)
+    }
+
+    #[test]
+    fn dane_usages() {
+        let (root, int, leaf) = testpki::chain();
+        let other = testpki::cert("other", &testpki::key(), None, testpki::CA, 9);
+        let empty = TrustStore::new();
+        let anchors = store(&[&root]);
+        let inter = core::slice::from_ref(&int);
+        for sel in 0..2u8 {
+            for mt in 0..3u8 {
+                // DANE-EE: the leaf alone, no chain, no store.
+                let r = with_dane(&leaf, &[], &empty, &[(3, sel, mt, tlsa(&leaf, sel, mt))]);
+                assert!(r.is_valid(), "3 {sel} {mt}: {:?}", r.error);
+                assert_eq!(r.chain.len(), 1);
+                let m = r.dane.unwrap();
+                assert_eq!((m.depth, m.index, m.is_dane()), (0, 0, true));
+                assert_eq!(m.certificate.as_ref(), Some(&leaf));
+                let r = with_dane(&leaf, &[], &empty, &[(3, sel, mt, tlsa(&other, sel, mt))]);
+                assert_eq!((r.error, r.error_depth), (VerifyError::DANE_NO_MATCH, 0));
+                // DANE-TA on the presented intermediate, store ignored.
+                let r = with_dane(&leaf, inter, &empty, &[(2, sel, mt, tlsa(&int, sel, mt))]);
+                assert!(r.is_valid(), "2 {sel} {mt}: {:?}", r.error);
+                assert_eq!(r.chain.len(), 2);
+                assert_eq!(r.dane.unwrap().depth, 1);
+                let r = with_dane(
+                    &leaf,
+                    inter,
+                    &anchors,
+                    &[(2, sel, mt, tlsa(&other, sel, mt))],
+                );
+                assert_eq!((r.error, r.error_depth), (VerifyError::DANE_NO_MATCH, 1));
+                // PKIX-TA: the anchor must match, and the PKIX path exist.
+                let r = with_dane(
+                    &leaf,
+                    inter,
+                    &anchors,
+                    &[(0, sel, mt, tlsa(&root, sel, mt))],
+                );
+                assert!(r.is_valid(), "0 {sel} {mt}: {:?}", r.error);
+                assert_eq!(r.dane.unwrap().depth, 2);
+                let r = with_dane(
+                    &leaf,
+                    inter,
+                    &anchors,
+                    &[(0, sel, mt, tlsa(&other, sel, mt))],
+                );
+                assert_eq!(r.error, VerifyError::DANE_NO_MATCH);
+                // PKIX-EE: the leaf must match, and the PKIX path exist.
+                let r = with_dane(
+                    &leaf,
+                    inter,
+                    &anchors,
+                    &[(1, sel, mt, tlsa(&leaf, sel, mt))],
+                );
+                assert!(r.is_valid(), "1 {sel} {mt}: {:?}", r.error);
+                let m = r.dane.unwrap();
+                assert_eq!((m.depth, m.is_dane()), (0, false));
+                let r = with_dane(&leaf, inter, &empty, &[(1, sel, mt, tlsa(&leaf, sel, mt))]);
+                assert_eq!(r.error, VerifyError::UNABLE_TO_GET_ISSUER_CERT_LOCALLY);
+                let r = with_dane(&leaf, inter, &anchors, &[(1, sel, mt, tlsa(&int, sel, mt))]);
+                assert_eq!((r.error, r.error_depth), (VerifyError::DANE_NO_MATCH, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn dane_trust_anchors_outside_the_chain() {
+        let (root, int, leaf) = testpki::chain();
+        let empty = TrustStore::new();
+        let inter = core::slice::from_ref(&int);
+        // `2 1 0`: bare key of the root, which signs the intermediate.
+        let r = with_dane(&leaf, inter, &empty, &[(2, 1, 0, tlsa(&root, 1, 0))]);
+        assert!(r.is_valid(), "{:?}", r.error);
+        let m = r.dane.unwrap();
+        assert_eq!((m.depth, m.certificate), (1, None));
+        assert_eq!(r.chain.len(), 2);
+        // `2 0 0`: the root certificate comes with the record.
+        let r = with_dane(&leaf, inter, &empty, &[(2, 0, 0, tlsa(&root, 0, 0))]);
+        assert!(r.is_valid(), "{:?}", r.error);
+        assert_eq!(r.dane.unwrap().depth, 2);
+        assert_eq!(r.chain.len(), 3);
+        // A bare key that signs nothing.
+        let (k, _) = testpki::chain_with_keys();
+        let r = with_dane(&leaf, inter, &empty, &[(2, 1, 0, tlsa(&k[0], 1, 0))]);
+        assert_eq!(r.error, VerifyError::DANE_NO_MATCH);
+        // Without DANE the same store fails as usual; an empty set is no
+        // DANE.
+        let r = with_dane(&leaf, inter, &empty, &[]);
+        assert_eq!(r.error, VerifyError::UNABLE_TO_GET_ISSUER_CERT_LOCALLY);
+        assert!(r.dane.is_none());
     }
 }

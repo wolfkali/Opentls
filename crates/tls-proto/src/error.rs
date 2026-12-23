@@ -38,6 +38,10 @@ pub enum CertificateError {
     /// trusted ones (`certificate_unknown`, OpenSSL's
     /// `X509_V_ERR_RPK_UNTRUSTED`).
     UntrustedRawPublicKey,
+    /// No DANE TLSA record of the destination matches the chain
+    /// (RFC 6698, RFC 7671; OpenSSL's `X509_V_ERR_DANE_NO_MATCH`;
+    /// `bad_certificate`).
+    DaneMismatch,
     /// Any other defect (unreadable certificate, bad signature, path length
     /// exceeded…; `bad_certificate`).
     Invalid,

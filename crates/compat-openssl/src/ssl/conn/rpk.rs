@@ -25,14 +25,16 @@
 //!   refusal). The client keeps the server key even when it is refused
 //!   (`SSL_get0_peer_rpk`).
 //! - `SSL_add_expected_rpk` is OpenSSL's wrapper around `SSL_dane_tlsa_add`
-//!   (DANE-EE, SPKI, full): it fails (0, no error queued) while DANE is not
-//!   enabled on the connection, which is always the case until DANE
-//!   (decisions.md §1.32) reaches the C ABI.
+//!   (DANE-EE, SPKI, full; module `dane`): it fails (0, no error queued)
+//!   while DANE is not enabled on the connection; with DANE, a raw key
+//!   matching a DANE-EE(3) SPKI(1) record is verified with `X509_V_OK`
+//!   (the callback sees `ok = 1`), any other with
+//!   `X509_V_ERR_DANE_NO_MATCH`.
 //!
 //! TLS 1.3 only (and DTLS 1.3): in TLS 1.2 the extensions are not sent and
 //! are ignored, so X.509 is used (OpenSSL also negotiates RPK in TLS 1.2).
 
-use super::{Conn, Inner, Role, Ssl, ssl_mut, ssl_ref, ssl_settings};
+use super::{Conn, Inner, Role, Ssl, ssl_ref, ssl_settings};
 use crate::ffi;
 use crate::pkey::EvpPkey;
 use crate::ssl::ctx::{SslCtx, ctx_ref, ctx_settings};
@@ -364,8 +366,12 @@ impl Inner {
                 // SAFETY: initialised context; application callback.
                 unsafe { crate::x509_vfy::X509_STORE_CTX_set_verify_cb(sc, self.s.verify_cb) };
             }
+            // SAFETY: initialised context, owned by this function.
+            unsafe { self.dane_prepare(sc) };
             // SAFETY: initialised context.
             let ok = unsafe { crate::x509_vfy::X509_verify_cert(sc) };
+            // SAFETY: context after verification, owned by this function.
+            unsafe { self.dane_finish(sc) };
             // SAFETY: initialised context.
             (ok, unsafe { crate::x509_vfy::X509_STORE_CTX_get_error(sc) })
         } else {
@@ -610,9 +616,10 @@ pub unsafe extern "C" fn SSL_SESSION_get0_peer_rpk(s: *mut SslSession) -> *mut E
 }
 
 /// `SSL_add_expected_rpk`: OpenSSL's wrapper around `SSL_dane_tlsa_add`
-/// (DANE-EE, SPKI, full match). DANE is not enabled on any connection of
-/// this library yet (decisions.md §1.32), so it fails like OpenSSL without
-/// `SSL_dane_enable`: 0, no error queued.
+/// (DANE-EE, SPKI, full match, module `dane`): 0 without an error queued
+/// while DANE is not enabled (`SSL_dane_enable`), otherwise 1 when the
+/// record is added; a raw key matching it is then verified with
+/// `X509_V_OK`.
 ///
 /// # Safety
 ///
@@ -620,11 +627,10 @@ pub unsafe extern "C" fn SSL_SESSION_get0_peer_rpk(s: *mut SslSession) -> *mut E
 #[unsafe(export_name = "opentls_libssl_SSL_add_expected_rpk")]
 pub unsafe extern "C" fn SSL_add_expected_rpk(s: *mut Ssl, rpk: *mut EvpPkey) -> c_int {
     ffi::guard(0, || {
-        // SAFETY: (a) `s`: null (gives `None`) or a live object handed out by
-        // this library (C contract), aligned by its `Box`; (b) valid for the
-        // whole object; (c) exclusive borrow for the call.
-        let _ = (unsafe { ssl_mut(s) }.is_some(), rpk);
-        0
+        // SAFETY: (a)–(c) the pointer arguments come unchanged from this
+        // function's caller (`s` null or a valid connection, `rpk` null or a
+        // valid key).
+        unsafe { super::dane::add_expected_rpk(s, rpk) }
     })
 }
 

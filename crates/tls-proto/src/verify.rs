@@ -22,6 +22,16 @@
 //! default); [`RawPublicKeyVerifier`] trusts a configured set of keys and
 //! can hand X.509 chains to a [`WebPkiVerifier`].
 //!
+//! DANE (RFC 6698, RFC 7671, decisions.md §1.32): [`WebPkiVerifier::with_dane`]
+//! adds the TLSA records of the destination (supplied by the application,
+//! no DNS here) to the same validation path: `pki-x509` matches them during
+//! chain building; a DANE-EE(3) match skips chain and dates (RFC 7671
+//! §5.1) and, when the set asks for it ([`Dane::ee_name_checks`] off), the
+//! name check; DANE-TA(2) anchors the chain without the trust store;
+//! PKIX-TA(0) / PKIX-EE(1) add a constraint to ordinary validation. A set
+//! nothing matches fails with [`CertificateError::DaneMismatch`]. A raw
+//! public key is accepted when it matches a DANE-EE(3) SPKI(1) record.
+//!
 //! Chain verifications can be deferred ([`Step::Deferred`],
 //! module [`step`](crate::step)); that of `WebPkiVerifier` is immediate
 //! and performs no network operation.
@@ -36,6 +46,7 @@ use crate::error::CertificateError;
 use crate::sigs::{SignatureScheme, verify_with_certificate, verify_with_certificate_tls12};
 use crate::step::Step;
 use pki_x509::X509;
+use pki_x509::dane::{Dane, DaneMatch, Usage};
 use pki_x509::verify::{Purpose, TrustStore, VerifyError, VerifyParams, verify};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -269,6 +280,8 @@ pub struct WebPkiVerifier {
     params: VerifyParams,
     /// Client certificate required (server side).
     mandatory: bool,
+    /// TLSA records of the destination (server verification only).
+    dane: Option<Arc<Dane>>,
 }
 
 impl WebPkiVerifier {
@@ -287,6 +300,7 @@ impl WebPkiVerifier {
             store: Anchors::Fixed(Arc::new(store)),
             params: VerifyParams::default(),
             mandatory: true,
+            dane: None,
         }
     }
 
@@ -298,6 +312,7 @@ impl WebPkiVerifier {
             store: Anchors::Shared(store),
             params: VerifyParams::default(),
             mandatory: true,
+            dane: None,
         }
     }
 
@@ -315,14 +330,23 @@ impl WebPkiVerifier {
         self
     }
 
-    /// Path validation for the usage `purpose`.
+    /// Applies the TLSA records `dane` to the server's certificate (module
+    /// documentation); an empty set changes nothing (RFC 7671 §4: no
+    /// usable record, no DANE). Client certificates are not concerned.
+    #[must_use]
+    pub fn with_dane(mut self, dane: Dane) -> Self {
+        self.dane = (!dane.is_empty()).then(|| Arc::new(dane));
+        self
+    }
+
+    /// Path validation for the usage `purpose`; the DANE match, if any.
     fn check_chain(
         &self,
         end_entity: &[u8],
         intermediates: &[&[u8]],
         purpose: Purpose,
         ocsp: Option<&[u8]>,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<DaneMatch>, Error> {
         let bad = |_| {
             Error::certificate(
                 AlertDescription::BadCertificate,
@@ -338,6 +362,9 @@ impl WebPkiVerifier {
             .map_err(bad)?;
         let mut params = self.params.clone();
         params.purpose = Some(purpose);
+        if purpose == Purpose::SslServer {
+            params.dane.clone_from(&self.dane);
+        }
         if let Some(der) = ocsp {
             let resp = pki_x509::ocsp::OcspResponse::from_der(der.to_vec()).map_err(|_| {
                 Error::certificate(
@@ -355,7 +382,7 @@ impl WebPkiVerifier {
         };
         let outcome = verify(&leaf, &untrusted, &store, &params);
         if outcome.is_valid() {
-            return Ok(());
+            return Ok(outcome.dane);
         }
         match ocsp {
             // Stapled response refused by the revocation check: revoked
@@ -469,6 +496,11 @@ fn chain_error(e: VerifyError) -> Error {
             CertificateError::BadUsage,
             "unsuitable certificate usage",
         ),
+        VerifyError::DANE_NO_MATCH => (
+            AlertDescription::BadCertificate,
+            CertificateError::DaneMismatch,
+            "no matching DANE TLSA record",
+        ),
         _ => (
             AlertDescription::BadCertificate,
             CertificateError::Invalid,
@@ -501,8 +533,13 @@ impl ServerCertVerifier for WebPkiVerifier {
         server_name: &str,
         ocsp_response: Option<&[u8]>,
     ) -> Result<Step<()>, Error> {
-        self.check_chain(end_entity, intermediates, Purpose::SslServer, ocsp_response)?;
-        if name_matches(end_entity, server_name)? {
+        let dane =
+            self.check_chain(end_entity, intermediates, Purpose::SslServer, ocsp_response)?;
+        // RFC 7671 §5.1: a DANE-EE(3) match needs no name, unless the set
+        // asks for the check (OpenSSL's default).
+        let skip_name = dane.is_some_and(|m| m.record.usage() == Usage::DaneEe && m.depth == 0)
+            && self.dane.as_ref().is_some_and(|d| !d.ee_name_checks());
+        if skip_name || name_matches(end_entity, server_name)? {
             Ok(Step::Ready(()))
         } else {
             Err(Error::certificate(
@@ -510,6 +547,18 @@ impl ServerCertVerifier for WebPkiVerifier {
                 CertificateError::NameMismatch,
                 "the certificate does not match the server name",
             ))
+        }
+    }
+
+    fn verify_server_raw_public_key(
+        &self,
+        spki: &[u8],
+        server_name: &str,
+    ) -> Result<Step<()>, Error> {
+        let _ = server_name;
+        match &self.dane {
+            Some(d) if d.match_raw_public_key(spki).is_some() => Ok(Step::Ready(())),
+            _ => Err(crate::rpk::untrusted()),
         }
     }
 
@@ -529,7 +578,7 @@ impl ClientCertVerifier for WebPkiVerifier {
         intermediates: &[&[u8]],
     ) -> Result<Step<()>, Error> {
         self.check_chain(end_entity, intermediates, Purpose::SslClient, None)
-            .map(Step::Ready)
+            .map(|_| Step::Ready(()))
     }
 
     fn trust_generation(&self) -> u64 {

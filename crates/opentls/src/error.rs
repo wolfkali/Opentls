@@ -70,6 +70,9 @@ pub enum CertificateError {
     Required,
     /// The peer's raw public key (RFC 7250) is not among the trusted keys.
     UntrustedRawPublicKey,
+    /// None of the destination's DANE TLSA records matches the chain
+    /// (RFC 6698, RFC 7671).
+    DaneMismatch,
     /// Any other defect of the chain (malformed certificate, bad signature,
     /// path length exceeded…).
     Invalid,
@@ -86,6 +89,7 @@ impl fmt::Display for CertificateError {
             Self::BadStatusResponse => "missing or unusable stapled OCSP response",
             Self::Required => "certificate required",
             Self::UntrustedRawPublicKey => "untrusted raw public key",
+            Self::DaneMismatch => "no matching DANE TLSA record",
             Self::Invalid => "invalid certificate chain",
         })
     }
@@ -221,6 +225,7 @@ const fn typed_reason(e: tls_proto::CertificateError) -> CertificateError {
         tls_proto::CertificateError::UntrustedRawPublicKey => {
             CertificateError::UntrustedRawPublicKey
         }
+        tls_proto::CertificateError::DaneMismatch => CertificateError::DaneMismatch,
         // `Invalid` and future reasons of the core.
         _ => CertificateError::Invalid,
     }

@@ -461,6 +461,8 @@ pub struct SslCtx {
     pub(crate) client_ca: *mut Stack,
     /// v1 target programs state: session cache, callbacks (`v1.rs`).
     pub(crate) v1: super::v1::CtxV1,
+    /// DANE matching types and flags (`SSL_CTX_dane_*`).
+    pub(crate) dane: super::conn::dane::CtxDane,
 }
 
 impl Drop for SslCtx {
@@ -586,6 +588,7 @@ pub unsafe extern "C" fn SSL_CTX_new(meth: *const SslMethod) -> *mut SslCtx {
                 // Empty list, as OpenSSL (never null before a `set`).
                 client_ca: crate::stack::new_stack(),
                 v1: super::v1::CtxV1::new(),
+                dane: super::conn::dane::CtxDane::default(),
             });
             // SAFETY: fresh context; application `new_func` callbacks.
             if let Some(c) = unsafe { ctx_mut(p) } {

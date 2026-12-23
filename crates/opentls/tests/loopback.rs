@@ -1044,3 +1044,83 @@ fn max_fragment_length_negotiated() {
         transfer_s2c(&mut s, &mut c, &[8; 3000]);
     }
 }
+
+/// SHA-256 of the selected content of a DER certificate (selector 0:
+/// certificate, 1: `SubjectPublicKeyInfo`).
+fn tlsa_sha256(der: &[u8], selector: u8) -> Vec<u8> {
+    let c = pki_x509::Certificate::parse(der).unwrap();
+    let input = if selector == 0 { der } else { c.spki };
+    let mut out = [0u8; 32];
+    crypto_core::digest::hash(
+        crypto_core::digest::DigestAlgorithm::Sha256,
+        input,
+        &mut out,
+    )
+    .unwrap();
+    out.to_vec()
+}
+
+#[test]
+fn dane_tlsa_records_per_connection() {
+    use opentls::{TlsaMatchingType as M, TlsaRecord, TlsaSelector as S, TlsaUsage as U};
+    let ca = Ca::new("Private CA");
+    let other = Ca::new("Other CA");
+    let p = ca.issue(&format!("DNS:{HOST}"), "serverAuth");
+    let leaf = Certificate::from_pem(p.chain.as_bytes()).unwrap();
+    let ca_cert = Certificate::from_pem(ca.pem().as_bytes()).unwrap();
+    let chain = format!("{}{}", p.chain, ca.pem());
+    let id = Identity::from_pem(chain.as_bytes(), p.key.as_bytes()).unwrap();
+    let server = ServerConfig::builder(id).build().unwrap();
+    // The client trusts another CA only: DANE decides.
+    let client = client_config(&other);
+    let run = |name: &str, records: &[TlsaRecord]| {
+        let mut c = ClientConnection::with_dane(&client, name, records).unwrap();
+        let mut s = ServerConnection::new(&server);
+        let _ = pump(&mut c, &mut s);
+        c.process()
+    };
+    let ee = TlsaRecord::new(
+        U::DaneEe,
+        S::SubjectPublicKeyInfo,
+        M::Sha256,
+        &tlsa_sha256(leaf.der(), 1),
+    )
+    .unwrap();
+    // DANE-EE: any name (RFC 7671 §5.1).
+    run(HOST, core::slice::from_ref(&ee)).unwrap();
+    run("other.example", core::slice::from_ref(&ee)).unwrap();
+    // DANE-TA: the CA from the TLSA record, the name checked.
+    let ta = TlsaRecord::new(
+        U::DaneTa,
+        S::Certificate,
+        M::Sha256,
+        &tlsa_sha256(ca_cert.der(), 0),
+    )
+    .unwrap();
+    run(HOST, core::slice::from_ref(&ta)).unwrap();
+    let e = run("other.example", core::slice::from_ref(&ta)).unwrap_err();
+    assert_eq!(e.certificate_error(), Some(CertificateError::NameMismatch));
+    // Wire RDATA, with an unusable record skipped.
+    let mut rdata = vec![3, 0, 1];
+    rdata.extend_from_slice(&tlsa_sha256(leaf.der(), 0));
+    let records: Vec<TlsaRecord> = [rdata, vec![9, 9, 9, 9]]
+        .iter()
+        .filter_map(|r| TlsaRecord::from_rdata(r).unwrap())
+        .collect();
+    assert_eq!(records.len(), 1);
+    run(HOST, &records).unwrap();
+    // PKIX-EE: still needs the configuration's anchors.
+    let pkix = TlsaRecord::new(U::PkixEe, S::Certificate, M::Full, leaf.der()).unwrap();
+    let e = run(HOST, core::slice::from_ref(&pkix)).unwrap_err();
+    assert_eq!(e.certificate_error(), Some(CertificateError::UnknownIssuer));
+    // Nothing matches.
+    let wrong = TlsaRecord::new(U::DaneEe, S::Certificate, M::Sha256, &[0u8; 32]).unwrap();
+    let e = run(HOST, &[wrong]).unwrap_err();
+    assert_eq!(
+        e.kind(),
+        ErrorKind::Certificate(CertificateError::DaneMismatch)
+    );
+    assert_eq!(e.alert(), Some(42));
+    let e = ClientConnection::with_dane(&client, HOST, &[]).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput);
+}

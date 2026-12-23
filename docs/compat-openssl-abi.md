@@ -1613,7 +1613,7 @@ error reasons included.
 | negotiated | `SSL_get_negotiated_client_cert_type`, `SSL_get_negotiated_server_cert_type` | 0 (X.509) before the handshake, when the peer did not send the extension, or when X.509 was chosen; 2 for a raw key. Server type: server preference; client type: client preference, answered only when the server requests a certificate; no common type → `unsupported_certificate` (server error "bad extension") |
 | peer key | `SSL_get0_peer_rpk`, `SSL_SESSION_get0_peer_rpk` | the peer's raw key (owned by the connection / session), `NULL` otherwise; the client keeps the server key even when verification refused it; the session of `SSL_get_session` carries it on both sides |
 | verification | `X509_STORE_CTX_get0_rpk`, `X509_STORE_CTX_set0_rpk`, `X509_STORE_CTX_init_rpk` (libcrypto) | a received raw key is verified like OpenSSL without DANE: the verify callback is called once with `ok = 0`, `X509_V_ERR_RPK_UNTRUSTED` (95), depth 0, no current certificate and the key in `X509_STORE_CTX_get0_rpk`; `SSL_get_verify_result` keeps 95 even when the callback accepts; under `SSL_VERIFY_PEER` a refusal fails the handshake ("certificate verify failed", alert `certificate_unknown`) |
-| expected keys | `SSL_add_expected_rpk` | OpenSSL's wrapper around `SSL_dane_tlsa_add(3, 1, 0)`: 0 without a queued error while DANE is not enabled on the connection, which is always the case until DANE (decisions.md §1.32) reaches the C ABI; applications that pin keys use the verify callback meanwhile |
+| expected keys | `SSL_add_expected_rpk` | OpenSSL's wrapper around `SSL_dane_tlsa_add(3, 1, 0)`: 0 without a queued error while DANE is not enabled on the connection (`SSL_CTX_dane_enable` + `SSL_dane_enable`), otherwise 1; a raw key matching one of these records is then verified with `X509_V_OK` (callback `ok = 1`, depth 0), any other with `X509_V_ERR_DANE_NO_MATCH` (65); see the DANE section |
 | identity | `SSL_use_PrivateKey`, `SSL_CTX_use_PrivateKey` | without a certificate, the key alone is the identity when the role's list contains RPK (server: `server_cert_type`, client: `client_cert_type`); a server holding only a key fails when X.509 is negotiated ("no suitable signature algorithm", alert `handshake_failure`), a client without a certificate sends an empty `Certificate` |
 
 Deviation: TLS 1.3 (and DTLS 1.3) only. In TLS 1.2 the extensions are
@@ -1621,6 +1621,29 @@ neither sent nor answered, so X.509 is used; OpenSSL also negotiates raw keys
 in TLS 1.2. The server ticket does not carry the client's raw key: a
 resumption under a configuration that requires client authentication falls
 back to a full handshake.
+
+## libssl: DANE TLSA (RFC 6698, RFC 7671) (2026-12-23)
+
+decisions.md §1.32, OpenSSL 4.0 names and semantics; matching and chain
+building in `pki-x509` (module `dane`, `verify`), C layer in
+`crates/compat-openssl/src/ssl/conn/dane.rs`. The application supplies the
+records (no DNS). Differential test `libssl_dane.c` (memory BIOs: API error
+cases, every usage × selector × matching type matching and not, trust
+anchors outside the chain, name checks, verify callback, raw public keys):
+output identical to OpenSSL 4.0.4, error reasons included.
+
+| Function | Symbols | Notes |
+|---|---|---|
+| context | `SSL_CTX_dane_enable`, `SSL_CTX_dane_mtype_set`, `SSL_CTX_dane_set_flags`, `SSL_CTX_dane_clear_flags` | enable: default matching types Full(0), SHA2-256(1), SHA2-512(2), 1 also when already enabled; `mtype_set(md, mtype, ord)`: Full with a digest → 0 (`SSL_R_DANE_CANNOT_OVERRIDE_MTYPE_FULL`), `NULL` disables a type, new types grow the table; the table is read at each `SSL_dane_tlsa_add` and verification, as OpenSSL's shared pointer; flags return the previous value and are copied by `SSL_new` |
+| connection | `SSL_dane_enable`, `SSL_dane_set_flags`, `SSL_dane_clear_flags`, `SSL_get0_dane` | `SSL_dane_enable(s, basedomain)`: context not enabled → 0 (`SSL_R_CONTEXT_NOT_DANE_ENABLED`), twice → 0 (`SSL_R_DANE_ALREADY_ENABLED`); sets the SNI name when none is set (empty or longer than 255 → -1, `SSL_R_SSL3_EXT_INVALID_SERVERNAME` then `SSL_R_ERROR_SETTING_TLSA_BASE_DOMAIN`) and makes `basedomain` the only reference identifier; `NULL` is accepted (no name); `DANE_FLAG_NO_DANE_EE_NAMECHECKS` (1) skips the name check after a DANE-EE(3) match; `SSL_get0_dane` returns an opaque non-null pointer owned by the connection |
+| records | `SSL_dane_tlsa_add` | OpenSSL's checks in order: DANE not enabled → -1 (`SSL_R_DANE_NOT_ENABLED`), then 0 for a length > `INT_MAX`, usage > 3, selector > 1, matching type without digest, wrong digest length, `NULL` data, Full certificate or SPKI that does not decode (`SSL_R_DANE_TLSA_*`); records sorted as OpenSSL; Full DANE-TA(2) certificates and bare keys become anchors outside the chain |
+| names | `SSL_add1_host`, `X509_VERIFY_PARAM_add1_host` | one more accepted DNS name (any matches); an IP address sets the IP identity (a second one → 0, `ERR_R_PASSED_INVALID_ARGUMENT` "IP address was already set"); `SSL_set1_host` / `X509_VERIFY_PARAM_set1_host` replace the list; `NULL` or empty → 1, nothing added |
+| result | `SSL_get0_dane_authority`, `SSL_get0_dane_tlsa` | -1 unless DANE is enabled, the peer verified (`X509_V_OK`) and a record matched; otherwise the depth of the matched certificate (of the top certificate for a bare DANE-TA key), `*mcert` the matched certificate (or `NULL`), `*mspki` the bare `2 1 0` key when no certificate matched; `SSL_get0_dane_tlsa` gives the record's fields and data (owned by the connection) |
+| verification | `X509_verify_cert` (through libssl) | OpenSSL's `dane_verify`: a DANE-EE(3) match → `X509_V_OK` at depth 0 without chain checks (callback once, depth 0); a DANE-TA(2) match anchors the chain; PKIX usages need a chain valid against the store; no match → `X509_V_ERR_DANE_NO_MATCH` (65) at depth 0; raw public keys: `dane_verify_rpk` |
+
+Deviation: `SSL_CTX_dane_mtype_set` refuses SHA-1 (policy error queued, 0;
+CLAUDE.md §0.2) and extendable-output digests (0). The per-record SHA-1
+matching types of DNS are therefore unusable records.
 
 ## libssl: `max_fragment_length` and certificate / key setters (2026-12-23)
 
