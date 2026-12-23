@@ -647,6 +647,8 @@ pub const fn opentls::CipherSuite::code(self) -> u16
 pub const fn opentls::CipherSuite::from_code(code: u16) -> option::Option<Self>
 pub const fn opentls::CipherSuite::name(self) -> &'static str
 pub const fn opentls::CipherSuite::version(self) -> opentls::ProtocolVersion
+pub const fn opentls::ClientConfigBuilder::dtls_max_datagram_size(self, bytes: usize) -> Self
+pub const fn opentls::ClientConfigBuilder::dtls_retransmission_timeout(self, initial: time::Duration, max: time::Duration) -> Self
 pub const fn opentls::ClientConfigBuilder::enable_early_data(self) -> Self
 pub const fn opentls::ClientConfigBuilder::max_fragment_length(self, len: opentls::MaxFragmentLength) -> Self
 pub const fn opentls::ClientConfigBuilder::protocol_versions(self, versions: opentls::ProtocolVersions) -> Self
@@ -666,6 +668,7 @@ pub const fn opentls::ConnectionInfo::peer_identity(&self) -> &opentls::PeerIden
 pub const fn opentls::ConnectionInfo::peer_signature_is_post_quantum(&self) -> bool
 pub const fn opentls::ConnectionInfo::protocol_version(&self) -> option::Option<opentls::ProtocolVersion>
 pub const fn opentls::ConnectionInfo::security_profile(&self) -> opentls::SecurityProfile
+pub const fn opentls::DtlsServerConnection::hello_accepted(&self) -> bool
 pub const fn opentls::Envelope::kind(&self) -> opentls::EnvelopeKind
 pub const fn opentls::Error::alert(&self) -> option::Option<u8>
 pub const fn opentls::Error::certificate_error(&self) -> option::Option<opentls::CertificateError>
@@ -685,6 +688,8 @@ pub const fn opentls::QuicKeys::cipher_suite(&self) -> opentls::CipherSuite
 pub const fn opentls::QuicKeys::level(&self) -> opentls::EncryptionLevel
 pub const fn opentls::SealingKey::id(&self) -> [u8; 8]
 pub const fn opentls::SecurityProfile::is_post_quantum(self) -> bool
+pub const fn opentls::ServerConfigBuilder::dtls_max_datagram_size(self, bytes: usize) -> Self
+pub const fn opentls::ServerConfigBuilder::dtls_retransmission_timeout(self, initial: time::Duration, max: time::Duration) -> Self
 pub const fn opentls::ServerConfigBuilder::early_data(self, max_bytes: u32) -> Self
 pub const fn opentls::ServerConfigBuilder::protocol_versions(self, versions: opentls::ProtocolVersions) -> Self
 pub const fn opentls::ServerConfigBuilder::security_profile(self, profile: opentls::SecurityProfile) -> Self
@@ -849,8 +854,8 @@ pub fn opentls::DtlsServerConnection::alpn_protocol(&self) -> option::Option<&[u
 pub fn opentls::DtlsServerConnection::cipher_suite(&self) -> option::Option<opentls::CipherSuite>
 pub fn opentls::DtlsServerConnection::close(&mut self)
 pub fn opentls::DtlsServerConnection::export_keying_material(&self, label: &[u8], context: option::Option<&[u8]>, out: &mut [u8]) -> opentls::Result<()>
+pub fn opentls::DtlsServerConnection::for_peer(config: &opentls::ServerConfig, peer: net::SocketAddr) -> Self
 pub fn opentls::DtlsServerConnection::handle_timeout(&mut self, now: time::Instant) -> opentls::Result<()>
-pub fn opentls::DtlsServerConnection::hello_accepted(&self) -> bool
 pub fn opentls::DtlsServerConnection::info(&self) -> opentls::ConnectionInfo
 pub fn opentls::DtlsServerConnection::is_closed(&self) -> bool
 pub fn opentls::DtlsServerConnection::is_established(&self) -> bool
@@ -951,6 +956,7 @@ pub fn opentls::QuicTlsServer::peer_transport_parameters(&self) -> option::Optio
 pub fn opentls::QuicTlsServer::protocol_version(&self) -> option::Option<opentls::ProtocolVersion>
 pub fn opentls::QuicTlsServer::read_handshake(&mut self, level: opentls::EncryptionLevel, data: &[u8]) -> opentls::Result<()>
 pub fn opentls::QuicTlsServer::server_name(&self) -> option::Option<&str>
+pub fn opentls::QuicTlsServer::with_responder<F>(config: &opentls::ServerConfig, zero_rtt_context: &[u8], responder: F) -> opentls::Result<Self> where F: ops::Fn(&[u8]) -> option::Option<vec::Vec<u8>> + marker::Send + marker::Sync + 'static
 pub fn opentls::QuicTlsServer::write_handshake(&mut self) -> option::Option<(opentls::EncryptionLevel, vec::Vec<u8>)>
 pub fn opentls::RawPublicKey::der(&self) -> &[u8]
 pub fn opentls::RawPublicKey::from_der(der: &[u8]) -> opentls::Result<Self>
@@ -1003,6 +1009,7 @@ pub fn opentls::ServerConnection::take_tls(&mut self) -> vec::Vec<u8>
 pub fn opentls::ServerConnection::wants_write(&self) -> bool
 pub fn opentls::ServerConnection::write_tls(&mut self, buf: &mut [u8]) -> usize
 pub fn opentls::Session::is_valid(&self) -> bool
+pub fn opentls::Session::quic_transport_parameters(&self) -> option::Option<&[u8]>
 pub fn opentls::Session::server_name(&self) -> &str
 pub fn opentls::SharedTrustStore::current(&self) -> opentls::TrustStore
 pub fn opentls::SharedTrustStore::new(anchors: opentls::TrustStore) -> Self
@@ -1084,6 +1091,7 @@ pub opentls::EchStatus::Rejected
 pub opentls::EncryptionLevel::Handshake
 pub opentls::EncryptionLevel::Initial
 pub opentls::EncryptionLevel::OneRtt
+pub opentls::EncryptionLevel::ZeroRtt
 pub opentls::EnvelopeKind::PasswordHash
 pub opentls::EnvelopeKind::ProtectedKey
 pub opentls::EnvelopeKind::Sealed
