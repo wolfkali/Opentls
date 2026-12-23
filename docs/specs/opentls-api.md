@@ -197,98 +197,6 @@ API, with OpenSSL's names and semantics. Exclusions recorded earlier (public
 HPKE §1.12, CMS §1.12, QUIC transport and HTTP/3 §1.21) are not lifted by the
 crate.
 
-## 6. Asynchronous runtimes (Tokio example)
-
-`AsyncTlsStream` depends on no executor: a runtime's socket is adapted by
-implementing `AsyncTransport` in user code. With Tokio (a dependency of the
-application, not of `opentls`), a newtype is needed because of the orphan
-rule:
-
-```rust,ignore
-use std::io;
-use std::pin::Pin;
-use std::task::{Context, Poll};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-
-/// Any Tokio byte stream (`TcpStream`, `UnixStream`…) as an `opentls`
-/// transport.
-pub struct TokioIo<T>(pub T);
-
-impl<T: AsyncRead + AsyncWrite + Unpin> opentls::AsyncTransport for TokioIo<T> {
-    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
-        let mut rb = ReadBuf::new(buf);
-        match Pin::new(&mut self.0).poll_read(cx, &mut rb) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(rb.filled().len())),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
-    }
-    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
-    }
-    fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
-    }
-}
-
-async fn fetch(config: &opentls::ClientConfig) -> opentls::Result<Vec<u8>> {
-    let tcp = tokio::net::TcpStream::connect("example.org:443").await?;
-    let mut tls = opentls::AsyncTlsStream::connect(config, "example.org", TokioIo(tcp))?;
-    tls.handshake().await?;
-    tls.write_all(b"GET / HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n")
-        .await?;
-    let (mut page, mut buf) = (Vec::new(), [0u8; 4096]);
-    loop {
-        // 0 after the server's close_notify; an end of the TCP stream
-        // without it is an error (possible truncation).
-        let n = tls.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        page.extend_from_slice(&buf[..n]);
-    }
-    tls.shutdown().await?;
-    Ok(page)
-}
-```
-
-A server does the same with `AsyncTlsStream::accept(&config,
-TokioIo(tcp))` for each accepted `TcpStream`. The snippet is not compiled
-in this workspace (no Tokio dependency).
-
-## 7. Validation
-
-- Unit tests of each module (error categories, parameter round trips with
-  the core, configuration checks, `Send` / `Sync`).
-- `tests/loopback.rs`: client ↔ server through the façade, in memory, over
-  TCP sockets (`TlsStream`, threads) and through `AsyncTlsStream` with a
-  minimal executor: TLS 1.3 handshake and data both ways, ALPN, exporter,
-  key update, wrong host name, untrusted root, mTLS (required, optional,
-  wrong CA, missing certificate), shared trust anchors replaced in service
-  (client side and client authentication, existing connection unaffected),
-  identities chosen by SNI (exact, case, wildcard, default fallback, one
-  label only), hardened TLS 1.2 only when opted in (against
-  core TLS 1.2-only peers), configured groups (pure ML-KEM, `MLKEM1024X448`,
-  `secp384r1`), invalid configurations, ticket resumption (tickets on by
-  default, off on request), 0-RTT, ECH,
-  identities from every key form (wrong password, mismatched key, legacy PEM
-  encryption prohibited), files, certificates, chain verification outside TLS.
-- `tests/openssl_interop.rs`: façade client against `openssl s_server`
-  (TLS 1.3 hybrid group, TLS 1.2 refused then opted in, wrong name) and
-  `openssl s_client` against the façade server (verification by OpenSSL,
-  mTLS); security profiles both ways (post-quantum groups negotiated,
-  `Policy` against classical-only or AES-128-only OpenSSL peers); skipped
-  without `openssl` 4.
-- `tests/profiles.rs`: every client profile against every server profile,
-  policy failures (groups, suites), contradictory settings, `ConnectionInfo`
-  and `PeerIdentity` (ML-DSA-65 peer signature, mTLS), audit hook (once per
-  handshake, never on failure), blocking streams.
-- Documentation tests (`no_run` quick starts) and the `server` / `client`
-  examples, which run against each other.
-
 ## 6. High-level API in five blocks (`decisions.md` §1.34)
 
 Frozen list of the public entry points to reach. Names are binding; method
@@ -407,3 +315,95 @@ wiped) by `otls_buffer_free`, without size queries, no callbacks except
 the TLS transport and audit hook, panic guard and pointer / length
 validation on every entry point (CLAUDE.md §0.3).
 Python binding: `bindings/python/opentls` (`ctypes`, no dependency).
+
+## 8. Asynchronous runtimes (Tokio example)
+
+`AsyncTlsStream` depends on no executor: a runtime's socket is adapted by
+implementing `AsyncTransport` in user code. With Tokio (a dependency of the
+application, not of `opentls`), a newtype is needed because of the orphan
+rule:
+
+```rust,ignore
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+/// Any Tokio byte stream (`TcpStream`, `UnixStream`…) as an `opentls`
+/// transport.
+pub struct TokioIo<T>(pub T);
+
+impl<T: AsyncRead + AsyncWrite + Unpin> opentls::AsyncTransport for TokioIo<T> {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+        let mut rb = ReadBuf::new(buf);
+        match Pin::new(&mut self.0).poll_read(cx, &mut rb) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(rb.filled().len())),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+async fn fetch(config: &opentls::ClientConfig) -> opentls::Result<Vec<u8>> {
+    let tcp = tokio::net::TcpStream::connect("example.org:443").await?;
+    let mut tls = opentls::AsyncTlsStream::connect(config, "example.org", TokioIo(tcp))?;
+    tls.handshake().await?;
+    tls.write_all(b"GET / HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n")
+        .await?;
+    let (mut page, mut buf) = (Vec::new(), [0u8; 4096]);
+    loop {
+        // 0 after the server's close_notify; an end of the TCP stream
+        // without it is an error (possible truncation).
+        let n = tls.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        page.extend_from_slice(&buf[..n]);
+    }
+    tls.shutdown().await?;
+    Ok(page)
+}
+```
+
+A server does the same with `AsyncTlsStream::accept(&config,
+TokioIo(tcp))` for each accepted `TcpStream`. The snippet is not compiled
+in this workspace (no Tokio dependency).
+
+## 9. Validation
+
+- Unit tests of each module (error categories, parameter round trips with
+  the core, configuration checks, `Send` / `Sync`).
+- `tests/loopback.rs`: client ↔ server through the façade, in memory, over
+  TCP sockets (`TlsStream`, threads) and through `AsyncTlsStream` with a
+  minimal executor: TLS 1.3 handshake and data both ways, ALPN, exporter,
+  key update, wrong host name, untrusted root, mTLS (required, optional,
+  wrong CA, missing certificate), shared trust anchors replaced in service
+  (client side and client authentication, existing connection unaffected),
+  identities chosen by SNI (exact, case, wildcard, default fallback, one
+  label only), hardened TLS 1.2 only when opted in (against
+  core TLS 1.2-only peers), configured groups (pure ML-KEM, `MLKEM1024X448`,
+  `secp384r1`), invalid configurations, ticket resumption (tickets on by
+  default, off on request), 0-RTT, ECH,
+  identities from every key form (wrong password, mismatched key, legacy PEM
+  encryption prohibited), files, certificates, chain verification outside TLS.
+- `tests/openssl_interop.rs`: façade client against `openssl s_server`
+  (TLS 1.3 hybrid group, TLS 1.2 refused then opted in, wrong name) and
+  `openssl s_client` against the façade server (verification by OpenSSL,
+  mTLS); security profiles both ways (post-quantum groups negotiated,
+  `Policy` against classical-only or AES-128-only OpenSSL peers); skipped
+  without `openssl` 4.
+- `tests/profiles.rs`: every client profile against every server profile,
+  policy failures (groups, suites), contradictory settings, `ConnectionInfo`
+  and `PeerIdentity` (ML-DSA-65 peer signature, mTLS), audit hook (once per
+  handshake, never on failure), blocking streams.
+- Documentation tests (`no_run` quick starts) and the `server` / `client`
+  examples, which run against each other.
