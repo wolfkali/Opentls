@@ -29,11 +29,13 @@
 //! loss, reordering and retransmission, cookie, resumption, failures,
 //! interoperability with OpenSSL's DTLS 1.2).
 
-use crate::config::{ClientConfig, ServerConfig};
-use crate::conn::Session;
+use crate::config::{ClientConfig, HookSlot, ServerConfig};
+use crate::conn::{EarlyDataStatus, EchStatus, Session};
 use crate::error::{Error, ErrorKind, Facade, Result};
+use crate::info::{ConnectionInfo, PeerIdentity, post_quantum_signature};
 use crate::params::{CipherSuite, KeyExchangeGroup, ProtocolVersion};
 use crate::pki::{Certificate, RawPublicKey};
+use crate::profile::SecurityProfile;
 use std::sync::Arc;
 use std::time::Instant;
 use tls_proto::dtls::{DtlsConfig, DtlsConnection, DtlsState, DtlsVersion};
@@ -89,30 +91,61 @@ fn not_enabled(version: CoreVersion) -> Error {
     }
 }
 
-/// Parameters negotiated by a connection, as one value (crate-private until
-/// the public `ConnectionInfo` takes it over).
-#[derive(Debug, Clone, Default)]
-#[allow(dead_code, reason = "read by ConnectionInfo once it lands (worker L3)")]
-pub(crate) struct InfoSnapshot {
-    /// Negotiated version.
-    pub(crate) protocol_version: Option<ProtocolVersion>,
-    /// Negotiated suite.
-    pub(crate) cipher_suite: Option<CipherSuite>,
-    /// Negotiated key exchange group.
-    pub(crate) key_exchange_group: Option<KeyExchangeGroup>,
-    /// Negotiated ALPN protocol.
-    pub(crate) alpn_protocol: Option<Vec<u8>>,
-    /// Resumed session?
-    pub(crate) is_resumed: bool,
-    /// Peer certificate chain, end entity first.
-    pub(crate) peer_certificates: Vec<Certificate>,
-    /// Peer raw public key (RFC 7250).
-    pub(crate) peer_raw_public_key: Option<RawPublicKey>,
+/// Profile and audit hook of the configuration, per connection.
+pub(crate) struct Audit {
+    /// Profile of the configuration.
+    pub(crate) profile: SecurityProfile,
+    /// Hook to call once the handshake completes.
+    hook: HookSlot,
+    /// The hook has been called (or the handshake completed without one).
+    done: bool,
 }
 
-/// Translates the stored fatal error of a core connection.
-fn failure(conn: &DtlsConnection) -> Result<()> {
-    conn.error().map_or(Ok(()), |e| Err(Error::tls(*e)))
+impl Audit {
+    /// State for a configuration with `profile` and `hook`.
+    pub(crate) fn new(profile: SecurityProfile, hook: &HookSlot) -> Self {
+        Self {
+            profile,
+            hook: hook.clone(),
+            done: false,
+        }
+    }
+
+    /// Does the profile make negotiation failures policy errors?
+    pub(crate) const fn strict(&self) -> bool {
+        self.profile.is_post_quantum()
+    }
+
+    /// Is the hook still to be called once the handshake is `complete`?
+    pub(crate) const fn due(&self, complete: bool) -> bool {
+        complete && !self.done
+    }
+
+    /// Calls the hook (once) with `info`; no lock is held.
+    pub(crate) fn report(&mut self, info: &ConnectionInfo) {
+        if !self.done {
+            self.done = true;
+            if let Some(hook) = self.hook.0.clone() {
+                hook.on_handshake(info);
+            }
+        }
+    }
+}
+
+/// How the peer authenticated, from its raw key or its chain.
+pub(crate) fn peer_identity(raw: Option<RawPublicKey>, chain: Vec<Certificate>) -> PeerIdentity {
+    match raw {
+        Some(k) => PeerIdentity::RawPublicKey(k),
+        None if chain.is_empty() => PeerIdentity::None,
+        None => PeerIdentity::Certificates(chain),
+    }
+}
+
+/// Translates the stored fatal error of a core connection (`strict`: the
+/// profile turns negotiation failures into policy errors).
+fn failure(conn: &DtlsConnection, strict: bool) -> Result<()> {
+    conn.error()
+        .map_or(Ok(()), |e| Err(Error::tls(*e).under_profile(strict)))
 }
 
 /// Methods shared by [`DtlsClientConnection`] and [`DtlsServerConnection`];
@@ -152,6 +185,7 @@ macro_rules! dtls_api {
             /// did not finish in time (the connection is closed); the
             /// connection's earlier fatal error, if any.
             pub fn handle_timeout(&mut self, now: Instant) -> Result<()> {
+                let strict = self.audit.strict();
                 let Some(c) = self.conn_mut() else {
                     return Ok(());
                 };
@@ -160,7 +194,7 @@ macro_rules! dtls_api {
                 if handshaking && c.state() == DtlsState::Closed {
                     return Err(Error::new(ErrorKind::Io, "DTLS handshake timed out"));
                 }
-                failure(c)
+                failure(c, strict)
             }
 
             /// Encrypts `data` as one record in one datagram (then call
@@ -311,18 +345,39 @@ macro_rules! dtls_api {
                 }
             }
 
-            /// Negotiated parameters as one value.
-            #[allow(dead_code, reason = "becomes info() with ConnectionInfo (worker L3)")]
-            pub(crate) fn info_snapshot(&self) -> InfoSnapshot {
-                InfoSnapshot {
+            /// Snapshot of the negotiated parameters (no secret); DTLS has
+            /// no 0-RTT and no ECH.
+            #[must_use]
+            pub fn info(&self) -> ConnectionInfo {
+                ConnectionInfo {
+                    complete: self.is_established(),
                     protocol_version: self.protocol_version(),
                     cipher_suite: self.cipher_suite(),
                     key_exchange_group: self.key_exchange_group(),
                     alpn_protocol: self.alpn_protocol().map(<[u8]>::to_vec),
-                    is_resumed: self.is_resumed(),
-                    peer_certificates: self.peer_certificates(),
-                    peer_raw_public_key: self.peer_raw_public_key(),
+                    resumed: self.is_resumed(),
+                    early_data_status: EarlyDataStatus::NotOffered,
+                    ech_status: EchStatus::NotOffered,
+                    peer_identity: peer_identity(
+                        self.peer_raw_public_key(),
+                        self.peer_certificates(),
+                    ),
+                    peer_signature_post_quantum: post_quantum_signature(
+                        self.conn().and_then(DtlsConnection::peer_signature_scheme),
+                    ),
+                    security_profile: self.audit.profile,
                 }
+            }
+
+            /// After a received datagram: audit hook once established, then
+            /// the connection's fatal error, if any.
+            fn after_datagram(&mut self) -> Result<()> {
+                if self.audit.due(self.is_established()) {
+                    let info = self.info();
+                    self.audit.report(&info);
+                }
+                let strict = self.audit.strict();
+                self.conn().map_or(Ok(()), |c| failure(c, strict))
             }
         }
     };
@@ -366,6 +421,8 @@ macro_rules! dtls_api {
 pub struct DtlsClientConnection {
     /// Connection of the core.
     inner: DtlsConnection,
+    /// Profile and audit hook of the configuration.
+    audit: Audit,
 }
 
 impl core::fmt::Debug for DtlsClientConnection {
@@ -447,7 +504,10 @@ impl DtlsClientConnection {
         };
         let inner = DtlsConnection::client(core, server_name, dtls, session.map(|s| s.inner), now)
             .facade()?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            audit: Audit::new(config.profile, &config.audit),
+        })
     }
 
     /// Passes a datagram received from the server.
@@ -461,7 +521,7 @@ impl DtlsClientConnection {
     /// are dropped without error, as RFC 9147 requires.
     pub fn read_datagram(&mut self, now: Instant, datagram: &[u8]) -> Result<()> {
         self.inner.recv(now, datagram);
-        failure(&self.inner)
+        self.after_datagram()
     }
 
     /// Removes the sessions (tickets) received so far, oldest first, for
@@ -498,6 +558,8 @@ pub struct DtlsServerConnection {
     config: Option<ServerConfig>,
     /// Connection of the core, from the first datagram.
     inner: Option<DtlsConnection>,
+    /// Profile and audit hook of the configuration.
+    audit: Audit,
 }
 
 impl core::fmt::Debug for DtlsServerConnection {
@@ -517,6 +579,7 @@ impl DtlsServerConnection {
         Self {
             config: Some(config.clone()),
             inner: None,
+            audit: Audit::new(config.profile, &config.audit),
         }
     }
 
@@ -554,7 +617,7 @@ impl DtlsServerConnection {
         match self.inner.as_mut() {
             Some(c) => {
                 c.recv(now, datagram);
-                failure(c)
+                self.after_datagram()
             }
             None => Err(Error::invalid("DTLS: connection could not start")),
         }

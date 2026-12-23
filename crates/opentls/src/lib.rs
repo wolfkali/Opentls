@@ -76,8 +76,18 @@
 //!   [`QuicKeys`].
 //! - [`CtLog`], [`CtPolicy`], [`SignedCertificateTimestamp`]: Certificate
 //!   Transparency (RFC 6962) without network access.
-//! - [`verify`]: chain and host name verification outside TLS.
-//! - [`Error`], [`ErrorKind`], [`Result`]: the single error type.
+//! - [`CertificateChain`] (verified for a [`Purpose`] into a
+//!   [`VerifiedChain`]), [`CsrBuilder`] / [`CertificateRequest`], [`Crl`],
+//!   [`OcspResponse`] and [`RevocationStatus::check`]: PKI validation
+//!   outside TLS (chain, host name, revocation).
+//! - [`verify`]: deprecated chain verification functions.
+//! - [`SecurityProfile`]: the security level asked for (Standard,
+//!   post-quantum hybrid, sovereign post-quantum) instead of algorithm
+//!   names; a profile that cannot be met is [`ErrorKind::Policy`].
+//! - [`ConnectionInfo`], [`PeerIdentity`], [`AuditHook`], [`version`]:
+//!   diagnostics of what was negotiated.
+//! - [`Error`], [`ErrorKind`], [`Result`]: the single error type, with
+//!   stable numeric codes ([`Error::code`]).
 //!
 //! ## Stability
 //!
@@ -89,35 +99,46 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod chain;
 mod config;
 mod conn;
+mod csr;
 mod ct;
 mod dane;
 mod dtls;
 mod error;
+mod info;
 mod params;
 mod pki;
+mod profile;
 mod quic;
+mod revocation;
 mod stream;
 pub mod verify;
 
+pub use chain::{CertificateChain, Purpose, SubjectAltName};
 pub use config::{
     ClientAuth, ClientConfig, ClientConfigBuilder, EchKey, ServerConfig, ServerConfigBuilder,
 };
 pub use conn::{
     ClientConnection, Connection, EarlyDataStatus, EchStatus, ServerConnection, Session,
 };
+pub use csr::{CertificateRequest, CsrBuilder};
 pub use ct::{CtLog, CtPolicy, SctSource, SctStatus, SignedCertificateTimestamp};
 pub use dane::{TlsaMatchingType, TlsaRecord, TlsaSelector, TlsaUsage};
 pub use dtls::{DtlsClientConnection, DtlsServerConnection};
 pub use error::{CertificateError, Error, ErrorKind, Result};
+pub use info::{AuditHook, ConnectionInfo, PeerIdentity, version};
 pub use params::{
     CertificateType, CipherSuite, KeyExchangeGroup, MaxFragmentLength, ProtocolVersion,
     ProtocolVersions,
 };
 pub use pki::{Certificate, Identity, RawPublicKey, SharedTrustAnchors, TrustAnchors};
+pub use profile::SecurityProfile;
 pub use quic::{EncryptionLevel, QuicKeys, QuicTlsClient, QuicTlsServer};
+pub use revocation::{Crl, OcspResponse, RevocationReason, RevocationSource, RevocationStatus};
 pub use stream::{AsyncTlsStream, AsyncTransport, TlsStream};
+pub use verify::VerifiedChain;
 
 #[cfg(test)]
 mod tests {
@@ -139,6 +160,10 @@ mod tests {
         send_sync::<crate::Error>();
         send_sync::<crate::Session>();
         send_sync::<crate::TlsaRecord>();
+        send_sync::<crate::CertificateChain>();
+        send_sync::<crate::CertificateRequest>();
+        send_sync::<crate::Crl>();
+        send_sync::<crate::OcspResponse>();
         send_sync::<crate::ClientConnection>();
         send_sync::<crate::ServerConnection>();
         send_sync::<crate::DtlsClientConnection>();
@@ -146,6 +171,8 @@ mod tests {
         send_sync::<crate::QuicTlsClient>();
         send_sync::<crate::QuicTlsServer>();
         send_sync::<crate::QuicKeys>();
+        send_sync::<crate::ConnectionInfo>();
+        send_sync::<crate::SecurityProfile>();
         send::<crate::TlsStream<std::net::TcpStream>>();
     }
 

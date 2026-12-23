@@ -890,3 +890,107 @@ mod interop {
         assert_eq!(version, Some(ProtocolVersion::Dtls12));
     }
 }
+
+// ----- Diagnostics: ConnectionInfo, audit hook, profiles -----
+
+mod diagnostics {
+    use super::*;
+    use opentls::{ConnectionInfo, KeyExchangeGroup, PeerIdentity, SecurityProfile};
+    use std::sync::{Arc, Mutex};
+
+    type Seen = Arc<Mutex<Vec<ConnectionInfo>>>;
+
+    fn hook(seen: &Seen) -> impl Fn(&ConnectionInfo) + Send + Sync + 'static {
+        let seen = Arc::clone(seen);
+        move |i: &ConnectionInfo| seen.lock().unwrap().push(i.clone())
+    }
+
+    #[test]
+    fn dtls_info_and_audit_hook() {
+        let ca = Ca::new("DTLS CA");
+        let (cs, ss): (Seen, Seen) = (Seen::default(), Seen::default());
+        let cc = ClientConfig::builder()
+            .trust_anchors(ca.anchors())
+            .alpn_protocols(["coap"])
+            .security_profile(SecurityProfile::PostQuantumHybrid)
+            .audit_hook(hook(&cs))
+            .build()
+            .unwrap();
+        let sc = ServerConfig::builder(ca.server())
+            .alpn_protocols(["coap"])
+            .audit_hook(hook(&ss))
+            .build()
+            .unwrap();
+        let mut net = Net::pair(&cc, &sc);
+        assert!(!net.c.info().is_handshake_complete());
+        net.run(10);
+        assert!(net.established(), "{:?} {:?}", net.ec, net.es);
+        net.c.send(b"more").unwrap();
+        net.exchange();
+        let info = net.c.info();
+        assert!(info.is_handshake_complete());
+        assert_eq!(info.protocol_version(), Some(ProtocolVersion::Dtls13));
+        assert!(info.is_post_quantum());
+        assert_eq!(info.alpn_protocol(), Some(&b"coap"[..]));
+        assert_eq!(info.security_profile(), SecurityProfile::PostQuantumHybrid);
+        assert!(matches!(info.peer_identity(), PeerIdentity::Certificates(c) if c.len() == 1));
+        assert_eq!(net.s.info().peer_identity(), &PeerIdentity::None);
+        // Each hook called exactly once, with the completed handshake.
+        let cs = cs.lock().unwrap();
+        let ss = ss.lock().unwrap();
+        assert_eq!((cs.len(), ss.len()), (1, 1));
+        assert_eq!(cs[0], info);
+        assert!(ss[0].is_handshake_complete());
+    }
+
+    #[test]
+    fn dtls_profile_not_met_is_policy_error() {
+        let ca = Ca::new("DTLS CA");
+        let cc = ClientConfig::builder()
+            .trust_anchors(ca.anchors())
+            .security_profile(SecurityProfile::PostQuantumHybrid)
+            .build()
+            .unwrap();
+        let sc = ServerConfig::builder(ca.server())
+            .key_exchange_groups(&[KeyExchangeGroup::X25519])
+            .build()
+            .unwrap();
+        let mut net = Net::pair(&cc, &sc);
+        net.run(10);
+        assert!(!net.established());
+        let e = net.ec.or(net.es).unwrap();
+        assert_eq!(e.kind(), ErrorKind::Policy, "{e}");
+    }
+
+    #[test]
+    fn quic_info_and_audit_hook() {
+        let ca = Ca::new("QUIC CA");
+        let (cs, ss): (Seen, Seen) = (Seen::default(), Seen::default());
+        let cc = ClientConfig::builder()
+            .trust_anchors(ca.anchors())
+            .alpn_protocols(["h3"])
+            .audit_hook(hook(&cs))
+            .build()
+            .unwrap();
+        let sc = ServerConfig::builder(ca.server())
+            .alpn_protocols(["h3"])
+            .security_profile(SecurityProfile::PostQuantumHybrid)
+            .audit_hook(hook(&ss))
+            .build()
+            .unwrap();
+        let mut c = QuicTlsClient::new(&cc, HOST, CTP).unwrap();
+        let mut s = QuicTlsServer::new(&sc, STP).unwrap();
+        let (mut ck, mut sk) = (Collected::default(), Collected::default());
+        let (rc, rs) = quic_pump(&mut c, &mut s, &mut ck, &mut sk);
+        rc.unwrap();
+        rs.unwrap();
+        let info = s.info();
+        assert!(info.is_handshake_complete() && info.is_post_quantum());
+        assert_eq!(info.protocol_version(), Some(ProtocolVersion::Tls13));
+        assert_eq!(info.alpn_protocol(), Some(&b"h3"[..]));
+        assert_eq!(info.security_profile(), SecurityProfile::PostQuantumHybrid);
+        assert!(c.info().peer_identity().end_entity().is_some());
+        assert_eq!(cs.lock().unwrap().len(), 1);
+        assert_eq!(ss.lock().unwrap().len(), 1);
+    }
+}

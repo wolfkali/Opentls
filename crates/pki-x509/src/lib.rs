@@ -64,6 +64,7 @@ pub mod issue;
 pub mod name;
 pub mod ocsp;
 pub mod punycode;
+pub mod revocation_status;
 #[cfg(test)]
 mod testpki;
 pub mod v3conf;

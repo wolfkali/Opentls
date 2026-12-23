@@ -19,6 +19,7 @@
 use crate::config::{ClientConfig, ServerConfig};
 use crate::conn::{ClientConnection, Connection, Driver, ServerConnection, Session};
 use crate::error::{Error, Result};
+use crate::info::ConnectionInfo;
 use core::task::{Context, Poll};
 use std::io::{self, Read, Write};
 
@@ -83,16 +84,25 @@ impl<T: Read + Write> TlsStream<T> {
     ///
     /// As [`Self::connect`].
     pub fn handshake_with(connection: Connection, transport: T) -> Result<Self> {
+        let strict = connection.strict_profile();
         let mut s = Self {
             inner: tls_proto::stream::Stream::new(Driver(connection), transport),
         };
-        s.inner.handshake()?;
+        s.inner
+            .handshake()
+            .map_err(|e| Error::from(e).under_profile(strict))?;
         Ok(s)
     }
 
     /// The connection (negotiated parameters, peer certificates…).
     pub const fn connection(&self) -> &Connection {
         &self.inner.connection().0
+    }
+
+    /// Snapshot of the negotiated parameters (no secret).
+    #[must_use]
+    pub fn info(&self) -> ConnectionInfo {
+        self.connection().info()
     }
 
     /// The connection, mutably (to take sessions or update keys).
@@ -240,6 +250,17 @@ impl<T: AsyncTransport> AsyncTlsStream<T> {
         &self.inner.connection().0
     }
 
+    /// Snapshot of the negotiated parameters (no secret).
+    #[must_use]
+    pub fn info(&self) -> ConnectionInfo {
+        self.connection().info()
+    }
+
+    /// Error of an operation that may have driven the handshake.
+    fn error(&self, e: io::Error) -> Error {
+        Error::from(e).under_profile(self.connection().strict_profile())
+    }
+
     /// The connection, mutably.
     pub const fn connection_mut(&mut self) -> &mut Connection {
         &mut self.inner.connection_mut().0
@@ -257,7 +278,8 @@ impl<T: AsyncTransport> AsyncTlsStream<T> {
     ///
     /// Transport error, handshake failure.
     pub fn poll_handshake(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        self.inner.poll_handshake(cx).map_err(Error::from)
+        let r = self.inner.poll_handshake(cx);
+        r.map_err(|e| self.error(e))
     }
 
     /// Reads application data; 0 after the peer's `close_notify`.
@@ -267,7 +289,8 @@ impl<T: AsyncTransport> AsyncTlsStream<T> {
     /// Transport error, TLS failure, end of transport without
     /// `close_notify`.
     pub fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<Result<usize>> {
-        self.inner.poll_read(cx, buf).map_err(Error::from)
+        let r = self.inner.poll_read(cx, buf);
+        r.map_err(|e| self.error(e))
     }
 
     /// Encrypts all of `buf` and starts sending it.
@@ -276,7 +299,8 @@ impl<T: AsyncTransport> AsyncTlsStream<T> {
     ///
     /// Transport error, TLS failure.
     pub fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<Result<usize>> {
-        self.inner.poll_write(cx, buf).map_err(Error::from)
+        let r = self.inner.poll_write(cx, buf);
+        r.map_err(|e| self.error(e))
     }
 
     /// Sends everything pending.
@@ -285,7 +309,8 @@ impl<T: AsyncTransport> AsyncTlsStream<T> {
     ///
     /// Transport error.
     pub fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        self.inner.poll_flush(cx).map_err(Error::from)
+        let r = self.inner.poll_flush(cx);
+        r.map_err(|e| self.error(e))
     }
 
     /// Sends `close_notify`, then closes the transport for writing.
@@ -294,7 +319,8 @@ impl<T: AsyncTransport> AsyncTlsStream<T> {
     ///
     /// Transport error or failure to protect the alert.
     pub fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        self.inner.poll_shutdown(cx).map_err(Error::from)
+        let r = self.inner.poll_shutdown(cx);
+        r.map_err(|e| self.error(e))
     }
 
     /// Completes the handshake.

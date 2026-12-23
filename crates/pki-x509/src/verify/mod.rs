@@ -79,6 +79,8 @@ mod ncons;
 pub mod policy;
 mod revocation;
 
+pub(crate) use revocation::crl_scope;
+
 use std::path::{Path, PathBuf};
 
 use formats_store::der::Time;

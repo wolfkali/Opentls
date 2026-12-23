@@ -22,8 +22,11 @@
 
 use crate::config::{ClientConfig, ServerConfig};
 use crate::conn::Session;
-use crate::dtls::{InfoSnapshot, client_core_for, server_core_for};
+use crate::conn::{EarlyDataStatus, EchStatus};
+use crate::dtls::{Audit, client_core_for, peer_identity, server_core_for};
+use crate::error::Error;
 use crate::error::{Facade, Result};
+use crate::info::{ConnectionInfo, post_quantum_signature};
 use crate::params::{CipherSuite, KeyExchangeGroup, ProtocolVersion};
 use crate::pki::{Certificate, RawPublicKey};
 use crypto_core::secret::SecretBytes;
@@ -174,10 +177,15 @@ macro_rules! quic_api {
             /// expected one…): close the QUIC connection with
             /// [`Self::crypto_error_code`].
             pub fn read_handshake(&mut self, level: EncryptionLevel, data: &[u8]) -> Result<()> {
-                self.inner
+                let r = self
+                    .inner
                     .quic_read_handshake(level.to_core(), data)
-                    .and_then(|()| self.inner.process())
-                    .facade()
+                    .and_then(|()| self.inner.process());
+                if r.is_ok() && self.audit.due(!self.inner.is_handshaking()) {
+                    let info = self.info();
+                    self.audit.report(&info);
+                }
+                r.map_err(|e| Error::tls(e).under_profile(self.audit.strict()))
             }
 
             /// Next handshake bytes to send in CRYPTO frames, with their
@@ -300,17 +308,26 @@ macro_rules! quic_api {
                     .facade()
             }
 
-            /// Negotiated parameters as one value.
-            #[allow(dead_code, reason = "becomes info() with ConnectionInfo (worker L3)")]
-            pub(crate) fn info_snapshot(&self) -> InfoSnapshot {
-                InfoSnapshot {
+            /// Snapshot of the negotiated parameters (no secret).
+            #[must_use]
+            pub fn info(&self) -> ConnectionInfo {
+                ConnectionInfo {
+                    complete: !self.is_handshaking(),
                     protocol_version: self.protocol_version(),
                     cipher_suite: self.cipher_suite(),
                     key_exchange_group: self.key_exchange_group(),
                     alpn_protocol: self.alpn_protocol().map(<[u8]>::to_vec),
-                    is_resumed: self.is_resumed(),
-                    peer_certificates: self.peer_certificates(),
-                    peer_raw_public_key: self.peer_raw_public_key(),
+                    resumed: self.is_resumed(),
+                    early_data_status: EarlyDataStatus::from_core(self.inner.early_data_status()),
+                    ech_status: self.ech(),
+                    peer_identity: peer_identity(
+                        self.peer_raw_public_key(),
+                        self.peer_certificates(),
+                    ),
+                    peer_signature_post_quantum: post_quantum_signature(
+                        self.inner.peer_signature_scheme(),
+                    ),
+                    security_profile: self.audit.profile,
                 }
             }
         }
@@ -344,6 +361,8 @@ macro_rules! quic_api {
 pub struct QuicTlsClient {
     /// Connection of the core (QUIC mode).
     inner: tls_proto::client::ClientConnection,
+    /// Profile and audit hook of the configuration.
+    audit: Audit,
     /// Secrets not yet taken.
     slots: KeySlots,
     /// Local transport parameters.
@@ -412,9 +431,15 @@ impl QuicTlsClient {
         .facade()?;
         Ok(Self {
             inner,
+            audit: Audit::new(config.profile, &config.audit),
             slots: KeySlots::default(),
             local: transport_parameters.to_vec(),
         })
+    }
+
+    /// Encrypted Client Hello outcome.
+    fn ech(&self) -> EchStatus {
+        EchStatus::from_core(self.inner.ech_status())
     }
 
     /// Removes the sessions (tickets) received so far, oldest first, for
@@ -433,6 +458,8 @@ impl QuicTlsClient {
 pub struct QuicTlsServer {
     /// Connection of the core (QUIC mode).
     inner: tls_proto::server::ServerConnection,
+    /// Profile and audit hook of the configuration.
+    audit: Audit,
     /// Secrets not yet taken.
     slots: KeySlots,
     /// Local transport parameters.
@@ -466,6 +493,7 @@ impl QuicTlsServer {
                 .facade()?;
         Ok(Self {
             inner,
+            audit: Audit::new(config.profile, &config.audit),
             slots: KeySlots::default(),
             local: transport_parameters.to_vec(),
         })
@@ -475,6 +503,11 @@ impl QuicTlsServer {
     #[must_use]
     pub fn server_name(&self) -> Option<&str> {
         self.inner.server_name()
+    }
+
+    /// Encrypted Client Hello outcome (not reported on the server side).
+    const fn ech(&self) -> EchStatus {
+        EchStatus::NotOffered
     }
 }
 
@@ -512,11 +545,5 @@ mod tests {
         let text = format!("{k:?}");
         assert!(text.contains("redacted") && !text.contains("90"));
         assert!(slots.take(EncryptionLevel::Handshake).is_none());
-    }
-
-    #[test]
-    fn snapshot_before_handshake_is_empty() {
-        let s = InfoSnapshot::default();
-        assert!(s.protocol_version.is_none() && s.peer_certificates.is_empty());
     }
 }

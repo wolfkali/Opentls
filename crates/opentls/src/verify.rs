@@ -1,5 +1,9 @@
 //! Certificate chain verification outside TLS.
 //!
+//! Superseded by [`CertificateChain::verify`](crate::CertificateChain::verify)
+//! (decisions.md §1.34), which shares this module's implementation; the two
+//! functions below are kept as deprecated aliases.
+//!
 //! [`verify_server_chain`] / [`verify_client_chain`] run `pki-x509`'s RFC 5280
 //! path validation against [`TrustAnchors`], for the TLS server or client
 //! usage, plus (server side) the RFC 9525 identity check on the end-entity
@@ -52,6 +56,10 @@ impl VerifiedChain {
 /// [`ErrorKind::Certificate`] with the reason of the refusal;
 /// [`ErrorKind::InvalidInput`] for an empty chain or a time outside the
 /// representable range.
+#[deprecated(
+    since = "0.1.0",
+    note = "use `CertificateChain::verify` with `Purpose::Server(name)`"
+)]
 pub fn verify_server_chain(
     chain: &[Certificate],
     anchors: &TrustAnchors,
@@ -60,16 +68,24 @@ pub fn verify_server_chain(
 ) -> Result<VerifiedChain> {
     let verified = verify_path(chain, anchors, Purpose::SslServer, at)?;
     if let (Some(name), Some(leaf)) = (host_name, chain.first()) {
-        let cert = pki_x509::Certificate::parse(leaf.der()).facade()?;
-        let ok = match pki_x509::hostname::parse_ip(name.as_bytes()) {
-            Some(ip) => pki_x509::hostname::check_ip(&cert, &ip),
-            None => pki_x509::hostname::check_dns(&cert, name.as_bytes(), 0).is_some(),
-        };
-        if !ok {
-            return Err(certificate_error(CertificateError::NameMismatch));
-        }
+        check_host(leaf, name)?;
     }
     Ok(verified)
+}
+
+/// Checks that `leaf` carries `name` (DNS name or IP address, RFC 9525:
+/// `subjectAltName` only).
+pub(crate) fn check_host(leaf: &Certificate, name: &str) -> Result<()> {
+    let cert = pki_x509::Certificate::parse(leaf.der()).facade()?;
+    let ok = match pki_x509::hostname::parse_ip(name.as_bytes()) {
+        Some(ip) => pki_x509::hostname::check_ip(&cert, &ip),
+        None => pki_x509::hostname::check_dns(&cert, name.as_bytes(), 0).is_some(),
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(certificate_error(CertificateError::NameMismatch))
+    }
 }
 
 /// Verifies a TLS client chain (end entity first) against `anchors` at time
@@ -78,6 +94,10 @@ pub fn verify_server_chain(
 /// # Errors
 ///
 /// As [`verify_server_chain`].
+#[deprecated(
+    since = "0.1.0",
+    note = "use `CertificateChain::verify` with `Purpose::Client`"
+)]
 pub fn verify_client_chain(
     chain: &[Certificate],
     anchors: &TrustAnchors,
@@ -87,7 +107,7 @@ pub fn verify_client_chain(
 }
 
 /// Path validation for `purpose`.
-fn verify_path(
+pub(crate) fn verify_path(
     chain: &[Certificate],
     anchors: &TrustAnchors,
     purpose: Purpose,
@@ -122,7 +142,7 @@ fn verify_path(
 }
 
 /// Certificate time of `t`.
-fn unix_time(t: SystemTime) -> Result<formats_store::der::Time> {
+pub(crate) fn unix_time(t: SystemTime) -> Result<formats_store::der::Time> {
     let secs = match t.duration_since(UNIX_EPOCH) {
         Ok(d) => i64::try_from(d.as_secs()).ok(),
         Err(e) => i64::try_from(e.duration().as_secs()).ok().map(|s| -s),
