@@ -18,6 +18,8 @@ use std::borrow::Cow;
 pub mod typ {
     /// `server_name` (RFC 6066).
     pub const SERVER_NAME: u16 = 0;
+    /// `max_fragment_length` (RFC 6066 §4).
+    pub const MAX_FRAGMENT_LENGTH: u16 = 1;
     /// `status_request` (stapled OCSP).
     pub const STATUS_REQUEST: u16 = 5;
     /// `supported_groups`.
@@ -493,6 +495,20 @@ pub fn record_size_limit(data: &[u8]) -> Result<u16, Error> {
         return Err(Error::illegal("record_size_limit below 64"));
     }
     Ok(v)
+}
+
+/// `max_fragment_length` (RFC 6066 §4): one code byte.
+///
+/// # Errors
+///
+/// `decode_error` for malformed content, `illegal_parameter` for a code
+/// other than 1 to 4.
+pub fn max_fragment_length(data: &[u8]) -> Result<crate::config::MaxFragmentLength, Error> {
+    let mut r = Reader::new(data);
+    let v = r.u8()?;
+    r.finish()?;
+    crate::config::MaxFragmentLength::from_code(v)
+        .ok_or(Error::illegal("invalid max_fragment_length code"))
 }
 
 /// Content of a `DistinguishedName authorities<3..2^16-1>` list (length

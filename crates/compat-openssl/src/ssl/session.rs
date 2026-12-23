@@ -42,6 +42,9 @@ pub struct SslSession {
     psk: Mutex<PskParts>,
     /// Identifier, dates, `sid_ctx`, server state (`session_v1.rs`).
     pub(crate) v1: super::session_v1::SessionV1,
+    /// `max_fragment_length` code negotiated by the connection that made
+    /// the session (0: none; `SSL_SESSION_get_max_fragment_length`).
+    pub(crate) max_fragment_len: core::sync::atomic::AtomicU8,
 }
 
 /// External PSK elements set on a session.
@@ -117,6 +120,7 @@ pub(crate) fn new_session(
         verify_result,
         not_resumable: AtomicBool::new(false),
         psk: Mutex::new(PskParts::default()),
+        max_fragment_len: core::sync::atomic::AtomicU8::new(0),
     });
     // SAFETY: fresh session; application `new_func` callbacks.
     if let Some(r) = unsafe { p.as_mut() } {

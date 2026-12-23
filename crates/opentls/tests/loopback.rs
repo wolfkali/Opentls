@@ -1001,3 +1001,46 @@ fn async_streams_without_an_executor_dependency() {
     });
     run_both(c, s);
 }
+
+/// `max_fragment_length` (RFC 6066 §4) requested by the client: accepted by
+/// the server, records of at most 1024 plaintext bytes both ways, in TLS 1.3
+/// and in the hardened TLS 1.2 profile.
+#[test]
+fn max_fragment_length_negotiated() {
+    let ca = Ca::new("Test CA");
+    for tls12 in [false, true] {
+        let mut client = ClientConfig::builder()
+            .trust_anchors(ca.anchors())
+            .max_fragment_length(opentls::MaxFragmentLength::Bytes1024);
+        let mut server = ServerConfig::builder(ca.server());
+        if tls12 {
+            client = client.protocol_versions(ProtocolVersions::Tls13AndHardenedTls12);
+            server = server.protocol_versions(ProtocolVersions::Tls13AndHardenedTls12);
+        }
+        let (client, server) = (client.build().unwrap(), server.build().unwrap());
+        let mut c = ClientConnection::new(&client, HOST).unwrap();
+        let mut s = ServerConnection::new(&server);
+        let (rc, rs) = pump(&mut c, &mut s);
+        rc.unwrap();
+        rs.unwrap();
+        let want = Some(opentls::MaxFragmentLength::Bytes1024);
+        assert_eq!(c.max_fragment_length(), want);
+        assert_eq!(s.max_fragment_length(), want);
+        c.send(&[7; 3000]).unwrap();
+        let wire = c.take_tls();
+        let mut lens = Vec::new();
+        let mut rest = wire.as_slice();
+        while rest.len() >= 5 {
+            let n = usize::from(u16::from_be_bytes([rest[3], rest[4]]));
+            lens.push(n);
+            rest = &rest[5 + n..];
+        }
+        assert_eq!(lens.len(), 3);
+        assert!(lens.iter().all(|&n| n <= 1024 + 24));
+        s.read_tls(&wire);
+        s.process().unwrap();
+        let mut buf = [0u8; 4000];
+        assert_eq!(s.recv(&mut buf), 3000);
+        transfer_s2c(&mut s, &mut c, &[8; 3000]);
+    }
+}

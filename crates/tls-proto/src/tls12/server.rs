@@ -295,6 +295,9 @@ impl ServerConnection {
             .get(typ::RECORD_SIZE_LIMIT)
             .map(ext::record_size_limit)
             .transpose()?;
+        // max_fragment_length (RFC 6066 §4), unless record_size_limit is
+        // present (RFC 8449 §5); not in DTLS (bounded by the MTU).
+        let mfl = crate::config::requested_max_fragment_length(e)?.filter(|_| !self.core.is_dtls());
         let staple = match &full {
             Some(f) if e.contains(typ::STATUS_REQUEST) => {
                 f.certified.staple(cfg.ocsp_responder.as_deref())?
@@ -337,6 +340,12 @@ impl ServerConnection {
                 Ok(())
             })?;
         }
+        if let Some(l) = mfl {
+            x.push_with(typ::MAX_FRAGMENT_LENGTH, |w| {
+                w.u8(l.code());
+                Ok(())
+            })?;
+        }
         let mut sh = Vec::new();
         ServerHello {
             legacy_version: if self.core.is_dtls() {
@@ -360,6 +369,10 @@ impl ServerConnection {
         if let Some(l) = peer_limit {
             self.core.max_fragment = usize::from(l).min(1 << 14);
             self.core.max_recv_plaintext = usize::from(own_limit).min(1 << 14);
+        }
+        if let Some(l) = mfl {
+            self.core.apply_max_fragment_length(l);
+            self.info.max_fragment_length = Some(l);
         }
         self.info.version = Some(ProtocolVersion::Tls12);
         self.info.suite = Some(suite);

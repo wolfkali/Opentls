@@ -220,7 +220,20 @@ impl ClientConnection {
         if own_limit.is_some() {
             allowed.push(typ::RECORD_SIZE_LIMIT);
         }
+        let own_mfl = cfg.max_fragment_length.filter(|_| self.core.quic.is_none());
+        if own_mfl.is_some() {
+            allowed.push(typ::MAX_FRAGMENT_LENGTH);
+        }
         e.check_only(&allowed)?;
+        if let (Some(d), Some(own)) = (e.get(typ::MAX_FRAGMENT_LENGTH), own_mfl) {
+            let got = crate::config::check_echoed_max_fragment_length(
+                d,
+                own,
+                e.contains(typ::RECORD_SIZE_LIMIT),
+            )?;
+            self.core.apply_max_fragment_length(got);
+            self.info.max_fragment_length = Some(got);
+        }
         if let (Some(d), Some(own)) = (e.get(typ::RECORD_SIZE_LIMIT), own_limit) {
             // RFC 8449 §4: TLS 1.2 limits count the plaintext only.
             let peer = ext::record_size_limit(d)?;

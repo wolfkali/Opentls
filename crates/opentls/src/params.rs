@@ -7,6 +7,7 @@
 //!
 //! Validation: this module's tests (round trip with the core, names).
 
+use tls_proto::config::MaxFragmentLength as CoreMfl;
 use tls_proto::kx::NamedGroup;
 use tls_proto::suites::{CipherSuite as CoreSuite, ProtocolVersion as CoreVersion};
 
@@ -279,9 +280,65 @@ impl core::fmt::Display for KeyExchangeGroup {
     }
 }
 
+/// Maximum plaintext fragment length requested by a client with the
+/// `max_fragment_length` extension (RFC 6066 §4), for constrained peers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum MaxFragmentLength {
+    /// 512 bytes.
+    Bytes512,
+    /// 1024 bytes.
+    Bytes1024,
+    /// 2048 bytes.
+    Bytes2048,
+    /// 4096 bytes.
+    Bytes4096,
+}
+
+impl MaxFragmentLength {
+    /// Maximum plaintext bytes per record.
+    #[must_use]
+    pub const fn bytes(self) -> usize {
+        self.to_core().bytes()
+    }
+
+    /// Value of the core.
+    pub(crate) const fn to_core(self) -> CoreMfl {
+        match self {
+            Self::Bytes512 => CoreMfl::L512,
+            Self::Bytes1024 => CoreMfl::L1024,
+            Self::Bytes2048 => CoreMfl::L2048,
+            Self::Bytes4096 => CoreMfl::L4096,
+        }
+    }
+
+    /// Value of the façade.
+    pub(crate) const fn from_core(l: CoreMfl) -> Self {
+        match l {
+            CoreMfl::L512 => Self::Bytes512,
+            CoreMfl::L1024 => Self::Bytes1024,
+            CoreMfl::L2048 => Self::Bytes2048,
+            CoreMfl::L4096 => Self::Bytes4096,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn max_fragment_lengths_round_trip() {
+        for l in [
+            MaxFragmentLength::Bytes512,
+            MaxFragmentLength::Bytes1024,
+            MaxFragmentLength::Bytes2048,
+            MaxFragmentLength::Bytes4096,
+        ] {
+            assert_eq!(MaxFragmentLength::from_core(l.to_core()), l);
+        }
+        assert_eq!(MaxFragmentLength::Bytes2048.bytes(), 2048);
+    }
 
     #[test]
     fn groups_round_trip() {

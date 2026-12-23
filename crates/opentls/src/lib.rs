@@ -96,7 +96,9 @@ pub use conn::{
     ClientConnection, Connection, EarlyDataStatus, EchStatus, ServerConnection, Session,
 };
 pub use error::{CertificateError, Error, ErrorKind, Result};
-pub use params::{CipherSuite, KeyExchangeGroup, ProtocolVersion, ProtocolVersions};
+pub use params::{
+    CipherSuite, KeyExchangeGroup, MaxFragmentLength, ProtocolVersion, ProtocolVersions,
+};
 pub use pki::{Certificate, Identity, SharedTrustAnchors, TrustAnchors};
 pub use stream::{AsyncTlsStream, AsyncTransport, TlsStream};
 

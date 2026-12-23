@@ -1287,7 +1287,17 @@ impl Inner {
         if self.s.post_handshake_auth {
             cfg = cfg.with_post_handshake_auth();
         }
+        if let Some(l) = super::mfl::requested(self.s.max_fragment_len) {
+            cfg = cfg.with_max_fragment_length(l);
+        }
         Ok(cfg)
+    }
+
+    /// `max_fragment_length` negotiated by the connection.
+    fn negotiated_mfl(&self) -> Option<tls_proto::config::MaxFragmentLength> {
+        self.conn
+            .as_ref()
+            .and_then(|c| on_conn!(c, |x| x.max_fragment_length()))
     }
 
     /// Server connection.
@@ -1495,6 +1505,7 @@ impl Inner {
     /// callback (`fire_events`).
     fn collect_sessions(&mut self) {
         let suite = self.cipher_suite();
+        let mfl = self.negotiated_mfl();
         let Some(Conn::Client(c)) = &mut self.conn else {
             return;
         };
@@ -1505,6 +1516,7 @@ impl Inner {
         let count = taken.len();
         for (i, st) in taken.into_iter().enumerate() {
             let sess = new_session(Some(st), suite, self.verify_result);
+            super::mfl::stamp(sess, mfl);
             if notify {
                 // SAFETY: (a)–(c) fresh session; one more reference for the
                 // callback.
@@ -1849,6 +1861,11 @@ impl Inner {
                                 new_session(Some(offer), self.cipher_suite(), self.verify_result);
                         }
                     }
+                    // Negotiated max_fragment_length (the server session
+                    // was made by its ticket / cache callbacks).
+                    let mfl = self.negotiated_mfl();
+                    super::mfl::stamp(self.session, mfl);
+                    super::mfl::stamp(self.sh().v1.session(), mfl);
                     self.resume_offer = None;
                     self.events.push((CB_HANDSHAKE_DONE, 1));
                 }
@@ -3538,8 +3555,7 @@ pub unsafe extern "C" fn SSL_use_certificate(s: *mut Ssl, x: *mut X509) -> c_int
         match unsafe { ssl_settings(s) } {
             Some(mut st) if !x.is_null() => {
                 // SAFETY: valid certificate (contract).
-                unsafe { st.set_cert(x) };
-                1
+                unsafe { super::cert_slots::use_certificate(&mut st, x, c"SSL_use_certificate") }
             }
             // During a callback (certificate or `ClientHello` callback).
             // SAFETY: (a)–(c) contract forwarded.
@@ -3564,8 +3580,7 @@ pub unsafe extern "C" fn SSL_use_PrivateKey(s: *mut Ssl, k: *mut EvpPkey) -> c_i
         match unsafe { ssl_settings(s) } {
             Some(mut st) if !k.is_null() => {
                 // SAFETY: valid key (contract).
-                unsafe { st.set_key(k) };
-                1
+                unsafe { super::cert_slots::use_private_key(&mut st, k) }
             }
             // During a callback (certificate or `ClientHello` callback).
             // SAFETY: (a)–(c) contract forwarded.
@@ -3956,6 +3971,7 @@ pub unsafe extern "C" fn SSL_get_session(s: *mut Ssl) -> *mut SslSession {
         let connected = x.conn.as_ref().is_some_and(|c| !c.r().is_handshaking());
         if x.session.is_null() && connected {
             x.session = new_session(None, x.cipher_suite(), x.verify_result);
+            super::mfl::stamp(x.session, x.negotiated_mfl());
         }
         x.session
     })

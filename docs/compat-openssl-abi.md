@@ -1596,3 +1596,60 @@ HTTPS from the system `openssl s_server` and from the Python HTTPS server
 running on OpenTLS (`--ca-certificate`), and refuses an unknown CA and a
 wrong host name; host names resolve through the system resolver (libunbound
 is loaded, no DNSSEC validation path is used).
+
+## libssl: `max_fragment_length` and certificate / key setters (2026-12-23)
+
+### `max_fragment_length` (RFC 6066 §4)
+
+Implemented (3 symbols; differential test `libssl_mfl.c`, identical to
+OpenSSL 4.0.4: setters, negotiated code on both sides, record lengths of
+5000 bytes each way for every code in TLS 1.3 and 1.2, invalid code in the
+`ClientHello` and another code echoed in a TLS 1.2 `ServerHello`):
+
+| Function | Notes |
+|---|---|
+| `SSL_CTX_set_tlsext_max_fragment_length(ctx, mode)`, `SSL_set_tlsext_max_fragment_length(s, mode)` | `TLSEXT_max_fragment_length_DISABLED` (0) or `_512` … `_4096` (1 to 4); any other value: 0 and `SSL_R_TLS_EXT_INVALID_MAX_FRAGMENT_LENGTH` (232). The client sends the code; the server needs no setting (it always accepts, as OpenSSL) |
+| `SSL_SESSION_get_max_fragment_length(sess)` | code negotiated by the connection that made the session (client and server sessions); 0 when none was negotiated, for `SSL_SESSION_new` and for a session decoded with `d2i_SSL_SESSION` (the value is not serialised) |
+
+Negotiation and record limits are `tls-proto`'s (`docs/specs/tls-proto.md`
+§1.4). A refused code is reported as OpenSSL: the side that detects it gets
+`SSL_R_TLS_EXT_INVALID_MAX_FRAGMENT_LENGTH`, the peer
+`SSL_R_TLSV1_ALERT_ILLEGAL_PARAMETER`. Deviations: no DTLS (OpenSSL applies
+the extension to DTLS too; OpenTLS bounds DTLS records by the MTU); a
+resumed session does not impose its original value (OpenSSL's server echoes
+the session's code on a TLS 1.3 resumption and refuses a different code on a
+TLS 1.2 one; OpenTLS negotiates again from the client's setting).
+`SSL_CTX_set_max_send_fragment` / `SSL_CTX_set_split_send_fragment` are not
+implemented.
+
+### Certificate / private key setters
+
+OpenSSL keeps one certificate / key pair per key type (RSA, RSA-PSS, EC of
+any curve, Ed25519, Ed448, each ML-DSA parameter set) and a current slot,
+the last one set; `SSL_CTX_get0_certificate`, `SSL_CTX_get0_privatekey`,
+`SSL_get_certificate`, `SSL_get_privatekey` and the `*_check_private_key`
+functions see the current slot. OpenTLS now reproduces it (module
+`ssl/cert_slots.rs`; differential test `libssl_key_mismatch.c`, identical to
+OpenSSL 4.0.4):
+
+- `SSL_CTX_use_PrivateKey` / `SSL_use_PrivateKey` (and `*_PrivateKey_file`):
+  when the slot of the key type holds a certificate that does not match,
+  0 with `X509_R_KEY_VALUES_MISMATCH` (also for an EC key of another curve)
+  and nothing changes;
+- `SSL_CTX_use_certificate` / `SSL_use_certificate` (and
+  `SSL_CTX_use_certificate_chain_file`): a key of the same slot that does
+  not match is dropped silently (OpenSSL clears the error queue);
+- a key or certificate of another type switches to its own slot (an RSA key
+  set after an EC certificate leaves `SSL_CTX_get0_certificate` null; the
+  EC pair comes back when an EC certificate or key is set again);
+- `SSL_CTX_use_cert_and_key` (new) / `SSL_use_cert_and_key`:
+  `SSL_R_PRIVATE_KEY_MISMATCH` for a non-matching pair (preceded by
+  `EVP_R_DIFFERENT_KEY_TYPES` when the types differ, as OpenSSL's
+  `EVP_PKEY_eq`), `SSL_R_NOT_REPLACING_CERTIFICATE` without `override` when
+  the slot holds a certificate, a key or a chain; a null `chain` empties the
+  chain;
+- `SSL_CTX_get0_privatekey` (new).
+
+Deviation: the chain (`SSL_CTX_add0_chain_cert`, `*_chain_file`) is shared
+by all slots, and the handshake serves the current slot only (OpenSSL picks
+among the slots by signature algorithm).

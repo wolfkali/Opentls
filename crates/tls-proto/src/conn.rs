@@ -134,6 +134,10 @@ pub(crate) struct Core {
     /// Largest accepted plaintext of a protected record (our
     /// `record_size_limit` once acknowledged by the peer, RFC 8449).
     pub(crate) max_recv_plaintext: usize,
+    /// `max_fragment_length` negotiated (RFC 6066 §4): the limits also
+    /// bind the unprotected records (TLS 1.2 handshake), unlike
+    /// `record_size_limit`.
+    limit_unprotected: bool,
     /// `close_notify` received.
     peer_closed: bool,
     /// `close_notify` sent.
@@ -249,6 +253,7 @@ impl Core {
             ccs_allowed: true,
             max_fragment: MAX_PLAINTEXT_LEN,
             max_recv_plaintext: MAX_PLAINTEXT_LEN,
+            limit_unprotected: false,
             key_log: None,
             client_random: [0; 32],
             quic: None,
@@ -333,6 +338,14 @@ impl Core {
         }
     }
 
+    /// Applies the negotiated `max_fragment_length` (RFC 6066 §4) to both
+    /// directions, from the next record on.
+    pub(crate) fn apply_max_fragment_length(&mut self, l: crate::config::MaxFragmentLength) {
+        self.max_fragment = l.bytes();
+        self.max_recv_plaintext = l.bytes();
+        self.limit_unprotected = true;
+    }
+
     /// Processes a complete record if there is one.
     fn process_one_record(&mut self) -> Result<bool, Error> {
         let max = match (&self.read, self.tls12) {
@@ -343,6 +356,13 @@ impl Core {
         let Some((header, n)) = split_record(&self.incoming, max)? else {
             return Ok(false);
         };
+        if self.read.is_none() && self.limit_unprotected && header.length > self.max_recv_plaintext
+        {
+            return Err(Error::protocol(
+                AlertDescription::RecordOverflow,
+                "record larger than the negotiated max_fragment_length",
+            ));
+        }
         let result = self.handle_record(header.content_type, n);
         self.incoming.drain(..n);
         result.map(|()| true)
@@ -400,7 +420,8 @@ impl Core {
                 if plain.len() > self.max_recv_plaintext && self.early_read.is_none() {
                     return Err(Error::protocol(
                         AlertDescription::RecordOverflow,
-                        "record larger than the advertised record_size_limit",
+                        "record larger than the advertised record_size_limit \
+                         or max_fragment_length",
                     ));
                 }
                 match inner {
@@ -695,7 +716,17 @@ impl Core {
             }
             // Write keys wiped after our close_notify: never in plaintext.
             None if self.local_closed => Err(Error::ConnectionClosed),
-            None => write_plaintext(typ, LEGACY_RECORD_VERSION, payload, &mut self.outgoing),
+            None if payload.is_empty() => {
+                write_plaintext(typ, LEGACY_RECORD_VERSION, payload, &mut self.outgoing)
+            }
+            // Unprotected records also honour the peer's limit
+            // (`max_fragment_length`, RFC 6066 §4).
+            None => {
+                for chunk in payload.chunks(self.max_fragment.max(1)) {
+                    write_plaintext(typ, LEGACY_RECORD_VERSION, chunk, &mut self.outgoing)?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1254,6 +1285,13 @@ macro_rules! connection_api {
                 self.info.alpn.as_deref()
             }
 
+            /// Negotiated `max_fragment_length` (RFC 6066 §4), if the server
+            /// echoed the client's request.
+            #[must_use]
+            pub const fn max_fragment_length(&self) -> Option<crate::config::MaxFragmentLength> {
+                self.info.max_fragment_length
+            }
+
             /// The peer's certificate chain (DER, end entity first).
             #[must_use]
             pub fn peer_certificates(&self) -> &[Vec<u8>] {
@@ -1416,6 +1454,8 @@ pub(crate) struct Negotiated {
     pub(crate) group: Option<crate::kx::NamedGroup>,
     /// ALPN protocol.
     pub(crate) alpn: Option<Vec<u8>>,
+    /// Negotiated `max_fragment_length` (RFC 6066 §4).
+    pub(crate) max_fragment_length: Option<crate::config::MaxFragmentLength>,
     /// The peer's certificates.
     pub(crate) peer_certs: Vec<Vec<u8>>,
     /// Authorities named by the server's `CertificateRequest` (DER `Name`,
@@ -1485,6 +1525,40 @@ mod tests {
         w.send_app(&[0x5a; 300]).unwrap();
         r.max_recv_plaintext = 255;
         r.read_tls(&w.take_tls());
+        assert_eq!(
+            r.next_handshake().unwrap_err().alert(),
+            Some(AlertDescription::RecordOverflow)
+        );
+    }
+
+    /// RFC 6066 §4: `max_fragment_length` bounds protected and unprotected
+    /// records alike, in both directions (TLS 1.3 inner type not counted).
+    #[test]
+    fn max_fragment_length_both_ways() {
+        use crate::config::MaxFragmentLength;
+        let (mut w, mut r) = pair();
+        w.apply_max_fragment_length(MaxFragmentLength::L512);
+        r.apply_max_fragment_length(MaxFragmentLength::L512);
+        w.send_app(&[0x5a; 1300]).unwrap();
+        assert_eq!(record_lens(&w.take_tls()), [529, 529, 293]);
+        // Unprotected handshake records (TLS 1.2 flight) are fragmented too.
+        let mut plain = Core::new(1 << 16);
+        plain.apply_max_fragment_length(MaxFragmentLength::L512);
+        plain.send_handshake(&[0x0b; 1100]).unwrap();
+        assert_eq!(record_lens(&plain.take_tls()), [512, 512, 76]);
+        // Peer ignoring the limit: protected, then unprotected record.
+        let (mut w, _) = pair();
+        w.send_app(&[0x5a; 513]).unwrap();
+        r.read_tls(&w.take_tls());
+        assert_eq!(
+            r.next_handshake().unwrap_err().alert(),
+            Some(AlertDescription::RecordOverflow)
+        );
+        let mut big = Core::new(1 << 16);
+        big.send_handshake(&[0x0b; 600]).unwrap();
+        let mut r = Core::new(1 << 16);
+        r.apply_max_fragment_length(MaxFragmentLength::L512);
+        r.read_tls(&big.take_tls());
         assert_eq!(
             r.next_handshake().unwrap_err().alert(),
             Some(AlertDescription::RecordOverflow)

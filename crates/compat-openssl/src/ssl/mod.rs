@@ -41,10 +41,12 @@
 //! Validation: `crates/compat-openssl/tests/diff/libssl_*.c` (same program linked
 //! against OpenSSL's `libssl` and OpenTLS's, identical outputs).
 
+pub mod cert_slots;
 pub mod conf;
 pub mod conn;
 pub mod ctx;
 pub mod ech;
+pub mod mfl;
 pub mod session;
 pub mod session_cache;
 pub mod session_v1;
@@ -136,6 +138,8 @@ pub(crate) mod reason {
     pub(crate) const PRIVATE_KEY_MISMATCH: c_int = 288;
     /// `SSL_R_NOT_REPLACING_CERTIFICATE`.
     pub(crate) const NOT_REPLACING_CERTIFICATE: c_int = 289;
+    /// `SSL_R_TLS_EXT_INVALID_MAX_FRAGMENT_LENGTH`.
+    pub(crate) const TLS_EXT_INVALID_MAX_FRAGMENT_LENGTH: c_int = 232;
 }
 
 /// Raises an SSL library error.
@@ -184,6 +188,9 @@ pub(crate) fn raise_tls(e: &Error, func: &CStr) {
             Some(AlertDescription::BadCertificateStatusResponse) => reason::INVALID_STATUS_RESPONSE,
             // Server name callback rejection (default alert).
             Some(AlertDescription::UnrecognizedName) => reason::CALLBACK_FAILED,
+            Some(AlertDescription::IllegalParameter) if text.contains("max_fragment_length") => {
+                reason::TLS_EXT_INVALID_MAX_FRAGMENT_LENGTH
+            }
             Some(
                 AlertDescription::IllegalParameter
                 | AlertDescription::MissingExtension

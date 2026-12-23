@@ -83,6 +83,103 @@ fn check_alpn(protocols: &[&[u8]]) -> Result<Vec<Vec<u8>>, Error> {
     Ok(protocols.iter().map(|p| p.to_vec()).collect())
 }
 
+/// Maximum plaintext fragment length negotiated with the
+/// `max_fragment_length` extension (RFC 6066 §4): the code sent on the
+/// wire and the length it stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MaxFragmentLength {
+    /// 2^9 bytes (code 1).
+    L512,
+    /// 2^10 bytes (code 2).
+    L1024,
+    /// 2^11 bytes (code 3).
+    L2048,
+    /// 2^12 bytes (code 4).
+    L4096,
+}
+
+impl MaxFragmentLength {
+    /// Value from its wire code (1 to 4).
+    #[must_use]
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::L512),
+            2 => Some(Self::L1024),
+            3 => Some(Self::L2048),
+            4 => Some(Self::L4096),
+            _ => None,
+        }
+    }
+
+    /// Wire code (1 to 4).
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::L512 => 1,
+            Self::L1024 => 2,
+            Self::L2048 => 3,
+            Self::L4096 => 4,
+        }
+    }
+
+    /// Maximum plaintext length of a record, in bytes (the TLS 1.3 inner
+    /// content type and padding are not counted).
+    #[must_use]
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::L512 => 512,
+            Self::L1024 => 1024,
+            Self::L2048 => 2048,
+            Self::L4096 => 4096,
+        }
+    }
+}
+
+/// Client: checks the `max_fragment_length` echoed by the server (RFC 6066
+/// §4: the requested code; RFC 8449 §5: never together with
+/// `record_size_limit`).
+///
+/// # Errors
+///
+/// `decode_error` for malformed content, `illegal_parameter` otherwise.
+pub(crate) fn check_echoed_max_fragment_length(
+    data: &[u8],
+    requested: MaxFragmentLength,
+    with_record_size_limit: bool,
+) -> Result<MaxFragmentLength, Error> {
+    let got = crate::handshake::ext::max_fragment_length(data)?;
+    if got != requested {
+        return Err(Error::illegal(
+            "max_fragment_length echoed with another code than requested",
+        ));
+    }
+    if with_record_size_limit {
+        return Err(Error::illegal(
+            "max_fragment_length echoed together with record_size_limit",
+        ));
+    }
+    Ok(got)
+}
+
+/// Server: `max_fragment_length` requested by a `ClientHello`, unless it
+/// also carries `record_size_limit`, which takes precedence (RFC 8449 §5).
+///
+/// # Errors
+///
+/// `decode_error` for malformed content, `illegal_parameter` for an
+/// invalid code.
+pub(crate) fn requested_max_fragment_length(
+    e: &crate::handshake::ext::Extensions,
+) -> Result<Option<MaxFragmentLength>, Error> {
+    use crate::handshake::ext::typ;
+    let Some(d) = e.get(typ::MAX_FRAGMENT_LENGTH) else {
+        return Ok(None);
+    };
+    // Malformed or invalid codes are refused even when ignored.
+    let l = crate::handshake::ext::max_fragment_length(d)?;
+    Ok((!e.contains(typ::RECORD_SIZE_LIMIT)).then_some(l))
+}
+
 /// Client configuration.
 #[derive(Clone)]
 pub struct ClientConfig {
@@ -123,6 +220,8 @@ pub struct ClientConfig {
     pub(crate) external_psk: Option<Arc<crate::psk::ExternalPsk>>,
     /// Advertised `record_size_limit` (RFC 8449, none by default).
     pub(crate) record_size_limit: Option<u16>,
+    /// Requested `max_fragment_length` (RFC 6066 §4, none by default).
+    pub(crate) max_fragment_length: Option<MaxFragmentLength>,
     /// Observer of the protocol messages (none by default).
     pub(crate) observer: Option<Arc<dyn MessageObserver>>,
     /// Offer post-handshake client authentication (RFC 8446 §4.2.6,
@@ -173,6 +272,7 @@ impl ClientConfig {
             ech: None,
             external_psk: None,
             record_size_limit: None,
+            max_fragment_length: None,
             observer: None,
             post_handshake_auth: false,
         }
@@ -203,6 +303,20 @@ impl ClientConfig {
         }
         self.record_size_limit = Some(limit);
         Ok(self)
+    }
+
+    /// Requests the `max_fragment_length` extension (RFC 6066 §4): once the
+    /// server echoes the same code, records carry at most `len` plaintext
+    /// bytes in both directions (`record_overflow` beyond). A server that
+    /// echoes another code, or echoes it together with `record_size_limit`
+    /// (RFC 8449 §5), is refused with `illegal_parameter`; a server that
+    /// ignores it leaves the default limit (2^14). Not sent in QUIC nor in
+    /// DTLS. When `record_size_limit` is also configured, both are offered
+    /// and the one the server acknowledges applies.
+    #[must_use]
+    pub const fn with_max_fragment_length(mut self, len: MaxFragmentLength) -> Self {
+        self.max_fragment_length = Some(len);
+        self
     }
 
     /// Offers the external PSK `psk` (TLS 1.3, `psk_dhe_ke` mode; module

@@ -14,7 +14,7 @@
 
 use crate::config::{ClientConfig, ServerConfig};
 use crate::error::{Facade, Result};
-use crate::params::{CipherSuite, KeyExchangeGroup, ProtocolVersion};
+use crate::params::{CipherSuite, KeyExchangeGroup, MaxFragmentLength, ProtocolVersion};
 use crate::pki::Certificate;
 use std::sync::Arc;
 
@@ -227,6 +227,16 @@ macro_rules! common_api {
             #[must_use]
             pub fn alpn_protocol(&self) -> Option<&[u8]> {
                 self.inner.alpn_protocol()
+            }
+
+            /// Negotiated `max_fragment_length` (RFC 6066 §4): the record
+            /// plaintext limit in both directions, if the client requested
+            /// one and the server accepted it.
+            #[must_use]
+            pub fn max_fragment_length(&self) -> Option<MaxFragmentLength> {
+                self.inner
+                    .max_fragment_length()
+                    .map(MaxFragmentLength::from_core)
             }
 
             /// The peer's certificate chain, end entity first (empty
@@ -488,6 +498,12 @@ impl Connection {
     #[must_use]
     pub fn alpn_protocol(&self) -> Option<&[u8]> {
         either!(self, c => c.alpn_protocol())
+    }
+
+    /// See [`ClientConnection::max_fragment_length`].
+    #[must_use]
+    pub fn max_fragment_length(&self) -> Option<MaxFragmentLength> {
+        either!(self, c => c.max_fragment_length())
     }
 
     /// See [`ClientConnection::peer_certificates`].
