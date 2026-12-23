@@ -510,6 +510,29 @@ impl PrivateKey {
     /// [`Error::UnsupportedParameters`] if `alg` does not suit the key;
     /// `crypto-core` errors.
     pub fn sign(&self, alg: &SignatureAlgorithm, msg: &[u8]) -> Result<Vec<u8>, Error> {
+        self.sign_with(alg, msg, |_| EcdsaNonce::Random)
+    }
+
+    /// Like [`PrivateKey::sign`], with deterministic ECDSA nonces
+    /// (RFC 6979, with the signature's hash function). The other
+    /// algorithms sign as with [`PrivateKey::sign`]: EdDSA and RSA are
+    /// deterministic by construction, ML-DSA and SLH-DSA stay hedged.
+    ///
+    /// # Errors
+    ///
+    /// As [`PrivateKey::sign`].
+    pub fn sign_rfc6979(&self, alg: &SignatureAlgorithm, msg: &[u8]) -> Result<Vec<u8>, Error> {
+        self.sign_with(alg, msg, EcdsaNonce::Deterministic)
+    }
+
+    /// Signs `msg`, the ECDSA nonce chosen by `ecdsa_nonce` (applied to the
+    /// digest algorithm).
+    fn sign_with(
+        &self,
+        alg: &SignatureAlgorithm,
+        msg: &[u8],
+        ecdsa_nonce: impl FnOnce(DigestAlgorithm) -> EcdsaNonce,
+    ) -> Result<Vec<u8>, Error> {
         let mismatch = Error::UnsupportedParameters;
         match (self, alg) {
             (Self::Rsa(k), SignatureAlgorithm::RsaPkcs1(md)) => {
@@ -530,7 +553,7 @@ impl PrivateKey {
             }
             (Self::Ec(k), SignatureAlgorithm::Ecdsa(md)) => {
                 let d = digest(*md, &[msg])?;
-                let (r, s) = k.sign(&d, EcdsaNonce::Random)?;
+                let (r, s) = k.sign(&d, ecdsa_nonce(*md))?;
                 ecdsa_signature_to_der(&r, &s)
             }
             (Self::Ed25519(k), SignatureAlgorithm::Ed25519) => {
@@ -611,6 +634,35 @@ mod tests {
     fn parse_alg(der: &[u8]) -> SignatureAlgorithm {
         let mut r = Reader::new(der);
         SignatureAlgorithm::from_algorithm(&AlgorithmIdentifier::read(&mut r).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn ecdsa_rfc6979_is_deterministic() {
+        /// Bytes of a hexadecimal text.
+        fn unhex(h: &str) -> Vec<u8> {
+            (0..h.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap())
+                .collect()
+        }
+        // RFC 6979 §A.2.5, P-256 with SHA-256, message "sample".
+        let d = unhex("C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721");
+        let key = PrivateKey::Ec(EcPrivateKey::from_bytes(EcCurve::P256, &d).unwrap());
+        let alg = SignatureAlgorithm::Ecdsa(DigestAlgorithm::Sha256);
+        let sig = key.sign_rfc6979(&alg, b"sample").unwrap();
+        let (r, s) = ecdsa_signature_from_der(&sig).unwrap();
+        assert_eq!(
+            r,
+            unhex("EFD48B2AACB6A8FD1140DD9CD45E81D69D2C877B56AAF991C34D0EA84EAF3716")
+        );
+        assert_eq!(
+            s,
+            unhex("F7CB1C942D657C41D436C7A1B6E29F65F3E900DBB9AFF4064DC4AB2F843ACDA8")
+        );
+        assert_eq!(key.sign_rfc6979(&alg, b"sample").unwrap(), sig);
+        key.public_key().verify(&alg, b"sample", &sig).unwrap();
+        // The random form differs (with overwhelming probability).
+        assert_ne!(key.sign(&alg, b"sample").unwrap(), sig);
     }
 
     #[test]

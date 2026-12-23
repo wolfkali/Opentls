@@ -88,8 +88,10 @@ mod conn;
 mod ct;
 mod dane;
 mod error;
+mod keys;
 mod params;
 mod pki;
+mod profile;
 mod stream;
 pub mod verify;
 
@@ -102,11 +104,13 @@ pub use conn::{
 pub use ct::{CtLog, CtPolicy, SctSource, SctStatus, SignedCertificateTimestamp};
 pub use dane::{TlsaMatchingType, TlsaRecord, TlsaSelector, TlsaUsage};
 pub use error::{CertificateError, Error, ErrorKind, Result};
+pub use keys::{KeyPair, PublicKey};
 pub use params::{
     CertificateType, CipherSuite, KeyExchangeGroup, MaxFragmentLength, ProtocolVersion,
     ProtocolVersions,
 };
 pub use pki::{Certificate, Identity, RawPublicKey, SharedTrustAnchors, TrustAnchors};
+pub use profile::SecurityProfile;
 pub use stream::{AsyncTlsStream, AsyncTransport, TlsStream};
 
 #[cfg(test)]
@@ -121,6 +125,8 @@ mod tests {
         send_sync::<crate::ClientConfig>();
         send_sync::<crate::ServerConfig>();
         send_sync::<crate::Identity>();
+        send_sync::<crate::KeyPair>();
+        send_sync::<crate::PublicKey>();
         send_sync::<crate::TrustAnchors>();
         send_sync::<crate::SharedTrustAnchors>();
         send_sync::<crate::Certificate>();
