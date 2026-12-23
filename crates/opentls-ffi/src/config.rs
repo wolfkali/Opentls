@@ -8,8 +8,11 @@
 
 use crate::error::Failure;
 use crate::ffi::{self, Out};
+use crate::info::OtlsConnectionInfo;
+use crate::pki::OtlsSharedTrustStore;
 use crate::pki::{OtlsIdentity, OtlsTrustStore};
 use core::ffi::c_int;
+use core::ffi::c_void;
 use opentls::{ClientAuth, ProtocolVersions, SecurityProfile};
 
 /// `OTLS_VERSIONS_TLS13`: TLS 1.3 only (default).
@@ -45,7 +48,7 @@ fn versions(v: c_int) -> Result<ProtocolVersions, Failure> {
 }
 
 /// `OTLS_PROFILE_*` value to the native type; unknown values refused.
-fn profile(v: c_int) -> Result<SecurityProfile, Failure> {
+pub(crate) fn profile(v: c_int) -> Result<SecurityProfile, Failure> {
     match v {
         PROFILE_STANDARD => Ok(SecurityProfile::Standard),
         PROFILE_PQ_HYBRID => Ok(SecurityProfile::PostQuantumHybrid),
@@ -62,6 +65,53 @@ pub(crate) const fn profile_code(p: SecurityProfile) -> c_int {
         SecurityProfile::PostQuantumHybrid => PROFILE_PQ_HYBRID,
         SecurityProfile::SovereignPqc => PROFILE_SOVEREIGN,
         _ => 255,
+    }
+}
+
+/// `OTLS_PROFILE_*` value of an optional profile, `OTLS_PROFILE_UNKNOWN`
+/// (-1) for none.
+pub(crate) const fn opt_profile_code(p: Option<SecurityProfile>) -> c_int {
+    match p {
+        Some(p) => profile_code(p),
+        None => -1,
+    }
+}
+
+/// C audit callback: `void (*)(void *user, const otls_connection_info *)`.
+pub type OtlsAuditCallback =
+    Option<unsafe extern "C" fn(user: *mut c_void, info: *const OtlsConnectionInfo)>;
+
+/// An audit hook calling a C function with the application's pointer.
+struct CAuditHook {
+    /// The C function (non-null).
+    callback: unsafe extern "C" fn(*mut c_void, *const OtlsConnectionInfo),
+    /// Application pointer, passed back unchanged.
+    user: *mut c_void,
+}
+
+// SAFETY: the C contract of `*_set_audit_hook` requires the callback and
+// its `user` pointer to be callable from any thread, at any time while a
+// configuration built with it exists: the library never dereferences
+// `user`, it only passes it back.
+unsafe impl Send for CAuditHook {}
+// SAFETY: as above; the hook holds no Rust state that could be mutated
+// concurrently.
+unsafe impl Sync for CAuditHook {}
+
+impl opentls::AuditHook for CAuditHook {
+    fn on_handshake(&self, info: &opentls::ConnectionInfo) {
+        let callback = self.callback;
+        let user = self.user;
+        // Nothing unwinds out of the hook (panic guard, as for every entry
+        // point); the callback is C code and does not unwind (contract).
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let snapshot = OtlsConnectionInfo::new(info.clone());
+            // SAFETY: (a) `callback` is a non-null C function given by the
+            // application (contract); (b) `snapshot` lives until the end of
+            // this call, so the info pointer is valid during the call only,
+            // as documented; (c) `user` is passed back untouched.
+            unsafe { callback(user, &raw const snapshot) }
+        }));
     }
 }
 
@@ -282,6 +332,59 @@ pub unsafe extern "C" fn otls_client_config_builder_set_security_profile(
     })
 }
 
+/// Hot-reloadable trust anchors for the server chain (shared: a later
+/// `otls_shared_trust_store_replace` applies to new handshakes).
+///
+/// # Safety
+///
+/// `b` NULL or live, not used concurrently; `shared` NULL or live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otls_client_config_builder_set_shared_trust_store(
+    b: *mut OtlsClientConfigBuilder,
+    shared: *const OtlsSharedTrustStore,
+) -> c_int {
+    ffi::call(|| {
+        // SAFETY: `shared` NULL (refused) or live, read only (contract).
+        let shared = unsafe { ffi::handle(shared, "shared") }?;
+        // SAFETY: `b` contract passed on.
+        unsafe {
+            client_update(b, |b| {
+                b.inner = b.inner.clone().shared_trust_anchors(shared.inner.clone());
+                Ok(())
+            })
+        }
+    })
+}
+
+/// Audit hook: `callback(user, info)` is called once per completed
+/// handshake, possibly from any thread using a connection of this
+/// configuration; `info` is valid during the call only. The callback must
+/// not unwind (C++ exception, `longjmp`) and must not call back into the
+/// connection that triggered it. `callback` NULL removes nothing and is
+/// refused.
+///
+/// # Safety
+///
+/// `b` NULL or live, not used concurrently; `callback` a valid function;
+/// `user` usable from any thread while the configuration exists.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otls_client_config_builder_set_audit_hook(
+    b: *mut OtlsClientConfigBuilder,
+    callback: OtlsAuditCallback,
+    user: *mut c_void,
+) -> c_int {
+    ffi::call(|| {
+        let callback = callback.ok_or_else(|| Failure::null("callback"))?;
+        // SAFETY: `b` contract passed on.
+        unsafe {
+            client_update(b, |b| {
+                b.inner = b.inner.clone().audit_hook(CAuditHook { callback, user });
+                Ok(())
+            })
+        }
+    })
+}
+
 /// Builds a client configuration; the builder stays usable.
 ///
 /// # Safety
@@ -486,6 +589,61 @@ pub unsafe extern "C" fn otls_server_config_builder_set_security_profile(
         unsafe {
             server_update(b, |b| {
                 b.inner = b.inner.clone().security_profile(p);
+                Ok(())
+            })
+        }
+    })
+}
+
+/// Client authentication against hot-reloadable anchors: `mode` is
+/// `OTLS_CLIENT_AUTH_REQUIRED` or `OTLS_CLIENT_AUTH_OPTIONAL`.
+///
+/// # Safety
+///
+/// `b` NULL or live, not used concurrently; `shared` NULL or live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otls_server_config_builder_set_client_auth_shared(
+    b: *mut OtlsServerConfigBuilder,
+    mode: c_int,
+    shared: *const OtlsSharedTrustStore,
+) -> c_int {
+    ffi::call(|| {
+        // SAFETY: `shared` NULL (refused) or live, read only (contract).
+        let shared = unsafe { ffi::handle(shared, "shared") }?;
+        let auth = match mode {
+            CLIENT_AUTH_REQUIRED => ClientAuth::RequiredShared(shared.inner.clone()),
+            CLIENT_AUTH_OPTIONAL => ClientAuth::OptionalShared(shared.inner.clone()),
+            _ => return Err(Failure::invalid("mode", "unknown OTLS_CLIENT_AUTH_* value")),
+        };
+        // SAFETY: `b` contract passed on.
+        unsafe {
+            server_update(b, |b| {
+                b.inner = b.inner.clone().client_auth(auth);
+                Ok(())
+            })
+        }
+    })
+}
+
+/// Audit hook of the server configuration (same contract as
+/// `otls_client_config_builder_set_audit_hook`).
+///
+/// # Safety
+///
+/// `b` NULL or live, not used concurrently; `callback` a valid function;
+/// `user` usable from any thread while the configuration exists.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otls_server_config_builder_set_audit_hook(
+    b: *mut OtlsServerConfigBuilder,
+    callback: OtlsAuditCallback,
+    user: *mut c_void,
+) -> c_int {
+    ffi::call(|| {
+        let callback = callback.ok_or_else(|| Failure::null("callback"))?;
+        // SAFETY: `b` contract passed on.
+        unsafe {
+            server_update(b, |b| {
+                b.inner = b.inner.clone().audit_hook(CAuditHook { callback, user });
                 Ok(())
             })
         }

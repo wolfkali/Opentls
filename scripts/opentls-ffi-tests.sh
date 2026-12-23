@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests of the C ABI of the native API (crates/opentls-ffi, decisions.md
-# §1.34, docs/specs/opentls-ffi.md §13):
+# §1.34, docs/specs/opentls-ffi.md §14):
 # - builds libopentls.so.0 (debug by default, scripts/build-opentls-ffi.sh);
 # - generates an ephemeral test PKI (examples/gen_test_pki.rs, fresh keys);
 # - compiles every crates/opentls-ffi/tests/c/*.c with

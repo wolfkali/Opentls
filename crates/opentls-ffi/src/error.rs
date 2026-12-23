@@ -38,6 +38,8 @@ pub const CRYPTO: c_int = 9;
 pub const CLOSED: c_int = 10;
 /// `OTLS_ERR_POLICY`: the security profile cannot be met.
 pub const POLICY: c_int = 11;
+/// `OTLS_ERR_BAD_SIGNATURE`: a signature does not verify.
+pub const BAD_SIGNATURE: c_int = 12;
 /// `OTLS_ERR_INTERNAL`: panic caught at the C boundary (a bug).
 pub const INTERNAL: c_int = 1000;
 /// `OTLS_ERR_NULL_POINTER`: a required pointer argument was NULL.

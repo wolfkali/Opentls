@@ -52,6 +52,11 @@ pub enum ErrorKind {
     /// OpenTLS never downgrades silently; [`Error::alert`] gives the alert
     /// involved (`handshake_failure` in general).
     Policy,
+    /// A signature does not verify: wrong key, altered data or signature,
+    /// or a signature made with another algorithm than the key's. A
+    /// malformed signature envelope is
+    /// [`InvalidInput`](Self::InvalidInput).
+    BadSignature,
 }
 
 impl ErrorKind {
@@ -71,6 +76,7 @@ impl ErrorKind {
     /// | 9 | [`Crypto`](Self::Crypto) |
     /// | 10 | [`Closed`](Self::Closed) |
     /// | 11 | [`Policy`](Self::Policy) |
+    /// | 12 | [`BadSignature`](Self::BadSignature) |
     ///
     /// A code is never reused nor renumbered; new categories take new codes.
     ///
@@ -91,6 +97,7 @@ impl ErrorKind {
             Self::Crypto => 9,
             Self::Closed => 10,
             Self::Policy => 11,
+            Self::BadSignature => 12,
         }
     }
 }
@@ -111,7 +118,10 @@ pub enum CertificateError {
     NameMismatch,
     /// Key usage, extended key usage or basic constraints forbid this use.
     BadUsage,
-    /// Missing or unusable stapled OCSP response (must-staple, RFC 7633).
+    /// Missing or unusable revocation data: stapled OCSP response
+    /// (must-staple, RFC 7633), or a CRL / OCSP response given to
+    /// [`RevocationStatus::check`](crate::RevocationStatus::check) that is
+    /// stale, badly signed or not about this certificate.
     BadStatusResponse,
     /// A certificate was required but none was presented.
     Required,
@@ -390,6 +400,10 @@ impl Error {
     /// Translates a `formats-store` error.
     pub(crate) fn format(e: formats_store::Error) -> Self {
         let kind = match e {
+            formats_store::Error::SignatureInvalid
+            | formats_store::Error::Crypto(crypto_core::Error::VerificationFailed) => {
+                ErrorKind::BadSignature
+            }
             formats_store::Error::Crypto(c) => crypto_kind(c),
             formats_store::Error::DecryptionFailed | formats_store::Error::MacVerifyFailed => {
                 ErrorKind::Decryption
@@ -583,9 +597,10 @@ mod tests {
             ErrorKind::Crypto,
             ErrorKind::Closed,
             ErrorKind::Policy,
+            ErrorKind::BadSignature,
         ];
         let codes: Vec<i32> = kinds.iter().map(|k| k.code()).collect();
-        assert_eq!(codes, (1..=11).collect::<Vec<_>>());
+        assert_eq!(codes, (1..=12).collect::<Vec<_>>());
         assert_eq!(
             ErrorKind::Certificate(CertificateError::Expired).code(),
             ErrorKind::Certificate(CertificateError::Invalid).code()

@@ -182,5 +182,186 @@ class Stream(unittest.TestCase):
         b.close()
 
 
+class KeysAndSealing(unittest.TestCase):
+    def test_sign_verify(self):
+        for profile in (opentls.PROFILE_STANDARD, opentls.PROFILE_POST_QUANTUM_HYBRID):
+            k = opentls.KeyPair.generate(profile)
+            self.assertEqual(k.profile, profile)
+            sig = k.sign(b"msg")
+            self.assertEqual(opentls.envelope_kind(sig), opentls.ENVELOPE_SIGNATURE)
+            pk = opentls.PublicKey.from_pem(k.public_key().to_pem())
+            pk.verify(b"msg", sig)
+            with self.assertRaises(opentls.OpenTLSError) as e:
+                pk.verify(b"other", sig)
+            self.assertEqual(e.exception.status, opentls.ERR_BAD_SIGNATURE)
+            with self.assertRaises(opentls.OpenTLSError) as e:
+                pk.verify(b"msg", b"junk")
+            self.assertEqual(e.exception.status, opentls.ERR_INVALID_INPUT)
+            enc = k.to_encrypted_pkcs8_pem(b"pw")
+            k2 = opentls.KeyPair.from_pem(enc.encode(), b"pw")
+            pk.verify(b"x", k2.sign(b"x"))
+            with self.assertRaises(opentls.OpenTLSError) as e:
+                opentls.KeyPair.from_pem(enc.encode(), b"bad")
+            self.assertEqual(e.exception.status, opentls.ERR_DECRYPTION)
+
+    def test_identity_pkcs12(self):
+        chain = opentls.CertificateChain.from_pem(read("server.pem"))
+        key = opentls.KeyPair.from_pem(read("server.key"))
+        ident = opentls.Identity.from_key_pair(chain, key)
+        p12 = ident.to_pkcs12(b"pw")
+        again = opentls.Identity.from_pkcs12(p12, b"pw")
+        sig = again.sign(b"data")
+        cert = chain.certificates[0]
+        cert.verify(b"data", sig)
+        cert.public_key().verify(b"data", sig)
+        self.assertIn("ENCRYPTED PRIVATE KEY", ident.to_encrypted_pkcs8_pem(b"pw"))
+        self.assertEqual(cert.subject_alt_names, [(opentls.SAN_DNS, "server.example")])
+
+    def test_sealing(self):
+        k = opentls.SealingKey()
+        self.assertEqual(len(k.id), 8)
+        env = k.seal(b"secret", b"aad")
+        self.assertEqual(opentls.envelope_kind(env), opentls.ENVELOPE_SEALED)
+        self.assertEqual(k.open(env, b"aad"), b"secret")
+        for args in ((env, b"AAD"), (env[:-1] + bytes([env[-1] ^ 1]), b"aad")):
+            with self.assertRaises(opentls.OpenTLSError) as e:
+                k.open(*args)
+            self.assertEqual(e.exception.status, opentls.ERR_DECRYPTION)
+        k2 = opentls.SealingKey.from_protected(k.to_protected(b"pw"), b"pw")
+        self.assertEqual(k2.open(env, b"aad"), b"secret")
+        d1 = opentls.SealingKey.derive(b"pw", b"s" * 16)
+        d2 = opentls.SealingKey.derive(b"pw", b"s" * 16)
+        self.assertEqual(d1.id, d2.id)
+
+    def test_password_hash(self):
+        h = opentls.password_hash(b"hunter22")
+        self.assertEqual(opentls.envelope_kind(h), opentls.ENVELOPE_PASSWORD_HASH)
+        self.assertTrue(opentls.password_verify(h, b"hunter22"))
+        self.assertFalse(opentls.password_verify(h, b"hunter23"))
+
+    def test_names(self):
+        self.assertEqual(opentls.protocol_version_name(0x0304), "TLSv1.3")
+        self.assertEqual(opentls.cipher_suite_name(0x1301), "TLS_AES_128_GCM_SHA256")
+        self.assertEqual(opentls.key_exchange_group_name(0x11EC), "X25519MLKEM768")
+
+
+class Pki(unittest.TestCase):
+    def test_chain_verify(self):
+        chain = opentls.CertificateChain.from_pem(read("server.pem"))
+        v = chain.verify(store(), opentls.PURPOSE_SERVER, "server.example")
+        self.assertEqual(len(v.certificates), 2)
+        with self.assertRaises(opentls.OpenTLSError) as e:
+            chain.verify(store(), opentls.PURPOSE_SERVER, "other.example")
+        self.assertEqual(e.exception.certificate_reason, opentls.CERT_NAME_MISMATCH)
+        with self.assertRaises(opentls.OpenTLSError) as e:
+            chain.verify(store("other-ca.pem"))
+        self.assertEqual(e.exception.certificate_reason, opentls.CERT_UNKNOWN_ISSUER)
+
+    def test_csr(self):
+        key = opentls.KeyPair.generate()
+        req = (opentls.CsrBuilder().common_name("api.example").dns_name("api.example")
+               .ip_address("192.0.2.7").build(key))
+        req.verify_signature()
+        again = opentls.CertificateRequest.from_der(req.to_der())
+        self.assertIn("api.example", again.subject)
+        self.assertEqual(again.subject_alt_names,
+                         [(opentls.SAN_DNS, "api.example"), (opentls.SAN_IP, "192.0.2.7")])
+
+    def test_revocation(self):
+        ca = opentls.Certificate.from_pem(read("ca.pem"))
+        crl = opentls.Crl.from_der(read("crl.der"))
+        self.assertIsNotNone(crl.next_update)
+        server = opentls.Certificate.from_pem(read("server.pem"))
+        client = opentls.Certificate.from_pem(read("client.pem"))
+        self.assertEqual(opentls.revocation_check(server, ca, crl).status,
+                         opentls.REVOCATION_GOOD)
+        r = opentls.revocation_check(client, ca, crl)
+        self.assertEqual((r.status, r.reason), (opentls.REVOCATION_REVOKED, 1))
+        ocsp = opentls.OcspResponse.from_der(read("ocsp-server.der"))
+        self.assertEqual(opentls.revocation_check(server, ca, ocsp).status,
+                         opentls.REVOCATION_GOOD)
+
+
+class DatagramsAndQuic(unittest.TestCase):
+    def test_dtls_audit_and_shared_store(self):
+        seen = []
+        shared = opentls.SharedTrustStore(store("other-ca.pem"))
+        cc = opentls.ClientConfig(shared, alpn=[b"coap"], audit_hook=seen.append)
+        sc = opentls.ServerConfig(server_identity(), alpn=[b"coap"])
+
+        def run():
+            c = opentls.DtlsClientConnection(cc, "server.example")
+            s = opentls.DtlsServerConnection(sc)
+            err = None
+            for _ in range(64):
+                moved = False
+                for d in c.take_datagrams(0):
+                    moved = True
+                    try:
+                        s.read_datagram(0, d)
+                    except opentls.OpenTLSError:
+                        pass  # the server sees the client's alert
+                for d in s.take_datagrams(0):
+                    moved = True
+                    try:
+                        c.read_datagram(0, d)
+                    except opentls.OpenTLSError as e:
+                        err = err or e
+                if not moved:
+                    break
+            return c, s, err
+
+        _, _, err = run()
+        self.assertEqual(err.status, opentls.ERR_CERTIFICATE)
+        shared.replace(store())
+        c, s, err = run()
+        self.assertIsNone(err)
+        self.assertTrue(c.is_established and s.is_established)
+        self.assertEqual(s.server_name, "server.example")
+        self.assertEqual(opentls.protocol_version_name(c.info().protocol_version), "DTLSv1.3")
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0].alpn_protocol, b"coap")
+        c.send(b"ping")
+        for d in c.take_datagrams(5):
+            s.read_datagram(5, d)
+        self.assertEqual(s.recv(), b"ping")
+        self.assertIsNone(s.recv())
+
+    def test_quic(self):
+        cc = opentls.ClientConfig(store(), alpn=[b"h3"])
+        sc = opentls.ServerConfig(server_identity(), alpn=[b"h3"])
+        c = opentls.QuicTlsClient(cc, "server.example", b"\x01")
+        s = opentls.QuicTlsServer(sc, b"\x02")
+        keys = {"c": [], "s": []}
+        for _ in range(32):
+            moved = False
+            while (m := c.write_handshake()) is not None:
+                moved = True
+                s.read_handshake(*m)
+            while (m := s.write_handshake()) is not None:
+                moved = True
+                c.read_handshake(*m)
+            for side, q in (("c", c), ("s", s)):
+                for lvl in (opentls.LEVEL_INITIAL, opentls.LEVEL_HANDSHAKE,
+                            opentls.LEVEL_ONE_RTT):
+                    k = q.keys(lvl)
+                    if k is not None:
+                        keys[side].append(k)
+            if not moved:
+                break
+        self.assertFalse(c.is_handshaking or s.is_handshaking)
+        self.assertEqual(c.peer_transport_parameters, b"\x02")
+        self.assertEqual(s.server_name, "server.example")
+        def secret(side, write):
+            found = [k.write_secret if write else k.read_secret
+                     for k in keys[side] if k.level == opentls.LEVEL_ONE_RTT]
+            found = [f for f in found if f is not None]
+            self.assertEqual(len(found), 1)
+            return found[0]
+        self.assertEqual(secret("c", True), secret("s", False))
+        self.assertEqual(secret("s", True), secret("c", False))
+        self.assertIsNone(c.crypto_error_code)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

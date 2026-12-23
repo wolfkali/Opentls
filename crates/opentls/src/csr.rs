@@ -239,8 +239,8 @@ impl CertificateRequest {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Crypto`](crate::ErrorKind::Crypto) for an invalid
-    /// signature; [`ErrorKind::Prohibited`](crate::ErrorKind::Prohibited)
+    /// [`ErrorKind::BadSignature`](crate::ErrorKind::BadSignature) for a
+    /// signature that does not verify; [`ErrorKind::Prohibited`](crate::ErrorKind::Prohibited)
     /// for a refused algorithm (SHA-1, MD5…);
     /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for an
     /// unsupported key.

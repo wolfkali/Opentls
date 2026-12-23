@@ -6,16 +6,21 @@
 //!
 //! Writes into DIR: `ca.pem`, `other-ca.pem` (an unrelated CA),
 //! `server.pem`, `server.key`, `server-enc.key` (PBES2, password in
-//! `password.txt`), `client.pem`, `client.key`.
+//! `password.txt`), `client.pem`, `client.key`, `crl.der` (CRL of the CA
+//! revoking the client certificate, reason keyCompromise) and
+//! `ocsp-server.der` (OCSP response of the CA: the server certificate is
+//! good).
 //!
 //! Usage: `cargo run -p opentls-ffi --example gen_test_pki -- DIR`
 
 use crypto_core::ec::{EcCurve, EcPrivateKey};
-use formats_store::der::Time;
+use formats_store::der::{self, BitStringOctets, Constructed, Primitive, Raw, Tag, Time};
 use formats_store::key::PrivateKey;
+use formats_store::signature::SignatureAlgorithm;
 use pki_x509::X509;
 use pki_x509::issue::{CertBuilder, Issuer};
 use pki_x509::name::{NameBuilder, StringMask};
+use pki_x509::ocsp::{CertId, CertIdHash, CertStatus, ResponseBuilder, SingleResponseSpec};
 use std::path::Path;
 
 /// Error of this tool (text).
@@ -125,6 +130,77 @@ fn issue(
     Ok((cert, key))
 }
 
+/// DER SEQUENCE of already encoded elements.
+fn seq(items: &[&[u8]]) -> Res<Vec<u8>> {
+    let raws: Vec<Raw<'_>> = items.iter().map(|i| Raw(i)).collect();
+    let dyns: Vec<&dyn der::Encode> = raws.iter().map(|r| r as &dyn der::Encode).collect();
+    der::to_vec(&Constructed {
+        tag: Tag::SEQUENCE,
+        items: &dyns,
+    })
+    .ctx()
+}
+
+/// DER INTEGER with content `c`.
+fn int(c: &[u8]) -> Res<Vec<u8>> {
+    der::to_vec(&Primitive {
+        tag: Tag::INTEGER,
+        content: c,
+    })
+    .ctx()
+}
+
+/// CRL v2 of `ca` (valid from an hour ago to tomorrow) revoking `serial`
+/// with reason keyCompromise.
+fn crl(ca: &(X509, PrivateKey), serial: u8) -> Res<Vec<u8>> {
+    let alg = SignatureAlgorithm::default_for(&ca.1.public_key()).ctx()?;
+    let alg_der = alg.to_der().ctx()?;
+    let now = Time::now().ctx()?.unix();
+    let time =
+        |s: i64| -> Res<Vec<u8>> { der::to_vec(&Time::from_unix(s).ctx()?.encode_rfc5280()).ctx() };
+    // Extension list with one reasonCode = keyCompromise (1).
+    let reason = [
+        0x30, 0x0A, 0x06, 0x03, 0x55, 0x1D, 0x15, 0x04, 0x03, 0x0A, 0x01, 0x01,
+    ];
+    let entry = seq(&[&int(&[serial])?, &time(now - 120)?, &seq(&[&reason[..]])?])?;
+    let tbs = seq(&[
+        &int(&[1])?,
+        &alg_der,
+        ca.0.cert().ctx()?.subject.raw,
+        &time(now - 3600)?,
+        &time(now + 86_400)?,
+        &seq(&[&entry])?,
+    ])?;
+    let sig = ca.1.sign(&alg, &tbs).ctx()?;
+    der::to_vec(&Constructed {
+        tag: Tag::SEQUENCE,
+        items: &[&Raw(&tbs), &Raw(&alg_der), &BitStringOctets(&sig)],
+    })
+    .ctx()
+}
+
+/// OCSP response of `ca` itself saying `subject` is good.
+fn ocsp_good(ca: &(X509, PrivateKey), subject: &X509) -> Res<Vec<u8>> {
+    let now = Time::now().ctx()?.unix();
+    let id = CertId::new(
+        CertIdHash::DEFAULT,
+        &subject.cert().ctx()?,
+        &ca.0.cert().ctx()?,
+    )
+    .ctx()?;
+    let b = ResponseBuilder {
+        responses: vec![SingleResponseSpec {
+            cert_id: id,
+            status: CertStatus::Good,
+            this_update: Time::from_unix(now - 60).ctx()?,
+            next_update: Some(Time::from_unix(now + 86_400).ctx()?),
+            extensions: Vec::new(),
+        }],
+        ..ResponseBuilder::default()
+    };
+    Ok(b.sign(&ca.1, &ca.0, None).ctx()?.der().to_vec())
+}
+
 /// Writes `data` to `dir/name`.
 fn write(dir: &Path, name: &str, data: &[u8]) -> Res<()> {
     std::fs::write(dir.join(name), data).ctx()?;
@@ -163,5 +239,7 @@ fn main() -> Res<()> {
     .ctx()?;
     write(dir, "client.pem", client.0.to_pem().ctx()?.as_bytes()).ctx()?;
     write(dir, "client.key", client.1.to_pem().ctx()?.expose_secret()).ctx()?;
+    write(dir, "crl.der", &crl(&root, 3)?)?;
+    write(dir, "ocsp-server.der", &ocsp_good(&root, &server.0)?)?;
     Ok(())
 }

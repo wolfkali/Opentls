@@ -54,9 +54,10 @@ pub trait Verifier {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for a
-    /// wrong signature, a signature of another algorithm, or a key that
-    /// cannot verify; [`ErrorKind::Prohibited`](crate::ErrorKind::Prohibited)
+    /// [`ErrorKind::BadSignature`](crate::ErrorKind::BadSignature) for a
+    /// wrong signature or a signature of another algorithm;
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for a key
+    /// that cannot verify; [`ErrorKind::Prohibited`](crate::ErrorKind::Prohibited)
     /// for a refused algorithm.
     fn verify(&self, data: &[u8], signature: &Signature) -> Result<()>;
 }
@@ -165,7 +166,8 @@ impl Signer for Identity {
 fn verify_with(key: &CorePublicKey, data: &[u8], signature: &Signature) -> Result<()> {
     let (alg, core) = algorithm_for(key)?;
     if signature.envelope.algorithm() != alg {
-        return Err(Error::invalid(
+        return Err(Error::new(
+            crate::ErrorKind::BadSignature,
             "the signature algorithm does not match the key",
         ));
     }
@@ -258,16 +260,22 @@ mod tests {
             // Wrong data, wrong key.
             assert_eq!(
                 pk.verify(b"datb", &sig).unwrap_err().kind(),
-                ErrorKind::InvalidInput
+                ErrorKind::BadSignature
             );
             let other = KeyPair::generate(profile).unwrap().public_key();
-            assert!(other.verify(b"data", &sig).is_err());
+            assert_eq!(
+                other.verify(b"data", &sig).unwrap_err().kind(),
+                ErrorKind::BadSignature
+            );
             // Tampered value.
             let mut bytes = sig.to_bytes();
             let last = bytes.len() - 1;
             bytes[last] ^= 1;
             let tampered = Signature::from_bytes(&bytes).unwrap();
-            assert!(pk.verify(b"data", &tampered).is_err());
+            assert_eq!(
+                pk.verify(b"data", &tampered).unwrap_err().kind(),
+                ErrorKind::BadSignature
+            );
         }
     }
 
@@ -290,7 +298,7 @@ mod tests {
             .unwrap(),
         };
         let e = p256.public_key().verify(b"m", &relabelled).unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::InvalidInput);
+        assert_eq!(e.kind(), ErrorKind::BadSignature);
         assert!(e.to_string().contains("does not match"));
         assert!(p384.public_key().verify(b"m", &sig).is_err());
         let p384_sig = p384.sign(b"m").unwrap();

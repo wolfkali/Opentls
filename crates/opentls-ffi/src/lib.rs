@@ -16,7 +16,13 @@
 //! - [`config`], client and server configurations;
 //! - [`conn`], I/O-free connections;
 //! - [`info`], negotiated parameters (`otls_connection_info`);
-//! - [`stream`], blocking stream over a caller-owned file descriptor.
+//! - [`stream`], blocking stream over a caller-owned file descriptor;
+//! - [`keys`], key pairs, public keys, signatures;
+//! - [`seal`], sealing keys, envelopes, password hashes and KDF;
+//! - [`chain`], chain verification, certificate requests, CRL, OCSP,
+//!   revocation;
+//! - [`dtls`], I/O-free DTLS connections;
+//! - [`quic`], TLS for an external QUIC stack.
 //!
 //! ## `unsafe`
 //!
@@ -36,10 +42,15 @@
 #![allow(unsafe_code)]
 
 pub mod buffer;
+pub mod chain;
 pub mod config;
 pub mod conn;
+pub mod dtls;
 pub mod error;
 pub mod ffi;
 pub mod info;
+pub mod keys;
 pub mod pki;
+pub mod quic;
+pub mod seal;
 pub mod stream;

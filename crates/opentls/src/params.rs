@@ -42,6 +42,37 @@ impl ProtocolVersion {
         }
     }
 
+    /// Wire code (`0x0304` TLS 1.3, `0x0303` TLS 1.2, `0xFEFC` DTLS 1.3,
+    /// `0xFEFD` DTLS 1.2).
+    ///
+    /// ```
+    /// use opentls::ProtocolVersion;
+    /// assert_eq!(ProtocolVersion::Tls13.code(), 0x0304);
+    /// assert_eq!(ProtocolVersion::from_code(0xFEFC), Some(ProtocolVersion::Dtls13));
+    /// ```
+    #[must_use]
+    pub const fn code(self) -> u16 {
+        match self {
+            Self::Tls12 => CoreVersion::TLS12_WIRE,
+            Self::Tls13 => CoreVersion::TLS13_WIRE,
+            Self::Dtls12 => CoreVersion::DTLS12_WIRE,
+            Self::Dtls13 => CoreVersion::DTLS13_WIRE,
+        }
+    }
+
+    /// Version of the wire code `code`, if OpenTLS supports it (older
+    /// versions are refused, CLAUDE.md §0.2).
+    #[must_use]
+    pub const fn from_code(code: u16) -> Option<Self> {
+        match code {
+            CoreVersion::TLS12_WIRE => Some(Self::Tls12),
+            CoreVersion::TLS13_WIRE => Some(Self::Tls13),
+            CoreVersion::DTLS12_WIRE => Some(Self::Dtls12),
+            CoreVersion::DTLS13_WIRE => Some(Self::Dtls13),
+            _ => None,
+        }
+    }
+
     /// Version of the core.
     pub(crate) const fn from_core(v: CoreVersion) -> Self {
         match v {
@@ -130,6 +161,22 @@ impl CipherSuite {
     #[must_use]
     pub const fn code(self) -> u16 {
         self.to_core().to_u16()
+    }
+
+    /// Suite of the IANA code point `code`, if part of the base.
+    ///
+    /// ```
+    /// use opentls::CipherSuite;
+    /// let s = CipherSuite::from_code(0x1302).unwrap();
+    /// assert_eq!(s.name(), "TLS_AES_256_GCM_SHA384");
+    /// assert!(CipherSuite::from_code(0x0005).is_none());
+    /// ```
+    #[must_use]
+    pub const fn from_code(code: u16) -> Option<Self> {
+        match CoreSuite::from_u16(code) {
+            Some(s) => Some(Self::from_core(s)),
+            None => None,
+        }
     }
 
     /// Protocol version the suite belongs to.
@@ -241,6 +288,20 @@ impl KeyExchangeGroup {
     #[must_use]
     pub const fn code(self) -> u16 {
         self.to_core().to_u16()
+    }
+
+    /// Group of the IANA code point `code`, if supported.
+    ///
+    /// ```
+    /// use opentls::KeyExchangeGroup;
+    /// assert_eq!(KeyExchangeGroup::from_code(0x11EC), Some(KeyExchangeGroup::X25519MlKem768));
+    /// ```
+    #[must_use]
+    pub const fn from_code(code: u16) -> Option<Self> {
+        match NamedGroup::from_u16(code) {
+            Some(g) => Some(Self::from_core(g)),
+            None => None,
+        }
     }
 
     /// Post-quantum group (hybrid or pure ML-KEM)?

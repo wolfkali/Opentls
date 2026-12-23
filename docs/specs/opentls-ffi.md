@@ -58,8 +58,9 @@ Same contract as `compat-openssl` (`docs/specs/compat-openssl.md` §2):
 - Values 1 to 999 are `opentls::Error::code()` (`opentls-api.md` §6.5.1),
   unchanged: `OTLS_ERR_IO` 1, `PROTOCOL` 2, `ALERT_RECEIVED` 3,
   `CERTIFICATE` 4, `PROHIBITED` 5, `CONFIG` 6, `INVALID_INPUT` 7,
-  `DECRYPTION` 8, `CRYPTO` 9, `CLOSED` 10, `POLICY` 11. A code is never
-  reused nor renumbered.
+  `DECRYPTION` 8, `CRYPTO` 9, `CLOSED` 10, `POLICY` 11, `BAD_SIGNATURE` 12
+  (a signature that does not verify; malformed signature bytes stay
+  `INVALID_INPUT`). A code is never reused nor renumbered.
 - Values from 1000 belong to the C ABI: `OTLS_ERR_INTERNAL` 1000 (panic
   caught), `OTLS_ERR_NULL_POINTER` 1001. A too large input or an unknown
   enumeration value is `OTLS_ERR_INVALID_INPUT`.
@@ -84,6 +85,8 @@ Same contract as `compat-openssl` (`docs/specs/compat-openssl.md` §2):
 | `const char *` | NUL-terminated UTF-8, at most `OTLS_MAX_CSTRING` bytes |
 | `int` (boolean) | 1 or 0; inputs: any non-zero value is true |
 | `int64_t` | time, seconds since the Unix epoch |
+| `const int64_t *time` | optional verification time: NULL means now |
+| `uint64_t now_ms` | DTLS clock: milliseconds since the connection's origin (§10.1) |
 | `uint16_t` | IANA code points (versions, suites, groups) |
 | `int` (enumeration) | `OTLS_*` constants; unknown input values refused, unknown output values read 255 |
 
@@ -94,17 +97,79 @@ which wipes the content (volatile writes) before freeing it. The content is
 always followed by one NUL byte not counted in the length, so text results
 (PEM, names) can be used as C strings. The only caller buffers are receive
 buffers (`otls_connection_recv`, `otls_stream_read`), filled up to their
-capacity with the count returned.
+capacity with the count returned. A function that may have nothing to
+return ("next datagram", "peer transport parameters", QUIC secrets of a
+level) returns `OTLS_OK` with `*out` = NULL. Secret results (opened
+plaintext, QUIC traffic secrets) are ordinary buffers: wiped by
+`otls_buffer_free`. Optional scalars come with an `int *present` flag.
 
 ## 6. Certificates, trust stores, identities
 
 `otls_certificate` (immutable): `from_pem`, `from_der`, `to_pem`, `to_der`,
-`subject`, `issuer`, `serial_hex`, `not_before`, `not_after`.
-`otls_trust_store` (`opentls::TrustAnchors`, renamed `TrustStore` in §6.1 of
-the API; the C name is already final): `new`, `from_pem_file`, `add_pem`,
-`add_certificate`, `len`. `otls_identity`: `from_pem`,
-`from_pem_with_password` (wrong password: `OTLS_ERR_DECRYPTION`). Private
-keys never leave the library.
+`subject`, `issuer`, `serial_hex`, `not_before`, `not_after`, `public_key`,
+`verify` (signature by the certificate's key; the certificate itself is not
+validated), `subject_alt_name_count` / `subject_alt_name(index, &type,
+&value)` (`OTLS_SAN_DNS` 1, `IP` 2 in text form, `EMAIL` 3, `URI` 4).
+`otls_trust_store` (`opentls::TrustStore`): `new`, `system` (distribution
+bundle), `from_pem_file`, `add_pem`, `add_certificate`, `len`.
+`otls_shared_trust_store` (`opentls::SharedTrustStore`): `new` (copy of a
+store), `replace` (thread-safe; configurations using it see the new anchors
+at their next handshake), `free` (configurations keep their reference).
+`otls_identity`: `from_pem`, `from_pem_with_password`, `from_pkcs12`
+(wrong password: `OTLS_ERR_DECRYPTION`), `from_key_pair(chain, key)`,
+`to_encrypted_pkcs8_pem`, `to_pkcs12`, `sign`.
+
+### 6.1 Keys and signatures (API block 1 and §6.2 signatures)
+
+`otls_key_pair`: `generate(profile)` (`OTLS_PROFILE_*`: the algorithm
+follows the profile, never named), `from_pem` (`password` NULL for an
+unencrypted key), `from_pkcs8_der`, `from_encrypted_pkcs8_der`,
+`to_encrypted_pkcs8_pem` / `_der` (the only private key export),
+`public_key`, `profile` (`OTLS_PROFILE_UNKNOWN` -1 for a key of no
+profile), `sign`. `otls_public_key`: `from_pem`, `from_der`, `to_pem`,
+`to_der`, `profile`, `verify`. A signature is the bytes of a signature
+envelope (`docs/specs/envelope.md`): `verify` returns `OTLS_OK` only for a
+valid one, `OTLS_ERR_BAD_SIGNATURE` when it does not verify (other data,
+other key, other algorithm), `OTLS_ERR_INVALID_INPUT` when the bytes are not
+a signature envelope.
+
+### 6.2 Encryption at rest and passwords (API block 2)
+
+`otls_sealing_key`: `generate`, `id` (8 bytes), `seal(plaintext, aad)` →
+envelope bytes, `open(envelope, aad)` → plaintext buffer (wiped on free;
+wrong key, AAD or altered envelope: `OTLS_ERR_DECRYPTION`), `to_protected`
+/ `from_protected` (Argon2id under a password, the only export),
+`otls_password_kdf_derive(profile, password, salt ≥ 16 bytes)`.
+`otls_envelope_kind` (`OTLS_ENVELOPE_SEALED` 1, `SIGNATURE` 2,
+`PASSWORD_HASH` 3, `PROTECTED_KEY` 4) for stored bytes.
+`otls_password_hash` (random salt, envelope bytes to store) and
+`otls_password_verify` (`OTLS_OK` or `OTLS_ERR_DECRYPTION`, constant-time
+comparison).
+
+### 6.3 PKI and validation (API block 4)
+
+- `otls_certificate_chain`: `from_pem` (end entity first), `len`, `get`,
+  `to_pem`, `verify(store, purpose, server_name, time)`:
+  `OTLS_PURPOSE_SERVER` 1 with a host name or IP address (RFC 9525),
+  `OTLS_PURPOSE_CLIENT` 2 and `OTLS_PURPOSE_ANY` 3 with `server_name` NULL;
+  refusal: `OTLS_ERR_CERTIFICATE` with its `OTLS_CERT_*` reason. Result:
+  `otls_verified_chain` (`len`, `get`: end entity first, anchor last).
+- `otls_csr_builder`: `new`, `set_common_name`, `set_organization`,
+  `set_country`, `add_dns_name`, `add_ip_address` (text form), `add_email`,
+  `build(key)` (builder stays usable). `otls_certificate_request`:
+  `from_pem`, `from_der`, `to_pem`, `to_der`, `subject`, SAN accessors as for
+  certificates, `verify_signature` (`OTLS_ERR_BAD_SIGNATURE`).
+- `otls_crl`: `from_der`, `from_pem`, `issuer`, `this_update`,
+  `next_update` (with `present`), `to_der`. `otls_ocsp_response`:
+  `from_der`. Neither is checked when parsed.
+- `otls_revocation_check(cert, issuer, crl, ocsp, time, &status, &reason,
+  &revocation_time)`: exactly one of `crl` / `ocsp`; `status`
+  `OTLS_REVOCATION_GOOD` 0, `REVOKED` 1, `UNKNOWN` 2; only GOOD lets the
+  certificate be used. `reason` (RFC 5280 code, -1 if none) and
+  `revocation_time` are optional and meaningful for REVOKED. Badly signed,
+  stale or unrelated data: `OTLS_ERR_CERTIFICATE` with
+  `OTLS_CERT_BAD_STATUS_RESPONSE`; an `issuer` that did not issue `cert`:
+  `OTLS_ERR_INVALID_INPUT`.
 
 ## 7. Configurations
 
@@ -115,11 +180,26 @@ free them right after. Settings: trust store, ALPN (one call per protocol,
 1 to 255 bytes, at most 64), versions (`OTLS_VERSIONS_TLS13` default,
 `OTLS_VERSIONS_TLS13_AND_HARDENED_TLS12`), client identity, OCSP stapling
 request, client authentication (`OTLS_CLIENT_AUTH_REQUIRED` / `OPTIONAL`
-with a trust store), session tickets, security profile
+with a trust store, or `set_client_auth_shared` with a shared store),
+shared trust store for the server chain (`set_shared_trust_store`), audit
+hook (§7.1), session tickets, security profile
 (`OTLS_PROFILE_STANDARD` 0, `POST_QUANTUM_HYBRID` 1, `SOVEREIGN_PQC` 2). A
 combination that cannot be met is refused by `*_build` with
 `OTLS_ERR_CONFIG`; a peer that cannot meet the profile fails the handshake
 with `OTLS_ERR_POLICY`. There is no setting that relaxes verification.
+
+### 7.1 Audit hook
+
+`otls_client_config_builder_set_audit_hook(b, callback, user)` (and the
+server equivalent) registers `void callback(void *user, const
+otls_connection_info *info)`, called once per completed handshake of every
+connection (TLS, DTLS, QUIC) built from the configuration, on the thread
+that drives that connection. `info` is valid during the call only (read it
+with the `otls_connection_info_*` getters, never free it); `user` is passed
+back untouched and must stay usable from any thread while the configuration
+exists. The call runs under the panic guard; the callback must not unwind
+into the library (C++ exception, `longjmp`) and must not use the connection
+that triggered it. A NULL callback is refused (`OTLS_ERR_NULL_POINTER`).
 
 ## 8. I/O-free connections
 
@@ -131,7 +211,7 @@ for what it received, `take_tls` (a buffer, possibly empty) for what it must
 send. `send` / `recv` carry application data after the handshake; `close`
 queues `close_notify`. State: `is_handshaking`, `wants_write`,
 `pending_plaintext`, `peer_has_closed`, `server_name` (server side).
-Negotiated parameters: `otls_connection_get_info` (§10).
+Negotiated parameters: `otls_connection_get_info` (§11).
 
 ## 9. Blocking stream over a file descriptor
 
@@ -144,7 +224,38 @@ library only reads and writes it, never closes it (not even in
 `otls_stream_free`. `EINTR` is retried; a non-blocking descriptor gives
 `OTLS_ERR_IO` on `EAGAIN`.
 
-## 10. Diagnostics
+## 10. DTLS and TLS for QUIC (API block 3)
+
+### 10.1 I/O-free DTLS
+
+`otls_dtls_connection`, either side: `otls_dtls_client_connection_new`
+(DTLS 1.3), `_new_hardened_dtls12` (needs a configuration allowing TLS 1.2),
+`otls_dtls_server_connection_new` (cookie always demanded). **Time**: each
+connection records a monotonic origin when it is created; every `now_ms`
+argument and the deadline returned by `next_timeout` are milliseconds since
+that origin, read from the application's monotonic clock
+(`CLOCK_MONOTONIC` read just before creating the connection, then
+differences). `read_datagram(now_ms, data)`, `take_datagram(now_ms)` (one
+datagram per call, NULL when none: call until NULL), `handle_timeout(now_ms)`
+when `next_timeout` (with `present`) is reached, `send`, `recv` (NULL when
+none), `close`, `is_handshaking`, `is_established`, `is_closed`,
+`peer_has_closed`, `server_name` (server only), `get_info`.
+
+### 10.2 TLS for an external QUIC stack (RFC 9001)
+
+`otls_quic_tls_client_new(config, server_name, transport_parameters)` (the
+configuration needs ALPN, else `OTLS_ERR_INVALID_INPUT`),
+`otls_quic_tls_server_new(config, transport_parameters)`. Levels:
+`OTLS_LEVEL_INITIAL` 0, `HANDSHAKE` 1, `ONE_RTT` 2. `read_handshake(level,
+data)` for CRYPTO frame contents, `write_handshake(&level, &out)` (NULL when
+nothing is pending), `keys(level)` → `otls_quic_keys` or NULL (`level`,
+`cipher_suite`, `write_secret`, `read_secret`: secret buffers, NULL when a
+direction has none; freed with the secrets wiped), `local_` /
+`peer_transport_parameters` (NULL before they arrive),
+`crypto_error_code` (with `present`) to close the QUIC connection after a
+failure, `is_handshaking`, `server_name` (server only), `get_info`.
+
+## 11. Diagnostics
 
 `otls_connection_info` is an immutable snapshot of `opentls::ConnectionInfo`
 (`opentls-api.md` §6.5): handshake complete, protocol version (`0x0304`,
@@ -154,21 +265,27 @@ profile, `is_post_quantum` (key exchange), `peer_signature_is_post_quantum`,
 peer identity (`OTLS_PEER_NONE`, `CERTIFICATES`, `RAW_PUBLIC_KEY`) with the
 verified chain (`peer_certificate_count`, `peer_certificate(index)`) or the
 raw key (`peer_raw_public_key`, DER SubjectPublicKeyInfo). Taken before the
-end of the handshake, it holds what is known so far.
+end of the handshake, it holds what is known so far. Names of the codes:
+`otls_protocol_version_name` (`"TLSv1.3"`, `"DTLSv1.3"`…),
+`otls_cipher_suite_name`, `otls_key_exchange_group_name` (unknown code:
+`OTLS_ERR_INVALID_INPUT`). Versions read `0x0304` / `0x0303` (TLS) and
+`0xFEFC` / `0xFEFD` (DTLS).
 
-## 11. Thread safety
+## 12. Thread safety
 
 | Handle | Rule |
 | :--- | :--- |
-| `otls_client_config`, `otls_server_config`, `otls_certificate`, `otls_identity`, `otls_connection_info` | immutable: any number of threads at once |
+| `otls_client_config`, `otls_server_config`, `otls_certificate`, `otls_identity`, `otls_connection_info`, `otls_key_pair`, `otls_public_key`, `otls_sealing_key`, `otls_certificate_chain`, `otls_verified_chain`, `otls_certificate_request`, `otls_crl`, `otls_ocsp_response`, `otls_quic_keys` | immutable: any number of threads at once |
+| `otls_shared_trust_store` | any number of threads, `replace` included |
 | `otls_trust_store` | concurrent reads; `otls_trust_store_add_*` needs exclusive access |
-| builders, `otls_connection`, `otls_stream`, `otls_buffer` | one thread at a time; may move between threads |
+| builders, `otls_connection`, `otls_stream`, `otls_dtls_connection`, `otls_quic_tls`, `otls_buffer` | one thread at a time; may move between threads |
 | last error | per thread |
 
-No callback in phase 1. The audit hook (`opentls-api.md` §6.5, item 40)
-and the TLS transport are the only callbacks §1.34 allows.
+The audit hook (§7.1) is the only callback; it may run on any thread that
+drives a connection. The TLS transport callbacks allowed by §1.34 are not
+exposed.
 
-## 12. Versioning and ABI stability
+## 13. Versioning and ABI stability
 
 - Soname `libopentls.so.0`, symbols under the version node `OPENTLS_0`
   (`scripts/build-opentls-ffi.sh`: the crate is built as a static archive and
@@ -183,7 +300,7 @@ and the TLS transport are the only callbacks §1.34 allows.
   exported function is missing from it or a declared function is not
   exported.
 
-## 13. Validation
+## 14. Validation
 
 - Unit tests of the `ffi`, `error` and `buffer` modules (`cargo test -p
   opentls-ffi`).
@@ -194,16 +311,27 @@ and the TLS transport are the only callbacks §1.34 allows.
   inputs and strings); a client / server handshake through the I/O-free API
   with ALPN, client authentication, security profile, diagnostics, data both
   ways and `close_notify`, refusals with their certificate reasons; the fd
-  stream over a socketpair (server thread).
+  stream over a socketpair (server thread); key pairs of the three
+  profiles, signatures (`OTLS_ERR_BAD_SIGNATURE`), encrypted PKCS#8 and
+  PKCS#12 round trips with wrong passwords, sealing (wrong AAD, other key,
+  tampered envelope), protected export, password hashes and KDF, code
+  names (`test_keys.c`); chain verification per purpose and its refusals,
+  SAN, CSR, CRL and OCSP revocation including stale and unrelated data
+  (`test_pki.c`); DTLS with a lost flight and the retransmission timer, the
+  audit hook, shared trust store replacement, QUIC secrets, transport
+  parameters and error paths (`test_dtls_quic.c`). The test PKI adds a CRL
+  revoking the client certificate and an OCSP response for the server.
 - Python tests (`bindings/python/tests/test_opentls.py`, `python3 -I`):
   the same scenarios through the `ctypes` binding.
 - Both run from `scripts/opentls-ffi-tests.sh` (ephemeral PKI from
   `examples/gen_test_pki.rs`), part of the default `scripts/check.sh`.
-- Fuzzing: `fuzz/fuzz_targets/ffi_parse.rs` (PEM / DER certificate, trust
-  store bundle, identity with and without password, through the C entry
-  points, panics turned into aborts).
+- Fuzzing: `fuzz/fuzz_targets/ffi_parse.rs` (PEM / DER certificate and its
+  accessors, trust store bundle, identity with and without password, public
+  keys, PKCS#8 key pairs, envelope kind, chains, certificate requests, CRLs,
+  OCSP responses, through the C entry points, panics turned into aborts).
+  Password-based parsers are left out (their cost comes from the input).
 
-## 14. Python binding
+## 15. Python binding
 
 `bindings/python/opentls/__init__.py`: pure `ctypes`, no dependency. Every
 C function is declared with its argument and result types; a failing status
@@ -212,7 +340,17 @@ handles are freed when the Python object is collected or by `close()` /
 `with`. Classes: `Certificate`, `TrustStore`, `Identity`, `ClientConfig`,
 `ServerConfig`, `ClientConnection`, `ServerConnection` (I/O-free),
 `TlsStream` (over `socket.fileno()`, the socket stays owned by Python),
-`ConnectionInfo` (snapshot dataclass). The library is found through
+`ConnectionInfo` (snapshot dataclass), `SharedTrustStore`, `KeyPair`,
+`PublicKey`, `SealingKey`, `CertificateChain`, `VerifiedChain`,
+`CsrBuilder`, `CertificateRequest`, `Crl`, `OcspResponse`,
+`DtlsClientConnection`, `DtlsServerConnection`, `QuicTlsClient`,
+`QuicTlsServer`, `QuicKeys`, and the functions `envelope_kind`,
+`password_hash`, `password_verify`, `revocation_check`,
+`protocol_version_name`, `cipher_suite_name`, `key_exchange_group_name`.
+`audit_hook=` on `ClientConfig` / `ServerConfig` takes a Python callable
+receiving a `ConnectionInfo` (its exceptions are printed and ignored).
+Secrets returned to Python (opened plaintext, QUIC secrets) are `bytes`
+copies: the library wipes its own buffer, Python cannot wipe `bytes`. The library is found through
 `$OPENTLS_LIBRARY`, then the packaged layout
 (`<privlib>/python/opentls` → `<privlib>/libopentls.so.0`), then the
 loader.

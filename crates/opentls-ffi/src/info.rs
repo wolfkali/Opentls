@@ -1,6 +1,6 @@
 //! Connection diagnostics (`otls_connection_info`): an immutable snapshot of
 //! `opentls::ConnectionInfo`, taken by `otls_connection_get_info` or
-//! `otls_stream_get_info` (`docs/specs/opentls-ffi.md` §10). Lets an
+//! `otls_stream_get_info` (`docs/specs/opentls-ffi.md` §11). Lets an
 //! application audit what was negotiated (for example that a tunnel uses a
 //! post-quantum key exchange) without naming algorithms.
 
@@ -32,15 +32,6 @@ impl OtlsConnectionInfo {
     /// Wraps a snapshot.
     pub(crate) const fn new(inner: ConnectionInfo) -> Self {
         Self { inner }
-    }
-}
-
-/// Wire code of a protocol version (RFC 8446 §4.2.1), 0 if unknown.
-const fn version_code(v: ProtocolVersion) -> u16 {
-    match v {
-        ProtocolVersion::Tls12 => 0x0303,
-        ProtocolVersion::Tls13 => 0x0304,
-        _ => 0,
     }
 }
 
@@ -122,7 +113,7 @@ getter!(
 getter!(
     /// `*out` = version wire code (`0x0304` TLS 1.3, `0x0303` TLS 1.2), 0
     /// if not negotiated yet.
-    otls_connection_info_protocol_version, u16, i => i.protocol_version().map_or(0, version_code)
+    otls_connection_info_protocol_version, u16, i => i.protocol_version().map_or(0, ProtocolVersion::code)
 );
 getter!(
     /// `*out` = IANA cipher suite code (for example `0x1302`), 0 if none.
@@ -256,4 +247,74 @@ pub unsafe extern "C" fn otls_connection_info_free(info: *mut OtlsConnectionInfo
         // SAFETY: NULL or a live handle given up by the caller (contract).
         unsafe { ffi::free(info) }
     });
+}
+
+/// Writes `name` (static text of a code) into a new buffer, or refuses an
+/// unknown code.
+///
+/// # Safety
+///
+/// `out` writable for one pointer.
+unsafe fn name_out(name: Option<&'static str>, out: *mut *mut OtlsBuffer) -> Result<(), Failure> {
+    let name = name.ok_or_else(|| Failure::invalid("code", "unknown code"))?;
+    // SAFETY: contract passed on.
+    unsafe { ffi::out_buffer(out, || Ok(name.as_bytes().to_vec())) }
+}
+
+/// Name of a protocol version wire code (`"TLSv1.3"`, `"DTLSv1.3"`…);
+/// unknown code: `OTLS_ERR_INVALID_INPUT`.
+///
+/// # Safety
+///
+/// `out` writable for one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otls_protocol_version_name(code: u16, out: *mut *mut OtlsBuffer) -> c_int {
+    ffi::call(|| {
+        // SAFETY: contract passed on.
+        unsafe {
+            name_out(
+                ProtocolVersion::from_code(code).map(ProtocolVersion::name),
+                out,
+            )
+        }
+    })
+}
+
+/// IANA name of a cipher suite code (`"TLS_AES_256_GCM_SHA384"`…).
+///
+/// # Safety
+///
+/// `out` writable for one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otls_cipher_suite_name(code: u16, out: *mut *mut OtlsBuffer) -> c_int {
+    ffi::call(|| {
+        // SAFETY: contract passed on.
+        unsafe {
+            name_out(
+                opentls::CipherSuite::from_code(code).map(opentls::CipherSuite::name),
+                out,
+            )
+        }
+    })
+}
+
+/// Name of a key exchange group code (`"X25519MLKEM768"`…).
+///
+/// # Safety
+///
+/// `out` writable for one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otls_key_exchange_group_name(
+    code: u16,
+    out: *mut *mut OtlsBuffer,
+) -> c_int {
+    ffi::call(|| {
+        // SAFETY: contract passed on.
+        unsafe {
+            name_out(
+                opentls::KeyExchangeGroup::from_code(code).map(opentls::KeyExchangeGroup::name),
+                out,
+            )
+        }
+    })
 }

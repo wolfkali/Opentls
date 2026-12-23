@@ -76,6 +76,8 @@ typedef int otls_status;
 #define OTLS_ERR_CLOSED 10
 /** The security profile cannot be met (for example no post-quantum group). */
 #define OTLS_ERR_POLICY 11
+/** A signature does not verify (wrong key or data, other algorithm). */
+#define OTLS_ERR_BAD_SIGNATURE 12
 /** Internal error: a panic was caught at the C boundary (a bug). */
 #define OTLS_ERR_INTERNAL 1000
 /** A required pointer argument was NULL. */
@@ -166,7 +168,23 @@ otls_status otls_trust_store_add_pem(otls_trust_store *store,
 otls_status otls_trust_store_add_certificate(otls_trust_store *store,
                                              const otls_certificate *cert);
 otls_status otls_trust_store_len(const otls_trust_store *store, size_t *out);
+/** Distribution CA bundle; an error if none is found. */
+otls_status otls_trust_store_system(otls_trust_store **out);
 void otls_trust_store_free(otls_trust_store *store);
+
+/*
+ * Shared trust store: anchors replaceable while configurations use them
+ * (new handshakes see the new set). Safe to replace from any thread.
+ */
+typedef struct otls_shared_trust_store otls_shared_trust_store;
+
+/** New shared store holding a copy of `store`. */
+otls_status otls_shared_trust_store_new(const otls_trust_store *store,
+                                        otls_shared_trust_store **out);
+/** Replaces the anchors by a copy of `store`. */
+otls_status otls_shared_trust_store_replace(
+    const otls_shared_trust_store *shared, const otls_trust_store *store);
+void otls_shared_trust_store_free(otls_shared_trust_store *shared);
 
 /* ------------------------------------------------------------- identities */
 
@@ -200,10 +218,15 @@ void otls_identity_free(otls_identity *identity);
 #define OTLS_PROFILE_POST_QUANTUM_HYBRID 1
 /** Category 5 post-quantum key exchange and AES-256 only. */
 #define OTLS_PROFILE_SOVEREIGN_PQC 2
+/** Output only: a key that belongs to no profile. */
+#define OTLS_PROFILE_UNKNOWN (-1)
 
 #define OTLS_CLIENT_AUTH_REQUIRED 1
 #define OTLS_CLIENT_AUTH_OPTIONAL 2
 
+typedef struct otls_connection_info otls_connection_info;
+typedef void (*otls_audit_callback)(void *user,
+                                    const otls_connection_info *info);
 typedef struct otls_client_config_builder otls_client_config_builder;
 typedef struct otls_client_config otls_client_config;
 typedef struct otls_server_config_builder otls_server_config_builder;
@@ -228,6 +251,17 @@ otls_status otls_client_config_builder_request_ocsp_stapling(
 /** OTLS_PROFILE_*; a peer that cannot meet it fails with OTLS_ERR_POLICY. */
 otls_status otls_client_config_builder_set_security_profile(
     otls_client_config_builder *b, int profile);
+/** Hot-reloadable anchors for the server chain. */
+otls_status otls_client_config_builder_set_shared_trust_store(
+    otls_client_config_builder *b, const otls_shared_trust_store *shared);
+/**
+ * Audit hook: `callback(user, info)` runs once per completed handshake,
+ * possibly on any thread using the configuration; `info` is valid during
+ * the call only (copy what you need). The callback must not unwind
+ * (C++ exception, longjmp) nor call back into the triggering connection.
+ */
+otls_status otls_client_config_builder_set_audit_hook(
+    otls_client_config_builder *b, otls_audit_callback callback, void *user);
 /** Builds a configuration; the builder stays usable. */
 otls_status otls_client_config_builder_build(
     const otls_client_config_builder *b, otls_client_config **out);
@@ -251,6 +285,13 @@ otls_status otls_server_config_builder_set_session_tickets(
 /** OTLS_PROFILE_*; a peer that cannot meet it fails with OTLS_ERR_POLICY. */
 otls_status otls_server_config_builder_set_security_profile(
     otls_server_config_builder *b, int profile);
+/** Client authentication against hot-reloadable anchors. */
+otls_status otls_server_config_builder_set_client_auth_shared(
+    otls_server_config_builder *b, int mode,
+    const otls_shared_trust_store *shared);
+/** Same contract as otls_client_config_builder_set_audit_hook. */
+otls_status otls_server_config_builder_set_audit_hook(
+    otls_server_config_builder *b, otls_audit_callback callback, void *user);
 otls_status otls_server_config_builder_build(
     const otls_server_config_builder *b, otls_server_config **out);
 void otls_server_config_builder_free(otls_server_config_builder *b);
@@ -259,7 +300,6 @@ void otls_server_config_free(otls_server_config *config);
 /* ------------------------------------------------ I/O-free connections */
 
 typedef struct otls_connection otls_connection;
-typedef struct otls_connection_info otls_connection_info;
 
 /** Client connection to `server_name` (DNS name or IP address). */
 otls_status otls_client_connection_new(const otls_client_config *config,
@@ -392,6 +432,388 @@ otls_status otls_connection_info_peer_certificate(
 otls_status otls_connection_info_peer_raw_public_key(
     const otls_connection_info *info, otls_buffer **out);
 void otls_connection_info_free(otls_connection_info *info);
+
+/** Name of a version wire code ("TLSv1.3", "DTLSv1.3"...). */
+otls_status otls_protocol_version_name(uint16_t code, otls_buffer **out);
+/** IANA name of a cipher suite code ("TLS_AES_256_GCM_SHA384"...). */
+otls_status otls_cipher_suite_name(uint16_t code, otls_buffer **out);
+/** Name of a key exchange group code ("X25519MLKEM768"...). */
+otls_status otls_key_exchange_group_name(uint16_t code, otls_buffer **out);
+
+/* ------------------------------------------------------- keys, signatures */
+
+/*
+ * Key pairs are created for a security profile, never for a named
+ * algorithm. A private key leaves the library only encrypted under a
+ * password. Signatures are OpenTLS envelope bytes (self-describing).
+ */
+typedef struct otls_key_pair otls_key_pair;
+typedef struct otls_public_key otls_public_key;
+
+/** P-256 (STANDARD), ML-DSA-65 (POST_QUANTUM_HYBRID), ML-DSA-87 (SOVEREIGN). */
+otls_status otls_key_pair_generate(int profile, otls_key_pair **out);
+/** PEM key; `password` NULL for an unencrypted key. */
+otls_status otls_key_pair_from_pem(const uint8_t *pem, size_t len,
+                                   const uint8_t *password,
+                                   size_t password_len, otls_key_pair **out);
+otls_status otls_key_pair_from_pkcs8_der(const uint8_t *der, size_t len,
+                                         otls_key_pair **out);
+otls_status otls_key_pair_from_encrypted_pkcs8_der(const uint8_t *der,
+                                                   size_t len,
+                                                   const uint8_t *password,
+                                                   size_t password_len,
+                                                   otls_key_pair **out);
+/** ENCRYPTED PRIVATE KEY PEM (PBES2): the only private key export. */
+otls_status otls_key_pair_to_encrypted_pkcs8_pem(const otls_key_pair *key,
+                                                 const uint8_t *password,
+                                                 size_t password_len,
+                                                 otls_buffer **out);
+otls_status otls_key_pair_to_encrypted_pkcs8_der(const otls_key_pair *key,
+                                                 const uint8_t *password,
+                                                 size_t password_len,
+                                                 otls_buffer **out);
+otls_status otls_key_pair_public_key(const otls_key_pair *key,
+                                     otls_public_key **out);
+/** OTLS_PROFILE_* of the key, OTLS_PROFILE_UNKNOWN if none. */
+otls_status otls_key_pair_profile(const otls_key_pair *key, int *out);
+/** Signature envelope bytes over `data`. */
+otls_status otls_key_pair_sign(const otls_key_pair *key, const uint8_t *data,
+                               size_t len, otls_buffer **out);
+void otls_key_pair_free(otls_key_pair *key);
+
+otls_status otls_public_key_from_pem(const uint8_t *pem, size_t len,
+                                     otls_public_key **out);
+otls_status otls_public_key_from_der(const uint8_t *der, size_t len,
+                                     otls_public_key **out);
+otls_status otls_public_key_to_pem(const otls_public_key *key,
+                                   otls_buffer **out);
+otls_status otls_public_key_to_der(const otls_public_key *key,
+                                   otls_buffer **out);
+otls_status otls_public_key_profile(const otls_public_key *key, int *out);
+/**
+ * OTLS_OK only for a valid signature; OTLS_ERR_BAD_SIGNATURE if it does
+ * not verify; OTLS_ERR_INVALID_INPUT for malformed signature bytes.
+ */
+otls_status otls_public_key_verify(const otls_public_key *key,
+                                   const uint8_t *data, size_t len,
+                                   const uint8_t *signature,
+                                   size_t signature_len);
+void otls_public_key_free(otls_public_key *key);
+
+otls_status otls_certificate_public_key(const otls_certificate *cert,
+                                        otls_public_key **out);
+/** Verifies with the certificate's key (the certificate is not validated). */
+otls_status otls_certificate_verify(const otls_certificate *cert,
+                                    const uint8_t *data, size_t len,
+                                    const uint8_t *signature,
+                                    size_t signature_len);
+
+#define OTLS_SAN_DNS 1
+#define OTLS_SAN_IP 2
+#define OTLS_SAN_EMAIL 3
+#define OTLS_SAN_URI 4
+
+otls_status otls_certificate_subject_alt_name_count(
+    const otls_certificate *cert, size_t *out);
+/** `*type` = OTLS_SAN_*, `*value` = text (IP addresses in text form). */
+otls_status otls_certificate_subject_alt_name(const otls_certificate *cert,
+                                              size_t index, int *type,
+                                              otls_buffer **value);
+
+typedef struct otls_certificate_chain otls_certificate_chain;
+
+/** PKCS#12 (PBES2 / AES); wrong password: OTLS_ERR_DECRYPTION. */
+otls_status otls_identity_from_pkcs12(const uint8_t *der, size_t len,
+                                      const uint8_t *password,
+                                      size_t password_len,
+                                      otls_identity **out);
+/** Chain (end entity first) and its key pair (copied). */
+otls_status otls_identity_from_key_pair(const otls_certificate_chain *chain,
+                                        const otls_key_pair *key,
+                                        otls_identity **out);
+otls_status otls_identity_to_encrypted_pkcs8_pem(const otls_identity *identity,
+                                                 const uint8_t *password,
+                                                 size_t password_len,
+                                                 otls_buffer **out);
+otls_status otls_identity_to_pkcs12(const otls_identity *identity,
+                                    const uint8_t *password,
+                                    size_t password_len, otls_buffer **out);
+otls_status otls_identity_sign(const otls_identity *identity,
+                               const uint8_t *data, size_t len,
+                               otls_buffer **out);
+
+/* ---------------------------------------------- encryption at rest */
+
+#define OTLS_ENVELOPE_SEALED 1
+#define OTLS_ENVELOPE_SIGNATURE 2
+#define OTLS_ENVELOPE_PASSWORD_HASH 3
+#define OTLS_ENVELOPE_PROTECTED_KEY 4
+
+typedef struct otls_sealing_key otls_sealing_key;
+
+otls_status otls_sealing_key_generate(otls_sealing_key **out);
+/** Public 8-byte identifier, recorded in the envelopes the key seals. */
+otls_status otls_sealing_key_id(const otls_sealing_key *key,
+                                otls_buffer **out);
+/** Seals `plaintext` bound to `aad`; envelope bytes in `*out`. */
+otls_status otls_sealing_key_seal(const otls_sealing_key *key,
+                                  const uint8_t *plaintext, size_t len,
+                                  const uint8_t *aad, size_t aad_len,
+                                  otls_buffer **out);
+/**
+ * Opens an envelope; the plaintext buffer is wiped by otls_buffer_free.
+ * Wrong key, AAD or altered data: OTLS_ERR_DECRYPTION.
+ */
+otls_status otls_sealing_key_open(const otls_sealing_key *key,
+                                  const uint8_t *envelope, size_t len,
+                                  const uint8_t *aad, size_t aad_len,
+                                  otls_buffer **out);
+/** Key protected by `password` (Argon2id): the only export. */
+otls_status otls_sealing_key_to_protected(const otls_sealing_key *key,
+                                          const uint8_t *password,
+                                          size_t password_len,
+                                          otls_buffer **out);
+otls_status otls_sealing_key_from_protected(const uint8_t *bytes, size_t len,
+                                            const uint8_t *password,
+                                            size_t password_len,
+                                            otls_sealing_key **out);
+/** Key derived from a password and a salt (>= 16 bytes), Argon2id. */
+otls_status otls_password_kdf_derive(int profile, const uint8_t *password,
+                                     size_t password_len, const uint8_t *salt,
+                                     size_t salt_len, otls_sealing_key **out);
+void otls_sealing_key_free(otls_sealing_key *key);
+
+/** OTLS_ENVELOPE_* kind; unknown version / kind / algorithm refused. */
+otls_status otls_envelope_kind(const uint8_t *bytes, size_t len, int *out);
+
+/** Argon2id hash with a random salt; store the bytes of `*out`. */
+otls_status otls_password_hash(const uint8_t *password, size_t password_len,
+                               otls_buffer **out);
+/** OTLS_OK if `password` matches, OTLS_ERR_DECRYPTION if not. */
+otls_status otls_password_verify(const uint8_t *hash, size_t hash_len,
+                                 const uint8_t *password,
+                                 size_t password_len);
+
+/* ------------------------------------------------- PKI and validation */
+
+#define OTLS_PURPOSE_SERVER 1
+#define OTLS_PURPOSE_CLIENT 2
+#define OTLS_PURPOSE_ANY 3
+
+typedef struct otls_verified_chain otls_verified_chain;
+
+otls_status otls_certificate_chain_from_pem(const uint8_t *pem, size_t len,
+                                            otls_certificate_chain **out);
+otls_status otls_certificate_chain_len(const otls_certificate_chain *chain,
+                                       size_t *out);
+otls_status otls_certificate_chain_get(const otls_certificate_chain *chain,
+                                       size_t index, otls_certificate **out);
+otls_status otls_certificate_chain_to_pem(const otls_certificate_chain *chain,
+                                          otls_buffer **out);
+/**
+ * Verifies `chain` for `purpose`: OTLS_PURPOSE_SERVER with `server_name`
+ * (RFC 9525), OTLS_PURPOSE_CLIENT / OTLS_PURPOSE_ANY with `server_name`
+ * NULL; at `*time` (seconds since the epoch) or now if `time` is NULL.
+ * Refusal: OTLS_ERR_CERTIFICATE and otls_last_error_certificate().
+ */
+otls_status otls_certificate_chain_verify(const otls_certificate_chain *chain,
+                                          const otls_trust_store *store,
+                                          int purpose, const char *server_name,
+                                          const int64_t *time,
+                                          otls_verified_chain **out);
+void otls_certificate_chain_free(otls_certificate_chain *chain);
+
+otls_status otls_verified_chain_len(const otls_verified_chain *chain,
+                                    size_t *out);
+/** 0 = end entity, last = trust anchor. */
+otls_status otls_verified_chain_get(const otls_verified_chain *chain,
+                                    size_t index, otls_certificate **out);
+void otls_verified_chain_free(otls_verified_chain *chain);
+
+typedef struct otls_csr_builder otls_csr_builder;
+typedef struct otls_certificate_request otls_certificate_request;
+
+otls_status otls_csr_builder_new(otls_csr_builder **out);
+otls_status otls_csr_builder_set_common_name(otls_csr_builder *b,
+                                             const char *value);
+otls_status otls_csr_builder_set_organization(otls_csr_builder *b,
+                                              const char *value);
+otls_status otls_csr_builder_set_country(otls_csr_builder *b,
+                                         const char *value);
+otls_status otls_csr_builder_add_dns_name(otls_csr_builder *b,
+                                          const char *value);
+/** IPv4 or IPv6 address in text form. */
+otls_status otls_csr_builder_add_ip_address(otls_csr_builder *b,
+                                            const char *value);
+otls_status otls_csr_builder_add_email(otls_csr_builder *b, const char *value);
+/** Builds and signs the request with `key`; the builder stays usable. */
+otls_status otls_csr_builder_build(const otls_csr_builder *b,
+                                   const otls_key_pair *key,
+                                   otls_certificate_request **out);
+void otls_csr_builder_free(otls_csr_builder *b);
+
+otls_status otls_certificate_request_from_pem(const uint8_t *pem, size_t len,
+                                              otls_certificate_request **out);
+otls_status otls_certificate_request_from_der(const uint8_t *der, size_t len,
+                                              otls_certificate_request **out);
+otls_status otls_certificate_request_to_pem(
+    const otls_certificate_request *req, otls_buffer **out);
+otls_status otls_certificate_request_to_der(
+    const otls_certificate_request *req, otls_buffer **out);
+otls_status otls_certificate_request_subject(
+    const otls_certificate_request *req, otls_buffer **out);
+otls_status otls_certificate_request_subject_alt_name_count(
+    const otls_certificate_request *req, size_t *out);
+otls_status otls_certificate_request_subject_alt_name(
+    const otls_certificate_request *req, size_t index, int *type,
+    otls_buffer **value);
+/** Proof of possession; OTLS_ERR_BAD_SIGNATURE if it does not verify. */
+otls_status otls_certificate_request_verify_signature(
+    const otls_certificate_request *req);
+void otls_certificate_request_free(otls_certificate_request *req);
+
+typedef struct otls_crl otls_crl;
+typedef struct otls_ocsp_response otls_ocsp_response;
+
+otls_status otls_crl_from_der(const uint8_t *der, size_t len, otls_crl **out);
+otls_status otls_crl_from_pem(const uint8_t *pem, size_t len, otls_crl **out);
+otls_status otls_crl_issuer(const otls_crl *crl, otls_buffer **out);
+otls_status otls_crl_this_update(const otls_crl *crl, int64_t *out);
+/** `*present` = 0 when the CRL has no nextUpdate. */
+otls_status otls_crl_next_update(const otls_crl *crl, int64_t *out,
+                                 int *present);
+otls_status otls_crl_to_der(const otls_crl *crl, otls_buffer **out);
+void otls_crl_free(otls_crl *crl);
+
+otls_status otls_ocsp_response_from_der(const uint8_t *der, size_t len,
+                                        otls_ocsp_response **out);
+void otls_ocsp_response_free(otls_ocsp_response *resp);
+
+#define OTLS_REVOCATION_GOOD 0
+#define OTLS_REVOCATION_REVOKED 1
+#define OTLS_REVOCATION_UNKNOWN 2
+
+/**
+ * Status of `cert` (issued by `issuer`) from exactly one of `crl` / `ocsp`
+ * (the other NULL), at `*time` or now. Only OTLS_REVOCATION_GOOD lets the
+ * certificate be used. For REVOKED: `*reason` = RFC 5280 code or -1,
+ * `*revocation_time` in seconds (both optional, may be NULL). Bad, stale or
+ * unrelated data is OTLS_ERR_CERTIFICATE (OTLS_CERT_BAD_STATUS_RESPONSE);
+ * an `issuer` that did not issue `cert` is OTLS_ERR_INVALID_INPUT.
+ */
+otls_status otls_revocation_check(const otls_certificate *cert,
+                                  const otls_certificate *issuer,
+                                  const otls_crl *crl,
+                                  const otls_ocsp_response *ocsp,
+                                  const int64_t *time, int *status,
+                                  int *reason, int64_t *revocation_time);
+
+/* ------------------------------------------------------ I/O-free DTLS */
+
+/*
+ * Time: each DTLS connection records a monotonic origin when created;
+ * every `now_ms` and timeout is in milliseconds since that origin, read
+ * from the application's monotonic clock (CLOCK_MONOTONIC).
+ */
+typedef struct otls_dtls_connection otls_dtls_connection;
+
+/** DTLS 1.3 client; time origin = now. */
+otls_status otls_dtls_client_connection_new(const otls_client_config *config,
+                                            const char *server_name,
+                                            otls_dtls_connection **out);
+/** Hardened DTLS 1.2 client (configuration must allow TLS 1.2). */
+otls_status otls_dtls_client_connection_new_hardened_dtls12(
+    const otls_client_config *config, const char *server_name,
+    otls_dtls_connection **out);
+/** DTLS server (cookie always demanded); time origin = now. */
+otls_status otls_dtls_server_connection_new(const otls_server_config *config,
+                                            otls_dtls_connection **out);
+otls_status otls_dtls_connection_read_datagram(otls_dtls_connection *c,
+                                               uint64_t now_ms,
+                                               const uint8_t *data,
+                                               size_t len);
+/** Next datagram to send, or `*out` = NULL when none; call until NULL. */
+otls_status otls_dtls_connection_take_datagram(otls_dtls_connection *c,
+                                               uint64_t now_ms,
+                                               otls_buffer **out);
+otls_status otls_dtls_connection_handle_timeout(otls_dtls_connection *c,
+                                                uint64_t now_ms);
+/** `*present` = 0 when no timer runs. */
+otls_status otls_dtls_connection_next_timeout(const otls_dtls_connection *c,
+                                              uint64_t *out_ms, int *present);
+otls_status otls_dtls_connection_send(otls_dtls_connection *c,
+                                      const uint8_t *data, size_t len);
+/** Next received datagram, or `*out` = NULL when none. */
+otls_status otls_dtls_connection_recv(otls_dtls_connection *c,
+                                      otls_buffer **out);
+otls_status otls_dtls_connection_close(otls_dtls_connection *c);
+otls_status otls_dtls_connection_is_handshaking(const otls_dtls_connection *c,
+                                                int *out);
+otls_status otls_dtls_connection_is_established(const otls_dtls_connection *c,
+                                                int *out);
+otls_status otls_dtls_connection_is_closed(const otls_dtls_connection *c,
+                                           int *out);
+otls_status otls_dtls_connection_peer_has_closed(
+    const otls_dtls_connection *c, int *out);
+/** SNI host name; server connections only. */
+otls_status otls_dtls_connection_server_name(const otls_dtls_connection *c,
+                                             otls_buffer **out);
+otls_status otls_dtls_connection_get_info(const otls_dtls_connection *c,
+                                          otls_connection_info **out);
+void otls_dtls_connection_free(otls_dtls_connection *c);
+
+/* ---------------------------------------- TLS for a QUIC stack (RFC 9001) */
+
+#define OTLS_LEVEL_INITIAL 0
+#define OTLS_LEVEL_HANDSHAKE 1
+#define OTLS_LEVEL_ONE_RTT 2
+
+typedef struct otls_quic_tls otls_quic_tls;
+typedef struct otls_quic_keys otls_quic_keys;
+
+/** Client endpoint; a configuration without ALPN: OTLS_ERR_INVALID_INPUT. */
+otls_status otls_quic_tls_client_new(const otls_client_config *config,
+                                     const char *server_name,
+                                     const uint8_t *transport_parameters,
+                                     size_t len, otls_quic_tls **out);
+otls_status otls_quic_tls_server_new(const otls_server_config *config,
+                                     const uint8_t *transport_parameters,
+                                     size_t len, otls_quic_tls **out);
+/** CRYPTO frame contents received at `level` (OTLS_LEVEL_*). */
+otls_status otls_quic_tls_read_handshake(otls_quic_tls *q, int level,
+                                         const uint8_t *data, size_t len);
+/** Next CRYPTO bytes and their level, or `*out` = NULL when none. */
+otls_status otls_quic_tls_write_handshake(otls_quic_tls *q, int *level,
+                                          otls_buffer **out);
+/** Newly available secrets of `level`, or `*out` = NULL. */
+otls_status otls_quic_tls_keys(otls_quic_tls *q, int level,
+                               otls_quic_keys **out);
+otls_status otls_quic_tls_local_transport_parameters(const otls_quic_tls *q,
+                                                     otls_buffer **out);
+/** `*out` = NULL until the peer's parameters arrive. */
+otls_status otls_quic_tls_peer_transport_parameters(const otls_quic_tls *q,
+                                                    otls_buffer **out);
+/** CRYPTO_ERROR code to close with after a failure (`*present`). */
+otls_status otls_quic_tls_crypto_error_code(const otls_quic_tls *q,
+                                            uint64_t *out, int *present);
+otls_status otls_quic_tls_is_handshaking(const otls_quic_tls *q, int *out);
+/** SNI host name; server endpoints only. */
+otls_status otls_quic_tls_server_name(const otls_quic_tls *q,
+                                      otls_buffer **out);
+otls_status otls_quic_tls_get_info(const otls_quic_tls *q,
+                                   otls_connection_info **out);
+void otls_quic_tls_free(otls_quic_tls *q);
+
+otls_status otls_quic_keys_level(const otls_quic_keys *keys, int *out);
+otls_status otls_quic_keys_cipher_suite(const otls_quic_keys *keys,
+                                        uint16_t *out);
+/** Secret for packets sent (wiped buffer), or `*out` = NULL. */
+otls_status otls_quic_keys_write_secret(const otls_quic_keys *keys,
+                                        otls_buffer **out);
+/** Secret for packets received (wiped buffer), or `*out` = NULL. */
+otls_status otls_quic_keys_read_secret(const otls_quic_keys *keys,
+                                       otls_buffer **out);
+void otls_quic_keys_free(otls_quic_keys *keys);
 
 #ifdef __cplusplus
 }

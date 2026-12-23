@@ -5,9 +5,11 @@
 //! Every `unsafe` access to caller memory is concentrated here; the API
 //! modules only handle already validated references and slices.
 
+use crate::buffer::OtlsBuffer;
 use crate::error::{self, Failure};
 use core::ffi::{c_char, c_int};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Largest input buffer accepted by any entry point (anti-DoS cap,
 /// `OTLS_MAX_INPUT` in `opentls.h`): 64 MiB.
@@ -219,6 +221,110 @@ impl<T> Out<*mut T> {
         // SAFETY: contract of `set`, passed on by the caller.
         unsafe { self.set(into_raw(v)) };
     }
+}
+
+/// Optional input bytes: NULL means "absent" (`len` must then be 0);
+/// otherwise as [`bytes`] (a non-null pointer with `len == 0` is an empty
+/// value, for example an empty password).
+///
+/// # Safety
+///
+/// As [`bytes`].
+pub(crate) unsafe fn opt_bytes<'a>(
+    ptr: *const u8,
+    len: usize,
+    what: &'static str,
+) -> Result<Option<&'a [u8]>, Failure> {
+    if ptr.is_null() {
+        if len == 0 {
+            return Ok(None);
+        }
+        return Err(Failure::null(what));
+    }
+    // SAFETY: contract passed on.
+    unsafe { bytes(ptr, len, what) }.map(Some)
+}
+
+/// Optional time (`const int64_t *`, seconds since the Unix epoch): NULL
+/// means "now" (`None`).
+///
+/// # Safety
+///
+/// `p` NULL or readable for one `int64_t`.
+pub(crate) unsafe fn opt_time(p: *const i64) -> Result<Option<SystemTime>, Failure> {
+    if p.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: (a) non-null (checked); unaligned read, no alignment
+    // requirement; (b) readable for one `int64_t` (contract); (c) read only.
+    let secs = unsafe { p.read_unaligned() };
+    from_unix_seconds(secs).map(Some)
+}
+
+/// `SystemTime` of `secs` seconds since the Unix epoch.
+pub(crate) fn from_unix_seconds(secs: i64) -> Result<SystemTime, Failure> {
+    let d = Duration::from_secs(secs.unsigned_abs());
+    if secs >= 0 {
+        UNIX_EPOCH.checked_add(d)
+    } else {
+        UNIX_EPOCH.checked_sub(d)
+    }
+    .ok_or_else(|| Failure::invalid("time", "out of range"))
+}
+
+/// Seconds since the Unix epoch (negative before 1970), saturated.
+pub(crate) fn unix_seconds(t: SystemTime) -> i64 {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+        Err(e) => i64::try_from(e.duration().as_secs()).map_or(i64::MIN, |s| -s),
+    }
+}
+
+/// Checks the output slot `out`, runs `f` and stores its result in a new
+/// handle.
+///
+/// # Safety
+///
+/// `out` writable for one pointer.
+pub(crate) unsafe fn out_handle<T>(
+    out: *mut *mut T,
+    f: impl FnOnce() -> Result<T, Failure>,
+) -> Result<(), Failure> {
+    let out = Out::new(out, "out")?;
+    let v = f()?;
+    // SAFETY: contract passed on.
+    unsafe { out.set_handle(v) };
+    Ok(())
+}
+
+/// Checks the output slot `out`, runs `f` and stores its bytes in a new
+/// `otls_buffer` (wiped on free).
+///
+/// # Safety
+///
+/// `out` writable for one pointer.
+pub(crate) unsafe fn out_buffer(
+    out: *mut *mut OtlsBuffer,
+    f: impl FnOnce() -> Result<Vec<u8>, Failure>,
+) -> Result<(), Failure> {
+    // SAFETY: contract passed on.
+    unsafe { out_handle(out, || f().map(OtlsBuffer::from_vec)) }
+}
+
+/// Checks the output slot `out`, runs `f` and stores its value.
+///
+/// # Safety
+///
+/// `out` writable for one `T`.
+pub(crate) unsafe fn out_value<T>(
+    out: *mut T,
+    f: impl FnOnce() -> Result<T, Failure>,
+) -> Result<(), Failure> {
+    let out = Out::new(out, "out")?;
+    let v = f()?;
+    // SAFETY: contract passed on.
+    unsafe { out.set(v) };
+    Ok(())
 }
 
 /// C boolean: 1 or 0.

@@ -384,6 +384,7 @@ new code. The FFI's `otls_status` values are these codes, 0 meaning success.
 | 9 | `Crypto` | | 9 | `CertificateTransparency` |
 | 10 | `Closed` | | 10 | `DaneMismatch` |
 | 11 | `Policy` | | 11 | `Invalid` |
+| 12 | `BadSignature` (signature that does not verify; a malformed signature envelope stays `InvalidInput`) | | | |
 
 Policy failures: under `PostQuantumHybrid` or `SovereignPqc`, a handshake
 that fails on negotiation (the core's `handshake_failure` or

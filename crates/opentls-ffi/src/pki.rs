@@ -4,9 +4,9 @@
 
 use crate::buffer::OtlsBuffer;
 use crate::error::Failure;
+use crate::ffi::unix_seconds;
 use crate::ffi::{self, Out};
 use core::ffi::{c_char, c_int};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Opaque `otls_certificate`: an X.509 certificate (immutable).
 #[derive(Debug, Clone)]
@@ -28,14 +28,6 @@ pub struct OtlsTrustStore {
 pub struct OtlsIdentity {
     /// Identity of the native API.
     pub(crate) inner: opentls::Identity,
-}
-
-/// Seconds since the Unix epoch (negative before 1970), saturated.
-fn unix_seconds(t: SystemTime) -> i64 {
-    match t.duration_since(UNIX_EPOCH) {
-        Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
-        Err(e) => i64::try_from(e.duration().as_secs()).map_or(i64::MIN, |s| -s),
-    }
 }
 
 /// Parses one PEM certificate (the first `CERTIFICATE` block of `pem`).
@@ -342,6 +334,27 @@ pub unsafe extern "C" fn otls_trust_store_len(
     })
 }
 
+/// Trust store of the distribution bundle
+/// (`/etc/pki/tls/certs/ca-bundle.crt` or `/etc/ssl/certs/ca-certificates.crt`);
+/// an error if none is found.
+///
+/// # Safety
+///
+/// `out` writable for one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otls_trust_store_system(out: *mut *mut OtlsTrustStore) -> c_int {
+    ffi::call(|| {
+        // SAFETY: `out` writable for one pointer (contract).
+        unsafe {
+            ffi::out_handle(out, || {
+                Ok(OtlsTrustStore {
+                    inner: opentls::TrustStore::system()?,
+                })
+            })
+        }
+    })
+}
+
 /// Frees `store`; nothing if NULL.
 ///
 /// # Safety
@@ -432,7 +445,8 @@ pub unsafe extern "C" fn otls_identity_free(identity: *mut OtlsIdentity) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::ffi::unix_seconds;
+    use std::time::UNIX_EPOCH;
 
     #[test]
     fn unix_seconds_saturates() {
@@ -440,4 +454,71 @@ mod tests {
         let before = UNIX_EPOCH - std::time::Duration::from_secs(5);
         assert_eq!(unix_seconds(before), -5);
     }
+}
+
+/// Opaque `otls_shared_trust_store`: trust anchors that can be replaced
+/// while configurations use them (new handshakes see the new set).
+#[derive(Debug, Clone)]
+pub struct OtlsSharedTrustStore {
+    /// Shared store of the native API.
+    pub(crate) inner: opentls::SharedTrustStore,
+}
+
+/// New shared store holding a copy of `store`.
+///
+/// # Safety
+///
+/// `store` NULL or live; `out` writable for one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otls_shared_trust_store_new(
+    store: *const OtlsTrustStore,
+    out: *mut *mut OtlsSharedTrustStore,
+) -> c_int {
+    ffi::call(|| {
+        // SAFETY: `store` NULL (refused) or live, read only (contract).
+        let store = unsafe { ffi::handle(store, "store") }?;
+        // SAFETY: `out` writable for one pointer (contract).
+        unsafe {
+            ffi::out_handle(out, || {
+                Ok(OtlsSharedTrustStore {
+                    inner: opentls::SharedTrustStore::new(store.inner.clone()),
+                })
+            })
+        }
+    })
+}
+
+/// Replaces the anchors of `shared` by a copy of `store`, for every
+/// configuration using it (safe while other threads handshake).
+///
+/// # Safety
+///
+/// `shared` / `store` NULL or live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otls_shared_trust_store_replace(
+    shared: *const OtlsSharedTrustStore,
+    store: *const OtlsTrustStore,
+) -> c_int {
+    ffi::call(|| {
+        // SAFETY: `shared` NULL (refused) or live, read only (contract).
+        let shared = unsafe { ffi::handle(shared, "shared") }?;
+        // SAFETY: `store` NULL (refused) or live, read only (contract).
+        let store = unsafe { ffi::handle(store, "store") }?;
+        shared.inner.replace(store.inner.clone());
+        Ok(())
+    })
+}
+
+/// Frees this handle (configurations using the store keep it); nothing if
+/// NULL.
+///
+/// # Safety
+///
+/// `shared` NULL or a shared store of this library, not used afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otls_shared_trust_store_free(shared: *mut OtlsSharedTrustStore) {
+    ffi::guard((), || {
+        // SAFETY: NULL or a live handle given up by the caller (contract).
+        unsafe { ffi::free(shared) }
+    });
 }

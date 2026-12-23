@@ -26,12 +26,18 @@ Example::
 import ctypes
 import os
 from dataclasses import dataclass
-from typing import Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 __all__ = [
     "OpenTLSError", "version", "Certificate", "TrustStore", "Identity",
     "ClientConfig", "ServerConfig", "ClientConnection", "ServerConnection",
-    "ConnectionInfo", "TlsStream",
+    "ConnectionInfo", "TlsStream", "KeyPair", "PublicKey", "SharedTrustStore",
+    "SealingKey", "envelope_kind", "password_hash", "password_verify",
+    "CertificateChain", "VerifiedChain", "CsrBuilder", "CertificateRequest",
+    "Crl", "OcspResponse", "revocation_check", "RevocationResult",
+    "DtlsClientConnection", "DtlsServerConnection", "QuicTlsClient",
+    "QuicTlsServer", "QuicKeys", "protocol_version_name", "cipher_suite_name",
+    "key_exchange_group_name",
 ]
 
 # Status codes (otls_status): opentls::Error::code(), then C ABI codes.
@@ -47,6 +53,7 @@ ERR_DECRYPTION = 8
 ERR_CRYPTO = 9
 ERR_CLOSED = 10
 ERR_POLICY = 11
+ERR_BAD_SIGNATURE = 12
 ERR_INTERNAL = 1000
 ERR_NULL_POINTER = 1001
 
@@ -70,6 +77,29 @@ VERSIONS_TLS13_AND_HARDENED_TLS12 = 1
 PROFILE_STANDARD = 0
 PROFILE_POST_QUANTUM_HYBRID = 1
 PROFILE_SOVEREIGN_PQC = 2
+PROFILE_UNKNOWN = -1
+
+SAN_DNS = 1
+SAN_IP = 2
+SAN_EMAIL = 3
+SAN_URI = 4
+
+ENVELOPE_SEALED = 1
+ENVELOPE_SIGNATURE = 2
+ENVELOPE_PASSWORD_HASH = 3
+ENVELOPE_PROTECTED_KEY = 4
+
+PURPOSE_SERVER = 1
+PURPOSE_CLIENT = 2
+PURPOSE_ANY = 3
+
+REVOCATION_GOOD = 0
+REVOCATION_REVOKED = 1
+REVOCATION_UNKNOWN = 2
+
+LEVEL_INITIAL = 0
+LEVEL_HANDSHAKE = 1
+LEVEL_ONE_RTT = 2
 
 CLIENT_AUTH_REQUIRED = 1
 CLIENT_AUTH_OPTIONAL = 2
@@ -114,6 +144,16 @@ _PP = ctypes.POINTER(ctypes.c_void_p)
 _B = ctypes.c_char_p  # input bytes (read only)
 _S = ctypes.c_size_t
 _I = ctypes.c_int
+_U16 = ctypes.c_uint16
+_U64 = ctypes.c_uint64
+_I64 = ctypes.c_int64
+_IP = ctypes.POINTER(_I)
+_SP = ctypes.POINTER(_S)
+_I64P = ctypes.POINTER(_I64)
+_U64P = ctypes.POINTER(_U64)
+
+# void (*)(void *user, const otls_connection_info *info)
+_AUDIT_CB = ctypes.CFUNCTYPE(None, _P, _P)
 
 _SIGS = {
     # errors and version
@@ -208,6 +248,131 @@ _SIGS = {
     "otls_connection_info_peer_certificate": (_I, [_P, _S, _PP]),
     "otls_connection_info_peer_raw_public_key": (_I, [_P, _PP]),
     "otls_connection_info_free": (None, [_P]),
+    "otls_protocol_version_name": (_I, [_U16, _PP]),
+    "otls_cipher_suite_name": (_I, [_U16, _PP]),
+    "otls_key_exchange_group_name": (_I, [_U16, _PP]),
+    # shared trust stores, audit hooks
+    "otls_trust_store_system": (_I, [_PP]),
+    "otls_shared_trust_store_new": (_I, [_P, _PP]),
+    "otls_shared_trust_store_replace": (_I, [_P, _P]),
+    "otls_shared_trust_store_free": (None, [_P]),
+    "otls_client_config_builder_set_shared_trust_store": (_I, [_P, _P]),
+    "otls_client_config_builder_set_audit_hook": (_I, [_P, _AUDIT_CB, _P]),
+    "otls_server_config_builder_set_client_auth_shared": (_I, [_P, _I, _P]),
+    "otls_server_config_builder_set_audit_hook": (_I, [_P, _AUDIT_CB, _P]),
+    # keys and signatures
+    "otls_key_pair_generate": (_I, [_I, _PP]),
+    "otls_key_pair_from_pem": (_I, [_B, _S, _B, _S, _PP]),
+    "otls_key_pair_from_pkcs8_der": (_I, [_B, _S, _PP]),
+    "otls_key_pair_from_encrypted_pkcs8_der": (_I, [_B, _S, _B, _S, _PP]),
+    "otls_key_pair_to_encrypted_pkcs8_pem": (_I, [_P, _B, _S, _PP]),
+    "otls_key_pair_to_encrypted_pkcs8_der": (_I, [_P, _B, _S, _PP]),
+    "otls_key_pair_public_key": (_I, [_P, _PP]),
+    "otls_key_pair_profile": (_I, [_P, _IP]),
+    "otls_key_pair_sign": (_I, [_P, _B, _S, _PP]),
+    "otls_key_pair_free": (None, [_P]),
+    "otls_public_key_from_pem": (_I, [_B, _S, _PP]),
+    "otls_public_key_from_der": (_I, [_B, _S, _PP]),
+    "otls_public_key_to_pem": (_I, [_P, _PP]),
+    "otls_public_key_to_der": (_I, [_P, _PP]),
+    "otls_public_key_profile": (_I, [_P, _IP]),
+    "otls_public_key_verify": (_I, [_P, _B, _S, _B, _S]),
+    "otls_public_key_free": (None, [_P]),
+    "otls_certificate_public_key": (_I, [_P, _PP]),
+    "otls_certificate_verify": (_I, [_P, _B, _S, _B, _S]),
+    "otls_certificate_subject_alt_name_count": (_I, [_P, _SP]),
+    "otls_certificate_subject_alt_name": (_I, [_P, _S, _IP, _PP]),
+    "otls_identity_from_pkcs12": (_I, [_B, _S, _B, _S, _PP]),
+    "otls_identity_from_key_pair": (_I, [_P, _P, _PP]),
+    "otls_identity_to_encrypted_pkcs8_pem": (_I, [_P, _B, _S, _PP]),
+    "otls_identity_to_pkcs12": (_I, [_P, _B, _S, _PP]),
+    "otls_identity_sign": (_I, [_P, _B, _S, _PP]),
+    # encryption at rest
+    "otls_sealing_key_generate": (_I, [_PP]),
+    "otls_sealing_key_id": (_I, [_P, _PP]),
+    "otls_sealing_key_seal": (_I, [_P, _B, _S, _B, _S, _PP]),
+    "otls_sealing_key_open": (_I, [_P, _B, _S, _B, _S, _PP]),
+    "otls_sealing_key_to_protected": (_I, [_P, _B, _S, _PP]),
+    "otls_sealing_key_from_protected": (_I, [_B, _S, _B, _S, _PP]),
+    "otls_password_kdf_derive": (_I, [_I, _B, _S, _B, _S, _PP]),
+    "otls_sealing_key_free": (None, [_P]),
+    "otls_envelope_kind": (_I, [_B, _S, _IP]),
+    "otls_password_hash": (_I, [_B, _S, _PP]),
+    "otls_password_verify": (_I, [_B, _S, _B, _S]),
+    # PKI and validation
+    "otls_certificate_chain_from_pem": (_I, [_B, _S, _PP]),
+    "otls_certificate_chain_len": (_I, [_P, _SP]),
+    "otls_certificate_chain_get": (_I, [_P, _S, _PP]),
+    "otls_certificate_chain_to_pem": (_I, [_P, _PP]),
+    "otls_certificate_chain_verify": (_I, [_P, _P, _I, _B, _I64P, _PP]),
+    "otls_certificate_chain_free": (None, [_P]),
+    "otls_verified_chain_len": (_I, [_P, _SP]),
+    "otls_verified_chain_get": (_I, [_P, _S, _PP]),
+    "otls_verified_chain_free": (None, [_P]),
+    "otls_csr_builder_new": (_I, [_PP]),
+    "otls_csr_builder_set_common_name": (_I, [_P, _B]),
+    "otls_csr_builder_set_organization": (_I, [_P, _B]),
+    "otls_csr_builder_set_country": (_I, [_P, _B]),
+    "otls_csr_builder_add_dns_name": (_I, [_P, _B]),
+    "otls_csr_builder_add_ip_address": (_I, [_P, _B]),
+    "otls_csr_builder_add_email": (_I, [_P, _B]),
+    "otls_csr_builder_build": (_I, [_P, _P, _PP]),
+    "otls_csr_builder_free": (None, [_P]),
+    "otls_certificate_request_from_pem": (_I, [_B, _S, _PP]),
+    "otls_certificate_request_from_der": (_I, [_B, _S, _PP]),
+    "otls_certificate_request_to_pem": (_I, [_P, _PP]),
+    "otls_certificate_request_to_der": (_I, [_P, _PP]),
+    "otls_certificate_request_subject": (_I, [_P, _PP]),
+    "otls_certificate_request_subject_alt_name_count": (_I, [_P, _SP]),
+    "otls_certificate_request_subject_alt_name": (_I, [_P, _S, _IP, _PP]),
+    "otls_certificate_request_verify_signature": (_I, [_P]),
+    "otls_certificate_request_free": (None, [_P]),
+    "otls_crl_from_der": (_I, [_B, _S, _PP]),
+    "otls_crl_from_pem": (_I, [_B, _S, _PP]),
+    "otls_crl_issuer": (_I, [_P, _PP]),
+    "otls_crl_this_update": (_I, [_P, _I64P]),
+    "otls_crl_next_update": (_I, [_P, _I64P, _IP]),
+    "otls_crl_to_der": (_I, [_P, _PP]),
+    "otls_crl_free": (None, [_P]),
+    "otls_ocsp_response_from_der": (_I, [_B, _S, _PP]),
+    "otls_ocsp_response_free": (None, [_P]),
+    "otls_revocation_check": (_I, [_P, _P, _P, _P, _I64P, _IP, _IP, _I64P]),
+    # DTLS
+    "otls_dtls_client_connection_new": (_I, [_P, _B, _PP]),
+    "otls_dtls_client_connection_new_hardened_dtls12": (_I, [_P, _B, _PP]),
+    "otls_dtls_server_connection_new": (_I, [_P, _PP]),
+    "otls_dtls_connection_read_datagram": (_I, [_P, _U64, _B, _S]),
+    "otls_dtls_connection_take_datagram": (_I, [_P, _U64, _PP]),
+    "otls_dtls_connection_handle_timeout": (_I, [_P, _U64]),
+    "otls_dtls_connection_next_timeout": (_I, [_P, _U64P, _IP]),
+    "otls_dtls_connection_send": (_I, [_P, _B, _S]),
+    "otls_dtls_connection_recv": (_I, [_P, _PP]),
+    "otls_dtls_connection_close": (_I, [_P]),
+    "otls_dtls_connection_is_handshaking": (_I, [_P, _IP]),
+    "otls_dtls_connection_is_established": (_I, [_P, _IP]),
+    "otls_dtls_connection_is_closed": (_I, [_P, _IP]),
+    "otls_dtls_connection_peer_has_closed": (_I, [_P, _IP]),
+    "otls_dtls_connection_server_name": (_I, [_P, _PP]),
+    "otls_dtls_connection_get_info": (_I, [_P, _PP]),
+    "otls_dtls_connection_free": (None, [_P]),
+    # QUIC
+    "otls_quic_tls_client_new": (_I, [_P, _B, _B, _S, _PP]),
+    "otls_quic_tls_server_new": (_I, [_P, _B, _S, _PP]),
+    "otls_quic_tls_read_handshake": (_I, [_P, _I, _B, _S]),
+    "otls_quic_tls_write_handshake": (_I, [_P, _IP, _PP]),
+    "otls_quic_tls_keys": (_I, [_P, _I, _PP]),
+    "otls_quic_tls_local_transport_parameters": (_I, [_P, _PP]),
+    "otls_quic_tls_peer_transport_parameters": (_I, [_P, _PP]),
+    "otls_quic_tls_crypto_error_code": (_I, [_P, _U64P, _IP]),
+    "otls_quic_tls_is_handshaking": (_I, [_P, _IP]),
+    "otls_quic_tls_server_name": (_I, [_P, _PP]),
+    "otls_quic_tls_get_info": (_I, [_P, _PP]),
+    "otls_quic_tls_free": (None, [_P]),
+    "otls_quic_keys_level": (_I, [_P, _IP]),
+    "otls_quic_keys_cipher_suite": (_I, [_P, ctypes.POINTER(_U16)]),
+    "otls_quic_keys_write_secret": (_I, [_P, _PP]),
+    "otls_quic_keys_read_secret": (_I, [_P, _PP]),
+    "otls_quic_keys_free": (None, [_P]),
 }
 
 for _name, (_res, _args) in _SIGS.items():
@@ -242,8 +407,8 @@ def _check(status):
 
 
 def _bytes(data):
-    """Input buffer: (pointer argument, length)."""
-    data = bytes(data)
+    """Input buffer: (pointer argument, length); text is UTF-8 encoded."""
+    data = data.encode() if isinstance(data, str) else bytes(data)
     return data, len(data)
 
 
@@ -260,6 +425,13 @@ def _buffer_call(fn, *args):
     out = ctypes.c_void_p()
     _check(fn(*args, ctypes.byref(out)))
     return _take_buffer(out)
+
+
+def _opt_buffer_call(fn, *args):
+    """Like _buffer_call, None when the library returns no buffer."""
+    out = ctypes.c_void_p()
+    _check(fn(*args, ctypes.byref(out)))
+    return _take_buffer(out) if out.value else None
 
 
 def _get(fn, handle, ctype):
@@ -351,6 +523,29 @@ class Certificate(_Handle):
         """Seconds since the Unix epoch."""
         return _get(_lib.otls_certificate_not_after, self._h, ctypes.c_int64)
 
+    def public_key(self):
+        return PublicKey(_new(_lib.otls_certificate_public_key, self._h))
+
+    def verify(self, data, signature):
+        """Raises OpenTLSError (ERR_BAD_SIGNATURE) unless valid."""
+        _check(_lib.otls_certificate_verify(self._h, *_bytes(data), *_bytes(signature)))
+
+    @property
+    def subject_alt_names(self) -> List[Tuple[int, str]]:
+        """[(SAN_*, text), ...]."""
+        return _sans(_lib.otls_certificate_subject_alt_name_count,
+                     _lib.otls_certificate_subject_alt_name, self._h)
+
+
+def _sans(count_fn, get_fn, h):
+    out = []
+    for i in range(_get(count_fn, h, ctypes.c_size_t)):
+        t = ctypes.c_int()
+        v = ctypes.c_void_p()
+        _check(get_fn(h, i, ctypes.byref(t), ctypes.byref(v)))
+        out.append((t.value, _take_buffer(v).decode()))
+    return out
+
 
 class TrustStore(_Handle):
     """Set of trust anchors."""
@@ -364,6 +559,11 @@ class TrustStore(_Handle):
     def from_pem_file(cls, path):
         return cls(_new(_lib.otls_trust_store_from_pem_file, os.fsencode(path)))
 
+    @classmethod
+    def system(cls):
+        """Distribution CA bundle."""
+        return cls(_new(_lib.otls_trust_store_system))
+
     def add_pem(self, pem):
         """Adds every CERTIFICATE block (all or nothing); returns the number
         of new anchors."""
@@ -376,6 +576,30 @@ class TrustStore(_Handle):
 
     def __len__(self):
         return _get(_lib.otls_trust_store_len, self._h, ctypes.c_size_t)
+
+
+class SharedTrustStore(_Handle):
+    """Trust anchors replaceable while configurations use them (new
+    handshakes see the new set)."""
+
+    _free = _lib.otls_shared_trust_store_free
+
+    def __init__(self, store: TrustStore):
+        super().__init__(_new(_lib.otls_shared_trust_store_new, store._h))
+
+    def replace(self, store: TrustStore):
+        _check(_lib.otls_shared_trust_store_replace(self._h, store._h))
+
+
+def _audit_callback(hook):
+    """C callback calling `hook(ConnectionInfo)` (kept alive by the
+    configuration object that holds it), or None."""
+    if hook is None:
+        return None
+
+    def call(_user, info):
+        hook(ConnectionInfo._read(info))
+    return _AUDIT_CB(call)
 
 
 class Identity(_Handle):
@@ -392,18 +616,50 @@ class Identity(_Handle):
         return cls(_new(_lib.otls_identity_from_pem_with_password,
                         *_bytes(chain), *_bytes(key), *_bytes(password)))
 
+    @classmethod
+    def from_pkcs12(cls, der, password):
+        """PKCS#12 (PBES2 / AES); wrong password: ERR_DECRYPTION."""
+        return cls(_new(_lib.otls_identity_from_pkcs12, *_bytes(der), *_bytes(password)))
+
+    @classmethod
+    def from_key_pair(cls, chain: "CertificateChain", key: "KeyPair"):
+        return cls(_new(_lib.otls_identity_from_key_pair, chain._h, key._h))
+
+    def to_encrypted_pkcs8_pem(self, password):
+        return _buffer_call(_lib.otls_identity_to_encrypted_pkcs8_pem, self._h,
+                            *_bytes(password)).decode()
+
+    def to_pkcs12(self, password):
+        return _buffer_call(_lib.otls_identity_to_pkcs12, self._h, *_bytes(password))
+
+    def sign(self, data):
+        """Signature envelope bytes."""
+        return _buffer_call(_lib.otls_identity_sign, self._h, *_bytes(data))
+
 
 class ClientConfig(_Handle):
     """Client configuration (immutable, shareable)."""
 
     _free = _lib.otls_client_config_free
 
-    def __init__(self, trust_store: TrustStore, alpn: Sequence[bytes] = (),
+    def __init__(self, trust_store, alpn: Sequence[bytes] = (),
                  versions: int = VERSIONS_TLS13, identity: Optional[Identity] = None,
-                 security_profile: int = PROFILE_STANDARD, ocsp_stapling: bool = False):
+                 security_profile: int = PROFILE_STANDARD, ocsp_stapling: bool = False,
+                 audit_hook: Optional[Callable[["ConnectionInfo"], None]] = None):
+        """`trust_store`: a TrustStore (copied) or a SharedTrustStore
+        (hot-reloadable). `audit_hook(info)` is called once per completed
+        handshake, possibly from another thread; its exceptions are
+        printed and ignored."""
         b = _new(_lib.otls_client_config_builder_new)
         try:
-            _check(_lib.otls_client_config_builder_set_trust_store(b, trust_store._h))
+            if isinstance(trust_store, SharedTrustStore):
+                _check(_lib.otls_client_config_builder_set_shared_trust_store(
+                    b, trust_store._h))
+            else:
+                _check(_lib.otls_client_config_builder_set_trust_store(b, trust_store._h))
+            self._audit = _audit_callback(audit_hook)
+            if self._audit is not None:
+                _check(_lib.otls_client_config_builder_set_audit_hook(b, self._audit, None))
             for p in alpn:
                 _check(_lib.otls_client_config_builder_add_alpn(b, *_bytes(p)))
             _check(_lib.otls_client_config_builder_set_versions(b, versions))
@@ -426,16 +682,26 @@ class ServerConfig(_Handle):
                  versions: int = VERSIONS_TLS13,
                  client_auth: Optional[Tuple[int, TrustStore]] = None,
                  session_tickets: bool = True,
-                 security_profile: int = PROFILE_STANDARD):
+                 security_profile: int = PROFILE_STANDARD,
+                 audit_hook: Optional[Callable[["ConnectionInfo"], None]] = None):
+        """`client_auth`: (CLIENT_AUTH_*, TrustStore or SharedTrustStore).
+        `audit_hook`: as for ClientConfig."""
         b = _new(_lib.otls_server_config_builder_new, identity._h)
         try:
+            self._audit = _audit_callback(audit_hook)
+            if self._audit is not None:
+                _check(_lib.otls_server_config_builder_set_audit_hook(b, self._audit, None))
             for p in alpn:
                 _check(_lib.otls_server_config_builder_add_alpn(b, *_bytes(p)))
             _check(_lib.otls_server_config_builder_set_versions(b, versions))
             _check(_lib.otls_server_config_builder_set_security_profile(b, security_profile))
             if client_auth is not None:
                 mode, store = client_auth
-                _check(_lib.otls_server_config_builder_set_client_auth(b, mode, store._h))
+                if isinstance(store, SharedTrustStore):
+                    _check(_lib.otls_server_config_builder_set_client_auth_shared(
+                        b, mode, store._h))
+                else:
+                    _check(_lib.otls_server_config_builder_set_client_auth(b, mode, store._h))
             _check(_lib.otls_server_config_builder_set_session_tickets(b, int(session_tickets)))
             super().__init__(_new(_lib.otls_server_config_builder_build, b))
         finally:
@@ -464,32 +730,36 @@ class ConnectionInfo:
     def _from(cls, getter, handle):
         out = ctypes.c_void_p()
         _check(getter(handle, ctypes.byref(out)))
-        info = out.value
         try:
-            def g(name, ctype=ctypes.c_int):
-                return _get(getattr(_lib, "otls_connection_info_" + name), info, ctype)
-            u16 = ctypes.c_uint16
-            count = g("peer_certificate_count", ctypes.c_size_t)
-            certs = tuple(
-                Certificate(_new(_lib.otls_connection_info_peer_certificate, info, i))
-                for i in range(count))
-            return cls(
-                is_handshake_complete=bool(g("is_handshake_complete")),
-                protocol_version=g("protocol_version", u16),
-                cipher_suite=g("cipher_suite", u16),
-                key_exchange_group=g("key_exchange_group", u16),
-                alpn_protocol=_buffer_call(_lib.otls_connection_info_alpn_protocol, info),
-                is_resumed=bool(g("is_resumed")),
-                early_data_status=g("early_data_status"),
-                ech_status=g("ech_status"),
-                security_profile=g("security_profile"),
-                is_post_quantum=bool(g("is_post_quantum")),
-                peer_signature_is_post_quantum=bool(g("peer_signature_is_post_quantum")),
-                peer_identity=g("peer_identity"),
-                peer_certificates=certs,
-            )
+            return cls._read(out.value)
         finally:
-            _lib.otls_connection_info_free(info)
+            _lib.otls_connection_info_free(out.value)
+
+    @classmethod
+    def _read(cls, info):
+        """Snapshot read from a borrowed otls_connection_info pointer."""
+        def g(name, ctype=ctypes.c_int):
+            return _get(getattr(_lib, "otls_connection_info_" + name), info, ctype)
+        u16 = ctypes.c_uint16
+        count = g("peer_certificate_count", ctypes.c_size_t)
+        certs = tuple(
+            Certificate(_new(_lib.otls_connection_info_peer_certificate, info, i))
+            for i in range(count))
+        return cls(
+            is_handshake_complete=bool(g("is_handshake_complete")),
+            protocol_version=g("protocol_version", u16),
+            cipher_suite=g("cipher_suite", u16),
+            key_exchange_group=g("key_exchange_group", u16),
+            alpn_protocol=_buffer_call(_lib.otls_connection_info_alpn_protocol, info),
+            is_resumed=bool(g("is_resumed")),
+            early_data_status=g("early_data_status"),
+            ech_status=g("ech_status"),
+            security_profile=g("security_profile"),
+            is_post_quantum=bool(g("is_post_quantum")),
+            peer_signature_is_post_quantum=bool(g("peer_signature_is_post_quantum")),
+            peer_identity=g("peer_identity"),
+            peer_certificates=certs,
+        )
 
 
 class _Connection(_Handle):
@@ -601,3 +871,475 @@ class TlsStream(_Handle):
 
     def info(self):
         return ConnectionInfo._from(_lib.otls_stream_get_info, self._h)
+
+
+def protocol_version_name(code):
+    """'TLSv1.3', 'DTLSv1.3'... for a version wire code."""
+    return _buffer_call(_lib.otls_protocol_version_name, code).decode()
+
+
+def cipher_suite_name(code):
+    return _buffer_call(_lib.otls_cipher_suite_name, code).decode()
+
+
+def key_exchange_group_name(code):
+    return _buffer_call(_lib.otls_key_exchange_group_name, code).decode()
+
+
+# --------------------------------------------------------------- keys
+
+class PublicKey(_Handle):
+    _free = _lib.otls_public_key_free
+
+    @classmethod
+    def from_pem(cls, pem):
+        return cls(_new(_lib.otls_public_key_from_pem, *_bytes(pem)))
+
+    @classmethod
+    def from_der(cls, der):
+        return cls(_new(_lib.otls_public_key_from_der, *_bytes(der)))
+
+    def to_pem(self):
+        return _buffer_call(_lib.otls_public_key_to_pem, self._h).decode()
+
+    def to_der(self):
+        return _buffer_call(_lib.otls_public_key_to_der, self._h)
+
+    @property
+    def profile(self):
+        """PROFILE_* of the key, PROFILE_UNKNOWN if none."""
+        return _get(_lib.otls_public_key_profile, self._h, ctypes.c_int)
+
+    def verify(self, data, signature):
+        """Raises OpenTLSError (ERR_BAD_SIGNATURE) unless valid."""
+        _check(_lib.otls_public_key_verify(self._h, *_bytes(data), *_bytes(signature)))
+
+
+class KeyPair(_Handle):
+    """Signing key pair of a security profile (exported only encrypted)."""
+
+    _free = _lib.otls_key_pair_free
+
+    @classmethod
+    def generate(cls, profile=PROFILE_STANDARD):
+        return cls(_new(_lib.otls_key_pair_generate, profile))
+
+    @classmethod
+    def from_pem(cls, pem, password=None):
+        pw, n = _bytes(password) if password is not None else (None, 0)
+        return cls(_new(_lib.otls_key_pair_from_pem, *_bytes(pem), pw, n))
+
+    @classmethod
+    def from_pkcs8_der(cls, der):
+        return cls(_new(_lib.otls_key_pair_from_pkcs8_der, *_bytes(der)))
+
+    @classmethod
+    def from_encrypted_pkcs8_der(cls, der, password):
+        return cls(_new(_lib.otls_key_pair_from_encrypted_pkcs8_der, *_bytes(der),
+                        *_bytes(password)))
+
+    def to_encrypted_pkcs8_pem(self, password):
+        return _buffer_call(_lib.otls_key_pair_to_encrypted_pkcs8_pem, self._h,
+                            *_bytes(password)).decode()
+
+    def to_encrypted_pkcs8_der(self, password):
+        return _buffer_call(_lib.otls_key_pair_to_encrypted_pkcs8_der, self._h,
+                            *_bytes(password))
+
+    def public_key(self):
+        return PublicKey(_new(_lib.otls_key_pair_public_key, self._h))
+
+    @property
+    def profile(self):
+        return _get(_lib.otls_key_pair_profile, self._h, ctypes.c_int)
+
+    def sign(self, data):
+        """Signature envelope bytes."""
+        return _buffer_call(_lib.otls_key_pair_sign, self._h, *_bytes(data))
+
+
+# --------------------------------------------------- encryption at rest
+
+class SealingKey(_Handle):
+    """256-bit sealing key. `open()` returns Python bytes: the library
+    wipes its own copy, Python cannot wipe immutable bytes."""
+
+    _free = _lib.otls_sealing_key_free
+
+    def __init__(self, ptr=None):
+        super().__init__(ptr or _new(_lib.otls_sealing_key_generate))
+
+    @classmethod
+    def derive(cls, password, salt, profile=PROFILE_STANDARD):
+        """Argon2id key from a password and a salt of 16 bytes or more."""
+        return cls(_new(_lib.otls_password_kdf_derive, profile, *_bytes(password),
+                        *_bytes(salt)))
+
+    @classmethod
+    def from_protected(cls, data, password):
+        return cls(_new(_lib.otls_sealing_key_from_protected, *_bytes(data),
+                        *_bytes(password)))
+
+    @property
+    def id(self):
+        return _buffer_call(_lib.otls_sealing_key_id, self._h)
+
+    def seal(self, plaintext, aad=b""):
+        return _buffer_call(_lib.otls_sealing_key_seal, self._h, *_bytes(plaintext),
+                            *_bytes(aad))
+
+    def open(self, envelope, aad=b""):
+        """Wrong key, AAD or altered data: ERR_DECRYPTION."""
+        return _buffer_call(_lib.otls_sealing_key_open, self._h, *_bytes(envelope),
+                            *_bytes(aad))
+
+    def to_protected(self, password):
+        return _buffer_call(_lib.otls_sealing_key_to_protected, self._h,
+                            *_bytes(password))
+
+
+def envelope_kind(data):
+    """ENVELOPE_* kind of envelope bytes."""
+    k = ctypes.c_int()
+    _check(_lib.otls_envelope_kind(*_bytes(data), ctypes.byref(k)))
+    return k.value
+
+
+def password_hash(password):
+    """Argon2id hash envelope bytes (random salt)."""
+    return _buffer_call(_lib.otls_password_hash, *_bytes(password))
+
+
+def password_verify(hash_bytes, password):
+    """True if `password` matches, False if not; other errors raise."""
+    st = _lib.otls_password_verify(*_bytes(hash_bytes), *_bytes(password))
+    if st == ERR_DECRYPTION:
+        return False
+    _check(st)
+    return True
+
+
+# ----------------------------------------------------- PKI and validation
+
+class VerifiedChain(_Handle):
+    _free = _lib.otls_verified_chain_free
+
+    @property
+    def certificates(self):
+        """End entity first, trust anchor last."""
+        n = _get(_lib.otls_verified_chain_len, self._h, ctypes.c_size_t)
+        return [Certificate(_new(_lib.otls_verified_chain_get, self._h, i))
+                for i in range(n)]
+
+
+class CertificateChain(_Handle):
+    _free = _lib.otls_certificate_chain_free
+
+    @classmethod
+    def from_pem(cls, pem):
+        return cls(_new(_lib.otls_certificate_chain_from_pem, *_bytes(pem)))
+
+    @property
+    def certificates(self):
+        n = _get(_lib.otls_certificate_chain_len, self._h, ctypes.c_size_t)
+        return [Certificate(_new(_lib.otls_certificate_chain_get, self._h, i))
+                for i in range(n)]
+
+    def to_pem(self):
+        return _buffer_call(_lib.otls_certificate_chain_to_pem, self._h).decode()
+
+    def verify(self, store: TrustStore, purpose=PURPOSE_ANY,
+               server_name: Optional[str] = None, at: Optional[int] = None):
+        """Verifies for PURPOSE_* (PURPOSE_SERVER needs `server_name`) at
+        `at` (seconds since the epoch) or now."""
+        t = ctypes.byref(ctypes.c_int64(at)) if at is not None else None
+        name = server_name.encode() if server_name is not None else None
+        return VerifiedChain(_new(_lib.otls_certificate_chain_verify, self._h, store._h,
+                                  purpose, name, t))
+
+
+class CertificateRequest(_Handle):
+    _free = _lib.otls_certificate_request_free
+
+    @classmethod
+    def from_pem(cls, pem):
+        return cls(_new(_lib.otls_certificate_request_from_pem, *_bytes(pem)))
+
+    @classmethod
+    def from_der(cls, der):
+        return cls(_new(_lib.otls_certificate_request_from_der, *_bytes(der)))
+
+    def to_pem(self):
+        return _buffer_call(_lib.otls_certificate_request_to_pem, self._h).decode()
+
+    def to_der(self):
+        return _buffer_call(_lib.otls_certificate_request_to_der, self._h)
+
+    @property
+    def subject(self):
+        return _buffer_call(_lib.otls_certificate_request_subject, self._h).decode()
+
+    @property
+    def subject_alt_names(self):
+        return _sans(_lib.otls_certificate_request_subject_alt_name_count,
+                     _lib.otls_certificate_request_subject_alt_name, self._h)
+
+    def verify_signature(self):
+        """Raises OpenTLSError (ERR_BAD_SIGNATURE) unless valid."""
+        _check(_lib.otls_certificate_request_verify_signature(self._h))
+
+
+class CsrBuilder(_Handle):
+    _free = _lib.otls_csr_builder_free
+
+    def __init__(self):
+        super().__init__(_new(_lib.otls_csr_builder_new))
+
+    def _set(self, fn, value):
+        _check(fn(self._h, value.encode()))
+        return self
+
+    def common_name(self, v):
+        return self._set(_lib.otls_csr_builder_set_common_name, v)
+
+    def organization(self, v):
+        return self._set(_lib.otls_csr_builder_set_organization, v)
+
+    def country(self, v):
+        return self._set(_lib.otls_csr_builder_set_country, v)
+
+    def dns_name(self, v):
+        return self._set(_lib.otls_csr_builder_add_dns_name, v)
+
+    def ip_address(self, v):
+        return self._set(_lib.otls_csr_builder_add_ip_address, v)
+
+    def email(self, v):
+        return self._set(_lib.otls_csr_builder_add_email, v)
+
+    def build(self, key: KeyPair):
+        return CertificateRequest(_new(_lib.otls_csr_builder_build, self._h, key._h))
+
+
+class Crl(_Handle):
+    _free = _lib.otls_crl_free
+
+    @classmethod
+    def from_der(cls, der):
+        return cls(_new(_lib.otls_crl_from_der, *_bytes(der)))
+
+    @classmethod
+    def from_pem(cls, pem):
+        return cls(_new(_lib.otls_crl_from_pem, *_bytes(pem)))
+
+    @property
+    def issuer(self):
+        return _buffer_call(_lib.otls_crl_issuer, self._h).decode()
+
+    @property
+    def this_update(self):
+        return _get(_lib.otls_crl_this_update, self._h, ctypes.c_int64)
+
+    @property
+    def next_update(self):
+        """Seconds since the epoch, None if absent."""
+        v, present = ctypes.c_int64(), ctypes.c_int()
+        _check(_lib.otls_crl_next_update(self._h, ctypes.byref(v), ctypes.byref(present)))
+        return v.value if present.value else None
+
+    def to_der(self):
+        return _buffer_call(_lib.otls_crl_to_der, self._h)
+
+
+class OcspResponse(_Handle):
+    _free = _lib.otls_ocsp_response_free
+
+    @classmethod
+    def from_der(cls, der):
+        return cls(_new(_lib.otls_ocsp_response_from_der, *_bytes(der)))
+
+
+@dataclass(frozen=True)
+class RevocationResult:
+    """status: REVOCATION_*; reason: RFC 5280 code or None; time: seconds
+    since the epoch (revoked only)."""
+
+    status: int
+    reason: Optional[int]
+    time: Optional[int]
+
+
+def revocation_check(cert: Certificate, issuer: Certificate, source,
+                     at: Optional[int] = None):
+    """Status of `cert` from `source` (a Crl or an OcspResponse)."""
+    crl = source._h if isinstance(source, Crl) else None
+    ocsp = source._h if isinstance(source, OcspResponse) else None
+    t = ctypes.byref(ctypes.c_int64(at)) if at is not None else None
+    st, reason, when = ctypes.c_int(), ctypes.c_int(), ctypes.c_int64()
+    _check(_lib.otls_revocation_check(cert._h, issuer._h, crl, ocsp, t, ctypes.byref(st),
+                                      ctypes.byref(reason), ctypes.byref(when)))
+    revoked = st.value == REVOCATION_REVOKED
+    return RevocationResult(st.value,
+                            reason.value if revoked and reason.value >= 0 else None,
+                            when.value if revoked else None)
+
+
+# ------------------------------------------------------------------ DTLS
+
+class _Dtls(_Handle):
+    """I/O-free DTLS connection. `now_ms`: milliseconds since the
+    connection was created, from a monotonic clock."""
+
+    _free = _lib.otls_dtls_connection_free
+
+    def read_datagram(self, now_ms, data):
+        _check(_lib.otls_dtls_connection_read_datagram(self._h, now_ms, *_bytes(data)))
+
+    def take_datagrams(self, now_ms):
+        out = []
+        while True:
+            d = _opt_buffer_call(_lib.otls_dtls_connection_take_datagram, self._h, now_ms)
+            if d is None:
+                return out
+            out.append(d)
+
+    def handle_timeout(self, now_ms):
+        _check(_lib.otls_dtls_connection_handle_timeout(self._h, now_ms))
+
+    def next_timeout(self):
+        """Deadline in milliseconds since the origin, None if no timer."""
+        v, present = ctypes.c_uint64(), ctypes.c_int()
+        _check(_lib.otls_dtls_connection_next_timeout(self._h, ctypes.byref(v),
+                                                      ctypes.byref(present)))
+        return v.value if present.value else None
+
+    def send(self, data):
+        _check(_lib.otls_dtls_connection_send(self._h, *_bytes(data)))
+
+    def recv(self):
+        """Next application datagram or None."""
+        return _opt_buffer_call(_lib.otls_dtls_connection_recv, self._h)
+
+    def close_notify(self):
+        _check(_lib.otls_dtls_connection_close(self._h))
+
+    def _flag(self, name):
+        return bool(_get(getattr(_lib, "otls_dtls_connection_" + name), self._h, ctypes.c_int))
+
+    @property
+    def is_handshaking(self):
+        return self._flag("is_handshaking")
+
+    @property
+    def is_established(self):
+        return self._flag("is_established")
+
+    @property
+    def is_closed(self):
+        return self._flag("is_closed")
+
+    @property
+    def peer_has_closed(self):
+        return self._flag("peer_has_closed")
+
+    def info(self):
+        return ConnectionInfo._from(_lib.otls_dtls_connection_get_info, self._h)
+
+
+class DtlsClientConnection(_Dtls):
+    def __init__(self, config: ClientConfig, server_name: str, hardened_dtls12=False):
+        fn = (_lib.otls_dtls_client_connection_new_hardened_dtls12 if hardened_dtls12
+              else _lib.otls_dtls_client_connection_new)
+        super().__init__(_new(fn, config._h, server_name.encode()))
+
+
+class DtlsServerConnection(_Dtls):
+    def __init__(self, config: ServerConfig):
+        super().__init__(_new(_lib.otls_dtls_server_connection_new, config._h))
+
+    @property
+    def server_name(self):
+        return _buffer_call(_lib.otls_dtls_connection_server_name, self._h).decode()
+
+
+# ------------------------------------------------------------------ QUIC
+
+class QuicKeys(_Handle):
+    """Traffic secrets of one level. The secret properties return Python
+    bytes copies (the library wipes its own copy)."""
+
+    _free = _lib.otls_quic_keys_free
+
+    @property
+    def level(self):
+        return _get(_lib.otls_quic_keys_level, self._h, ctypes.c_int)
+
+    @property
+    def cipher_suite(self):
+        return _get(_lib.otls_quic_keys_cipher_suite, self._h, ctypes.c_uint16)
+
+    @property
+    def write_secret(self):
+        return _opt_buffer_call(_lib.otls_quic_keys_write_secret, self._h)
+
+    @property
+    def read_secret(self):
+        return _opt_buffer_call(_lib.otls_quic_keys_read_secret, self._h)
+
+
+class _Quic(_Handle):
+    """TLS for an external QUIC stack (RFC 9001)."""
+
+    _free = _lib.otls_quic_tls_free
+
+    def read_handshake(self, level, data):
+        _check(_lib.otls_quic_tls_read_handshake(self._h, level, *_bytes(data)))
+
+    def write_handshake(self):
+        """(LEVEL_*, bytes) or None when nothing is pending."""
+        lvl = ctypes.c_int()
+        d = _opt_buffer_call(_lib.otls_quic_tls_write_handshake, self._h, ctypes.byref(lvl))
+        return None if d is None else (lvl.value, d)
+
+    def keys(self, level):
+        out = ctypes.c_void_p()
+        _check(_lib.otls_quic_tls_keys(self._h, level, ctypes.byref(out)))
+        return QuicKeys(out.value) if out.value else None
+
+    @property
+    def local_transport_parameters(self):
+        return _buffer_call(_lib.otls_quic_tls_local_transport_parameters, self._h)
+
+    @property
+    def peer_transport_parameters(self):
+        return _opt_buffer_call(_lib.otls_quic_tls_peer_transport_parameters, self._h)
+
+    @property
+    def crypto_error_code(self):
+        v, present = ctypes.c_uint64(), ctypes.c_int()
+        _check(_lib.otls_quic_tls_crypto_error_code(self._h, ctypes.byref(v),
+                                                    ctypes.byref(present)))
+        return v.value if present.value else None
+
+    @property
+    def is_handshaking(self):
+        return bool(_get(_lib.otls_quic_tls_is_handshaking, self._h, ctypes.c_int))
+
+    def info(self):
+        return ConnectionInfo._from(_lib.otls_quic_tls_get_info, self._h)
+
+
+class QuicTlsClient(_Quic):
+    def __init__(self, config: ClientConfig, server_name: str, transport_parameters):
+        super().__init__(_new(_lib.otls_quic_tls_client_new, config._h,
+                              server_name.encode(), *_bytes(transport_parameters)))
+
+
+class QuicTlsServer(_Quic):
+    def __init__(self, config: ServerConfig, transport_parameters):
+        super().__init__(_new(_lib.otls_quic_tls_server_new, config._h,
+                              *_bytes(transport_parameters)))
+
+    @property
+    def server_name(self):
+        return _buffer_call(_lib.otls_quic_tls_server_name, self._h).decode()
