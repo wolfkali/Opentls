@@ -46,6 +46,53 @@ pub enum ErrorKind {
     Crypto,
     /// The connection is closed, or has already failed.
     Closed,
+    /// A security policy cannot be met: for example a peer without any
+    /// post-quantum key exchange under
+    /// [`SecurityProfile::PostQuantumHybrid`](crate::SecurityProfile::PostQuantumHybrid).
+    /// OpenTLS never downgrades silently; [`Error::alert`] gives the alert
+    /// involved (`handshake_failure` in general).
+    Policy,
+}
+
+impl ErrorKind {
+    /// Stable numeric code of the category, also the status code of the C
+    /// interface (`opentls-ffi`); 0 is reserved for success.
+    ///
+    /// | Code | Category |
+    /// | ---: | :--- |
+    /// | 1 | [`Io`](Self::Io) |
+    /// | 2 | [`Protocol`](Self::Protocol) |
+    /// | 3 | [`AlertReceived`](Self::AlertReceived) |
+    /// | 4 | [`Certificate`](Self::Certificate) (reason: [`CertificateError::code`]) |
+    /// | 5 | [`Prohibited`](Self::Prohibited) |
+    /// | 6 | [`Config`](Self::Config) |
+    /// | 7 | [`InvalidInput`](Self::InvalidInput) |
+    /// | 8 | [`Decryption`](Self::Decryption) |
+    /// | 9 | [`Crypto`](Self::Crypto) |
+    /// | 10 | [`Closed`](Self::Closed) |
+    /// | 11 | [`Policy`](Self::Policy) |
+    ///
+    /// A code is never reused nor renumbered; new categories take new codes.
+    ///
+    /// ```
+    /// assert_eq!(opentls::ErrorKind::Policy.code(), 11);
+    /// ```
+    #[must_use]
+    pub const fn code(self) -> i32 {
+        match self {
+            Self::Io => 1,
+            Self::Protocol => 2,
+            Self::AlertReceived => 3,
+            Self::Certificate(_) => 4,
+            Self::Prohibited => 5,
+            Self::Config => 6,
+            Self::InvalidInput => 7,
+            Self::Decryption => 8,
+            Self::Crypto => 9,
+            Self::Closed => 10,
+            Self::Policy => 11,
+        }
+    }
 }
 
 /// Reason for refusing a certificate chain.
@@ -79,6 +126,42 @@ pub enum CertificateError {
     /// Any other defect of the chain (malformed certificate, bad signature,
     /// path length exceeded…).
     Invalid,
+}
+
+impl CertificateError {
+    /// Stable numeric code of the reason (1 to 11), detail of
+    /// [`ErrorKind::Certificate`] in the C interface; never reused nor
+    /// renumbered.
+    ///
+    /// | Code | Reason |
+    /// | ---: | :--- |
+    /// | 1 | [`UnknownIssuer`](Self::UnknownIssuer) |
+    /// | 2 | [`Expired`](Self::Expired) |
+    /// | 3 | [`Revoked`](Self::Revoked) |
+    /// | 4 | [`NameMismatch`](Self::NameMismatch) |
+    /// | 5 | [`BadUsage`](Self::BadUsage) |
+    /// | 6 | [`BadStatusResponse`](Self::BadStatusResponse) |
+    /// | 7 | [`Required`](Self::Required) |
+    /// | 8 | [`UntrustedRawPublicKey`](Self::UntrustedRawPublicKey) |
+    /// | 9 | [`CertificateTransparency`](Self::CertificateTransparency) |
+    /// | 10 | [`DaneMismatch`](Self::DaneMismatch) |
+    /// | 11 | [`Invalid`](Self::Invalid) |
+    #[must_use]
+    pub const fn code(self) -> i32 {
+        match self {
+            Self::UnknownIssuer => 1,
+            Self::Expired => 2,
+            Self::Revoked => 3,
+            Self::NameMismatch => 4,
+            Self::BadUsage => 5,
+            Self::BadStatusResponse => 6,
+            Self::Required => 7,
+            Self::UntrustedRawPublicKey => 8,
+            Self::CertificateTransparency => 9,
+            Self::DaneMismatch => 10,
+            Self::Invalid => 11,
+        }
+    }
 }
 
 impl fmt::Display for CertificateError {
@@ -148,6 +231,13 @@ impl Error {
         self.alert
     }
 
+    /// Stable numeric code of the category ([`ErrorKind::code`]), shared
+    /// with the C interface; never 0.
+    #[must_use]
+    pub const fn code(&self) -> i32 {
+        self.kind.code()
+    }
+
     /// Reason for refusing a certificate, for [`ErrorKind::Certificate`].
     #[must_use]
     pub const fn certificate_error(&self) -> Option<CertificateError> {
@@ -155,6 +245,26 @@ impl Error {
             ErrorKind::Certificate(c) => Some(c),
             _ => None,
         }
+    }
+
+    /// Error of a connection bound by a strict security profile
+    /// (`strict`): a negotiation failure (`handshake_failure` or
+    /// `insufficient_security`, detected locally or received) means the
+    /// profile cannot be met and becomes [`ErrorKind::Policy`]. The core
+    /// refuses with these alerts when no group, suite or signature scheme
+    /// is shared, so the alert is the typed signal (never the message).
+    pub(crate) fn under_profile(mut self, strict: bool) -> Self {
+        const NEGOTIATION: [u8; 2] = [
+            AlertDescription::HandshakeFailure.to_u8(),
+            AlertDescription::InsufficientSecurity.to_u8(),
+        ];
+        if strict
+            && matches!(self.kind, ErrorKind::Protocol | ErrorKind::AlertReceived)
+            && self.alert.is_some_and(|a| NEGOTIATION.contains(&a))
+        {
+            self.kind = ErrorKind::Policy;
+        }
+        self
     }
 
     /// Error of a configuration step: argument errors become
@@ -457,5 +567,79 @@ mod tests {
         );
         assert_eq!(Error::config("x").into_config().kind(), ErrorKind::Config);
         assert_eq!(Error::invalid("x").into_config().kind(), ErrorKind::Config);
+    }
+
+    #[test]
+    fn codes_are_stable_and_distinct() {
+        let kinds = [
+            ErrorKind::Io,
+            ErrorKind::Protocol,
+            ErrorKind::AlertReceived,
+            ErrorKind::Certificate(CertificateError::Invalid),
+            ErrorKind::Prohibited,
+            ErrorKind::Config,
+            ErrorKind::InvalidInput,
+            ErrorKind::Decryption,
+            ErrorKind::Crypto,
+            ErrorKind::Closed,
+            ErrorKind::Policy,
+        ];
+        let codes: Vec<i32> = kinds.iter().map(|k| k.code()).collect();
+        assert_eq!(codes, (1..=11).collect::<Vec<_>>());
+        assert_eq!(
+            ErrorKind::Certificate(CertificateError::Expired).code(),
+            ErrorKind::Certificate(CertificateError::Invalid).code()
+        );
+        let reasons = [
+            CertificateError::UnknownIssuer,
+            CertificateError::Expired,
+            CertificateError::Revoked,
+            CertificateError::NameMismatch,
+            CertificateError::BadUsage,
+            CertificateError::BadStatusResponse,
+            CertificateError::Required,
+            CertificateError::UntrustedRawPublicKey,
+            CertificateError::CertificateTransparency,
+            CertificateError::DaneMismatch,
+            CertificateError::Invalid,
+        ];
+        let codes: Vec<i32> = reasons.iter().map(|r| r.code()).collect();
+        assert_eq!(codes, (1..=11).collect::<Vec<_>>());
+        assert_eq!(Error::config("x").code(), 6);
+    }
+
+    #[test]
+    fn negotiation_failures_under_a_profile_are_policy_errors() {
+        let local = || {
+            Error::tls(tls_proto::Error::protocol(
+                AlertDescription::HandshakeFailure,
+                "no common group",
+            ))
+        };
+        assert_eq!(local().under_profile(false).kind(), ErrorKind::Protocol);
+        let e = local().under_profile(true);
+        assert_eq!(e.kind(), ErrorKind::Policy);
+        assert_eq!(e.alert(), Some(40));
+        assert_eq!(e.code(), 11);
+        let received = Error::tls(tls_proto::Error::AlertReceived(
+            AlertDescription::InsufficientSecurity,
+        ));
+        assert_eq!(received.under_profile(true).kind(), ErrorKind::Policy);
+        // Other failures keep their category.
+        let other = Error::tls(tls_proto::Error::decode("x")).under_profile(true);
+        assert_eq!(other.kind(), ErrorKind::Protocol);
+        let cert = Error::tls(tls_proto::Error::certificate(
+            AlertDescription::HandshakeFailure,
+            tls_proto::CertificateError::CtPolicy,
+            "ct",
+        ))
+        .under_profile(true);
+        assert_eq!(
+            cert.certificate_error(),
+            Some(CertificateError::CertificateTransparency)
+        );
+        // The category survives a `std::io` round trip.
+        let back = Error::from(std::io::Error::from(local().under_profile(true)));
+        assert_eq!(back.kind(), ErrorKind::Policy);
     }
 }

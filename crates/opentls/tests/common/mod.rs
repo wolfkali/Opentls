@@ -92,7 +92,11 @@ impl Ca {
     /// End entity for `san` (`DNS:…`), usage `eku` (`serverAuth`,
     /// `clientAuth`), valid one day from one minute ago.
     pub(crate) fn issue(&self, san: &str, eku: &str) -> Pem {
-        let key = p256();
+        self.issue_with_key(san, eku, p256())
+    }
+
+    /// As [`Self::issue`], for the end-entity key `key`.
+    pub(crate) fn issue_with_key(&self, san: &str, eku: &str, key: PrivateKey) -> Pem {
         let now = Time::now().unwrap().unix();
         let ca = self.cert.cert().unwrap();
         let mut b = CertBuilder {

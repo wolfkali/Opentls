@@ -40,7 +40,8 @@ packages keep carrying the C libraries only.
   therefore change freely.
 - Public enums that may grow are `#[non_exhaustive]`: `ErrorKind`,
   `CertificateError`, `ProtocolVersion`, `ProtocolVersions`, `CipherSuite`,
-  `KeyExchangeGroup`, `ClientAuth`, `EarlyDataStatus`, `EchStatus`.
+  `KeyExchangeGroup`, `ClientAuth`, `EarlyDataStatus`, `EchStatus`,
+  `SecurityProfile`, `PeerIdentity`.
   `Connection` (client or server) is exhaustive.
 - Builders: setters never fail; `build()` validates everything and reports
   the first problem as `ErrorKind::Config`. New settings are added as new
@@ -53,7 +54,7 @@ packages keep carrying the C libraries only.
 
 | Item | Purpose | Core mapping |
 | :--- | :--- | :--- |
-| `Error`, `ErrorKind`, `CertificateError`, `Result` | single error type; categories `Io`, `Protocol`, `AlertReceived`, `Certificate(reason)`, `Prohibited`, `Config`, `InvalidInput`, `Decryption`, `Crypto`, `Closed`; `alert()` gives the TLS alert code; `From<std::io::Error>` restores the category of TLS errors returned through `Read` / `Write` | `tls_proto::Error`, `formats_store::Error`, `pki_x509::Error` (private conversions) |
+| `Error`, `ErrorKind`, `CertificateError`, `Result` | single error type; categories `Io`, `Protocol`, `AlertReceived`, `Certificate(reason)`, `Prohibited`, `Config`, `InvalidInput`, `Decryption`, `Crypto`, `Closed`, `Policy`; `code()` (§6.5.1); `alert()` gives the TLS alert code; `From<std::io::Error>` restores the category of TLS errors returned through `Read` / `Write` | `tls_proto::Error`, `formats_store::Error`, `pki_x509::Error` (private conversions) |
 | `Certificate` | DER certificate: `from_der`, `from_pem`, `all_from_pem`, `der`, `to_pem`, `subject`, `issuer` (RFC 2253), `serial_hex`, `not_before`, `not_after` | `pki_x509::X509`, `pki_x509::display` |
 | `TrustAnchors` | `new`, `from_pem`, `from_pem_file`, `add_pem`, `add`, `len`, `is_empty`, `certificates` | `pki_x509::verify::TrustStore` |
 | `SharedTrustAnchors` | hot-reloadable anchors shared by configurations: `new(anchors)`, `replace(anchors)`, `current()`; each handshake that starts after `replace` verifies against the new set, connections already verified are unaffected, a ticket verified under replaced anchors is not resumed | `tls_proto::verify::SharedTrustStore`, `WebPkiVerifier::with_shared_store` |
@@ -276,7 +277,13 @@ in this workspace (no Tokio dependency).
 - `tests/openssl_interop.rs`: façade client against `openssl s_server`
   (TLS 1.3 hybrid group, TLS 1.2 refused then opted in, wrong name) and
   `openssl s_client` against the façade server (verification by OpenSSL,
-  mTLS); skipped without `openssl` 4.
+  mTLS); security profiles both ways (post-quantum groups negotiated,
+  `Policy` against classical-only or AES-128-only OpenSSL peers); skipped
+  without `openssl` 4.
+- `tests/profiles.rs`: every client profile against every server profile,
+  policy failures (groups, suites), contradictory settings, `ConnectionInfo`
+  and `PeerIdentity` (ML-DSA-65 peer signature, mTLS), audit hook (once per
+  handshake, never on failure), blocking streams.
 - Documentation tests (`no_run` quick starts) and the `server` / `client`
   examples, which run against each other.
 
@@ -321,9 +328,9 @@ Each item is also exposed through `opentls-ffi` (§7).
 
 | # | Item | Contract | Core mapping |
 | :- | :--- | :--- | :--- |
-| 19 | `ClientConfig::builder()` | existing (§3) plus `security_profile(profile)` | `tls_proto::config` |
-| 20 | `ServerConfig::builder(identity)` | existing (§3) plus `security_profile(profile)` | idem |
-| 21 | `SecurityProfile` applied to TLS | `Standard`: defaults; `PostQuantumHybrid`: hybrid groups only (handshake fails with `ErrorKind::Policy` otherwise); `SovereignPqc`: `SecP384r1MLKEM1024`, `MLKEM1024X448`, AES-256 suites | `tls_proto::kx`, `tls_proto::suites` |
+| 19 | `ClientConfig::builder()` | existing (§3) plus `security_profile(profile)`, `audit_hook(hook)`. **Implemented.** | `tls_proto::config` |
+| 20 | `ServerConfig::builder(identity)` | existing (§3) plus `security_profile(profile)`, `audit_hook(hook)`. **Implemented.** | idem |
+| 21 | `SecurityProfile` applied to TLS | `Standard`: defaults; `PostQuantumHybrid`: hybrid groups only (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, `MLKEM1024X448`; pure ML-KEM is not hybrid); `SovereignPqc`: `SecP384r1MLKEM1024`, `MLKEM1024X448`, AES-256 suites (`TLS_AES_256_GCM_SHA384`). Both post-quantum profiles require TLS 1.3; `key_exchange_groups` may narrow the profile's groups, never widen them; a contradiction is `ErrorKind::Config` at `build()`. A peer that cannot meet the profile fails the handshake with `ErrorKind::Policy` on the side holding the profile (6.5.1). **Implemented** (`tests/profiles.rs`, `tests/openssl_interop.rs`). | `tls_proto::kx`, `tls_proto::suites` |
 | 22 | `ClientConnection`, `ServerConnection` | existing I/O-free connections | `tls_proto::client`, `server` |
 | 23 | `TlsStream`, `AsyncTlsStream` | existing | `tls_proto::stream` |
 | 24 | `DtlsClientConnection`, `DtlsServerConnection` | I/O-free DTLS 1.3 (hardened DTLS 1.2 on request): `read_datagram`, `take_datagrams`, `send`, `recv`, `handle_timeout`, `next_timeout`, `info()` | `tls_proto::dtls` |
@@ -346,15 +353,45 @@ Each item is also exposed through `opentls-ffi` (§7).
 
 | # | Item | Contract | Core mapping |
 | :- | :--- | :--- | :--- |
-| 34 | `ConnectionInfo` | one snapshot: `protocol_version`, `cipher_suite`, `key_exchange_group`, `alpn_protocol`, `is_resumed`, `early_data_status`, `ech_status`, `peer_identity`, `is_post_quantum` | — |
-| 35 | `info()` on every connection (TLS, DTLS, QUIC-TLS) and stream | returns `ConnectionInfo` | — |
-| 36 | `PeerIdentity` | `None`, `Certificates(Vec<Certificate>)`, `RawPublicKey(RawPublicKey)` | — |
-| 37 | `ConnectionInfo::is_post_quantum()` | true when the key exchange is hybrid or pure ML-KEM; signature algorithm reported separately (`peer_signature_is_post_quantum`) | — |
-| 38 | `Error` | existing, plus `ErrorKind::Policy` | — |
-| 39 | `ErrorKind`, `CertificateError` | existing, `#[non_exhaustive]` | — |
-| 40 | `AuditHook` (trait) | `ServerConfigBuilder::audit_hook`, `ClientConfigBuilder::audit_hook`: called once per completed handshake with `&ConnectionInfo`; no secret passed | — |
-| 41 | `Error::code()` | stable numeric code per `ErrorKind`, shared with the FFI | — |
-| 42 | `version()` | crate version and core build information | — |
+| 34 | `ConnectionInfo` | one snapshot: `protocol_version`, `cipher_suite`, `key_exchange_group`, `alpn_protocol`, `is_resumed`, `early_data_status`, `ech_status`, `peer_identity`, `is_post_quantum`; also `is_handshake_complete`, `security_profile` (of the local configuration). Public facts only, `Clone + Eq`. **Implemented.** | — |
+| 35 | `info()` on every connection (TLS, DTLS, QUIC-TLS) and stream | returns `ConnectionInfo`. **Implemented** for `ClientConnection`, `ServerConnection`, `Connection`, `TlsStream`, `AsyncTlsStream` (DTLS and QUIC-TLS with items 24, 25). | — |
+| 36 | `PeerIdentity` | `None`, `Certificates(Vec<Certificate>)`, `RawPublicKey(RawPublicKey)` (`#[non_exhaustive]`, `end_entity()`). **Implemented.** | — |
+| 37 | `ConnectionInfo::is_post_quantum()` | true when the key exchange is hybrid or pure ML-KEM; signature algorithm reported separately (`peer_signature_is_post_quantum`: ML-DSA or SLH-DSA handshake signature of the peer). **Implemented.** | — |
+| 38 | `Error` | existing, plus `ErrorKind::Policy`. **Implemented.** | — |
+| 39 | `ErrorKind`, `CertificateError` | existing, `#[non_exhaustive]`; `CertificateError::code()` gives the reason's stable code (6.5.1). **Implemented.** | — |
+| 40 | `AuditHook` (trait) | `ServerConfigBuilder::audit_hook`, `ClientConfigBuilder::audit_hook`: called once per completed handshake with `&ConnectionInfo`; no secret passed; any `Fn(&ConnectionInfo) + Send + Sync` is a hook. Called on the thread driving the connection, no lock held; a panicking hook is an application bug (it unwinds through the calling function; the FFI catches it). Not called for a failed handshake. **Implemented.** | — |
+| 41 | `Error::code()` | stable numeric code per `ErrorKind` (`i32`, table 6.5.1), shared with the FFI; 0 is reserved for success. **Implemented.** | — |
+| 42 | `version()` | `&'static str`: `OpenTLS <semver> (<arch>, <debug or release>)`; the core crates share the version. **Implemented.** | — |
+
+#### 6.5.1 Error codes and policy failures
+
+`ErrorKind::code()` (equal to `Error::code()`) and `CertificateError::code()`
+are stable: a code is never renumbered nor reused, a new category takes a
+new code. The FFI's `otls_status` values are these codes, 0 meaning success.
+
+| Code | `ErrorKind` | | Code | `CertificateError` |
+| ---: | :--- | :- | ---: | :--- |
+| 1 | `Io` | | 1 | `UnknownIssuer` |
+| 2 | `Protocol` | | 2 | `Expired` |
+| 3 | `AlertReceived` | | 3 | `Revoked` |
+| 4 | `Certificate(_)` (reason in the right column) | | 4 | `NameMismatch` |
+| 5 | `Prohibited` | | 5 | `BadUsage` |
+| 6 | `Config` | | 6 | `BadStatusResponse` |
+| 7 | `InvalidInput` | | 7 | `Required` |
+| 8 | `Decryption` | | 8 | `UntrustedRawPublicKey` |
+| 9 | `Crypto` | | 9 | `CertificateTransparency` |
+| 10 | `Closed` | | 10 | `DaneMismatch` |
+| 11 | `Policy` | | 11 | `Invalid` |
+
+Policy failures: under `PostQuantumHybrid` or `SovereignPqc`, a handshake
+that fails on negotiation (the core's `handshake_failure` or
+`insufficient_security` alert, sent because no group, suite or signature
+scheme is shared, or received from the peer for the same reason) is
+reported as `ErrorKind::Policy`, with the alert in `Error::alert()`. The
+category is taken from the alert, never from a message. A peer without a
+profile sees its usual category (`AlertReceived` or `Protocol`). The
+profiles are compatible with each other: every pair of profiles negotiates
+(`tests/profiles.rs`).
 
 ## 7. C FFI (`opentls-ffi`, `decisions.md` §1.34)
 

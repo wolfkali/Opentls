@@ -12,13 +12,42 @@
 //! Validation: `tests/loopback.rs` (in-memory handshakes, ALPN, failures,
 //! resumption, 0-RTT, ECH).
 
-use crate::config::{ClientConfig, ServerConfig};
-use crate::error::{Facade, Result};
+use crate::config::{ClientConfig, HookSlot, ServerConfig};
+use crate::error::{Error, Facade, Result};
+use crate::info::{ConnectionInfo, PeerIdentity, post_quantum_signature};
 use crate::params::{
     CertificateType, CipherSuite, KeyExchangeGroup, MaxFragmentLength, ProtocolVersion,
 };
 use crate::pki::{Certificate, RawPublicKey};
+use crate::profile::SecurityProfile;
 use std::sync::Arc;
+
+/// Per-connection state of the façade: the configuration's profile and
+/// audit hook.
+struct Audit {
+    /// Profile of the configuration.
+    profile: SecurityProfile,
+    /// Hook to call once the handshake completes.
+    hook: HookSlot,
+    /// The hook has been called (or the handshake completed without one).
+    done: bool,
+}
+
+impl Audit {
+    /// State for a configuration with `profile` and `hook`.
+    fn new(profile: SecurityProfile, hook: &HookSlot) -> Self {
+        Self {
+            profile,
+            hook: hook.clone(),
+            done: false,
+        }
+    }
+
+    /// Does the profile make negotiation failures policy errors?
+    const fn strict(&self) -> bool {
+        self.profile.is_post_quantum()
+    }
+}
 
 /// A resumable client session (TLS 1.3 ticket or TLS 1.2 ticket), received
 /// from a server after a handshake. Holds secret material, wiped on drop
@@ -129,7 +158,61 @@ macro_rules! common_api {
             /// Fatal error: the matching alert is queued (send it with
             /// [`Self::take_tls`]) and the connection stays unusable.
             pub fn process(&mut self) -> Result<()> {
-                self.inner.process().facade()
+                let r = self.inner.process();
+                self.after(r)
+                    .map_err(|e| Error::tls(e).under_profile(self.audit.strict()))
+            }
+
+            /// Result of a core step: calls the audit hook once the
+            /// handshake has completed (no lock is held).
+            pub(crate) fn after(
+                &mut self,
+                r: core::result::Result<(), tls_proto::Error>,
+            ) -> core::result::Result<(), tls_proto::Error> {
+                if r.is_ok() && !self.audit.done && !self.inner.is_handshaking() {
+                    self.audit.done = true;
+                    if let Some(hook) = self.audit.hook.0.clone() {
+                        hook.on_handshake(&self.info());
+                    }
+                }
+                r
+            }
+
+            /// Does the configuration's profile make negotiation failures
+            /// [`ErrorKind::Policy`](crate::ErrorKind::Policy) errors?
+            pub(crate) const fn strict_profile(&self) -> bool {
+                self.audit.strict()
+            }
+
+            /// Snapshot of the negotiated parameters (no secret).
+            #[must_use]
+            pub fn info(&self) -> ConnectionInfo {
+                let peer_identity = match self.peer_raw_public_key() {
+                    Some(k) => PeerIdentity::RawPublicKey(k),
+                    None => {
+                        let chain = self.peer_certificates();
+                        if chain.is_empty() {
+                            PeerIdentity::None
+                        } else {
+                            PeerIdentity::Certificates(chain)
+                        }
+                    }
+                };
+                ConnectionInfo {
+                    complete: !self.is_handshaking(),
+                    protocol_version: self.protocol_version(),
+                    cipher_suite: self.cipher_suite(),
+                    key_exchange_group: self.key_exchange_group(),
+                    alpn_protocol: self.alpn_protocol().map(<[u8]>::to_vec),
+                    resumed: self.is_resumed(),
+                    early_data_status: self.early_data_status(),
+                    ech_status: EchStatus::from_core(self.inner.ech_status()),
+                    peer_identity,
+                    peer_signature_post_quantum: post_quantum_signature(
+                        self.inner.peer_signature_scheme(),
+                    ),
+                    security_profile: self.audit.profile,
+                }
             }
 
             /// Are bytes waiting to be sent to the peer?
@@ -310,6 +393,8 @@ macro_rules! common_api {
 pub struct ClientConnection {
     /// Connection of the TLS stack.
     pub(crate) inner: tls_proto::client::ClientConnection,
+    /// Profile and audit hook of the configuration.
+    audit: Audit,
 }
 
 impl core::fmt::Debug for ClientConnection {
@@ -381,7 +466,10 @@ impl ClientConnection {
         let inner =
             tls_proto::client::ClientConnection::with_session(Arc::new(core), server_name, None)
                 .facade()?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            audit: Audit::new(config.profile, &config.audit),
+        })
     }
 
     /// Common constructor.
@@ -392,7 +480,10 @@ impl ClientConnection {
             session.map(|s| s.inner),
         )
         .facade()?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            audit: Audit::new(config.profile, &config.audit),
+        })
     }
 
     /// Removes the sessions (tickets) received so far, oldest first, for
@@ -456,6 +547,8 @@ impl ClientConnection {
 pub struct ServerConnection {
     /// Connection of the TLS stack.
     pub(crate) inner: tls_proto::server::ServerConnection,
+    /// Profile and audit hook of the configuration.
+    audit: Audit,
 }
 
 impl core::fmt::Debug for ServerConnection {
@@ -474,6 +567,7 @@ impl ServerConnection {
     pub fn new(config: &ServerConfig) -> Self {
         Self {
             inner: tls_proto::server::ServerConnection::new(Arc::clone(&config.inner)),
+            audit: Audit::new(config.profile, &config.audit),
         }
     }
 
@@ -543,6 +637,21 @@ impl Connection {
         match self {
             Self::Server(s) => Some(s),
             Self::Client(_) => None,
+        }
+    }
+
+    /// See [`ClientConnection::info`].
+    #[must_use]
+    pub fn info(&self) -> ConnectionInfo {
+        either!(self, c => c.info())
+    }
+
+    /// Does the configuration's profile make negotiation failures policy
+    /// errors?
+    pub(crate) const fn strict_profile(&self) -> bool {
+        match self {
+            Self::Client(c) => c.strict_profile(),
+            Self::Server(s) => s.strict_profile(),
         }
     }
 
@@ -645,7 +754,10 @@ impl tls_proto::stream::Connection for Driver {
         either!(&mut self.0, c => c.inner.read_tls(data))
     }
     fn process(&mut self) -> core::result::Result<(), tls_proto::Error> {
-        either!(&mut self.0, c => c.inner.process())
+        either!(&mut self.0, c => {
+            let r = c.inner.process();
+            c.after(r)
+        })
     }
     fn wants_write(&self) -> bool {
         either!(&self.0, c => c.inner.wants_write())
@@ -675,6 +787,9 @@ impl tls_proto::stream::Connection for Driver {
         &mut self,
         completion: tls_proto::step::Completion,
     ) -> core::result::Result<(), tls_proto::Error> {
-        either!(&mut self.0, c => c.inner.complete_operation(completion))
+        either!(&mut self.0, c => {
+            let r = c.inner.complete_operation(completion);
+            c.after(r)
+        })
     }
 }
