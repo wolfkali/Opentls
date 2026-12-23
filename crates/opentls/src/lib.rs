@@ -70,7 +70,11 @@
 //!   (I/O-free core for event loops and custom transports).
 //! - [`CtLog`], [`CtPolicy`], [`SignedCertificateTimestamp`]: Certificate
 //!   Transparency (RFC 6962) without network access.
-//! - [`verify`]: chain and host name verification outside TLS.
+//! - [`CertificateChain`] (verified for a [`Purpose`] into a
+//!   [`VerifiedChain`]), [`CsrBuilder`] / [`CertificateRequest`], [`Crl`],
+//!   [`OcspResponse`] and [`RevocationStatus::check`]: PKI validation
+//!   outside TLS (chain, host name, revocation).
+//! - [`verify`]: deprecated chain verification functions.
 //! - [`Error`], [`ErrorKind`], [`Result`]: the single error type.
 //!
 //! ## Stability
@@ -83,22 +87,27 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod chain;
 mod config;
 mod conn;
+mod csr;
 mod ct;
 mod dane;
 mod error;
 mod params;
 mod pki;
+mod revocation;
 mod stream;
 pub mod verify;
 
+pub use chain::{CertificateChain, Purpose, SubjectAltName};
 pub use config::{
     ClientAuth, ClientConfig, ClientConfigBuilder, EchKey, ServerConfig, ServerConfigBuilder,
 };
 pub use conn::{
     ClientConnection, Connection, EarlyDataStatus, EchStatus, ServerConnection, Session,
 };
+pub use csr::{CertificateRequest, CsrBuilder};
 pub use ct::{CtLog, CtPolicy, SctSource, SctStatus, SignedCertificateTimestamp};
 pub use dane::{TlsaMatchingType, TlsaRecord, TlsaSelector, TlsaUsage};
 pub use error::{CertificateError, Error, ErrorKind, Result};
@@ -107,7 +116,9 @@ pub use params::{
     ProtocolVersions,
 };
 pub use pki::{Certificate, Identity, RawPublicKey, SharedTrustAnchors, TrustAnchors};
+pub use revocation::{Crl, OcspResponse, RevocationReason, RevocationSource, RevocationStatus};
 pub use stream::{AsyncTlsStream, AsyncTransport, TlsStream};
+pub use verify::VerifiedChain;
 
 #[cfg(test)]
 mod tests {
@@ -129,6 +140,10 @@ mod tests {
         send_sync::<crate::Error>();
         send_sync::<crate::Session>();
         send_sync::<crate::TlsaRecord>();
+        send_sync::<crate::CertificateChain>();
+        send_sync::<crate::CertificateRequest>();
+        send_sync::<crate::Crl>();
+        send_sync::<crate::OcspResponse>();
         send_sync::<crate::ClientConnection>();
         send_sync::<crate::ServerConnection>();
         send::<crate::TlsStream<std::net::TcpStream>>();

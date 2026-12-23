@@ -158,7 +158,7 @@ Complements section 1.12 (`PKCS#9` module removed), without restoring it.
   - an extension already set by the CA takes precedence over the request;
   - per-type checks: `basicConstraints` with `cA = TRUE` refused unless `allow_ca`; `keyUsage` bits outside `key_usage_mask` refused; `subjectAltName` decoded, non-empty, and each name subjected to the CA's `name_check`; any other type must be a single DER element;
   - report (`RequestedExtensionsReport`) of copied and discarded extensions with their reason, for logging; fail-closed mode `reject_on_refusal`: a single discarded extension makes issuance fail (`Error::RequestedExtensionRefused`).
-- A CSR built by OpenTLS still has no attributes (writing `extensionRequest` is not restored).
+- A CSR built by OpenTLS has no attributes, except the `extensionRequest` written on explicit request: the C ABI's `X509_REQ_add_extensions` and the high-level `opentls::CsrBuilder` (section 1.34, requested `subjectAltName`), through `pki_x509::csr::RequestBuilder::sign_with_extensions`. The CLI `req` still writes none; other PKCS#9 attributes stay retired.
 
 ## 1.14 `PKCS#12` bag attributes: isolated reading and writing (2026-11-30)
 Complements section 1.12 (`PKCS#9` module removed), without restoring it.
