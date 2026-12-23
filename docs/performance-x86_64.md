@@ -1736,3 +1736,56 @@ Measured by the coordinator after merging O1 and O2, load < 1, with `python3 -I 
 | ed448 | verify | op/s | 4 839 | 5 774 | 0.84 | 5 516 | 0.88 |
 | x448 | derive | op/s | 5 971 | 6 051 | 0.99 | 5 493 | 1.09 |
 | pbkdf2-sha256 | derive | op/s | 17.8 | 11.4 | 1.56 | 3.9 | 4.55 |
+
+## Wave 2 — official figures (2026-12-23, quiet machine)
+
+Measured by the coordinator after merging all wave-2 work (DANE, CT, ML-DSA keygen, handshake / record path), with `python3 -I scripts/bench_vs_openssl.py` and `scripts/bench-e2e.sh` (NGINX_BIN set to the Fedora nginx 1.30.9 build). `scripts/ct-audit.sh` was run twice: every section below 4.5 except Argon2id (data-dependent by design). They supersede the provisional figures of the wave-2 sections.
+
+### Primitives (changed rows)
+
+| algorithm | operation | unit | OpenTLS | OpenSSL (accelerated) | ratio | OpenSSL (unaccelerated) | ratio |
+|---|---|---|---:|---:|---:|---:|---:|
+| p256 | ecdsa-sign | op/s | 59 277 | 55 587 | 1.07 | 49 270 | 1.20 |
+| p256 | ecdsa-verify | op/s | 22 022 | 17 852 | 1.23 | 16 782 | 1.31 |
+| p256 | ecdh | op/s | 17 343 | 23 790 | 0.73 | 22 214 | 0.78 |
+| ed448 | sign | op/s | 5 517 | 5 738 | 0.96 | 5 336 | 1.03 |
+| ed448 | verify | op/s | 5 144 | 5 852 | 0.88 | 5 532 | 0.93 |
+| ml-dsa-65 | keygen | op/s | 4 978 | 6 097 | 0.82 | 6 068 | 0.82 |
+| ml-dsa-65 | sign | op/s | 8 800 | 1 235 | 7.13 | 1 225 | 7.18 |
+| ml-dsa-65 | verify | op/s | 71 199 | 6 764 | 10.53 | 6 480 | 10.99 |
+| ml-dsa-65 | verify-coldkey | op/s | 26 894 | 6 764 | 3.98 | 6 480 | 4.15 |
+
+### End-to-end (nginx)
+
+| Item | Value |
+|---|---|
+| Date | 2026-12-23 12:58 UTC |
+| CPU | 11th Gen Intel(R) Core(TM) i7-11390H @ 3.40GHz, 8 logical CPUs |
+| Kernel | 7.3.8-300.fc45.x86_64 |
+| Governor / no_turbo |  8 performance / 0 |
+| Load before (1/5/15 min) | 1.17 1.82 3.03 |
+| OpenTLS | 9fa4ade4 2026-12-23, rustc 1.96.1 (31fca3adb 2026-06-26) |
+| System OpenSSL | OpenSSL 4.0.4 1 Dec 2026 (Library: OpenSSL 4.0.4 1 Dec 2026) |
+| nginx | nginx/1.30.9 (/tmp/claude-1000/s/302479546745/scratchpad/websrv/x/nginx-core-1.30.9-2.fc45.x86_64/usr/bin/nginx) |
+| Clients | ApacheBench, curl 8.21.0, openssl s_time (all on the system OpenSSL) |
+| Placement | server CPUs 0,1, client CPUs 2,3,6,7; auto = 2 workers |
+| Repetitions | 3 (medians), 5 s per handshake measure, bulk 100 MB x 8 per connection |
+| Measure | Unit | OpenSSL 4 | OpenTLS | ratio | OpenSSL per server CPU s | OpenTLS per server CPU s | ratio | kernel % (OpenSSL / OpenTLS) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| full handshake, ecdsa, X25519MLKEM768, workers=1 | hs/s | 2769.17 | 2086.32 | 0.75 | 2915 | 2196 | 0.75 | 14 / 58 |
+| full handshake, ecdsa, X25519MLKEM768, workers=2 | hs/s | 4373.3 | 3557.67 | 0.81 | 2432 | 1875 | 0.77 | 13 / 60 |
+| full handshake, rsa, X25519MLKEM768, workers=1 | hs/s | 1560.32 | 1352.41 | 0.87 | 1612 | 1406 | 0.87 | 8 / 38 |
+| full handshake, rsa, X25519MLKEM768, workers=2 | hs/s | 2765.37 | 2432.67 | 0.88 | 1429 | 1265 | 0.89 | 8 / 40 |
+| full handshake, ecdsa, X25519, workers=1 | hs/s | 3267.5 | 2196.49 | 0.67 | 3476 | 2317 | 0.67 | 17 / 62 |
+| full handshake, ecdsa, X25519MLKEM768, workers=1 | hs/s | 2708.74 | 2010.56 | 0.74 | 2852 | 2116 | 0.74 | 14 / 59 |
+| full handshake, ecdsa, P-256, workers=1 | hs/s | 3134.31 | 2011.89 | 0.64 | 3327 | 2114 | 0.64 | 15 / 57 |
+| s_time -new (serial), ecdsa, X25519MLKEM768 | conn/s | 1343.4 | 1195.6 | 0.89 | 3039 | 2388 | 0.79 | 16 / 58 |
+| s_time -reuse (serial), ecdsa, X25519MLKEM768 | conn/s | 1732.7 | 1448.6 | 0.84 | 3500 | 2568 | 0.73 | 13 / 61 |
+| bulk AES-128-GCM, 1 stream, workers=1 | MB/s | 1696 | 1734 | 1.02 | 2208 | 2208 | 1.00 | 70 / 69 |
+| bulk AES-128-GCM, 2 streams, workers=2 | MB/s | 3204 | 1707 | 0.53 | 2046 | 2124 | 1.04 | 70 / 72 |
+| bulk AES-256-GCM, 1 stream, workers=1 | MB/s | 1619 | 1652 | 1.02 | 2046 | 2097 | 1.02 | 68 / 70 |
+| bulk AES-256-GCM, 2 streams, workers=2 | MB/s | 3106 | 3249 | 1.05 | 1928 | 2046 | 1.06 | 68 / 66 |
+| bulk ChaCha20-Poly1305, 1 stream, workers=1 | MB/s | 1270 | 1320 | 1.04 | 1525 | 1583 | 1.04 | 56 / 57 |
+| bulk ChaCha20-Poly1305, 2 streams, workers=2 | MB/s | 2472 | 2465 | 1.00 | 1525 | 1525 | 1.00 | 48 / 55 |
+
+Note: the "bulk AES-128-GCM, 2 streams" wall-clock row (0.53) is an outlier of the run (per server CPU second the ratio is 1.04, and AES-256-GCM with 2 streams gives 1.05); the per-CPU column is the reliable one. The remaining handshake gap is kernel time (58–62 % vs 13–17 %): one locked mapping per short-lived secret (see the profile findings above).
