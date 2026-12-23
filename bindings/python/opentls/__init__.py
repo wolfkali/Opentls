@@ -37,7 +37,7 @@ __all__ = [
     "Crl", "OcspResponse", "revocation_check", "RevocationResult",
     "DtlsClientConnection", "DtlsServerConnection", "QuicTlsClient",
     "QuicTlsServer", "QuicKeys", "protocol_version_name", "cipher_suite_name",
-    "key_exchange_group_name",
+    "key_exchange_group_name", "Session",
 ]
 
 # Status codes (otls_status): opentls::Error::code(), then C ABI codes.
@@ -100,6 +100,9 @@ REVOCATION_UNKNOWN = 2
 LEVEL_INITIAL = 0
 LEVEL_HANDSHAKE = 1
 LEVEL_ONE_RTT = 2
+LEVEL_ZERO_RTT = 3  # keys only (0-RTT), never handshake data
+
+QUIC_MAX_TRANSPORT_PARAMETERS = 4096
 
 CLIENT_AUTH_REQUIRED = 1
 CLIENT_AUTH_OPTIONAL = 2
@@ -375,6 +378,47 @@ _SIGS = {
     "otls_quic_keys_free": (None, [_P]),
 }
 
+# int (*)(void *user, const uint8_t *client, size_t client_len,
+#        uint8_t *out, size_t out_cap, size_t *out_len)
+_TP_CB = ctypes.CFUNCTYPE(_I, _P, _P, _S, _P, _S, _SP)
+_U32 = ctypes.c_uint32
+_EXPORT = (_I, [_P, _B, _S, _B, _S, _S, _PP])
+
+_SIGS.update({
+    # sessions and resumption
+    "otls_session_server_name": (_I, [_P, _PP]),
+    "otls_session_is_valid": (_I, [_P, _IP]),
+    "otls_session_quic_transport_parameters": (_I, [_P, _PP]),
+    "otls_session_free": (None, [_P]),
+    "otls_connection_take_session": (_I, [_P, _PP]),
+    "otls_stream_take_session": (_I, [_P, _PP]),
+    "otls_dtls_connection_take_session": (_I, [_P, _PP]),
+    "otls_quic_tls_take_session": (_I, [_P, _PP]),
+    "otls_client_connection_resume": (_I, [_P, _B, _P, _PP]),
+    "otls_stream_connect_fd_resume": (_I, [_P, _B, _I, _P, _PP]),
+    "otls_dtls_client_connection_resume": (_I, [_P, _B, _P, _PP]),
+    "otls_quic_tls_client_resume": (_I, [_P, _B, _B, _S, _P, _PP]),
+    # exporters and key updates
+    "otls_connection_export_keying_material": _EXPORT,
+    "otls_stream_export_keying_material": _EXPORT,
+    "otls_dtls_connection_export_keying_material": _EXPORT,
+    "otls_quic_tls_export_keying_material": _EXPORT,
+    "otls_connection_key_update": (_I, [_P, _I]),
+    "otls_dtls_connection_key_update": (_I, [_P, _I]),
+    # settings
+    "otls_client_config_builder_set_dtls_max_datagram_size": (_I, [_P, _S]),
+    "otls_client_config_builder_set_dtls_retransmission_timeout": (_I, [_P, _U32, _U32]),
+    "otls_client_config_builder_enable_early_data": (_I, [_P]),
+    "otls_server_config_builder_set_dtls_max_datagram_size": (_I, [_P, _S]),
+    "otls_server_config_builder_set_dtls_retransmission_timeout": (_I, [_P, _U32, _U32]),
+    "otls_server_config_builder_set_early_data": (_I, [_P, _U32]),
+    # DTLS server bound to a peer, QUIC responder, verified chain ends
+    "otls_dtls_server_connection_new_for_peer": (_I, [_P, _B, _PP]),
+    "otls_quic_tls_server_new_with_responder": (_I, [_P, _B, _S, _TP_CB, _P, _PP]),
+    "otls_verified_chain_end_entity": (_I, [_P, _PP]),
+    "otls_verified_chain_anchor": (_I, [_P, _PP]),
+})
+
 for _name, (_res, _args) in _SIGS.items():
     _f = getattr(_lib, _name)
     _f.restype = _res
@@ -645,11 +689,16 @@ class ClientConfig(_Handle):
     def __init__(self, trust_store, alpn: Sequence[bytes] = (),
                  versions: int = VERSIONS_TLS13, identity: Optional[Identity] = None,
                  security_profile: int = PROFILE_STANDARD, ocsp_stapling: bool = False,
-                 audit_hook: Optional[Callable[["ConnectionInfo"], None]] = None):
+                 audit_hook: Optional[Callable[["ConnectionInfo"], None]] = None,
+                 dtls_max_datagram_size: Optional[int] = None,
+                 dtls_retransmission_timeout: Optional[Tuple[int, int]] = None,
+                 early_data: bool = False):
         """`trust_store`: a TrustStore (copied) or a SharedTrustStore
         (hot-reloadable). `audit_hook(info)` is called once per completed
         handshake, possibly from another thread; its exceptions are
-        printed and ignored."""
+        printed and ignored. `dtls_max_datagram_size` (256 to 16384) and
+        `dtls_retransmission_timeout` ((initial_ms, max_ms)) are checked by
+        the build (ERR_CONFIG). `early_data`: offer 0-RTT on resumption."""
         b = _new(_lib.otls_client_config_builder_new)
         try:
             if isinstance(trust_store, SharedTrustStore):
@@ -668,6 +717,14 @@ class ClientConfig(_Handle):
                 _check(_lib.otls_client_config_builder_set_identity(b, identity._h))
             if ocsp_stapling:
                 _check(_lib.otls_client_config_builder_request_ocsp_stapling(b))
+            if dtls_max_datagram_size is not None:
+                _check(_lib.otls_client_config_builder_set_dtls_max_datagram_size(
+                    b, dtls_max_datagram_size))
+            if dtls_retransmission_timeout is not None:
+                _check(_lib.otls_client_config_builder_set_dtls_retransmission_timeout(
+                    b, *dtls_retransmission_timeout))
+            if early_data:
+                _check(_lib.otls_client_config_builder_enable_early_data(b))
             super().__init__(_new(_lib.otls_client_config_builder_build, b))
         finally:
             _lib.otls_client_config_builder_free(b)
@@ -683,9 +740,13 @@ class ServerConfig(_Handle):
                  client_auth: Optional[Tuple[int, TrustStore]] = None,
                  session_tickets: bool = True,
                  security_profile: int = PROFILE_STANDARD,
-                 audit_hook: Optional[Callable[["ConnectionInfo"], None]] = None):
+                 audit_hook: Optional[Callable[["ConnectionInfo"], None]] = None,
+                 dtls_max_datagram_size: Optional[int] = None,
+                 dtls_retransmission_timeout: Optional[Tuple[int, int]] = None,
+                 early_data: Optional[int] = None):
         """`client_auth`: (CLIENT_AUTH_*, TrustStore or SharedTrustStore).
-        `audit_hook`: as for ClientConfig."""
+        `audit_hook`, DTLS settings: as for ClientConfig. `early_data`:
+        maximum 0-RTT bytes accepted per resumed connection."""
         b = _new(_lib.otls_server_config_builder_new, identity._h)
         try:
             self._audit = _audit_callback(audit_hook)
@@ -703,6 +764,14 @@ class ServerConfig(_Handle):
                 else:
                     _check(_lib.otls_server_config_builder_set_client_auth(b, mode, store._h))
             _check(_lib.otls_server_config_builder_set_session_tickets(b, int(session_tickets)))
+            if dtls_max_datagram_size is not None:
+                _check(_lib.otls_server_config_builder_set_dtls_max_datagram_size(
+                    b, dtls_max_datagram_size))
+            if dtls_retransmission_timeout is not None:
+                _check(_lib.otls_server_config_builder_set_dtls_retransmission_timeout(
+                    b, *dtls_retransmission_timeout))
+            if early_data is not None:
+                _check(_lib.otls_server_config_builder_set_early_data(b, early_data))
             super().__init__(_new(_lib.otls_server_config_builder_build, b))
         finally:
             _lib.otls_server_config_builder_free(b)
@@ -760,6 +829,42 @@ class ConnectionInfo:
             peer_identity=g("peer_identity"),
             peer_certificates=certs,
         )
+
+
+class Session(_Handle):
+    """A resumable client session (secret, wiped when closed). Single use:
+    resuming with it spends it, even if the new connection fails; a spent
+    session raises OpenTLSError (ERR_INVALID_INPUT)."""
+
+    _free = _lib.otls_session_free
+
+    @property
+    def server_name(self):
+        return _buffer_call(_lib.otls_session_server_name, self._h).decode()
+
+    @property
+    def is_valid(self):
+        """Still within its lifetime?"""
+        return bool(_get(_lib.otls_session_is_valid, self._h, ctypes.c_int))
+
+    @property
+    def quic_transport_parameters(self):
+        """QUIC: server transport parameters remembered for 0-RTT; None for
+        TLS and DTLS sessions."""
+        return _opt_buffer_call(_lib.otls_session_quic_transport_parameters, self._h)
+
+
+def _take_session(fn, handle):
+    out = ctypes.c_void_p()
+    _check(fn(handle, ctypes.byref(out)))
+    return Session(out.value) if out.value else None
+
+
+def _export(fn, handle, label, length, context):
+    """Keying material (RFC 8446 §7.5): `length` bytes; `context` None for
+    no context. A bytes copy (the library wipes its own buffer)."""
+    ctx = (None, 0) if context is None else _bytes(context)
+    return _buffer_call(fn, handle, *_bytes(label), *ctx, length)
 
 
 class _Connection(_Handle):
@@ -822,11 +927,30 @@ class _Connection(_Handle):
     def info(self):
         return ConnectionInfo._from(_lib.otls_connection_get_info, self._h)
 
+    def export_keying_material(self, label, length, context=None):
+        return _export(_lib.otls_connection_export_keying_material, self._h,
+                       label, length, context)
+
+    def key_update(self, request_peer=True):
+        """TLS 1.3 KeyUpdate (send the result with take_tls)."""
+        _check(_lib.otls_connection_key_update(self._h, int(request_peer)))
+
+    def take_session(self):
+        """Oldest session received and not taken yet (client), or None."""
+        return _take_session(_lib.otls_connection_take_session, self._h)
+
 
 class ClientConnection(_Connection):
-    def __init__(self, config: ClientConfig, server_name: str):
-        super().__init__(_new(_lib.otls_client_connection_new, config._h,
-                              server_name.encode()))
+    def __init__(self, config: ClientConfig, server_name: str,
+                 session: Optional[Session] = None):
+        """`session`: resume it (spent by the call)."""
+        self._config = config
+        if session is None:
+            ptr = _new(_lib.otls_client_connection_new, config._h, server_name.encode())
+        else:
+            ptr = _new(_lib.otls_client_connection_resume, config._h,
+                       server_name.encode(), session._h)
+        super().__init__(ptr)
 
 
 class ServerConnection(_Connection):
@@ -847,8 +971,14 @@ class TlsStream(_Handle):
     _free = _lib.otls_stream_free
 
     @classmethod
-    def connect(cls, config: ClientConfig, server_name: str, fd: int):
-        return cls(_new(_lib.otls_stream_connect_fd, config._h, server_name.encode(), fd))
+    def connect(cls, config: ClientConfig, server_name: str, fd: int,
+                session: Optional[Session] = None):
+        """`session`: resume it (spent by the call)."""
+        if session is None:
+            return cls(_new(_lib.otls_stream_connect_fd, config._h,
+                            server_name.encode(), fd))
+        return cls(_new(_lib.otls_stream_connect_fd_resume, config._h,
+                        server_name.encode(), fd, session._h))
 
     @classmethod
     def accept(cls, config: ServerConfig, fd: int):
@@ -871,6 +1001,14 @@ class TlsStream(_Handle):
 
     def info(self):
         return ConnectionInfo._from(_lib.otls_stream_get_info, self._h)
+
+    def export_keying_material(self, label, length, context=None):
+        return _export(_lib.otls_stream_export_keying_material, self._h,
+                       label, length, context)
+
+    def take_session(self):
+        """Oldest session received (with the first data read), or None."""
+        return _take_session(_lib.otls_stream_take_session, self._h)
 
 
 def protocol_version_name(code):
@@ -1023,6 +1161,15 @@ def password_verify(hash_bytes, password):
 
 class VerifiedChain(_Handle):
     _free = _lib.otls_verified_chain_free
+
+    @property
+    def end_entity(self):
+        return Certificate(_new(_lib.otls_verified_chain_end_entity, self._h))
+
+    @property
+    def anchor(self):
+        """The trust anchor that ends the chain."""
+        return Certificate(_new(_lib.otls_verified_chain_anchor, self._h))
 
     @property
     def certificates(self):
@@ -1245,17 +1392,45 @@ class _Dtls(_Handle):
     def info(self):
         return ConnectionInfo._from(_lib.otls_dtls_connection_get_info, self._h)
 
+    def export_keying_material(self, label, length, context=None):
+        return _export(_lib.otls_dtls_connection_export_keying_material, self._h,
+                       label, length, context)
+
+    def key_update(self, request_peer=True):
+        """DTLS 1.3 KeyUpdate (take the datagrams); new keys once acked."""
+        _check(_lib.otls_dtls_connection_key_update(self._h, int(request_peer)))
+
+    def take_session(self):
+        """Oldest session received and not taken yet (client), or None."""
+        return _take_session(_lib.otls_dtls_connection_take_session, self._h)
+
 
 class DtlsClientConnection(_Dtls):
-    def __init__(self, config: ClientConfig, server_name: str, hardened_dtls12=False):
-        fn = (_lib.otls_dtls_client_connection_new_hardened_dtls12 if hardened_dtls12
-              else _lib.otls_dtls_client_connection_new)
-        super().__init__(_new(fn, config._h, server_name.encode()))
+    def __init__(self, config: ClientConfig, server_name: str, hardened_dtls12=False,
+                 session: Optional[Session] = None):
+        """`session`: resume it (DTLS 1.3; spent by the call)."""
+        self._config = config
+        if session is not None:
+            ptr = _new(_lib.otls_dtls_client_connection_resume, config._h,
+                       server_name.encode(), session._h)
+        else:
+            fn = (_lib.otls_dtls_client_connection_new_hardened_dtls12 if hardened_dtls12
+                  else _lib.otls_dtls_client_connection_new)
+            ptr = _new(fn, config._h, server_name.encode())
+        super().__init__(ptr)
 
 
 class DtlsServerConnection(_Dtls):
-    def __init__(self, config: ServerConfig):
-        super().__init__(_new(_lib.otls_dtls_server_connection_new, config._h))
+    def __init__(self, config: ServerConfig, peer_address: Optional[str] = None):
+        """`peer_address` ('192.0.2.1:5684', '[2001:db8::1]:5684'): binds
+        the DTLS 1.2 cookie to the client's address."""
+        self._config = config
+        if peer_address is None:
+            ptr = _new(_lib.otls_dtls_server_connection_new, config._h)
+        else:
+            ptr = _new(_lib.otls_dtls_server_connection_new_for_peer, config._h,
+                       peer_address.encode())
+        super().__init__(ptr)
 
     @property
     def server_name(self):
@@ -1328,17 +1503,69 @@ class _Quic(_Handle):
     def info(self):
         return ConnectionInfo._from(_lib.otls_quic_tls_get_info, self._h)
 
+    def export_keying_material(self, label, length, context=None):
+        return _export(_lib.otls_quic_tls_export_keying_material, self._h,
+                       label, length, context)
+
+    def take_session(self):
+        """Oldest session received (client, after the handshake), or None."""
+        return _take_session(_lib.otls_quic_tls_take_session, self._h)
+
 
 class QuicTlsClient(_Quic):
-    def __init__(self, config: ClientConfig, server_name: str, transport_parameters):
-        super().__init__(_new(_lib.otls_quic_tls_client_new, config._h,
-                              server_name.encode(), *_bytes(transport_parameters)))
+    def __init__(self, config: ClientConfig, server_name: str, transport_parameters,
+                 session: Optional[Session] = None):
+        """`session`: resume it (spent by the call); with early data enabled
+        and allowed, keys(LEVEL_ZERO_RTT) gives the 0-RTT write secret."""
+        self._config = config
+        if session is None:
+            ptr = _new(_lib.otls_quic_tls_client_new, config._h,
+                       server_name.encode(), *_bytes(transport_parameters))
+        else:
+            ptr = _new(_lib.otls_quic_tls_client_resume, config._h, server_name.encode(),
+                       *_bytes(transport_parameters), session._h)
+        super().__init__(ptr)
+
+
+def _responder_callback(responder):
+    """C responder calling `responder(client) -> bytes or None`;
+    exceptions refuse the parameters (and are printed)."""
+    def call(_user, client, client_len, out, out_cap, out_len):
+        try:
+            answer = responder(ctypes.string_at(client, client_len) if client_len else b"")
+            if answer is None:
+                return 1
+            answer = bytes(answer)
+            if len(answer) > out_cap:
+                return 1
+            ctypes.memmove(out, answer, len(answer))
+            out_len[0] = len(answer)
+            return 0
+        except Exception:  # noqa: BLE001 - never unwind into C
+            import traceback
+            traceback.print_exc()
+            return 1
+    return _TP_CB(call)
 
 
 class QuicTlsServer(_Quic):
-    def __init__(self, config: ServerConfig, transport_parameters):
-        super().__init__(_new(_lib.otls_quic_tls_server_new, config._h,
-                              *_bytes(transport_parameters)))
+    def __init__(self, config: ServerConfig, transport_parameters=None,
+                 responder: Optional[Callable[[bytes], Optional[bytes]]] = None,
+                 zero_rtt_context=b""):
+        """Fixed `transport_parameters`, or `responder(client_parameters)`
+        returning the server's (None refuses them: handshake failure,
+        CRYPTO_ERROR 0x12f), with `zero_rtt_context` remembered by tickets
+        (0-RTT accepted only with the same context)."""
+        self._config = config
+        if responder is None:
+            ptr = _new(_lib.otls_quic_tls_server_new, config._h,
+                       *_bytes(transport_parameters or b""))
+            self._responder = None
+        else:
+            self._responder = _responder_callback(responder)
+            ptr = _new(_lib.otls_quic_tls_server_new_with_responder, config._h,
+                       *_bytes(zero_rtt_context), self._responder, None)
+        super().__init__(ptr)
 
     @property
     def server_name(self):

@@ -994,3 +994,302 @@ mod diagnostics {
         assert_eq!(ss.lock().unwrap().len(), 1);
     }
 }
+
+// ----- DTLS server start: forged first datagrams do not pin the object -----
+
+/// Garbage, stray records and a lone non-ClientHello handshake record
+/// before the real ClientHello are ignored: the client then connects.
+#[test]
+fn dtls_server_ignores_garbage_before_client_hello() {
+    let ca = Ca::new("DTLS CA");
+    let cc = client_config(&ca, ProtocolVersions::Tls13Only);
+    let sc = server_config(&ca, ProtocolVersions::Tls13Only);
+    let now = Instant::now();
+    let mut s = DtlsServerConnection::new(&sc);
+    for junk in [
+        &b""[..],
+        &[0u8; 40][..],
+        &[0x17, 0xfe, 0xfd, 0, 1, 0, 0, 0, 0, 0, 1, 0, 2, 1, 2][..],
+        // Handshake record, epoch 0, ServerHello type.
+        &[22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2][..],
+    ] {
+        s.read_datagram(now, junk).unwrap();
+        assert!(s.take_datagrams(now).is_empty());
+        assert!(!s.hello_accepted());
+    }
+    let c = DtlsClientConnection::new(&cc, HOST, now).unwrap();
+    let mut net = Net::new(c, s, now);
+    net.run(10);
+    assert!(net.established(), "{:?} {:?}", net.ec, net.es);
+}
+
+/// A spoofed DTLS 1.2 ClientHello (no cookie) does not pin a server that
+/// also accepts DTLS 1.2: it only gets a stateless HelloVerifyRequest, and
+/// the real DTLS 1.3 client then connects with DTLS 1.3.
+#[test]
+fn dtls_spoofed_dtls12_hello_does_not_pin_the_version() {
+    let ca = Ca::new("DTLS CA");
+    let both = ProtocolVersions::Tls13AndHardenedTls12;
+    let cc = client_config(&ca, both);
+    let sc = server_config(&ca, both);
+    let now = Instant::now();
+    let mut s = DtlsServerConnection::for_peer(&sc, "192.0.2.7:5684".parse().unwrap());
+    let mut spoofer = DtlsClientConnection::new_hardened_dtls12(&cc, HOST, now).unwrap();
+    for d in spoofer.take_datagrams(now) {
+        s.read_datagram(now, &d).unwrap();
+    }
+    assert!(!s.hello_accepted());
+    // The HelloVerifyRequest goes to the (spoofed) address; no state kept.
+    assert!(!s.take_datagrams(now).is_empty());
+    assert!(s.next_timeout().is_none());
+    let c = DtlsClientConnection::new(&cc, HOST, now).unwrap();
+    let mut net = Net::new(c, s, now);
+    net.run(10);
+    assert!(net.established(), "{:?} {:?}", net.ec, net.es);
+    assert_eq!(net.s.protocol_version(), Some(ProtocolVersion::Dtls13));
+}
+
+/// Same with a real DTLS 1.2 client after the spoofed DTLS 1.2 hello: the
+/// cookie exchange restarts statelessly and the client connects.
+#[test]
+fn dtls_spoofed_dtls12_hello_then_real_dtls12_client() {
+    let ca = Ca::new("DTLS CA");
+    let both = ProtocolVersions::Tls13AndHardenedTls12;
+    let cc = client_config(&ca, both);
+    let sc = server_config(&ca, both);
+    let now = Instant::now();
+    let mut s = DtlsServerConnection::new(&sc);
+    let mut spoofer = DtlsClientConnection::new_hardened_dtls12(&cc, HOST, now).unwrap();
+    for d in spoofer.take_datagrams(now) {
+        s.read_datagram(now, &d).unwrap();
+    }
+    let _ = s.take_datagrams(now);
+    let c = DtlsClientConnection::new_hardened_dtls12(&cc, HOST, now).unwrap();
+    let mut net = Net::new(c, s, now);
+    net.run(10);
+    assert!(net.established(), "{:?} {:?}", net.ec, net.es);
+    assert_eq!(net.s.protocol_version(), Some(ProtocolVersion::Dtls12));
+}
+
+/// A spoofed DTLS 1.3 ClientHello first, then the real client: the real
+/// client connects (a fresh hello replaces the pending pre-cookie state).
+#[test]
+fn dtls_spoofed_dtls13_hello_then_real_client() {
+    let ca = Ca::new("DTLS CA");
+    let cc = client_config(&ca, ProtocolVersions::Tls13Only);
+    let sc = server_config(&ca, ProtocolVersions::Tls13Only);
+    let now = Instant::now();
+    let mut s = DtlsServerConnection::new(&sc);
+    let mut spoofer = DtlsClientConnection::new(&cc, HOST, now).unwrap();
+    for d in spoofer.take_datagrams(now) {
+        s.read_datagram(now, &d).unwrap();
+    }
+    let _ = s.take_datagrams(now);
+    assert!(!s.hello_accepted());
+    let c = DtlsClientConnection::new(&cc, HOST, now).unwrap();
+    let mut net = Net::new(c, s, now);
+    net.run(10);
+    assert!(net.established(), "{:?} {:?}", net.ec, net.es);
+}
+
+/// DTLS settings: datagram size and retransmission timer within bounds,
+/// refused outside them.
+#[test]
+fn dtls_settings_bounds_and_effect() {
+    let ca = Ca::new("DTLS CA");
+    let refused = |b: opentls::ClientConfigBuilder| {
+        assert_eq!(b.build().unwrap_err().kind(), ErrorKind::Config);
+    };
+    let base = || ClientConfig::builder().trust_anchors(ca.anchors());
+    refused(base().dtls_max_datagram_size(255));
+    refused(base().dtls_max_datagram_size(16_385));
+    refused(base().dtls_retransmission_timeout(Duration::from_millis(99), Duration::from_secs(1)));
+    refused(base().dtls_retransmission_timeout(Duration::from_secs(11), Duration::from_secs(20)));
+    refused(base().dtls_retransmission_timeout(Duration::from_secs(2), Duration::from_secs(1)));
+    refused(base().dtls_retransmission_timeout(Duration::from_secs(1), Duration::from_secs(121)));
+    assert_eq!(
+        ServerConfig::builder(ca.server())
+            .dtls_max_datagram_size(100)
+            .build()
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Config
+    );
+    // Small datagrams and a short first delay: the handshake still
+    // completes, every datagram fits, and the first retransmission is due
+    // after 200 ms.
+    let cc = ClientConfig::builder()
+        .trust_anchors(ca.anchors())
+        .alpn_protocols(["coap"])
+        .dtls_max_datagram_size(512)
+        .dtls_retransmission_timeout(Duration::from_millis(200), Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let sc = ServerConfig::builder(ca.server())
+        .alpn_protocols(["coap"])
+        .dtls_max_datagram_size(512)
+        .build()
+        .unwrap();
+    let now = Instant::now();
+    let mut c = DtlsClientConnection::new(&cc, HOST, now).unwrap();
+    let first = c.take_datagrams(now);
+    assert!(first.len() > 1 && first.iter().all(|d| d.len() <= 512));
+    assert_eq!(c.next_timeout(), Some(now + Duration::from_millis(200)));
+    let mut s = DtlsServerConnection::new(&sc);
+    for d in &first {
+        s.read_datagram(now, d).unwrap();
+    }
+    let mut net = Net::new(c, s, now);
+    net.run(10);
+    assert!(net.established(), "{:?} {:?}", net.ec, net.es);
+}
+
+// ----- QUIC: 0-RTT and transport parameters chosen on receipt -----
+
+fn quic_early_configs(ca: &Ca) -> (ClientConfig, ServerConfig) {
+    let cc = ClientConfig::builder()
+        .trust_anchors(ca.anchors())
+        .alpn_protocols(["h3"])
+        .enable_early_data()
+        .build()
+        .unwrap();
+    let sc = ServerConfig::builder(ca.server())
+        .alpn_protocols(["h3"])
+        .early_data(16_384)
+        .build()
+        .unwrap();
+    (cc, sc)
+}
+
+/// 0-RTT through the façade: equal secrets on both sides when the server's
+/// transport parameters are unchanged, refused when they changed.
+#[test]
+fn quic_zero_rtt() {
+    use opentls::EarlyDataStatus;
+    let ca = Ca::new("QUIC CA");
+    let (cc, sc) = quic_early_configs(&ca);
+    let mut c = QuicTlsClient::new(&cc, HOST, CTP).unwrap();
+    let mut s = QuicTlsServer::new(&sc, STP).unwrap();
+    assert!(c.keys(EncryptionLevel::ZeroRtt).is_none());
+    let (mut ck, mut sk) = (Collected::default(), Collected::default());
+    let (rc, rs) = quic_pump(&mut c, &mut s, &mut ck, &mut sk);
+    rc.unwrap();
+    rs.unwrap();
+    let mut sessions = c.take_sessions();
+    assert!(sessions.len() >= 2);
+    assert_eq!(sessions[0].quic_transport_parameters(), Some(STP));
+    // No handshake data at the 0-RTT level.
+    assert_eq!(
+        s.read_handshake(EncryptionLevel::ZeroRtt, b"x")
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+
+    for (stp, accepted) in [(STP, true), (&b"\x03\x02\x45\xc1"[..], false)] {
+        let mut c = QuicTlsClient::resume(&cc, HOST, CTP, sessions.pop().unwrap()).unwrap();
+        let ck0 = c.keys(EncryptionLevel::ZeroRtt).expect("0-RTT offered");
+        assert!(ck0.write_secret().is_some() && ck0.read_secret().is_none());
+        assert_eq!(ck0.level(), EncryptionLevel::ZeroRtt);
+        assert!(c.keys(EncryptionLevel::ZeroRtt).is_none());
+        let mut s = QuicTlsServer::new(&sc, stp).unwrap();
+        let (mut ck, mut sk) = (Collected::default(), Collected::default());
+        let (rc, rs) = quic_pump(&mut c, &mut s, &mut ck, &mut sk);
+        rc.unwrap();
+        rs.unwrap();
+        assert!(c.is_resumed());
+        let sk0 = s.keys(EncryptionLevel::ZeroRtt);
+        if accepted {
+            assert_eq!(c.info().early_data_status(), EarlyDataStatus::Accepted);
+            let sk0 = sk0.unwrap();
+            assert!(sk0.write_secret().is_none());
+            assert_eq!(sk0.read_secret(), ck0.write_secret());
+            assert_eq!(sk0.cipher_suite(), ck0.cipher_suite());
+        } else {
+            assert_eq!(c.info().early_data_status(), EarlyDataStatus::Rejected);
+            assert!(sk0.is_none());
+        }
+    }
+    // Without early data in the client configuration: no 0-RTT offered.
+    let (plain, _) = quic_configs(&ca, &["h3"], &["h3"]);
+    let mut c = QuicTlsClient::new(&cc, HOST, CTP).unwrap();
+    let mut s = QuicTlsServer::new(&sc, STP).unwrap();
+    let (mut ck, mut sk) = (Collected::default(), Collected::default());
+    let _ = quic_pump(&mut c, &mut s, &mut ck, &mut sk);
+    let session = c.take_sessions().remove(0);
+    let mut c = QuicTlsClient::resume(&plain, HOST, CTP, session).unwrap();
+    assert!(c.keys(EncryptionLevel::ZeroRtt).is_none());
+}
+
+/// Server transport parameters chosen from the client's; refusal by the
+/// application; 0-RTT context of a responder server.
+#[test]
+fn quic_transport_parameters_responder() {
+    let ca = Ca::new("QUIC CA");
+    let (cc, sc) = quic_early_configs(&ca);
+    let echo = |client: &[u8]| -> Option<Vec<u8>> {
+        (client.first() != Some(&0xff)).then(|| [STP, client].concat())
+    };
+    let mut c = QuicTlsClient::new(&cc, HOST, CTP).unwrap();
+    let mut s = QuicTlsServer::with_responder(&sc, b"limits-v1", echo).unwrap();
+    assert!(s.local_transport_parameters().is_empty());
+    let (mut ck, mut sk) = (Collected::default(), Collected::default());
+    let (rc, rs) = quic_pump(&mut c, &mut s, &mut ck, &mut sk);
+    rc.unwrap();
+    rs.unwrap();
+    let expected = [STP, CTP].concat();
+    assert_eq!(s.local_transport_parameters(), &expected[..]);
+    assert_eq!(c.peer_transport_parameters(), Some(&expected[..]));
+    // 0-RTT accepted by a responder server with the same context only.
+    let mut sessions = c.take_sessions();
+    for (context, accepted) in [(&b"limits-v1"[..], true), (&b"limits-v2"[..], false)] {
+        let mut c = QuicTlsClient::resume(&cc, HOST, CTP, sessions.pop().unwrap()).unwrap();
+        let mut s = QuicTlsServer::with_responder(&sc, context, echo).unwrap();
+        let (mut ck, mut sk) = (Collected::default(), Collected::default());
+        let (rc, rs) = quic_pump(&mut c, &mut s, &mut ck, &mut sk);
+        rc.unwrap();
+        rs.unwrap();
+        assert_eq!(s.keys(EncryptionLevel::ZeroRtt).is_some(), accepted);
+    }
+    // Refusal: illegal_parameter (47), CRYPTO_ERROR 0x012f.
+    let mut c = QuicTlsClient::new(&cc, HOST, b"\xff\x00").unwrap();
+    let mut s = QuicTlsServer::with_responder(&sc, b"", echo).unwrap();
+    let (mut ck, mut sk) = (Collected::default(), Collected::default());
+    let (_, rs) = quic_pump(&mut c, &mut s, &mut ck, &mut sk);
+    assert!(rs.is_err());
+    assert_eq!(s.crypto_error_code(), Some(0x0100 + 47));
+    // Context too long.
+    assert_eq!(
+        QuicTlsServer::with_responder(&sc, &[0u8; 4097], echo)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+}
+
+/// A server bound to its peer's address with small datagrams on both
+/// sides (fragmented ClientHello) completes the handshake.
+#[test]
+fn dtls_for_peer_with_small_datagrams() {
+    let ca = Ca::new("DTLS CA");
+    let cc = ClientConfig::builder()
+        .trust_anchors(ca.anchors())
+        .alpn_protocols(["coap"])
+        .dtls_max_datagram_size(600)
+        .build()
+        .unwrap();
+    let sc = ServerConfig::builder(ca.server())
+        .alpn_protocols(["coap"])
+        .dtls_max_datagram_size(600)
+        .build()
+        .unwrap();
+    let now = Instant::now();
+    let c = DtlsClientConnection::new(&cc, HOST, now).unwrap();
+    let mut s = DtlsServerConnection::for_peer(&sc, "[2001:db8::1]:5684".parse().unwrap());
+    s.read_datagram(now, b"garbage").unwrap();
+    let mut net = Net::new(c, s, now);
+    // With fragmented flights the core may need a retransmission timer
+    // to finish (run fires them).
+    net.run(10);
+    assert!(net.established(), "{:?} {:?}", net.ec, net.es);
+}

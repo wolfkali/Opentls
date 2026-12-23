@@ -131,7 +131,9 @@ profile), `sign`. `otls_public_key`: `from_pem`, `from_der`, `to_pem`,
 envelope (`docs/specs/envelope.md`): `verify` returns `OTLS_OK` only for a
 valid one, `OTLS_ERR_BAD_SIGNATURE` when it does not verify (other data,
 other key, other algorithm), `OTLS_ERR_INVALID_INPUT` when the bytes are not
-a signature envelope.
+a signature envelope. Key pairs imported from PKCS#8 also cover the twelve
+SLH-DSA sets (FIPS 205; `envelope.md` §3), which no profile generates
+(`profile` returns `OTLS_PROFILE_UNKNOWN`).
 
 ### 6.2 Encryption at rest and passwords (API block 2)
 
@@ -153,7 +155,8 @@ comparison).
   `OTLS_PURPOSE_SERVER` 1 with a host name or IP address (RFC 9525),
   `OTLS_PURPOSE_CLIENT` 2 and `OTLS_PURPOSE_ANY` 3 with `server_name` NULL;
   refusal: `OTLS_ERR_CERTIFICATE` with its `OTLS_CERT_*` reason. Result:
-  `otls_verified_chain` (`len`, `get`: end entity first, anchor last).
+  `otls_verified_chain` (`len`, `get`: end entity first, anchor last;
+  `end_entity`, `anchor`: new `otls_certificate` copies).
 - `otls_csr_builder`: `new`, `set_common_name`, `set_organization`,
   `set_country`, `add_dns_name`, `add_ip_address` (text form), `add_email`,
   `build(key)` (builder stays usable). `otls_certificate_request`:
@@ -184,7 +187,13 @@ with a trust store, or `set_client_auth_shared` with a shared store),
 shared trust store for the server chain (`set_shared_trust_store`), audit
 hook (§7.1), session tickets, security profile
 (`OTLS_PROFILE_STANDARD` 0, `POST_QUANTUM_HYBRID` 1, `SOVEREIGN_PQC` 2). A
-combination that cannot be met is refused by `*_build` with
+DTLS settings on both builders: `set_dtls_max_datagram_size(bytes)` (256 to
+16384, default 1200) and `set_dtls_retransmission_timeout(initial_ms,
+max_ms)` (initial 100 ms to 10 s, max from initial to 120 s; default 1 s
+doubling to 60 s). Early data: `otls_client_config_builder_enable_early_data`
+(offered on resumption; QUIC 0-RTT keys, §10.2) and
+`otls_server_config_builder_set_early_data(max_bytes)` (0 refused). A
+combination that cannot be met, or a setting out of range, is refused by `*_build` with
 `OTLS_ERR_CONFIG`; a peer that cannot meet the profile fails the handshake
 with `OTLS_ERR_POLICY`. There is no setting that relaxes verification.
 
@@ -212,6 +221,13 @@ send. `send` / `recv` carry application data after the handshake; `close`
 queues `close_notify`. State: `is_handshaking`, `wants_write`,
 `pending_plaintext`, `peer_has_closed`, `server_name` (server side).
 Negotiated parameters: `otls_connection_get_info` (§11).
+After the handshake: `otls_connection_export_keying_material(c, label,
+label_len, context, context_len, out_len, &out)` (RFC 8446 §7.5: `context`
+NULL for none, which differs from an empty context; `out_len` 1 to 16384;
+the buffer is wiped when freed), `otls_connection_key_update(c,
+request_peer)` (TLS 1.3; send the result with `take_tls`). Both are
+refused before the end of the handshake (`OTLS_ERR_INVALID_INPUT`).
+Sessions: §10.3.
 
 ## 9. Blocking stream over a file descriptor
 
@@ -222,7 +238,10 @@ connected, blocking descriptor; `otls_stream_read` (0 bytes: clean close),
 library only reads and writes it, never closes it (not even in
 `otls_stream_free`), and the caller must keep it open until
 `otls_stream_free`. `EINTR` is retried; a non-blocking descriptor gives
-`OTLS_ERR_IO` on `EAGAIN`.
+`OTLS_ERR_IO` on `EAGAIN`. `otls_stream_export_keying_material` as in §8;
+`otls_stream_connect_fd_resume(config, server_name, fd, session, &out)` and
+`otls_stream_take_session` (§10.3; tickets arrive with the data, so take
+the session after a first read).
 
 ## 10. DTLS and TLS for QUIC (API block 3)
 
@@ -230,7 +249,14 @@ library only reads and writes it, never closes it (not even in
 
 `otls_dtls_connection`, either side: `otls_dtls_client_connection_new`
 (DTLS 1.3), `_new_hardened_dtls12` (needs a configuration allowing TLS 1.2),
-`otls_dtls_server_connection_new` (cookie always demanded). **Time**: each
+`otls_dtls_server_connection_new` (cookie always demanded),
+`otls_dtls_server_connection_new_for_peer(config, peer_address, &out)`
+(`"192.0.2.1:5684"`, `"[2001:db8::1]:5684"`; anything else
+`OTLS_ERR_INVALID_INPUT`): the DTLS 1.2 cookie is bound to that address, so
+one server object per client address is expected. Before a hello is
+accepted with its cookie, a server ignores datagrams that are not a
+`ClientHello` and is not pinned by a spoofed one (`opentls-api.md` §6.3
+item 24). **Time**: each
 connection records a monotonic origin when it is created; every `now_ms`
 argument and the deadline returned by `next_timeout` are milliseconds since
 that origin, read from the application's monotonic clock
@@ -239,21 +265,64 @@ differences). `read_datagram(now_ms, data)`, `take_datagram(now_ms)` (one
 datagram per call, NULL when none: call until NULL), `handle_timeout(now_ms)`
 when `next_timeout` (with `present`) is reached, `send`, `recv` (NULL when
 none), `close`, `is_handshaking`, `is_established`, `is_closed`,
-`peer_has_closed`, `server_name` (server only), `get_info`.
+`peer_has_closed`, `server_name` (server only), `get_info`,
+`export_keying_material` (as §8), `key_update(request_peer)` (DTLS 1.3;
+new keys once the peer acknowledges; a second update before that is
+`OTLS_ERR_INVALID_INPUT`), resumption (§10.3).
 
 ### 10.2 TLS for an external QUIC stack (RFC 9001)
 
 `otls_quic_tls_client_new(config, server_name, transport_parameters)` (the
 configuration needs ALPN, else `OTLS_ERR_INVALID_INPUT`),
 `otls_quic_tls_server_new(config, transport_parameters)`. Levels:
-`OTLS_LEVEL_INITIAL` 0, `HANDSHAKE` 1, `ONE_RTT` 2. `read_handshake(level,
+`OTLS_LEVEL_INITIAL` 0, `HANDSHAKE` 1, `ONE_RTT` 2, `ZERO_RTT` 3 (keys
+only: `read_handshake` refuses it). `read_handshake(level,
 data)` for CRYPTO frame contents, `write_handshake(&level, &out)` (NULL when
 nothing is pending), `keys(level)` → `otls_quic_keys` or NULL (`level`,
 `cipher_suite`, `write_secret`, `read_secret`: secret buffers, NULL when a
 direction has none; freed with the secrets wiped), `local_` /
 `peer_transport_parameters` (NULL before they arrive),
 `crypto_error_code` (with `present`) to close the QUIC connection after a
-failure, `is_handshaking`, `server_name` (server only), `get_info`.
+failure, `is_handshaking`, `server_name` (server only), `get_info`,
+`export_keying_material` (as §8).
+
+0-RTT (RFC 9001 §4.6): client configuration with `enable_early_data`,
+server configuration with `set_early_data`, client created by
+`otls_quic_tls_client_resume(config, server_name, transport_parameters,
+transport_parameters_len, session, &out)`: `keys(OTLS_LEVEL_ZERO_RTT)` gives
+the client's write secret at once and, once 0-RTT is accepted, the server's
+read secret; the outcome is in `otls_connection_info_early_data_status`.
+The server accepts 0-RTT only when its 0-RTT context equals the one the
+ticket remembers: its transport parameters, or the context given to
+`otls_quic_tls_server_new_with_responder(config, zero_rtt_context, len,
+callback, user, &out)`. That constructor chooses the server transport
+parameters after seeing the client's: `int callback(void *user, const
+uint8_t *client, size_t client_len, uint8_t *out, size_t out_cap, size_t
+*out_len)` writes at most `out_cap` (`OTLS_QUIC_MAX_TRANSPORT_PARAMETERS`,
+4096) bytes and returns 0, or returns non-zero to refuse (handshake failure,
+`crypto_error_code` 0x12f). It is called on the thread that drives the
+connection, under the panic guard, and must not unwind into the library;
+`user` must stay valid while the connection exists. A NULL callback is
+`OTLS_ERR_NULL_POINTER`, a context above 4096 bytes
+`OTLS_ERR_INVALID_INPUT`.
+
+### 10.3 Resumable sessions
+
+`otls_session` is an opaque client session (a secret: wiped by
+`otls_session_free`); it cannot be serialised (the Rust API offers no
+serialisation). Taken with `otls_connection_take_session`,
+`otls_stream_take_session`, `otls_dtls_connection_take_session`,
+`otls_quic_tls_take_session`: the oldest session received and not taken
+yet, or NULL (always NULL on a server). Read with
+`otls_session_server_name`, `otls_session_is_valid` (still within its
+lifetime), `otls_session_quic_transport_parameters` (NULL for TLS and DTLS
+sessions). Used by `otls_client_connection_resume`,
+`otls_stream_connect_fd_resume`, `otls_dtls_client_connection_resume` and
+`otls_quic_tls_client_resume` (same arguments as the `_new` functions plus
+the session). Single use: every argument is checked first, then the session
+is spent even if the new connection fails; a spent session is refused
+(`OTLS_ERR_INVALID_INPUT`) and must still be freed. Resumption falls back to
+a full handshake when the server no longer accepts the ticket.
 
 ## 11. Diagnostics
 
@@ -275,14 +344,15 @@ end of the handshake, it holds what is known so far. Names of the codes:
 
 | Handle | Rule |
 | :--- | :--- |
+| `otls_session` | one thread at a time; may move between threads |
 | `otls_client_config`, `otls_server_config`, `otls_certificate`, `otls_identity`, `otls_connection_info`, `otls_key_pair`, `otls_public_key`, `otls_sealing_key`, `otls_certificate_chain`, `otls_verified_chain`, `otls_certificate_request`, `otls_crl`, `otls_ocsp_response`, `otls_quic_keys` | immutable: any number of threads at once |
 | `otls_shared_trust_store` | any number of threads, `replace` included |
 | `otls_trust_store` | concurrent reads; `otls_trust_store_add_*` needs exclusive access |
 | builders, `otls_connection`, `otls_stream`, `otls_dtls_connection`, `otls_quic_tls`, `otls_buffer` | one thread at a time; may move between threads |
 | last error | per thread |
 
-The audit hook (§7.1) is the only callback; it may run on any thread that
-drives a connection. The TLS transport callbacks allowed by §1.34 are not
+The audit hook (§7.1) and the QUIC transport parameters responder (§10.2)
+are the only callbacks; they run on the thread that drives the connection. The TLS transport callbacks allowed by §1.34 are not
 exposed.
 
 ## 13. Versioning and ABI stability
@@ -335,7 +405,13 @@ exposed.
   SAN, CSR, CRL and OCSP revocation including stale and unrelated data
   (`test_pki.c`); DTLS with a lost flight and the retransmission timer, the
   audit hook, shared trust store replacement, QUIC secrets, transport
-  parameters and error paths (`test_dtls_quic.c`). The test PKI adds a CRL
+  parameters and error paths (`test_dtls_quic.c`); exporters (equal on
+  both sides, refused before the handshake, bad lengths), key updates,
+  resumption and spent sessions for TLS, streams, DTLS and QUIC, DTLS
+  settings out of range and 600-byte datagrams, `new_for_peer` with bad
+  addresses and garbage before the hello, QUIC 0-RTT accepted and rejected,
+  the responder (answer, refusal with 0x12f, NULL callback, oversized
+  context), verified chain end entity and anchor (`test_sessions.c`). The test PKI adds a CRL
   revoking the client certificate and an OCSP response for the server.
 - Python tests (`bindings/python/tests/test_opentls.py`, `python3 -I`):
   the same scenarios through the `ctypes` binding.
@@ -360,11 +436,22 @@ handles are freed when the Python object is collected or by `close()` /
 `PublicKey`, `SealingKey`, `CertificateChain`, `VerifiedChain`,
 `CsrBuilder`, `CertificateRequest`, `Crl`, `OcspResponse`,
 `DtlsClientConnection`, `DtlsServerConnection`, `QuicTlsClient`,
-`QuicTlsServer`, `QuicKeys`, and the functions `envelope_kind`,
+`QuicTlsServer`, `QuicKeys`, `Session`, and the functions `envelope_kind`,
 `password_hash`, `password_verify`, `revocation_check`,
 `protocol_version_name`, `cipher_suite_name`, `key_exchange_group_name`.
 `audit_hook=` on `ClientConfig` / `ServerConfig` takes a Python callable
 receiving a `ConnectionInfo` (its exceptions are printed and ignored).
+Also: `dtls_max_datagram_size=`, `dtls_retransmission_timeout=(initial_ms,
+max_ms)` and `early_data=` (client: bool, server: maximum bytes) on the
+configurations; `export_keying_material(label, length, context=None)` and
+`take_session()` on every connection and stream; `key_update()` on TLS and
+DTLS connections; `session=` on `ClientConnection`,
+`DtlsClientConnection`, `QuicTlsClient` and `TlsStream.connect`;
+`DtlsServerConnection(config, peer_address=...)`;
+`QuicTlsServer(config, responder=callable, zero_rtt_context=...)` (the
+callable gets the client parameters and returns the server's, or None to
+refuse; an exception refuses); `VerifiedChain.end_entity` / `anchor`;
+`LEVEL_ZERO_RTT`.
 Secrets returned to Python (opened plaintext, QUIC secrets) are `bytes`
 copies: the library wipes its own buffer, Python cannot wipe `bytes`. The library is found through
 `$OPENTLS_LIBRARY`, then the packaged layout

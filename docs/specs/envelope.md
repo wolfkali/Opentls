@@ -67,11 +67,29 @@ Maximum size of an envelope: 2³⁰ + 64 bytes (sealed data of 1 GiB).
 | `0x0106` | signature | ML-DSA-65 (idem) | 3309 |
 | `0x0107` | signature | ML-DSA-87 (idem) | 4627 |
 | `0x0108` | signature | RSASSA-PSS, SHA-256, MGF1-SHA-256, 32-byte salt (key ≥ 2048 bits) | 256 to 1024 |
+| `0x0109` | signature | SLH-DSA-SHA2-128s (FIPS 205, pure, empty context, hedged) | 7856 |
+| `0x010A` | signature | SLH-DSA-SHA2-128f (idem) | 17088 |
+| `0x010B` | signature | SLH-DSA-SHA2-192s (idem) | 16224 |
+| `0x010C` | signature | SLH-DSA-SHA2-192f (idem) | 35664 |
+| `0x010D` | signature | SLH-DSA-SHA2-256s (idem) | 29792 |
+| `0x010E` | signature | SLH-DSA-SHA2-256f (idem) | 49856 |
+| `0x010F` | signature | SLH-DSA-SHAKE-128s (idem) | 7856 |
+| `0x0110` | signature | SLH-DSA-SHAKE-128f (idem) | 17088 |
+| `0x0111` | signature | SLH-DSA-SHAKE-192s (idem) | 16224 |
+| `0x0112` | signature | SLH-DSA-SHAKE-192f (idem) | 35664 |
+| `0x0113` | signature | SLH-DSA-SHAKE-256s (idem) | 29792 |
+| `0x0114` | signature | SLH-DSA-SHAKE-256f (idem) | 49856 |
 | `0x0201` | password hash | Argon2id (RFC 9106) | as §2 |
 | `0x0301` | protected key | Argon2id, then AES-256-GCM-SIV | as §2 |
 
 A code is valid only with its kind. New algorithms receive new codes;
 a code is never reused nor redefined.
+
+The twelve SLH-DSA parameter sets (codes `0x0109` to `0x0114`) are
+signature algorithms of `Signer` / `Verifier` only: a key pair is imported
+(PKCS#8 / SPKI), none of them belongs to a security profile, so
+`KeyPair::generate` never produces one. Their signature lengths are fixed
+by FIPS 205 Table 2.
 
 ## 4. Parsing rules
 
@@ -136,7 +154,11 @@ hash and a protected key with fixed salts, nonce and the minimum
 parameters; the ids of `PasswordKdf` keys with the minimum, `Standard` and
 `SovereignPqc` parameters), `sign.rs`
 (ECDSA P-256 with RFC 6979 §A.2.5 and Ed25519 with RFC 8032 §7.1 test 1,
-inside version-1 signature envelopes), `envelope.rs` (layout and each
+inside version-1 signature envelopes; SLH-DSA: the six "f" sets sign and
+verify, refuse wrong data, a changed signature and a truncated envelope, and
+are refused by a verifier of another set; the six "s" sets in an ignored
+test, `cargo test -p opentls --release --lib -- --ignored
+slh_dsa_small_sets`), `envelope.rs` (registry codes and SLH-DSA lengths, layout and each
 refusal of §4: magic, version, kind, algorithm, kind / algorithm mismatch,
 length, Argon2id parameters, salt, truncation, trailing bytes). Fuzz target
 `opentls-envelope` (`fuzz/fuzz_targets/opentls_envelope.rs`, seeds from

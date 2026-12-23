@@ -1033,6 +1033,14 @@ macro_rules! connection_api {
                 self.core.quic.as_ref()?.peer_params.as_deref()
             }
 
+            /// QUIC: the local transport parameters (extension 0x39): those
+            /// given at creation, or those chosen by the server's
+            /// `TransportParametersResponder` once the client's arrived.
+            #[must_use]
+            pub fn quic_local_transport_parameters(&self) -> Option<&[u8]> {
+                Some(self.core.quic.as_ref()?.local_params.as_slice())
+            }
+
             /// QUIC: alert of the fatal error, for the `CRYPTO_ERROR` code
             /// of the `CONNECTION_CLOSE` frame
             /// ([`crate::quic::tls::crypto_error_code`]).

@@ -77,6 +77,14 @@ impl Session {
     pub fn is_valid(&self) -> bool {
         self.inner.is_valid_at(tls_proto::ticket::system_clock())
     }
+
+    /// QUIC sessions: the server's transport parameters of the original
+    /// connection (encoded by its QUIC stack), whose limits the client must
+    /// apply to 0-RTT (RFC 9000 §7.4.1); `None` for TLS and DTLS sessions.
+    #[must_use]
+    pub fn quic_transport_parameters(&self) -> Option<&[u8]> {
+        self.inner.quic_transport_parameters()
+    }
 }
 
 /// Outcome of early data (0-RTT).

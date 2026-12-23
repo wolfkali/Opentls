@@ -16,7 +16,7 @@ use std::os::fd::{FromRawFd, RawFd};
 
 /// Read / write over a descriptor that this library does not own: the
 /// `File` is never dropped, so the descriptor is never closed.
-struct BorrowedFdIo {
+pub(crate) struct BorrowedFdIo {
     /// The caller's descriptor.
     file: ManuallyDrop<File>,
 }
@@ -28,7 +28,7 @@ impl BorrowedFdIo {
     ///
     /// `fd` must be an open descriptor that stays open, and is not closed
     /// nor reused by the caller, for the lifetime of the returned value.
-    unsafe fn new(fd: RawFd) -> Result<Self, Failure> {
+    pub(crate) unsafe fn new(fd: RawFd) -> Result<Self, Failure> {
         if fd < 0 {
             return Err(Failure::invalid("fd", "negative file descriptor"));
         }
@@ -62,7 +62,9 @@ impl Write for BorrowedFdIo {
 /// Opaque `otls_stream`: blocking TLS stream over a borrowed descriptor.
 pub struct OtlsStream {
     /// Stream of the native API.
-    inner: opentls::TlsStream<BorrowedFdIo>,
+    pub(crate) inner: opentls::TlsStream<BorrowedFdIo>,
+    /// Sessions received and not taken yet (client side).
+    pub(crate) sessions: std::collections::VecDeque<opentls::Session>,
 }
 
 impl core::fmt::Debug for OtlsStream {
@@ -96,7 +98,12 @@ pub unsafe extern "C" fn otls_stream_connect_fd(
         let io = unsafe { BorrowedFdIo::new(fd) }?;
         let inner = opentls::TlsStream::connect(&config.inner, name, io)?;
         // SAFETY: `out` writable for one pointer (contract).
-        unsafe { out.set_handle(OtlsStream { inner }) };
+        unsafe {
+            out.set_handle(OtlsStream {
+                inner,
+                sessions: std::collections::VecDeque::new(),
+            });
+        };
         Ok(())
     })
 }
@@ -122,7 +129,12 @@ pub unsafe extern "C" fn otls_stream_accept_fd(
         let io = unsafe { BorrowedFdIo::new(fd) }?;
         let inner = opentls::TlsStream::accept(&config.inner, io)?;
         // SAFETY: `out` writable for one pointer (contract).
-        unsafe { out.set_handle(OtlsStream { inner }) };
+        unsafe {
+            out.set_handle(OtlsStream {
+                inner,
+                sessions: std::collections::VecDeque::new(),
+            });
+        };
         Ok(())
     })
 }

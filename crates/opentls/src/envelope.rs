@@ -12,6 +12,7 @@
 
 use crate::error::{Error, Result};
 use core::ops::RangeInclusive;
+use crypto_core::pqc::SlhDsaParams;
 
 /// Magic bytes ("OTLS").
 const MAGIC: [u8; 4] = *b"OTLS";
@@ -100,6 +101,9 @@ pub(crate) enum Algorithm {
     MlDsa87,
     /// RSASSA-PSS, SHA-256, MGF1-SHA-256, 32-byte salt.
     RsaPssSha256,
+    /// SLH-DSA (FIPS 205, pure, empty context, hedged), one of the twelve
+    /// parameter sets.
+    SlhDsa(SlhDsaParams),
     /// Argon2id password hash.
     Argon2id,
     /// Argon2id-derived key wrapping with AES-256-GCM-SIV.
@@ -107,7 +111,7 @@ pub(crate) enum Algorithm {
 }
 
 /// Every algorithm, for lookups.
-const ALGORITHMS: [Algorithm; 11] = [
+const ALGORITHMS: [Algorithm; 23] = [
     Algorithm::Aes256GcmSiv,
     Algorithm::EcdsaP256Sha256,
     Algorithm::EcdsaP384Sha384,
@@ -117,6 +121,18 @@ const ALGORITHMS: [Algorithm; 11] = [
     Algorithm::MlDsa65,
     Algorithm::MlDsa87,
     Algorithm::RsaPssSha256,
+    Algorithm::SlhDsa(SlhDsaParams::Sha2_128s),
+    Algorithm::SlhDsa(SlhDsaParams::Sha2_128f),
+    Algorithm::SlhDsa(SlhDsaParams::Sha2_192s),
+    Algorithm::SlhDsa(SlhDsaParams::Sha2_192f),
+    Algorithm::SlhDsa(SlhDsaParams::Sha2_256s),
+    Algorithm::SlhDsa(SlhDsaParams::Sha2_256f),
+    Algorithm::SlhDsa(SlhDsaParams::Shake128s),
+    Algorithm::SlhDsa(SlhDsaParams::Shake128f),
+    Algorithm::SlhDsa(SlhDsaParams::Shake192s),
+    Algorithm::SlhDsa(SlhDsaParams::Shake192f),
+    Algorithm::SlhDsa(SlhDsaParams::Shake256s),
+    Algorithm::SlhDsa(SlhDsaParams::Shake256f),
     Algorithm::Argon2id,
     Algorithm::Argon2idAes256GcmSiv,
 ];
@@ -134,6 +150,20 @@ impl Algorithm {
             Self::MlDsa65 => 0x0106,
             Self::MlDsa87 => 0x0107,
             Self::RsaPssSha256 => 0x0108,
+            Self::SlhDsa(p) => match p {
+                SlhDsaParams::Sha2_128s => 0x0109,
+                SlhDsaParams::Sha2_128f => 0x010A,
+                SlhDsaParams::Sha2_192s => 0x010B,
+                SlhDsaParams::Sha2_192f => 0x010C,
+                SlhDsaParams::Sha2_256s => 0x010D,
+                SlhDsaParams::Sha2_256f => 0x010E,
+                SlhDsaParams::Shake128s => 0x010F,
+                SlhDsaParams::Shake128f => 0x0110,
+                SlhDsaParams::Shake192s => 0x0111,
+                SlhDsaParams::Shake192f => 0x0112,
+                SlhDsaParams::Shake256s => 0x0113,
+                SlhDsaParams::Shake256f => 0x0114,
+            },
             Self::Argon2id => 0x0201,
             Self::Argon2idAes256GcmSiv => 0x0301,
         }
@@ -160,6 +190,8 @@ impl Algorithm {
             Self::MlDsa65 => 3309..=3309,
             Self::MlDsa87 => 4627..=4627,
             Self::RsaPssSha256 => 256..=1024,
+            // FIPS 205 table 2: 7856 (128s) to 49,856 (256f) bytes.
+            Self::SlhDsa(p) => p.sig_len()..=p.sig_len(),
             _ => 0..=0,
         }
     }
@@ -635,5 +667,40 @@ mod tests {
         .unwrap();
         assert_eq!(e.key_id(), None);
         assert_eq!(Envelope::from_bytes(&e.to_bytes()).unwrap(), e);
+    }
+
+    /// Registry: codes are unique and SLH-DSA envelopes carry exactly the
+    /// FIPS 205 signature size of their set (`envelope.md` §3).
+    #[test]
+    fn registry_codes_and_slh_dsa_bounds() {
+        let mut codes: Vec<u16> = ALGORITHMS.iter().map(|a| a.code()).collect();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), ALGORITHMS.len());
+        let sizes = [
+            (0x0109, 7856),
+            (0x010A, 17_088),
+            (0x010B, 16_224),
+            (0x010C, 35_664),
+            (0x010D, 29_792),
+            (0x010E, 49_856),
+            (0x010F, 7856),
+            (0x0110, 17_088),
+            (0x0111, 16_224),
+            (0x0112, 35_664),
+            (0x0113, 29_792),
+            (0x0114, 49_856),
+        ];
+        for (code, len) in sizes {
+            let ok = raw(1, 2, code, &[&vec![0; len]]);
+            let e = Envelope::from_bytes(&ok).unwrap();
+            assert_eq!(e.kind(), EnvelopeKind::Signature);
+            assert_eq!(e.to_bytes(), ok);
+            refused(&raw(1, 2, code, &[&vec![0; len - 1]]));
+            refused(&raw(1, 2, code, &[&vec![0; len + 1]]));
+            // Valid only as a signature.
+            refused(&raw(1, 1, code, &[&[1; 8], &[2; 12], &[3; 20]]));
+        }
+        refused(&raw(1, 2, 0x0115, &[&[0; 64]]));
     }
 }

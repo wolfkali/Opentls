@@ -135,6 +135,57 @@ pub fn client_hello_version(datagram: &[u8]) -> Option<DtlsVersion> {
     complete.then_some(DtlsVersion::Dtls12)
 }
 
+/// Does `datagram` start with a plaintext (epoch 0) handshake record
+/// carrying a `ClientHello` or a fragment of one? Lets a server ignore,
+/// before any `ClientHello` is accepted, datagrams that cannot start a
+/// handshake (garbage, stray records) instead of creating state for them.
+#[must_use]
+pub fn is_client_hello(datagram: &[u8]) -> bool {
+    use crate::codec::{LenPrefix, Reader};
+    let mut r = Reader::new(datagram);
+    let header = (|| {
+        // DTLSPlaintext: type, version, epoch, number (48 bits), length.
+        let typ = r.u8().ok()?;
+        let _version = r.u16().ok()?;
+        let epoch = r.u16().ok()?;
+        let _seq = r.take(6).ok()?;
+        let mut rec = r.sub(LenPrefix::U16, 1, 0xffff).ok()?;
+        Some((typ, epoch, rec.u8().ok()?))
+    })();
+    header == Some((22, 0, 1))
+}
+
+/// Message number and `random` of the `ClientHello` whose first fragment
+/// (offset 0) starts `datagram` (plaintext, epoch 0); `None` otherwise. A
+/// server uses it before accepting a `ClientHello`: message number 0 with a
+/// new `random` is a new start (not a retransmission), number 1 answers
+/// its `HelloRetryRequest` / `HelloVerifyRequest`.
+#[must_use]
+pub fn client_hello_start(datagram: &[u8]) -> Option<(u16, [u8; 32])> {
+    use crate::codec::{LenPrefix, Reader};
+    let mut r = Reader::new(datagram);
+    if r.u8().ok()? != 22 {
+        return None;
+    }
+    let _version = r.u16().ok()?;
+    if r.u16().ok()? != 0 {
+        return None;
+    }
+    let _seq = r.take(6).ok()?;
+    let mut rec = r.sub(LenPrefix::U16, 1, 0xffff).ok()?;
+    if rec.u8().ok()? != 1 {
+        return None;
+    }
+    let _len = rec.u24().ok()?;
+    let message_seq = rec.u16().ok()?;
+    if rec.u24().ok()? != 0 {
+        return None;
+    }
+    let fragment = rec.bytes(LenPrefix::U24, 34, 0xff_ffff).ok()?;
+    let random = <[u8; 32]>::try_from(fragment.get(2..34)?).ok()?;
+    Some((message_seq, random))
+}
+
 /// Version DTLS 1.2 (champ `legacy_record_version`).
 pub const DTLS12_WIRE: u16 = 0xfefd;
 

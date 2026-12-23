@@ -767,6 +767,8 @@ void otls_dtls_connection_free(otls_dtls_connection *c);
 #define OTLS_LEVEL_INITIAL 0
 #define OTLS_LEVEL_HANDSHAKE 1
 #define OTLS_LEVEL_ONE_RTT 2
+/** 0-RTT keys only (`otls_quic_tls_keys`); never handshake data. */
+#define OTLS_LEVEL_ZERO_RTT 3
 
 typedef struct otls_quic_tls otls_quic_tls;
 typedef struct otls_quic_keys otls_quic_keys;
@@ -814,6 +816,149 @@ otls_status otls_quic_keys_write_secret(const otls_quic_keys *keys,
 otls_status otls_quic_keys_read_secret(const otls_quic_keys *keys,
                                        otls_buffer **out);
 void otls_quic_keys_free(otls_quic_keys *keys);
+
+/* ---------------------------------------------- resumable sessions */
+
+/*
+ * A session holds the resumption secret (wiped by otls_session_free, never
+ * serialised) and is single use: a *_resume call spends it, whether the new
+ * connection is created or not, once its other arguments are checked. A
+ * spent session can only be freed (other uses: OTLS_ERR_INVALID_INPUT).
+ * Take sessions after the handshake (TLS 1.3 tickets arrive with the
+ * server's first data); server connections never have any.
+ */
+typedef struct otls_session otls_session;
+
+otls_status otls_session_server_name(const otls_session *session,
+                                     otls_buffer **out);
+otls_status otls_session_is_valid(const otls_session *session, int *out);
+/** QUIC sessions: server transport parameters remembered for 0-RTT
+ *  (RFC 9000 §7.4.1); `*out` = NULL for TLS and DTLS sessions. */
+otls_status otls_session_quic_transport_parameters(
+    const otls_session *session, otls_buffer **out);
+void otls_session_free(otls_session *session);
+
+/** Oldest session not taken yet, or `*out` = NULL when none. */
+otls_status otls_connection_take_session(otls_connection *c,
+                                         otls_session **out);
+otls_status otls_stream_take_session(otls_stream *s, otls_session **out);
+otls_status otls_dtls_connection_take_session(otls_dtls_connection *c,
+                                              otls_session **out);
+otls_status otls_quic_tls_take_session(otls_quic_tls *q, otls_session **out);
+
+otls_status otls_client_connection_resume(const otls_client_config *config,
+                                          const char *server_name,
+                                          otls_session *session,
+                                          otls_connection **out);
+otls_status otls_stream_connect_fd_resume(const otls_client_config *config,
+                                          const char *server_name, int fd,
+                                          otls_session *session,
+                                          otls_stream **out);
+otls_status otls_dtls_client_connection_resume(
+    const otls_client_config *config, const char *server_name,
+    otls_session *session, otls_dtls_connection **out);
+/** With early data enabled and a session allowing it, 0-RTT is offered:
+ *  secret from otls_quic_tls_keys(q, OTLS_LEVEL_ZERO_RTT, ...). */
+otls_status otls_quic_tls_client_resume(const otls_client_config *config,
+                                        const char *server_name,
+                                        const uint8_t *transport_parameters,
+                                        size_t len, otls_session *session,
+                                        otls_quic_tls **out);
+
+/* ---------------------------------- exporters, key updates, settings */
+
+/*
+ * Keying material (RFC 8446 §7.5; TLS 1.2: RFC 5705 with the Extended
+ * Master Secret): `out_len` bytes (1 to 16384) in a buffer wiped on free.
+ * `context` NULL means no context (`context_len` 0). Before the end of the
+ * handshake or with a reserved label: OTLS_ERR_INVALID_INPUT.
+ */
+otls_status otls_connection_export_keying_material(
+    const otls_connection *c, const uint8_t *label, size_t label_len,
+    const uint8_t *context, size_t context_len, size_t out_len,
+    otls_buffer **out);
+otls_status otls_stream_export_keying_material(
+    const otls_stream *s, const uint8_t *label, size_t label_len,
+    const uint8_t *context, size_t context_len, size_t out_len,
+    otls_buffer **out);
+otls_status otls_dtls_connection_export_keying_material(
+    const otls_dtls_connection *c, const uint8_t *label, size_t label_len,
+    const uint8_t *context, size_t context_len, size_t out_len,
+    otls_buffer **out);
+otls_status otls_quic_tls_export_keying_material(
+    const otls_quic_tls *q, const uint8_t *label, size_t label_len,
+    const uint8_t *context, size_t context_len, size_t out_len,
+    otls_buffer **out);
+
+/** TLS 1.3 KeyUpdate (send with otls_connection_take_tls); `request_peer`
+ *  non-zero asks the peer to update too. TLS 1.2: OTLS_ERR_INVALID_INPUT. */
+otls_status otls_connection_key_update(otls_connection *c, int request_peer);
+/** DTLS 1.3 KeyUpdate; new keys once acknowledged. DTLS 1.2, or an update
+ *  still unacknowledged: OTLS_ERR_INVALID_INPUT. */
+otls_status otls_dtls_connection_key_update(otls_dtls_connection *c,
+                                            int request_peer);
+
+/*
+ * DTLS settings, checked by *_build (OTLS_ERR_CONFIG out of bounds):
+ * maximum datagram size 256 to 16384 bytes (default 1200); first
+ * retransmission delay 100 to 10000 ms (default 1000), doubling up to
+ * `max_ms` (`initial_ms` to 120000, default 60000).
+ */
+otls_status otls_client_config_builder_set_dtls_max_datagram_size(
+    otls_client_config_builder *b, size_t bytes);
+otls_status otls_client_config_builder_set_dtls_retransmission_timeout(
+    otls_client_config_builder *b, uint32_t initial_ms, uint32_t max_ms);
+otls_status otls_server_config_builder_set_dtls_max_datagram_size(
+    otls_server_config_builder *b, size_t bytes);
+otls_status otls_server_config_builder_set_dtls_retransmission_timeout(
+    otls_server_config_builder *b, uint32_t initial_ms, uint32_t max_ms);
+
+/** Offer 0-RTT when resuming a session that allows it (QUIC-TLS). */
+otls_status otls_client_config_builder_enable_early_data(
+    otls_client_config_builder *b);
+/** Accept up to `max_bytes` of 0-RTT per resumed connection (each ticket
+ *  once; needs session tickets; 0 is refused by the build). QUIC-TLS: only
+ *  with the same transport parameters / 0-RTT context. */
+otls_status otls_server_config_builder_set_early_data(
+    otls_server_config_builder *b, uint32_t max_bytes);
+
+/** DTLS server for the client at `peer_address` ("192.0.2.1:5684",
+ *  "[2001:db8::1]:5684"): the DTLS 1.2 cookie is bound to that address.
+ *  Route that address's datagrams, and only those, to it. */
+otls_status otls_dtls_server_connection_new_for_peer(
+    const otls_server_config *config, const char *peer_address,
+    otls_dtls_connection **out);
+
+/** Largest transport parameters a responder may write. */
+#define OTLS_QUIC_MAX_TRANSPORT_PARAMETERS 4096
+
+/*
+ * QUIC responder: receives the client's transport parameters, writes the
+ * server's into `out` (at most `out_cap` bytes, length in `*out_len`) and
+ * returns 0, or returns non-zero to refuse them (handshake failure,
+ * CRYPTO_ERROR 0x012f). Called at most once, during the
+ * otls_quic_tls_read_handshake call that processes the ClientHello, on
+ * that thread; it must not unwind nor use the endpoint.
+ */
+typedef int (*otls_transport_parameters_callback)(void *user,
+                                                  const uint8_t *client,
+                                                  size_t client_len,
+                                                  uint8_t *out, size_t out_cap,
+                                                  size_t *out_len);
+/** QUIC server choosing its transport parameters from the client's.
+ *  `zero_rtt_context` (at most 4096 bytes) is what tickets remember: 0-RTT
+ *  is accepted only from tickets issued with the same context. `user` must
+ *  stay valid while the endpoint exists. */
+otls_status otls_quic_tls_server_new_with_responder(
+    const otls_server_config *config, const uint8_t *zero_rtt_context,
+    size_t len, otls_transport_parameters_callback callback, void *user,
+    otls_quic_tls **out);
+
+/** Copies of the verified chain's end entity and trust anchor. */
+otls_status otls_verified_chain_end_entity(const otls_verified_chain *chain,
+                                           otls_certificate **out);
+otls_status otls_verified_chain_anchor(const otls_verified_chain *chain,
+                                       otls_certificate **out);
 
 #ifdef __cplusplus
 }
