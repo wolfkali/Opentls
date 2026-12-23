@@ -1236,6 +1236,96 @@ bad lHash 3.60 and 4.15 (success / failure, returned by the API; the probe
 replays up to twice before failing); every other section below 4.5 except
 Argon2id (4.70 once, data-dependent by design).
 
+## Wave 1 — P-256 (2026-12-23)
+
+**Provisional figures, measured on a busy machine (other builds running in
+parallel); the final figures are the coordinator's, on a quiet machine.**
+Method: A/B alternation of `speed_all p256` between the previous `main`
+build (A) and this build (B), two series of 5 alternations, median of each
+series (op/s). Against the README's OpenSSL 4.0.4 figures (signature
+54 361 – 54 531, verification 17 563 – 17 659, ECDH 22 983 – 23 602), this
+puts the ratios near 1.05 (signature), 1.17 – 1.23 (verification) and 0.69
+(ECDH), to be confirmed.
+
+| Operation | A (before) | B (after) | B / A |
+|---|---:|---:|---:|
+| P-256 ECDSA signature | 41 112 – 42 488 | 57 131 – 57 738 | 1.36 – 1.39 |
+| P-256 ECDSA verification | 16 016 – 16 586 | 20 511 – 21 634 | 1.28 – 1.30 |
+| P-256 ECDH | 15 358 – 15 878 | 15 935 – 16 042 | 1.01 – 1.04 |
+| SecP256r1MLKEM768 encapsulation | 9 598 – 9 779 | 9 533 – 9 867 | 0.99 – 1.01 (noise) |
+| SecP256r1MLKEM768 decapsulation | 11 573 – 11 698 | 11 324 – 11 848 | 0.97 – 1.02 (noise) |
+
+### Profile before the changes (ns, `Field` and `Curve` level)
+
+Field product 17.5 (chain) / 13 (independent), squaring 15.4; Jacobian
+doubling 124; complete addition 253; ECDH scalar multiplication 56 000;
+`k·G` 13 000; **inversion modulo `p` (Fermat chain) 3 700, modulo `n`
+(generic binary GCD) 6 700**; verification `u₂·Q` (NAF, complete
+additions) 50 000 + `u₁·G` 10 000. A signature therefore spent about a
+third of its time in its two inversions; an ECDH spends 6 300 ns (≈ 9 %) in
+the locked allocation of its 32-byte result (`SecretBytes`: `mmap` +
+`mlock` + guard pages + `munmap`).
+
+### What was implemented
+
+- **Inversion by Bernstein–Yang *safegcd*** for every 4-word modulus
+  (`ec/modinv.rs`: `p` and `n` of P-256), libsecp256k1 `modinv64`
+  organisation: 5 signed 62-bit limbs, 10 × 59 *divsteps* on 64-bit
+  words (590, the bound proven for 256-bit inputs), transition matrix
+  applied once per batch to `f, g` and to the Bézout coefficients (62-bit
+  Montgomery-like correction). Constant time: fixed iteration count, masks
+  only; the masks go through a new **register-only barrier**
+  `arch::opaque_u64` (empty `asm!`, value kept in a register): with
+  `black_box` the barrier went through memory on the critical path of every
+  divstep (×2 run time), and without any barrier LLVM compiled the
+  normalisation masks into branches on the sign of `d` (checked in the
+  generated assembly; the final code has no data-dependent jump). Replaces
+  the Fermat addition chain for `p` and the generic binary GCD for `n`.
+- **Jacobian doubling 4M + 4S** (`ecp_nistz256_point_double` sequence) in
+  place of EFD `dbl-2001-b` (3M + 5S): `4XY²` and `8Y⁴` come out of the
+  products (`(2Y)²`, `((2Y)²)²/2` with a new `Field::half`), `2YZ` replaces
+  `(Y + Z)² − Y² − Z²`: 11 modular additions instead of 16. ECDH and
+  verification + 2 to 3 % (A/B against the old doubling).
+- **ECDSA verification by interleaved NAFs** (`Curve::mul2_vartime`,
+  public data only): one chain of Jacobian doublings for `u₁·G + u₂·Q`,
+  width-7 NAF of `u₁` over a fixed affine table of the odd multiples of `G`
+  (`G … 63G`, built once with the curve context), width-5 NAF of `u₂` over
+  `Q … 15Q` brought to affine form with a single inversion, Jacobian–affine
+  mixed additions (8M + 3S) with the exceptional cases (`P = Q`, `P = −Q`)
+  handled by branches. Replaces the separate `u₁·G` (43 complete mixed
+  additions) and `u₂·Q` (complete additions and conversions at each
+  non-zero digit); the old functions remain as test references.
+- Tests: `ec::modinv::tests::matches_fermat` (`p`, `n`, random odd moduli,
+  extreme values, against Fermat and `a·a⁻¹ = 1`), interleaved NAFs against
+  the naive references including the doubling and infinity cases
+  (`scalar_multiplications_are_consistent`), `Field::half` in the Python
+  proofs (`field::proofs`) and in `adx_kernels_match_portable`; new dudect
+  probe `ec::modinv::ct_probes` (`a = 1`, `a = 2` versus random, modulo `p`
+  and `n`): |t| = 0.70 / 2.05 / 1.88 / 1.37; `ct_audit ec`: ECDH 2.79,
+  `d·G` 0.54, signature 1.91 (P-256), all P-384 rows ≤ 2.12,
+  `EC_POINT_mul` 1.37 – 2.29 (busy machine: indicative).
+
+### Discarded (measured) in this wave
+
+| Attempt | Measurement | Reason |
+|---|---|---|
+| `MULX` by `2³²` instead of the two shifts of each reduction row (fewer `p0/p6` µops) | product 14.5 → 14.5 ns (chain), 10.1 → 10.3 ns (independent) | No gain: the shorter µop count is offset by the longer latency of `MULX`. Removed. |
+| First doubling of each run straight from homogeneous to Jacobian coordinates (6M + 3S instead of conversion 2M + 1S + doubling 4M + 4S) | ECDH 0.97, signature 0.97 (A/B) | Fewer operations but a longer dependency chain. Removed. |
+| 7-bit fixed-base windows (37 rows × 64 points, like `ecp_nistz256`) instead of 6-bit (43 × 32) | signature 0.94 (A/B) | Six additions saved, but each row scan doubles. Kept 6 bits. |
+
+### Not done, with the reason
+
+- The fixed-base table is still computed once at first use (curve context
+  in a `OnceLock`, no lock afterwards) rather than as a `const` table
+  generated by a script: no effect on the measured rows (about 0.4 ms once
+  per process).
+- ECDH remains behind (`ecp_nistz256` uses incomplete Jacobian additions in
+  assembly; the complete formulas are a §1.7 decision). The remaining
+  levers outside the arithmetic: the locked allocation of the shared secret
+  (≈ 9 % of an ECDH, shared with X25519 / X448: a per-thread pool of locked
+  pages would remove the `mmap`/`munmap` pair), and the field product
+  itself.
+
 ## Remaining (next batches)
 
 | Primitive | Current ratio | Lead |

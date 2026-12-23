@@ -15,9 +15,13 @@
 //!   multiplication by 32 at run time, **mixed addition** (`Z₂ = 1`,
 //!   11 products instead of 12) obtained by specialising the complete formula
 //!   — so it remains complete, including from the point at infinity;
-//! - **public** (signature verification): width-5 NAF, variable
-//!   time, reserved for public scalars and points; `u₁·G` through the fixed
-//!   table read directly (zero digits skipped);
+//! - **public** (signature verification, [`Curve::mul2_vartime`]): variable
+//!   time, reserved for public scalars and points; `u₁·G + u₂·Q` by
+//!   interleaved NAFs (Shamir's trick: one chain of Jacobian doublings),
+//!   width 7 over a fixed affine table of odd multiples of `G`, width 5
+//!   over the odd multiples of `Q` brought to affine form with a single
+//!   inversion, Jacobian–affine mixed additions whose exceptional cases
+//!   (`P = ±Q`) are handled by branches — allowed on public data only;
 //! - **projective randomisation** (classic DPA countermeasure, Coron
 //!   1999): the input point, or the initial accumulator `(0 : λ : 0)`,
 //!   is multiplied by a random non-zero `λ`; since the formulas are
@@ -27,9 +31,10 @@
 //!   that would leave the curve is detected before any disclosure.
 //!
 //! - **Jacobian doublings** ([`Curve::double_run`]) for runs of
-//!   doublings between two additions: 8 operations instead of 13 for
-//!   `a = −3`, with no exceptional case on a prime-order curve; only
-//!   the representation changes around the additions, which remain complete.
+//!   doublings between two additions: 8 operations (4M + 4S, the
+//!   `ecp_nistz256` sequence) instead of 13 for `a = −3`, with no exceptional
+//!   case on a prime-order curve; only the representation changes around the
+//!   additions, which remain complete.
 //!
 //! Rejected: Jacobian additions (incomplete: exceptional cases to
 //! handle in constant time), sliding windows with a table indexed by the
@@ -37,11 +42,12 @@
 //! (P-256, P-384) are supported (`docs/specs/decisions.md` §1.12).
 //!
 //! Validation: test `scalar_multiplications_are_consistent` (Booth, fixed
-//! table, NAF and mixed addition against a naive double-and-add, off-curve
-//! points detected); constant time: `examples/ct_audit` (section `ec`).
+//! table, NAF, interleaved NAFs including the doubling and infinity cases,
+//! and mixed addition against a naive double-and-add, off-curve points
+//! detected); constant time: `examples/ct_audit` (section `ec`).
 
 use super::field::{Fe, Field};
-use super::recode::{TBL, W, booth_recode, booth_recode_w, eq_small, wnaf5};
+use super::recode::{TBL, W, booth_recode, booth_recode_w, eq_small, wnaf, wnaf5};
 
 /// Width of the Booth windows of the generator's **fixed table**:
 /// 6 bits (43 mixed additions for 256 bits instead of 52 with 5 bits), at
@@ -49,6 +55,13 @@ use super::recode::{TBL, W, booth_recode, booth_recode_w, eq_small, wnaf5};
 const WB: usize = 6;
 /// Points per row of the fixed table (`2^(WB−1)`).
 const TBLB: usize = 1 << (WB - 1);
+/// Width of the NAF of `u₁` in signature verification (`u₁·G` with a fixed
+/// affine table of odd multiples of `G`).
+const WG: u32 = 7;
+/// Odd multiples `G, 3G, …, (2^(WG−1) − 1)·G` of the verification table.
+const GODD: usize = 1 << (WG - 2);
+/// Odd multiples `Q, 3Q, …, 15Q` of the public point (width-5 NAF).
+const QODD: usize = 8;
 use super::CurveParams;
 use crate::secret::WipedCell;
 use crate::sys::zeroize;
@@ -153,6 +166,9 @@ pub(crate) struct Curve<const L: usize> {
     pub(crate) g: Point<L>,
     /// Fixed table of the generator, one row per Booth window.
     gtab: Vec<BaseRow<L>>,
+    /// Odd multiples of the generator in affine form (`G, 3G, …, 63G`), for
+    /// the variable-time verification ([`Curve::mul2_vartime`]).
+    godd: [Affine<L>; GODD],
     /// Original parameters.
     pub(crate) params: &'static CurveParams<L>,
 }
@@ -238,9 +254,11 @@ impl<const L: usize> Curve<L> {
             b3,
             g,
             gtab: Vec::new(),
+            godd: [Affine::default(); GODD],
             params,
         };
         c.gtab = c.base_table();
+        c.godd = c.odd_multiples_affine(&c.g);
         c
     }
 
@@ -456,28 +474,31 @@ impl<const L: usize> Curve<L> {
         }
     }
 
-    /// Jacobian doubling (EFD) `dbl-2001-b` for `a = −3` (3M + 5S). On a prime-order curve it has no
-    /// exceptional case: no point of order 2 (`Y ≠ 0` for every finite point)
-    /// and infinity `(X : Y : 0)`, `Y ≠ 0`, stays infinity.
+    /// Jacobian doubling for `a = −3` (4M + 4S, 10 additions and one
+    /// halving), the sequence of OpenSSL's `ecp_nistz256_point_double`:
+    /// `M = 3(X − Z²)(X + Z²)`, `S = X·(2Y)²`, `X₃ = M² − 2S`,
+    /// `Y₃ = M(S − X₃) − ((2Y)²)²/2`, `Z₃ = 2YZ`. Compared with EFD
+    /// `dbl-2001-b` (3M + 5S), one squaring becomes a product but five
+    /// modular additions disappear (`4β` and `8Y⁴` come out of the products,
+    /// `2YZ` replaces `(Y + Z)² − Y² − Z²`). On a prime-order curve it has
+    /// no exceptional case: no point of order 2 (`Y ≠ 0` for every finite
+    /// point) and infinity `(0 : Y : 0)`, `Y ≠ 0`, stays infinity
+    /// (`Y₃ = −8Y⁴`).
     #[inline(always)]
     fn double_jac(&self, p: &Jac<L>) -> Jac<L> {
         let f = &self.fp;
         let (x, y, z) = (&p.x, &p.y, &p.z);
-        let delta = f.sqr(z);
-        let gamma = f.sqr(y);
-        let beta = f.mul(x, &gamma);
-        let t = f.mul(&f.sub(x, &delta), &f.add(x, &delta));
-        let alpha = f.add(&f.add(&t, &t), &t);
-        let beta2 = f.add(&beta, &beta);
-        let beta4 = f.add(&beta2, &beta2);
-        let beta8 = f.add(&beta4, &beta4);
-        let x3 = f.sub(&f.sqr(&alpha), &beta8);
-        let z3 = f.sub(&f.sub(&f.sqr(&f.add(y, z)), &gamma), &delta);
-        let g2 = f.sqr(&gamma);
-        let g4 = f.add(&g2, &g2);
-        let g8 = f.add(&g4, &g4);
-        let g8 = f.add(&g8, &g8);
-        let y3 = f.sub(&f.mul(&alpha, &f.sub(&beta4, &x3)), &g8);
+        let zz = f.sqr(z);
+        let y2 = f.add(y, y);
+        let yz = f.mul(y, z);
+        let z3 = f.add(&yz, &yz);
+        let m = f.mul(&f.sub(x, &zz), &f.add(x, &zz));
+        let alpha = f.add(&f.add(&m, &m), &m);
+        let s4 = f.sqr(&y2);
+        let s = f.mul(x, &s4);
+        let y8 = f.half(&f.sqr(&s4));
+        let x3 = f.sub(&f.sqr(&alpha), &f.add(&s, &s));
+        let y3 = f.sub(&f.mul(&alpha, &f.sub(&s, &x3)), &y8);
         Jac {
             x: x3,
             y: y3,
@@ -497,6 +518,7 @@ impl<const L: usize> Curve<L> {
     }
 
     /// Negation.
+    #[cfg(test)]
     pub(crate) fn neg(&self, p: &Point<L>) -> Point<L> {
         Point {
             x: p.x,
@@ -686,10 +708,125 @@ impl<const L: usize> Curve<L> {
         acc.0
     }
 
-    /// `k·G` in **variable time** (`k < n` **public**: signature
-    /// verification): same fixed table as [`Curve::mul_g`], but each
-    /// Booth digit reads its entry directly (no scan of the
-    /// row) and zero digits are skipped. No doubling.
+    /// Odd multiples `P, 3P, …, (2N − 1)·P` of a finite point `P` (of prime
+    /// order `> 2N`, hence all finite), in affine form: one inversion for the
+    /// whole table (Montgomery's trick). Public data only (verification
+    /// tables): the table is not wiped.
+    fn odd_multiples_affine<const N: usize>(&self, p: &Point<L>) -> [Affine<L>; N] {
+        let f = &self.fp;
+        let mut proj = [*p; N];
+        let p2 = self.double(p);
+        for j in 1..N {
+            let next = proj.get(j - 1).map(|prev| self.add(prev, &p2));
+            if let (Some(v), Some(o)) = (next, proj.get_mut(j)) {
+                *o = v;
+            }
+        }
+        let mut prefix = [f.one; N];
+        let mut acc = f.one;
+        for (pre, q) in prefix.iter_mut().zip(&proj) {
+            *pre = acc;
+            acc = f.mul(&acc, &q.z);
+        }
+        let mut inv = f.inv(&acc);
+        let mut out = [Affine::default(); N];
+        for ((q, pre), o) in proj.iter().zip(&prefix).zip(out.iter_mut()).rev() {
+            let zi = f.mul(&inv, pre);
+            inv = f.mul(&inv, &q.z);
+            *o = Affine {
+                x: f.mul(&q.x, &zi),
+                y: f.mul(&q.y, &zi),
+            };
+        }
+        out
+    }
+
+    /// Jacobian `P` (finite) plus affine `Q`, **variable time** (public data
+    /// only): 8M + 3S, with the exceptional cases handled by branches —
+    /// `P = Q` (doubling) and `P = −Q` (`None`: point at infinity).
+    fn add_affine_vartime(&self, p: &Jac<L>, q: &Affine<L>) -> Option<Jac<L>> {
+        let f = &self.fp;
+        let z1z1 = f.sqr(&p.z);
+        let u2 = f.mul(&q.x, &z1z1);
+        let s2 = f.mul(&q.y, &f.mul(&p.z, &z1z1));
+        let h = f.sub(&u2, &p.x);
+        let r = f.sub(&s2, &p.y);
+        if f.is_zero(&h) != 0 {
+            if f.is_zero(&r) != 0 {
+                return Some(self.double_jac(p));
+            }
+            return None;
+        }
+        let hh = f.sqr(&h);
+        let hhh = f.mul(&h, &hh);
+        let v = f.mul(&p.x, &hh);
+        let x3 = f.sub(&f.sub(&f.sqr(&r), &hhh), &f.add(&v, &v));
+        let y3 = f.sub(&f.mul(&r, &f.sub(&v, &x3)), &f.mul(&p.y, &hhh));
+        Some(Jac {
+            x: x3,
+            y: y3,
+            z: f.mul(&p.z, &h),
+        })
+    }
+
+    /// `u₁·G + u₂·Q` in **variable time** (signature verification: `u₁`,
+    /// `u₂` and `Q` **public** only). Interleaved NAFs (Shamir's trick):
+    /// a single chain of Jacobian doublings, width-7 NAF of `u₁` over the
+    /// fixed affine table of odd multiples of `G`, width-5 NAF of `u₂` over
+    /// the odd multiples of `Q` brought to affine form (one inversion), mixed
+    /// Jacobian–affine additions. `Q` must be finite (validated point).
+    pub(crate) fn mul2_vartime(&self, u1: &[u64; L], q: &Point<L>, u2: &[u64; L]) -> Point<L> {
+        let f = &self.fp;
+        let qodd = self.odd_multiples_affine::<QODD>(q);
+        let mut d1 = [0i8; 64 * 9 + 1];
+        let mut d2 = [0i8; 64 * 9 + 1];
+        let n1 = wnaf::<WG>(u1, &mut d1);
+        let n2 = wnaf5(u2, &mut d2);
+        let mut acc: Option<Jac<L>> = None;
+        for i in (0..n1.max(n2)).rev() {
+            if let Some(a) = &acc {
+                acc = Some(self.double_jac(a));
+            }
+            let digits = [
+                (d2.get(i).copied().unwrap_or(0), qodd.as_slice()),
+                (d1.get(i).copied().unwrap_or(0), self.godd.as_slice()),
+            ];
+            for (d, table) in digits {
+                let Some(t) = table.get(usize::from(d.unsigned_abs() / 2)) else {
+                    continue;
+                };
+                if d == 0 {
+                    continue;
+                }
+                let t = if d < 0 {
+                    Affine {
+                        x: t.x,
+                        y: f.neg(&t.y),
+                    }
+                } else {
+                    *t
+                };
+                acc = match &acc {
+                    None => Some(Jac {
+                        x: t.x,
+                        y: t.y,
+                        z: f.one,
+                    }),
+                    Some(a) => self.add_affine_vartime(a, &t),
+                };
+            }
+        }
+        match acc {
+            Some(j) => self.jac_to_homogeneous(&j),
+            None => self.identity(),
+        }
+    }
+
+    /// `k·G` in **variable time** (`k < n` **public**): same fixed table as
+    /// [`Curve::mul_g`], but each Booth digit reads its entry directly (no
+    /// scan of the row) and zero digits are skipped. Test reference for
+    /// [`Curve::mul2_vartime`].
+    #[cfg(test)]
     pub(crate) fn mul_g_vartime(&self, k: &[u64; L]) -> Point<L> {
         let f = &self.fp;
         let s = Scalar { w: *k, top: 0 };
@@ -717,7 +854,8 @@ impl<const L: usize> Curve<L> {
     }
 
     /// `k·P` in **variable time** (width-5 NAF): **public** scalar and point
-    /// only (signature verification).
+    /// only. Test reference for [`Curve::mul2_vartime`].
+    #[cfg(test)]
     pub(crate) fn mul_vartime(&self, p: &Point<L>, k: &[u64; L]) -> Point<L> {
         // Odd multiples P, 3P, …, 15P.
         let mut odd = [*p; 8];
@@ -882,6 +1020,22 @@ mod tests {
             assert!(same(&c, &c.mul(&c.g, &k, None), &r));
             assert!(same(&c, &c.mul_vartime(&c.g, &k), &r));
             assert!(same(&c, &c.mul_g_vartime(&k), &r));
+            // u₁·G + u₂·P (interleaved NAFs) ≡ references.
+            let k2 = scalars(&c)[3];
+            let want = c.add(&r, &naive(&c, &p, &k2));
+            assert!(same(&c, &c.mul2_vartime(&k, &p, &k2), &want));
+            assert!(same(
+                &c,
+                &c.mul2_vartime(&k2, &p, &k),
+                &c.add(&naive(&c, &c.g, &k2), &naive(&c, &p, &k))
+            ));
+            // Q = G: doubling (u₁ = u₂) and infinity (u₂ = n − u₁) cases inside.
+            assert!(same(&c, &c.mul2_vartime(&k, &c.g, &k), &c.double(&r)));
+            let mut nk = c.params.n;
+            crate::bigint::sub_assign(&mut nk, &k);
+            if k != [0; L] {
+                assert!(c.to_affine(&c.mul2_vartime(&k, &c.g, &nk)).is_none());
+            }
             let rp = naive(&c, &p, &k);
             assert!(same(&c, &c.mul(&p, &k, Some(&lambda)), &rp));
             assert!(same(&c, &c.mul_vartime(&p, &k), &rp));
