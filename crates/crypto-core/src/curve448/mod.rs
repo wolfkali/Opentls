@@ -20,7 +20,9 @@
 //!   optimizer, accumulator blinded by projective randomization — no
 //!   multiplication by 32 at run time;
 //! - verification: `[S]B` via the table, `[k]A` via width-5 NAF in
-//!   **variable time** (public data only);
+//!   **variable time** (public data only); after signing, the scalars are
+//!   split at 2²²⁴ with per-key tables of `φ(A)` and `2²²⁴·φ(A)` (224
+//!   doublings instead of 446, `verify_split`);
 //! - **fault countermeasure**: each signature is verified before being
 //!   returned ([`Error::FaultDetected`] otherwise). EdDSA being
 //!   deterministic, a fault during signing, compared with the correct
@@ -248,6 +250,9 @@ struct Consts {
     /// Verification (variable time): `(2j + 1)·φ(B)`, `j < 64`, in Niels form
     /// (width-8 NAF of `S`).
     vbtab: Vec<TNiels>,
+    /// Same for `2²²⁴·φ(B)` (high half of `S`, verification after signing,
+    /// [`verify_split`]).
+    vbtab_hi: Vec<TNiels>,
 }
 
 /// Shared context, initialized once (`OnceLock`, read-only).
@@ -268,10 +273,14 @@ fn consts() -> &'static Consts {
             ttab: Vec::new(),
             inv_iso: [0; 7],
             vbtab: Vec::new(),
+            vbtab_hi: Vec::new(),
         };
         c.btab = base_table(&c);
         c.ttab = twisted_table(&c.btab);
-        c.vbtab = odd_multiples_table(&c.base);
+        if let Some(pb) = phi_ext(&c.base) {
+            c.vbtab = odd_multiples_table(&pb);
+            c.vbtab_hi = odd_multiples_table(&shl_split(&pb));
+        }
         let mut iso = [0u64; 7];
         iso[0] = ISO;
         c.inv_iso = c.sc.inv(&c.sc.enter(&iso));
@@ -364,6 +373,13 @@ struct TGe {
 impl TGe {
     /// Complete mixed addition with a Niels point (`a = −1`, 7 products).
     fn add_niels(&self, q: &TNiels) -> Self {
+        self.add_niels_t(q, true)
+    }
+
+    /// [`Self::add_niels`]; `T` (one product) only if `with_t`, otherwise
+    /// left zero and **must not** be used (next operation: a doubling).
+    #[inline(always)]
+    fn add_niels_t(&self, q: &TNiels, with_t: bool) -> Self {
         let a = self.y.sub(&self.x).mul(&q.ymx);
         let b = self.y.add(&self.x).mul(&q.ypx);
         let cc = self.t.mul(&q.xy2d);
@@ -372,7 +388,7 @@ impl TGe {
         Self {
             x: e.mul(&f),
             y: g.mul(&h),
-            t: e.mul(&h),
+            t: if with_t { e.mul(&h) } else { Fe::ZERO },
             z: f.mul(&g),
         }
     }
@@ -424,6 +440,13 @@ impl TGe {
 
     /// Complete addition with a cached point (`a = −1`, 8 products).
     fn add_cached(&self, q: &TCached) -> Self {
+        self.add_cached_t(q, true)
+    }
+
+    /// [`Self::add_cached`]; `T` only if `with_t` (same contract as
+    /// [`Self::add_niels_t`]).
+    #[inline(always)]
+    fn add_cached_t(&self, q: &TCached, with_t: bool) -> Self {
         let a = self.y.sub(&self.x).mul(&q.ymx);
         let b = self.y.add(&self.x).mul(&q.ypx);
         let cc = self.t.mul(&q.t2d);
@@ -432,7 +455,7 @@ impl TGe {
         Self {
             x: e.mul(&f),
             y: g.mul(&h),
-            t: e.mul(&h),
+            t: if with_t { e.mul(&h) } else { Fe::ZERO },
             z: f.mul(&g),
         }
     }
@@ -525,12 +548,10 @@ fn phi_ext(p: &Ge) -> Option<TGe> {
     })
 }
 
-/// `(2j + 1)·φ(B)`, `j < 64`, in Niels form (one-off computation; one
-/// batched inversion).
-fn odd_multiples_table(base: &Ge) -> Vec<TNiels> {
-    let Some(p) = phi_ext(base) else {
-        return Vec::new();
-    };
+/// `(2j + 1)·P`, `j < 64`, in Niels form, for a twisted point `P` (one-off
+/// computation; one batched inversion): `P = φ(B)` and `P = 2²²⁴·φ(B)`.
+fn odd_multiples_table(p: &TGe) -> Vec<TNiels> {
+    let p = *p;
     let p2 = p.double(true).to_cached();
     let mut pts = Vec::with_capacity(64);
     let mut cur = p;
@@ -572,38 +593,150 @@ fn verify_twisted(c: &Consts, a: &Ge, r: &Ge, s: &[u64], k: &[u64]) -> Option<bo
     if c.vbtab.len() != 64 {
         return None;
     }
-    // −φ(A): (2j + 1)·(−φ(A)), j < 8.
-    let na = pa.neg();
-    let na2 = na.double(true).to_cached();
-    let mut atab = [TCached::default(); 8];
-    let mut cur = na;
-    for slot in &mut atab {
-        *slot = cur.to_cached();
-        cur = cur.add_cached(&na2);
-    }
+    let atab = neg_odd_multiples(&pa);
     let mut ds = [0i8; 64 * 8 + 1];
     let mut dk = [0i8; 64 * 8 + 1];
     let ns = wnaf::<8>(s, &mut ds);
     let nk = wnaf::<5>(k, &mut dk);
+    Some(straus(
+        &[(ds.get(..ns).unwrap_or(&[]), &c.vbtab)],
+        &[(dk.get(..nk).unwrap_or(&[]), &atab)],
+        &pr,
+    ))
+}
+
+/// Split point of the scalars in [`verify_split`]: `x = x₀ + 2²²⁴·x₁`.
+const SPLIT: u32 = 224;
+
+/// `2²²⁴·P` (224 doublings, `T` kept; public data).
+fn shl_split(p: &TGe) -> TGe {
+    let mut q = *p;
+    for _ in 0..SPLIT {
+        q = q.double(true);
+    }
+    q
+}
+
+/// `(2j + 1)·(−P)`, `j < 8`, in cached form (width-5 NAF digits).
+fn neg_odd_multiples(p: &TGe) -> [TCached; 8] {
+    let np = p.neg();
+    let np2 = np.double(true).to_cached();
+    let mut tab = [TCached::default(); 8];
+    let mut cur = np;
+    for slot in &mut tab {
+        *slot = cur.to_cached();
+        cur = cur.add_cached(&np2);
+    }
+    tab
+}
+
+/// Straus's method, **variable time** (public data): returns whether
+/// `Σ dᵢ·Pᵢ − R' = O` for NAF digit strings `dᵢ` (weight `2^j` at index `j`)
+/// over odd-multiple tables (`Niels` or cached, digit `±(2m + 1)` reads entry
+/// `m`, negated if the digit is negative) and `R'` (`pr`). Doublings are
+/// shared; `T` is only computed when the next operation is an addition.
+fn straus(niels: &[(&[i8], &[TNiels])], cached: &[(&[i8], &[TCached])], pr: &TGe) -> bool {
+    let n = niels
+        .iter()
+        .map(|(d, _)| d.len())
+        .chain(cached.iter().map(|(d, _)| d.len()))
+        .max()
+        .unwrap_or(0);
+    let digit = |d: &[i8], i: usize| d.get(i).copied().unwrap_or(0);
     let mut acc = TGe::identity();
-    for i in (0..ns.max(nk)).rev() {
-        let (u, v) = (
-            ds.get(i).copied().unwrap_or(0),
-            dk.get(i).copied().unwrap_or(0),
-        );
-        acc = acc.double(u != 0 || v != 0 || i == 0);
-        if u != 0
-            && let Some(t) = c.vbtab.get(usize::from(u.unsigned_abs() / 2))
-        {
-            acc = acc.add_niels(&if u < 0 { t.neg() } else { *t });
+    for i in (0..n).rev() {
+        let mut left = niels.iter().filter(|(d, _)| digit(d, i) != 0).count()
+            + cached.iter().filter(|(d, _)| digit(d, i) != 0).count();
+        // After the last position, the final addition of −R' needs `T`.
+        acc = acc.double(left != 0 || i == 0);
+        for (d, tab) in niels {
+            let u = digit(d, i);
+            if u != 0
+                && let Some(t) = tab.get(usize::from(u.unsigned_abs() / 2))
+            {
+                left -= 1;
+                let q = if u < 0 { t.neg() } else { *t };
+                acc = acc.add_niels_t(&q, left != 0 || i == 0);
+            }
         }
-        if v != 0
-            && let Some(t) = atab.get(usize::from(v.unsigned_abs() / 2))
-        {
-            acc = acc.add_cached(&if v < 0 { t.neg() } else { *t });
+        for (d, tab) in cached {
+            let v = digit(d, i);
+            if v != 0
+                && let Some(t) = tab.get(usize::from(v.unsigned_abs() / 2))
+            {
+                left -= 1;
+                let q = if v < 0 { t.neg() } else { *t };
+                acc = acc.add_cached_t(&q, left != 0 || i == 0);
+            }
         }
     }
-    Some(acc.add_cached(&pr.neg().to_cached()).is_identity())
+    acc.add_cached_t(&pr.neg().to_cached(), false).is_identity()
+}
+
+/// Public-key tables for the verification that follows each signature
+/// (fault countermeasure): `(2j + 1)·(−φ(A))` and `(2j + 1)·(−2²²⁴·φ(A))`,
+/// `j < 8`. Public data, computed once per key (first signature).
+struct SignTables {
+    /// Odd multiples of `−φ(A)`.
+    lo: [TCached; 8],
+    /// Odd multiples of `−2²²⁴·φ(A)`.
+    hi: [TCached; 8],
+}
+
+impl SignTables {
+    /// Tables of the affine point `a`; `None` if `φ(A)` is undefined.
+    fn new(a: &Ge) -> Option<Self> {
+        let pa = phi_ext(a)?;
+        Some(Self {
+            lo: neg_odd_multiples(&pa),
+            hi: neg_odd_multiples(&shl_split(&pa)),
+        })
+    }
+}
+
+/// `x mod 2²²⁴` and `x >> 224` (`x < 2⁴⁴⁸`, little-endian words).
+fn split224(x: &[u64; 8]) -> ([u64; 4], [u64; 4]) {
+    let w = |i: usize| x.get(i).copied().unwrap_or(0);
+    let lo = [w(0), w(1), w(2), w(3) & 0xffff_ffff];
+    let hi = [
+        (w(3) >> 32) | (w(4) << 32),
+        (w(4) >> 32) | (w(5) << 32),
+        (w(5) >> 32) | (w(6) << 32),
+        (w(6) >> 32) | (w(7) << 32),
+    ];
+    (lo, hi)
+}
+
+/// [`verify_twisted`] with precomputed public-key tables: both scalars are
+/// split at 2²²⁴ (`S = S₀ + 2²²⁴S₁`, `k = k₀ + 2²²⁴k₁`), so that the
+/// four-term Straus sum `[S₀]φ(B) + [S₁]2²²⁴φ(B) − [k₀]φ(A) − [k₁]2²²⁴φ(A)`
+/// needs 224 doublings instead of 446 — the same group element as
+/// `[S]φ(B) − [k]φ(A)`, hence the same decision. `None` if `φ(R)` is
+/// undefined.
+fn verify_split(c: &Consts, t: &SignTables, r: &Ge, s: &[u64; 8], k: &[u64; 8]) -> Option<bool> {
+    let pr = phi_ext(r)?;
+    if c.vbtab.len() != 64 || c.vbtab_hi.len() != 64 {
+        return None;
+    }
+    let (s0, s1) = split224(s);
+    let (k0, k1) = split224(k);
+    let mut d = [[0i8; 64 * 4 + 1]; 4];
+    let [d0, d1, d2, d3] = &mut d;
+    let n0 = wnaf::<8>(&s0, d0);
+    let n1 = wnaf::<8>(&s1, d1);
+    let n2 = wnaf::<5>(&k0, d2);
+    let n3 = wnaf::<5>(&k1, d3);
+    Some(straus(
+        &[
+            (d0.get(..n0).unwrap_or(&[]), &c.vbtab),
+            (d1.get(..n1).unwrap_or(&[]), &c.vbtab_hi),
+        ],
+        &[
+            (d2.get(..n2).unwrap_or(&[]), &t.lo),
+            (d3.get(..n3).unwrap_or(&[]), &t.hi),
+        ],
+        &pr,
+    ))
 }
 
 /// `φ` of an affine edwards448 point, projective: numerators and
@@ -1010,7 +1143,7 @@ impl Ed448PublicKey {
     ) -> Result<(), Error> {
         crate::selftest::gate(crate::selftest::Family::EdDsa)?;
         let a = Ge::decode(&self.0, consts()).ok_or(Error::VerificationFailed)?;
-        verify_with(&self.0, &a, msg, sig, variant)
+        verify_with(&self.0, &a, None, msg, sig, variant)
     }
 }
 
@@ -1019,6 +1152,7 @@ impl Ed448PublicKey {
 fn verify_with(
     pk: &[u8; 57],
     a: &Ge,
+    tables: Option<&SignTables>,
     msg: &[u8],
     sig: &[u8; 114],
     variant: Ed448Variant<'_>,
@@ -1045,8 +1179,12 @@ fn verify_with(
     // Public data: variable time allowed. Twisted curve (Straus), otherwise
     // (φ undefined: point outside the prime-order subgroup) direct computation
     // on edwards448.
-    let ok = verify_twisted(c, a, &big_r, &words57(&s), &words57(&k))
-        .unwrap_or_else(|| verify_untwisted(c, a, &big_r, &s, &k));
+    let (sw, kw) = (words57(&s), words57(&k));
+    let ok = match tables {
+        Some(t) => verify_split(c, t, &big_r, &sw, &kw),
+        None => verify_twisted(c, a, &big_r, &sw, &kw),
+    }
+    .unwrap_or_else(|| verify_untwisted(c, a, &big_r, &s, &k));
     if ok { Ok(()) } else { Err(fail) }
 }
 
@@ -1071,6 +1209,11 @@ pub struct Ed448PrivateKey {
     /// only cause correct signatures to be rejected, since `R` is always
     /// decoded from the produced signature.
     public_point: Ge,
+    /// Precomputed tables of `A` for the verification after signing
+    /// ([`verify_split`]), built on first use. Public data; the same
+    /// reasoning as for `public_point` applies (`None`: φ(A) undefined,
+    /// impossible for `A = s·B`, plain verification then).
+    sign_tables: OnceLock<Option<Box<SignTables>>>,
 }
 
 impl Ed448PrivateKey {
@@ -1118,6 +1261,7 @@ impl Ed448PrivateKey {
             prefix,
             public: Ed448PublicKey(enc),
             public_point,
+            sign_tables: OnceLock::new(),
         }
     }
 
@@ -1164,8 +1308,19 @@ impl Ed448PrivateKey {
         sig[57..].copy_clamped(&s_out);
         // Fault countermeasure (deterministic signature): verify before returning
         // (same equation as `Ed448PublicKey::verify`, `A` already decoded).
-        verify_with(&self.public.0, &self.public_point, msg, &sig, variant)
-            .map_err(|_| Error::FaultDetected)?;
+        let tables = self
+            .sign_tables
+            .get_or_init(|| SignTables::new(&self.public_point).map(Box::new))
+            .as_deref();
+        verify_with(
+            &self.public.0,
+            &self.public_point,
+            tables,
+            msg,
+            &sig,
+            variant,
+        )
+        .map_err(|_| Error::FaultDetected)?;
         Ok(sig)
     }
 }
@@ -1183,7 +1338,8 @@ mod iso_tests {
     /// The twisted equation (Straus, `φ`) decides like the direct equation
     /// `[4]([S]B − [k]A − R) = O`: valid signatures, `R` shifted by a 4-torsion
     /// point (accepted by both, like OpenSSL), `A` with a torsion component,
-    /// arbitrary `R` (refused), extreme scalars.
+    /// arbitrary `R` (refused), extreme scalars. The split form used after
+    /// signing ([`verify_split`], precomputed tables of `A`) decides the same.
     #[test]
     fn twisted_verification_matches_direct() {
         let c = consts();
@@ -1235,6 +1391,12 @@ mod iso_tests {
                 Some(want),
                 "t = {t}"
             );
+            let tables = SignTables::new(&a).unwrap();
+            assert_eq!(
+                verify_split(c, &tables, &r, &words57(&s), &words57(&k)),
+                Some(want),
+                "split, t = {t}"
+            );
             seen[usize::from(want)] += 1;
         }
         // Zero scalars and S = L − 1.
@@ -1252,6 +1414,16 @@ mod iso_tests {
             assert!(want);
             assert_eq!(
                 verify_twisted(c, &a, &r, &words57(&s), &words57(&k)),
+                Some(want)
+            );
+            assert_eq!(
+                verify_split(
+                    c,
+                    &SignTables::new(&a).unwrap(),
+                    &r,
+                    &words57(&s),
+                    &words57(&k)
+                ),
                 Some(want)
             );
         }

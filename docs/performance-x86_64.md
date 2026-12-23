@@ -1236,12 +1236,54 @@ bad lHash 3.60 and 4.15 (success / failure, returned by the API; the probe
 replays up to twice before failing); every other section below 4.5 except
 Argon2id (4.70 once, data-dependent by design).
 
+## Wave 1 / O2 — PBKDF2-HMAC-SHA-2 and Ed448 (2026-12-23, provisional)
+
+**Provisional figures**: measured on a heavily loaded machine (load
+average 8 – 10, other builds running), A/B alternating the previous `main`
+build (A) and this one (B), `speed_all` rows only; medians of the
+alternations. The coordinator re-measures on a quiet machine.
+
+| Row | A (median) | B (median) | B / A | Alternations |
+|---|---:|---:|---:|---:|
+| pbkdf2-sha256 derive (600 000 it.) | 4.2 op/s | 12.4 op/s | ≈ 2.9 | 6 |
+| ed448 sign | 1 434 op/s | 1 977 op/s | ≈ 1.38 | 15 |
+| ed448 verify | 1 773 op/s | 1 747 op/s | ≈ 1.0 (noise) | 15 |
+
+What changed:
+
+- **PBKDF2** (`kdf/pbkdf2.rs`): dedicated loop for SHA-256, SHA-384 and
+  SHA-512. The chaining values after `K ⊕ ipad` and `K ⊕ opad` are
+  computed once per call as raw state words; `U_{j−1}` always fits in one
+  padded block after the pad block, so the padding and length field are
+  built once and each iteration is exactly two calls to the selected
+  compression function (SHA-NI, AVX2/AVX-512, portable), with no hasher
+  copy, buffering or per-iteration wipe. Temporaries are `Wiped` guards
+  wiped once, on drop. SHA-3 keeps the generic path.
+- **Ed448**: the fixed-base Booth table on the 4-isogenous twist and the
+  variable-time Straus verification already existed (batches 6 and 9).
+  Added: (1) fixed addition chains for `a^((p−3)/4)` and `a^(p−2)`
+  (451 / 453 squares, 12 / 13 products instead of the 5-bit sliding
+  window's ~448 squares and ~90 products): ≈ 25 % fewer field operations
+  per inversion or square root (decoding of `A` and `R`, encoding of `R`
+  and of the public key); (2) `T` is no longer computed by additions
+  followed only by a doubling in the Straus loop; (3) the verification
+  that follows each signature (fault countermeasure, decision 1.1) uses
+  per-key tables of `−φ(A)` and `−2²²⁴·φ(A)` built on the first signature,
+  plus a static table of `2²²⁴·φ(B)`: both public scalars are split at
+  2²²⁴ and the four-term Straus sum needs 224 doublings instead of 446.
+  Same group element, hence the same decision (test
+  `twisted_verification_matches_direct` now also checks the split form).
+  The X448 field arithmetic is the one Ed448 already used (8 × 56-bit
+  golden Karatsuba); a separate MULX/ADX field was discarded in batch 6.
+- Constant time (busy machine): `ct_audit edwards` `Ed448 k·B` |t| = 1.21,
+  `X448` 2.63; `ct_audit pbkdf2` |t| = 0.66.
+
 ## Remaining (next batches)
 
 | Primitive | Current ratio | Lead |
 |---|---:|---|
 | Ed25519 signature | 0.89 – 0.90 | 4-lane IFMA formulas (batch 14); still bounded by the verification after signing, intended (decision 1.1); verification alone is at 2.8 – 3.1 |
-| Ed448 signature / verification | 0.72 / 0.85 – 0.92 | Straus and twisted curve done (batch 9); lazy additions proven but slower (batch 12); verification after signing intended |
+| Ed448 signature / verification | 0.72 / 0.85 – 0.92 (before wave 1 / O2) | Straus and twisted curve done (batch 9); lazy additions proven but slower (batch 12); verification after signing intended, now with split per-key tables (wave 1 / O2, to re-measure) |
 | P-256 signature / ECDH / verification | 0.74 / 0.66 / 0.87 | merged formulas in assembly tried without gain (batch 10): the limit is the latency of the MULX/ADX product |
 | AES-GCM | 0.97 – 0.98 | stitched in batch 7; opening in two passes (security rule) |
 | ChaCha20-Poly1305 | 0.87 – 0.90 | stitched `asm!` loop discarded (batch 8: same ports); what remains is the deviation of the ChaCha20 (0.86 – 0.92) and Poly1305 kernels |
