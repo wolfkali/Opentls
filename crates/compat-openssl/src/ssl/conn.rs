@@ -589,6 +589,9 @@ pub(crate) struct Inner {
     out: Vec<u8>,
     /// Bytes of `out` already written (partial writes).
     out_pos: usize,
+    /// Transport read buffer, allocated on the first read and reused (it
+    /// only ever holds bytes as received: records, protected or not).
+    rbuf: Vec<u8>,
     /// Application data read by `SSL_peek`.
     peeked: Vec<u8>,
     /// `SSL_ERROR_*` of the last call.
@@ -1553,12 +1556,14 @@ impl Inner {
 
     /// Reads the transport.
     fn fill(&mut self) -> Result<(), Stop> {
-        let mut buf = vec![0u8; READ_CHUNK];
-        match self.rio.read(&mut buf) {
+        if self.rbuf.len() != READ_CHUNK {
+            self.rbuf = vec![0u8; READ_CHUNK];
+        }
+        match self.rio.read(&mut self.rbuf) {
             IoOutcome::Done(0) => Err(Stop::Eof),
             IoOutcome::Done(n) => {
                 self.inbuf
-                    .extend_from_slice(buf.get(..n).unwrap_or_default());
+                    .extend_from_slice(self.rbuf.get(..n).unwrap_or_default());
                 Ok(())
             }
             IoOutcome::WouldBlock => Err(Stop::WantRead),
@@ -2248,6 +2253,7 @@ pub unsafe extern "C" fn SSL_new(ctx: *mut SslCtx) -> *mut Ssl {
                 inbuf: Vec::new(),
                 out: Vec::new(),
                 out_pos: 0,
+                rbuf: Vec::new(),
                 peeked: Vec::new(),
                 last_error: ERROR_NONE,
                 verify_result: 0,
