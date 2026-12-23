@@ -1789,3 +1789,21 @@ Measured by the coordinator after merging all wave-2 work (DANE, CT, ML-DSA keyg
 | bulk ChaCha20-Poly1305, 2 streams, workers=2 | MB/s | 2472 | 2465 | 1.00 | 1525 | 1525 | 1.00 | 48 / 55 |
 
 Note: the "bulk AES-128-GCM, 2 streams" wall-clock row (0.53) is an outlier of the run (per server CPU second the ratio is 1.04, and AES-256-GCM with 2 streams gives 1.05); the per-CPU column is the reliable one. The remaining handshake gap is kernel time (58–62 % vs 13–17 %): one locked mapping per short-lived secret (see the profile findings above).
+
+## Per-thread pool of locked memory — nginx end to end (2026-12-23, quiet machine)
+
+After decisions.md §1.33 (commit c4c3e5a7; the table header shows the previous HEAD because the run started from the uncommitted tree). `BENCH_SECTIONS="handshake groups resume" scripts/bench-e2e.sh`, 3 repetitions, server CPUs 0,1. The kernel share of OpenTLS handshakes fell from 58 – 62 % to 16 – 22 % (OpenSSL 13 – 17 %); every handshake measure is now ahead of OpenSSL per server CPU second (1.30 – 1.78; wave 2: 0.64 – 0.89).
+
+| Measure | Unit | OpenSSL 4 | OpenTLS | ratio | OpenSSL per server CPU s | OpenTLS per server CPU s | ratio | kernel % (OpenSSL / OpenTLS) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| full handshake, ecdsa, X25519MLKEM768, workers=1 | hs/s | 2758.16 | 3977.96 | 1.44 | 2909 | 4936 | 1.70 | 14 / 19 |
+| full handshake, ecdsa, X25519MLKEM768, workers=2 | hs/s | 4377.02 | 4561.76 | 1.04 | 2451 | 4362 | 1.78 | 13 / 19 |
+| full handshake, rsa, X25519MLKEM768, workers=1 | hs/s | 1549.92 | 2094.07 | 1.35 | 1601 | 2168 | 1.35 | 8 / 9 |
+| full handshake, rsa, X25519MLKEM768, workers=2 | hs/s | 2791.94 | 3615.39 | 1.29 | 1441 | 1869 | 1.30 | 8 / 9 |
+| full handshake, ecdsa, X25519, workers=1 | hs/s | 3244.29 | 4961.1 | 1.53 | 3445 | 5878 | 1.71 | 16 / 21 |
+| full handshake, ecdsa, X25519MLKEM768, workers=1 | hs/s | 2664.87 | 3805.22 | 1.43 | 2811 | 4733 | 1.68 | 14 / 18 |
+| full handshake, ecdsa, P-256, workers=1 | hs/s | 3097.68 | 4239.9 | 1.37 | 3289 | 4579 | 1.39 | 16 / 16 |
+| s_time -new (serial), ecdsa, X25519MLKEM768 | conn/s | 1338.8 | 1555.2 | 1.16 | 3017 | 4809 | 1.59 | 15 / 18 |
+| s_time -reuse (serial), ecdsa, X25519MLKEM768 | conn/s | 1737.3 | 2071.2 | 1.19 | 3527 | 5782 | 1.64 | 14 / 22 |
+
+Ratio = OpenTLS / OpenSSL (> 1: OpenTLS faster). "Per server CPU s": handshakes (or connections, or MB) per CPU second used by the nginx worker processes (user + system), medians over 3 runs. "Kernel %": share of that CPU time spent in the kernel (system time).
