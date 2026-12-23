@@ -16,18 +16,28 @@
 //! A server can hold several identities chosen by the name the client asks
 //! for (SNI, [`ServerConfigBuilder::add_sni_identity`]).
 //!
+//! Raw public keys (RFC 7250, TLS 1.3): a client trusting
+//! [`ClientConfigBuilder::trusted_raw_public_keys`] accepts a server
+//! presenting one of these keys without certificate (and, with trust
+//! anchors as well, an X.509 chain as usual); a server built with
+//! [`ServerConfig::builder_raw_public_key`] presents its key alone. Client
+//! authentication by raw key: [`ClientAuth::RequiredRawPublicKeys`] and a
+//! key-only client [`Identity`] ([`Identity::from_key_pem`]). A raw key
+//! carries no name: it is trusted for whatever server name was asked.
+//!
 //! Validation: this module's tests; `tests/loopback.rs`.
 
 use crate::error::{Error, Facade, Result};
 use crate::params::{KeyExchangeGroup, ProtocolVersions};
-use crate::pki::{Identity, SharedTrustAnchors, TrustAnchors};
+use crate::pki::{Identity, RawPublicKey, SharedTrustAnchors, TrustAnchors};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tls_proto::kx::NamedGroup;
+use tls_proto::rpk::CertificateType;
 use tls_proto::sign::{CertifiedKey, ResolvesServerCert, SingleCert};
 use tls_proto::sigs::SignatureScheme;
 use tls_proto::ticket::{AeadTicketer, StrikeRegister};
-use tls_proto::verify::WebPkiVerifier;
+use tls_proto::verify::{RawPublicKeyVerifier, WebPkiVerifier};
 
 /// Lifetime of the session tickets issued by a server (2 hours; the
 /// internal ticket key rotates at the same period, decisions.md §1.30).
@@ -132,6 +142,21 @@ pub struct ClientConfigBuilder {
     early_data: bool,
     /// Request a stapled OCSP response.
     ocsp: bool,
+    /// Server keys trusted as raw public keys (RFC 7250).
+    raw_keys: Vec<RawPublicKey>,
+}
+
+/// Raw-key verifier over `keys`, delegating X.509 chains to `x509`.
+fn raw_key_verifier(
+    keys: &[RawPublicKey],
+    x509: Option<WebPkiVerifier>,
+) -> Result<RawPublicKeyVerifier> {
+    let refs: Vec<&[u8]> = keys.iter().map(RawPublicKey::der).collect();
+    let v = RawPublicKeyVerifier::new(&refs).map_err(config_error)?;
+    Ok(match x509 {
+        Some(x) => v.with_x509(x),
+        None => v,
+    })
 }
 
 impl ClientConfigBuilder {
@@ -161,8 +186,23 @@ impl ClientConfigBuilder {
         self
     }
 
+    /// Accepts a server presenting one of `keys` as a raw public key
+    /// (RFC 7250, TLS 1.3) instead of a certificate chain. With trust
+    /// anchors as well, a server may still present an X.509 chain (raw key
+    /// preferred); without, [`Self::build`] needs no anchors and only raw
+    /// keys are accepted. Replaces any previous list.
+    pub fn trusted_raw_public_keys<I>(mut self, keys: I) -> Self
+    where
+        I: IntoIterator<Item = RawPublicKey>,
+    {
+        self.raw_keys = keys.into_iter().collect();
+        self
+    }
+
     /// Certificate and key presented when the server requests client
-    /// authentication (mTLS).
+    /// authentication (mTLS). A key-only identity
+    /// ([`Identity::from_key_pem`]) is presented as a raw public key
+    /// (RFC 7250), to servers that accept one.
     pub fn client_identity(mut self, identity: Identity) -> Self {
         self.identity = Some(identity);
         self
@@ -212,16 +252,32 @@ impl ClientConfigBuilder {
     /// # Errors
     ///
     /// [`ErrorKind::Config`](crate::ErrorKind::Config): no or empty trust
-    /// anchors (shared anchors: empty when `build` runs), empty group list, TLS 1.2 enabled with only post-quantum
+    /// anchors (shared anchors: empty when `build` runs) and no trusted raw
+    /// key, empty group list, TLS 1.2 enabled with only post-quantum
     /// groups, invalid ALPN name (empty or longer than 255 bytes), malformed
     /// or unsupported `ECHConfigList`.
     pub fn build(self) -> Result<ClientConfig> {
-        let verifier = self
-            .anchors
-            .as_ref()
-            .ok_or_else(|| Error::config("no trust anchors configured"))?
-            .verifier("empty trust anchors")?;
-        let mut c = tls_proto::config::ClientConfig::new(Arc::new(verifier))
+        let x509 = match &self.anchors {
+            Some(a) => Some(a.verifier("empty trust anchors")?),
+            None if self.raw_keys.is_empty() => {
+                return Err(Error::config("no trust anchors configured"));
+            }
+            None => None,
+        };
+        let mut c = if self.raw_keys.is_empty() {
+            let verifier = x509.ok_or_else(|| Error::config("no trust anchors configured"))?;
+            tls_proto::config::ClientConfig::new(Arc::new(verifier))
+        } else {
+            let types: &[CertificateType] = if x509.is_some() {
+                &[CertificateType::RawPublicKey, CertificateType::X509]
+            } else {
+                &[CertificateType::RawPublicKey]
+            };
+            tls_proto::config::ClientConfig::new(Arc::new(raw_key_verifier(&self.raw_keys, x509)?))
+                .with_server_certificate_types(types)
+                .map_err(config_error)?
+        };
+        c = c
             .with_protocol_versions(&self.versions.to_core())
             .map_err(config_error)?;
         if let Some(groups) = &self.groups {
@@ -234,6 +290,11 @@ impl ClientConfigBuilder {
             c = c.with_alpn(&alpn_refs(&self.alpn)).map_err(config_error)?;
         }
         if let Some(id) = self.identity {
+            if !id.has_certificate() {
+                c = c
+                    .with_client_certificate_types(&[CertificateType::RawPublicKey])
+                    .map_err(config_error)?;
+            }
             c = c.with_client_auth(id.certified);
         }
         if let Some(list) = &self.ech {
@@ -273,16 +334,32 @@ pub enum ClientAuth {
     /// configuration serves (authority names as for
     /// [`Self::RequiredShared`]).
     OptionalShared(SharedTrustAnchors),
+    /// The client must present one of these keys as a raw public key
+    /// (RFC 7250, TLS 1.3); a client without one is refused.
+    RequiredRawPublicKeys(Vec<RawPublicKey>),
+    /// As [`Self::RequiredRawPublicKeys`], a client without a key being
+    /// accepted.
+    OptionalRawPublicKeys(Vec<RawPublicKey>),
+}
+
+/// Who may authenticate a client.
+enum ClientTrust {
+    /// Certificate chains under these anchors.
+    Anchors(Anchors),
+    /// Raw public keys.
+    RawKeys(Vec<RawPublicKey>),
 }
 
 impl ClientAuth {
-    /// Anchors and whether a certificate is required.
-    fn parts(&self) -> (Anchors, bool) {
+    /// Trusted credentials and whether one is required.
+    fn parts(&self) -> (ClientTrust, bool) {
         match self {
-            Self::Required(a) => (Anchors::Fixed(a.clone()), true),
-            Self::Optional(a) => (Anchors::Fixed(a.clone()), false),
-            Self::RequiredShared(s) => (Anchors::Shared(s.clone()), true),
-            Self::OptionalShared(s) => (Anchors::Shared(s.clone()), false),
+            Self::Required(a) => (ClientTrust::Anchors(Anchors::Fixed(a.clone())), true),
+            Self::Optional(a) => (ClientTrust::Anchors(Anchors::Fixed(a.clone())), false),
+            Self::RequiredShared(s) => (ClientTrust::Anchors(Anchors::Shared(s.clone())), true),
+            Self::OptionalShared(s) => (ClientTrust::Anchors(Anchors::Shared(s.clone())), false),
+            Self::RequiredRawPublicKeys(k) => (ClientTrust::RawKeys(k.clone()), true),
+            Self::OptionalRawPublicKeys(k) => (ClientTrust::RawKeys(k.clone()), false),
         }
     }
 }
@@ -357,6 +434,7 @@ impl ServerConfig {
     /// identity when SNI identities are added).
     pub fn builder(identity: Identity) -> ServerConfigBuilder {
         ServerConfigBuilder {
+            raw_key: false,
             identity,
             sni: Vec::new(),
             alpn: Vec::new(),
@@ -368,12 +446,26 @@ impl ServerConfig {
             ech_keys: Vec::new(),
         }
     }
+
+    /// Starts a server configuration presenting `identity`'s public key
+    /// alone (raw public key, RFC 7250, TLS 1.3) to clients that accept
+    /// one. `identity` may be key-only ([`Identity::from_key_pem`]); if it
+    /// holds a certificate, clients that do not accept raw keys get its
+    /// chain as usual.
+    pub fn builder_raw_public_key(identity: Identity) -> ServerConfigBuilder {
+        ServerConfigBuilder {
+            raw_key: true,
+            ..Self::builder(identity)
+        }
+    }
 }
 
 /// Builder of a [`ServerConfig`].
 #[derive(Debug, Clone)]
 #[must_use]
 pub struct ServerConfigBuilder {
+    /// Present the key as a raw public key (RFC 7250).
+    raw_key: bool,
     /// Served certificate chain and key (default).
     identity: Identity,
     /// Identities chosen by server name (SNI).
@@ -470,8 +562,21 @@ impl ServerConfigBuilder {
     /// TLS 1.2 enabled with only post-quantum groups, invalid ALPN name,
     /// empty client-authentication anchors, early data without session
     /// tickets or with a zero size, SNI identity whose certificate does not
-    /// cover its name; random generator failure for the ticket key.
+    /// cover its name, key-only identity outside
+    /// [`ServerConfig::builder_raw_public_key`], empty raw key list; random
+    /// generator failure for the ticket key.
     pub fn build(self) -> Result<ServerConfig> {
+        if !self.raw_key && !self.identity.has_certificate() {
+            return Err(Error::config(
+                "a key-only identity is served with ServerConfig::builder_raw_public_key",
+            ));
+        }
+        let server_types: Option<&[CertificateType]> =
+            match (self.raw_key, self.identity.has_certificate()) {
+                (false, _) => None,
+                (true, true) => Some(&[CertificateType::RawPublicKey, CertificateType::X509]),
+                (true, false) => Some(&[CertificateType::RawPublicKey]),
+            };
         let resolver: Arc<dyn ResolvesServerCert> = if self.sni.is_empty() {
             Arc::new(SingleCert(self.identity.certified))
         } else {
@@ -486,17 +591,33 @@ impl ServerConfigBuilder {
         if !self.alpn.is_empty() {
             c = c.with_alpn(&alpn_refs(&self.alpn)).map_err(config_error)?;
         }
-        if let Some(auth) = &self.client_auth {
-            let (anchors, required) = auth.parts();
-            let mut verifier = anchors.verifier("empty client authentication anchors")?;
-            if !required {
-                verifier = verifier.optional();
-            }
-            let names = anchor_subjects(&anchors.current())?;
+        if let Some(types) = server_types {
             c = c
-                .with_client_auth(Arc::new(verifier))
-                .with_client_ca_names(&names.iter().map(Vec::as_slice).collect::<Vec<_>>())
+                .with_server_certificate_types(types)
                 .map_err(config_error)?;
+        }
+        if let Some(auth) = &self.client_auth {
+            c = match auth.parts() {
+                (ClientTrust::Anchors(anchors), required) => {
+                    let mut verifier = anchors.verifier("empty client authentication anchors")?;
+                    if !required {
+                        verifier = verifier.optional();
+                    }
+                    let names = anchor_subjects(&anchors.current())?;
+                    c.with_client_auth(Arc::new(verifier))
+                        .with_client_ca_names(&names.iter().map(Vec::as_slice).collect::<Vec<_>>())
+                        .map_err(config_error)?
+                }
+                (ClientTrust::RawKeys(keys), required) => {
+                    let mut verifier = raw_key_verifier(&keys, None)?;
+                    if !required {
+                        verifier = verifier.optional();
+                    }
+                    c.with_client_auth(Arc::new(verifier))
+                        .with_client_certificate_types(&[CertificateType::RawPublicKey])
+                        .map_err(config_error)?
+                }
+            };
         }
         if self.tickets {
             let ticketer = AeadTicketer::new(TICKET_LIFETIME_S).map_err(config_error)?;

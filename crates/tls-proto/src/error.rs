@@ -34,6 +34,10 @@ pub enum CertificateError {
     /// A client certificate was required but none was presented
     /// (`certificate_required`).
     Required,
+    /// The peer presented a raw public key (RFC 7250) that is not among the
+    /// trusted ones (`certificate_unknown`, OpenSSL's
+    /// `X509_V_ERR_RPK_UNTRUSTED`).
+    UntrustedRawPublicKey,
     /// Any other defect (unreadable certificate, bad signature, path length
     /// exceeded…; `bad_certificate`).
     Invalid,

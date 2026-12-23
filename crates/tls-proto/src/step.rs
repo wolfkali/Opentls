@@ -51,6 +51,20 @@ pub enum PendingOperation<'a> {
         /// Intermediates (DER, in the order received).
         intermediates: Vec<&'a [u8]>,
     },
+    /// Verify the server's raw public key (client side, RFC 7250); to be
+    /// completed with [`Completion::Verified`].
+    VerifyServerRawPublicKey {
+        /// DER `SubjectPublicKeyInfo`.
+        spki: &'a [u8],
+        /// Name the client targets (informative: a raw key carries none).
+        server_name: &'a str,
+    },
+    /// Verify the client's raw public key (server side, RFC 7250); to be
+    /// completed with [`Completion::Verified`].
+    VerifyClientRawPublicKey {
+        /// DER `SubjectPublicKeyInfo`.
+        spki: &'a [u8],
+    },
     /// Sign `message` according to `scheme`; to be completed with
     /// [`Completion::Signed`].
     Sign {

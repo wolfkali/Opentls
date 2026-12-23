@@ -46,6 +46,7 @@
 //! - [`record`]: record layer (headers, AEAD protection).
 //! - [`handshake`]: handshake messages and extensions.
 //! - [`sigs`]: accepted signature schemes.
+//! - [`rpk`]: raw public keys (RFC 7250, TLS 1.3).
 //! - [`kx`]: key exchange groups, classical and hybrid.
 //! - [`key_schedule`], [`transcript`]: TLS 1.3 key schedule and
 //!   transcript digest.
@@ -77,6 +78,7 @@ pub mod kx;
 pub mod psk;
 pub mod quic;
 pub mod record;
+pub mod rpk;
 pub mod server;
 pub mod sign;
 pub mod sigs;

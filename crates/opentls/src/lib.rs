@@ -64,7 +64,7 @@
 //!   shared configurations.
 //! - [`TrustAnchors`], [`SharedTrustAnchors`] (hot reload), [`Identity`],
 //!   [`Certificate`]: PKI inputs (PEM, DER, PKCS#8 including PBES2-encrypted
-//!   keys).
+//!   keys); [`RawPublicKey`]: keys trusted without certificate (RFC 7250).
 //! - [`TlsStream`] (blocking, `std::io`), [`AsyncTlsStream`] (`Poll` based,
 //!   no executor dependency), [`ClientConnection`] / [`ServerConnection`]
 //!   (I/O-free core for event loops and custom transports).
@@ -96,8 +96,10 @@ pub use conn::{
     ClientConnection, Connection, EarlyDataStatus, EchStatus, ServerConnection, Session,
 };
 pub use error::{CertificateError, Error, ErrorKind, Result};
-pub use params::{CipherSuite, KeyExchangeGroup, ProtocolVersion, ProtocolVersions};
-pub use pki::{Certificate, Identity, SharedTrustAnchors, TrustAnchors};
+pub use params::{
+    CertificateType, CipherSuite, KeyExchangeGroup, ProtocolVersion, ProtocolVersions,
+};
+pub use pki::{Certificate, Identity, RawPublicKey, SharedTrustAnchors, TrustAnchors};
 pub use stream::{AsyncTlsStream, AsyncTransport, TlsStream};
 
 #[cfg(test)]
@@ -115,6 +117,7 @@ mod tests {
         send_sync::<crate::TrustAnchors>();
         send_sync::<crate::SharedTrustAnchors>();
         send_sync::<crate::Certificate>();
+        send_sync::<crate::RawPublicKey>();
         send_sync::<crate::EchKey>();
         send_sync::<crate::Error>();
         send_sync::<crate::Session>();

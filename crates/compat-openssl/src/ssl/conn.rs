@@ -249,6 +249,15 @@ mod pha;
 pub use pha::{
     SSL_CTX_set_post_handshake_auth, SSL_set_post_handshake_auth, SSL_verify_client_post_handshake,
 };
+mod rpk;
+pub(crate) use rpk::{RpkSettings, SessionRpk};
+pub use rpk::{
+    SSL_CTX_get0_client_cert_type, SSL_CTX_get0_server_cert_type, SSL_CTX_set1_client_cert_type,
+    SSL_CTX_set1_server_cert_type, SSL_SESSION_get0_peer_rpk, SSL_add_expected_rpk,
+    SSL_get_negotiated_client_cert_type, SSL_get_negotiated_server_cert_type,
+    SSL_get0_client_cert_type, SSL_get0_peer_rpk, SSL_get0_server_cert_type,
+    SSL_set1_client_cert_type, SSL_set1_server_cert_type,
+};
 mod quic_tls;
 pub use quic_tls::{
     SSL_get_early_data_status, SSL_set_quic_tls_cbs, SSL_set_quic_tls_early_data_enabled,
@@ -277,6 +286,10 @@ impl ServerCertVerifier for Defer {
         Ok(Step::Deferred)
     }
 
+    fn verify_server_raw_public_key(&self, _: &[u8], _: &str) -> Result<Step<()>, Error> {
+        Ok(Step::Deferred)
+    }
+
     fn trust_generation(&self) -> u64 {
         self.generation
     }
@@ -288,6 +301,10 @@ impl ClientCertVerifier for Defer {
     }
 
     fn verify_client_cert(&self, _: &[u8], _: &[&[u8]]) -> Result<Step<()>, Error> {
+        Ok(Step::Deferred)
+    }
+
+    fn verify_client_raw_public_key(&self, _: &[u8]) -> Result<Step<()>, Error> {
         Ok(Step::Deferred)
     }
 
@@ -591,6 +608,8 @@ pub(crate) struct Inner {
     status_wait: Option<tls_proto::step::Completion>,
     /// v1 target programs state (`hooks_v1.rs`).
     v1: hooks_v1::ConnV1,
+    /// Raw public keys (RFC 7250): the peer key as an `EVP_PKEY`.
+    rpk: rpk::ConnRpk,
 }
 
 impl Drop for Inner {
@@ -822,9 +841,25 @@ unsafe fn certified_parts(
         chain.push(unsafe { x509_der(x) }?);
     }
     // SAFETY: (a)–(c) live key (this function's contract), read only.
+    let signer = unsafe { signer_for(key, sigalgs) }?;
+    CertifiedKey::new(chain, signer).ok().map(Arc::new)
+}
+
+/// Signing key for the private key `key`, restricted to `sigalgs` if set;
+/// `None` without a usable private part or common scheme.
+///
+/// # Safety
+///
+/// `key`: null or a live key, not written during the call.
+unsafe fn signer_for(
+    key: *mut EvpPkey,
+    sigalgs: Option<&[SignatureScheme]>,
+) -> Option<Arc<dyn SigningKey>> {
+    // SAFETY: (a)–(c) null or live key (this function's contract), read
+    // only.
     let key = unsafe { key.as_ref() }?.store_private()?;
     let signer = LocalSigningKey::new(key).ok()?;
-    let signer: Arc<dyn SigningKey> = match sigalgs {
+    Some(match sigalgs {
         // `SSL_CTX_set1_sigalgs_list`: the local signatures (server
         // `CertificateVerify`, client authentication) use only the listed
         // schemes; none in common with the key: no usable certificate.
@@ -844,8 +879,7 @@ unsafe fn certified_parts(
             })
         }
         None => Arc::new(signer),
-    };
-    CertifiedKey::new(chain, signer).ok().map(Arc::new)
+    })
 }
 
 /// Signing key limited to the schemes of `SSL_CTX_set1_sigalgs_list`.
@@ -1122,9 +1156,10 @@ impl Inner {
         suites
     }
 
-    /// Local certificate and key, if both are set.
+    /// Local certificate and key, if both are set; otherwise the key alone
+    /// when raw public keys are enabled for this role (RFC 7250).
     fn certified(&self) -> Option<Arc<CertifiedKey>> {
-        certified_from(&self.s)
+        certified_from(&self.s).or_else(|| self.raw_key_identity())
     }
 
     /// The connection's secret log if the context has a callback
@@ -1287,6 +1322,12 @@ impl Inner {
         if self.s.post_handshake_auth {
             cfg = cfg.with_post_handshake_auth();
         }
+        if let Some(t) = self.s.rpk.server_types() {
+            cfg = cfg.with_server_certificate_types(&t)?;
+        }
+        if let Some(t) = self.s.rpk.client_types() {
+            cfg = cfg.with_client_certificate_types(&t)?;
+        }
         Ok(cfg)
     }
 
@@ -1388,6 +1429,12 @@ impl Inner {
             cfg = self
                 .early
                 .server_config(cfg, &self.s, ar, self.owner as usize)?;
+        }
+        if let Some(t) = self.s.rpk.server_types() {
+            cfg = cfg.with_server_certificate_types(&t)?;
+        }
+        if let Some(t) = self.s.rpk.client_types() {
+            cfg = cfg.with_client_certificate_types(&t)?;
         }
         Ok(cfg)
     }
@@ -1574,22 +1621,37 @@ impl Inner {
         };
         let job = match c.r().pending_operation() {
             None => return Ok(false),
+            Some(PendingOperation::VerifyServerRawPublicKey { spki, .. }) => (
+                rpk::Job::Rpk(spki.to_vec()),
+                Vec::new(),
+                Vec::new(),
+                PURPOSE_SSL_SERVER,
+            ),
+            Some(PendingOperation::VerifyClientRawPublicKey { spki }) => (
+                rpk::Job::Rpk(spki.to_vec()),
+                Vec::new(),
+                Vec::new(),
+                PURPOSE_SSL_CLIENT,
+            ),
             Some(PendingOperation::VerifyServerCertificate {
                 end_entity,
                 intermediates,
                 ocsp_response,
                 ..
-            }) => (
-                self.keep_stapled(ocsp_response),
-                end_entity.to_vec(),
-                intermediates.iter().map(|d| d.to_vec()).collect::<Vec<_>>(),
-                PURPOSE_SSL_SERVER,
-            ),
+            }) => {
+                self.keep_stapled(ocsp_response);
+                (
+                    rpk::Job::Chain,
+                    end_entity.to_vec(),
+                    intermediates.iter().map(|d| d.to_vec()).collect::<Vec<_>>(),
+                    PURPOSE_SSL_SERVER,
+                )
+            }
             Some(PendingOperation::VerifyClientCertificate {
                 end_entity,
                 intermediates,
             }) => (
-                (),
+                rpk::Job::Chain,
                 end_entity.to_vec(),
                 intermediates.iter().map(|d| d.to_vec()).collect::<Vec<_>>(),
                 PURPOSE_SSL_CLIENT,
@@ -1600,7 +1662,10 @@ impl Inner {
                 return Err(self.fatal(&e, func));
             }
         };
-        let completion = self.verify_peer(&job.1, &job.2, job.3);
+        let completion = match &job.0 {
+            rpk::Job::Rpk(spki) => self.verify_peer_rpk(spki, job.3),
+            rpk::Job::Chain => self.verify_peer(&job.1, &job.2, job.3),
+        };
         let completion = self.defer_for_status(completion)?;
         let answers = self.conn.as_ref().map(pha::answers);
         let r = self
@@ -1726,6 +1791,12 @@ impl Inner {
         if ok > 0 || self.s.verify_mode & VERIFY_PEER == 0 {
             return Completion::Verified(Ok(()));
         }
+        self.verify_failed(err, purpose)
+    }
+
+    /// Refused peer verification under `SSL_VERIFY_PEER`: error queued like
+    /// OpenSSL's, alert chosen from the verification error.
+    fn verify_failed(&mut self, err: c_int, purpose: c_int) -> Completion {
         let text = crate::x509_vfy::X509_verify_cert_error_string(c_long::from(err));
         // SAFETY: static string from `X509_verify_cert_error_string`.
         let text = unsafe { CStr::from_ptr(text) }.to_string_lossy();
@@ -2112,6 +2183,7 @@ pub unsafe extern "C" fn SSL_new(ctx: *mut SslCtx) -> *mut Ssl {
                 dtls: c.s.dtls.then(|| Box::new(dtls::Dtls::new())),
                 status_wait: None,
                 v1: hooks_v1::ConnV1::new(c),
+                rpk: rpk::ConnRpk::default(),
             }),
             sh: Shared {
                 ctx: Cell::new(ctx),
@@ -3943,21 +4015,26 @@ pub unsafe extern "C" fn SSL_get_session(s: *mut Ssl) -> *mut SslSession {
         // Server: the session created or resumed by the cache
         // (`session_cache.rs`), also during a callback.
         // SAFETY: (a)–(c) null or a valid connection, shared access.
-        if let Some(o) = unsafe { outer(s) } {
-            let sess = hooks_v1::server_session(o);
-            if !sess.is_null() {
-                return sess;
-            }
-        }
-        // SAFETY: as above, exclusive borrow for the call.
-        let Some(mut x) = (unsafe { ssl_mut(s) }) else {
+        let Some(o) = (unsafe { outer(s) }) else {
             return core::ptr::null_mut();
         };
-        let connected = x.conn.as_ref().is_some_and(|c| !c.r().is_handshaking());
-        if x.session.is_null() && connected {
-            x.session = new_session(None, x.cipher_suite(), x.verify_result);
-        }
-        x.session
+        let sess = hooks_v1::server_session(o);
+        let sess = if sess.is_null() {
+            // SAFETY: as above, exclusive borrow for the call.
+            let Some(mut x) = (unsafe { ssl_mut(s) }) else {
+                return core::ptr::null_mut();
+            };
+            let connected = x.conn.as_ref().is_some_and(|c| !c.r().is_handshaking());
+            if x.session.is_null() && connected {
+                x.session = new_session(None, x.cipher_suite(), x.verify_result);
+            }
+            x.session
+        } else {
+            sess
+        };
+        // The peer's raw key, for `SSL_SESSION_get0_peer_rpk`.
+        rpk::note_session(o, sess);
+        sess
     })
 }
 

@@ -16,6 +16,12 @@
 //! is not resumed (`trust_generation`). Lock private to the store, never held during
 //! a verification.
 //!
+//! Raw public keys (RFC 7250, module [`rpk`](crate::rpk)) are checked by
+//! [`ServerCertVerifier::verify_server_raw_public_key`] /
+//! [`ClientCertVerifier::verify_client_raw_public_key`] (refused by
+//! default); [`RawPublicKeyVerifier`] trusts a configured set of keys and
+//! can hand X.509 chains to a [`WebPkiVerifier`].
+//!
 //! Chain verifications can be deferred ([`Step::Deferred`],
 //! module [`step`](crate::step)); that of `WebPkiVerifier` is immediate
 //! and performs no network operation.
@@ -153,6 +159,25 @@ pub trait ServerCertVerifier: Send + Sync {
         verify_with_certificate_tls12(end_entity, scheme, message, signature)
     }
 
+    /// Verifies the server's raw public key `spki` (DER
+    /// `SubjectPublicKeyInfo`, RFC 7250), negotiated through
+    /// `server_certificate_type`. Neither chain nor name: the key is
+    /// trusted only if it was configured (`server_name` is informative).
+    /// Default: refused (`certificate_unknown`); [`RawPublicKeyVerifier`]
+    /// accepts a configured set of keys.
+    ///
+    /// # Errors
+    ///
+    /// Error carrying the alert to send.
+    fn verify_server_raw_public_key(
+        &self,
+        spki: &[u8],
+        server_name: &str,
+    ) -> Result<Step<()>, Error> {
+        let _ = (spki, server_name);
+        Err(crate::rpk::untrusted())
+    }
+
     /// Generation of the trust anchors used by the verification
     /// (incremented on each replacement, [`SharedTrustStore::generation`]).
     /// A session (ticket) whose peer chain was verified under another
@@ -179,6 +204,19 @@ pub trait ClientCertVerifier: Send + Sync {
         end_entity: &[u8],
         intermediates: &[&[u8]],
     ) -> Result<Step<()>, Error>;
+
+    /// Verifies the client's raw public key `spki` (DER
+    /// `SubjectPublicKeyInfo`, RFC 7250), negotiated through
+    /// `client_certificate_type`. Default: refused (`certificate_unknown`);
+    /// [`RawPublicKeyVerifier`] accepts a configured set of keys.
+    ///
+    /// # Errors
+    ///
+    /// Error carrying the alert to send.
+    fn verify_client_raw_public_key(&self, spki: &[u8]) -> Result<Step<()>, Error> {
+        let _ = spki;
+        Err(crate::rpk::untrusted())
+    }
 
     /// Verifies the `CertificateVerify` signature.
     ///
@@ -496,5 +534,127 @@ impl ClientCertVerifier for WebPkiVerifier {
 
     fn trust_generation(&self) -> u64 {
         self.generation()
+    }
+}
+
+/// Verifier of raw public keys (RFC 7250): a key is accepted when it is
+/// one of the configured keys (compared in canonical DER form), with
+/// neither chain validation nor name check, as OpenSSL's
+/// `SSL_add_expected_rpk`. X.509 chains are refused
+/// (`unsupported_certificate`) unless a [`WebPkiVerifier`] is attached
+/// ([`Self::with_x509`]).
+#[derive(Debug, Clone)]
+pub struct RawPublicKeyVerifier {
+    /// Trusted keys, canonical DER `SubjectPublicKeyInfo`.
+    keys: Vec<Vec<u8>>,
+    /// Verifier of X.509 chains, when they are also accepted.
+    x509: Option<Arc<WebPkiVerifier>>,
+    /// Client key required (server side).
+    mandatory: bool,
+}
+
+impl RawPublicKeyVerifier {
+    /// Verifier trusting the DER `SubjectPublicKeyInfo` keys `keys`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`] for an empty list or an unreadable key.
+    pub fn new(keys: &[&[u8]]) -> Result<Self, Error> {
+        if keys.is_empty() {
+            return Err(Error::InvalidConfig("no trusted raw public key"));
+        }
+        let keys = keys
+            .iter()
+            .map(|k| crate::rpk::canonical_spki(k))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| Error::InvalidConfig("unreadable raw public key"))?;
+        Ok(Self {
+            keys,
+            x509: None,
+            mandatory: true,
+        })
+    }
+
+    /// Also accepts X.509 chains, verified by `verifier` (its
+    /// `optional()` setting is ignored: [`Self::optional`] decides).
+    #[must_use]
+    pub fn with_x509(mut self, verifier: WebPkiVerifier) -> Self {
+        self.x509 = Some(Arc::new(verifier));
+        self
+    }
+
+    /// Server side: client key only requested, not required.
+    #[must_use]
+    pub const fn optional(mut self) -> Self {
+        self.mandatory = false;
+        self
+    }
+
+    /// Is `spki` one of the trusted keys?
+    fn check(&self, spki: &[u8]) -> Result<Step<()>, Error> {
+        let key = crate::rpk::canonical_spki(spki)?;
+        // Public values: an ordinary comparison is enough.
+        if self.keys.contains(&key) {
+            Ok(Step::Ready(()))
+        } else {
+            Err(crate::rpk::untrusted())
+        }
+    }
+
+    /// X.509 chain received while only raw keys are accepted.
+    const fn x509_refused() -> Error {
+        Error::certificate(
+            AlertDescription::UnsupportedCertificate,
+            CertificateError::BadUsage,
+            "X.509 certificate where a raw public key is expected",
+        )
+    }
+}
+
+impl ServerCertVerifier for RawPublicKeyVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &[u8],
+        intermediates: &[&[u8]],
+        server_name: &str,
+        ocsp_response: Option<&[u8]>,
+    ) -> Result<Step<()>, Error> {
+        match &self.x509 {
+            Some(v) => v.verify_server_cert(end_entity, intermediates, server_name, ocsp_response),
+            None => Err(Self::x509_refused()),
+        }
+    }
+
+    fn verify_server_raw_public_key(&self, spki: &[u8], _: &str) -> Result<Step<()>, Error> {
+        self.check(spki)
+    }
+
+    fn trust_generation(&self) -> u64 {
+        self.x509.as_ref().map_or(0, |v| v.generation())
+    }
+}
+
+impl ClientCertVerifier for RawPublicKeyVerifier {
+    fn mandatory(&self) -> bool {
+        self.mandatory
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &[u8],
+        intermediates: &[&[u8]],
+    ) -> Result<Step<()>, Error> {
+        match &self.x509 {
+            Some(v) => v.verify_client_cert(end_entity, intermediates),
+            None => Err(Self::x509_refused()),
+        }
+    }
+
+    fn verify_client_raw_public_key(&self, spki: &[u8]) -> Result<Step<()>, Error> {
+        self.check(spki)
+    }
+
+    fn trust_generation(&self) -> u64 {
+        self.x509.as_ref().map_or(0, |v| v.generation())
     }
 }

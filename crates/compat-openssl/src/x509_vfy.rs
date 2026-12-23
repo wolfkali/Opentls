@@ -929,6 +929,9 @@ pub struct StoreCtx {
     /// Application data (`X509_STORE_CTX_set_ex_data`; libssl puts the
     /// verified `SSL *` there).
     ex: crate::ex_data::Attached,
+    /// Raw public key to verify instead of a certificate (RFC 7250,
+    /// `X509_STORE_CTX_init_rpk`; borrowed, as OpenSSL).
+    rpk: *mut crate::pkey::EvpPkey,
 }
 
 impl StoreCtx {
@@ -947,6 +950,7 @@ impl StoreCtx {
             chain: core::ptr::null_mut(),
             extra: Vec::new(),
             ex: crate::ex_data::Attached::empty(crate::ex_data::CLASS_X509_STORE_CTX),
+            rpk: core::ptr::null_mut(),
         }
     }
 
@@ -962,6 +966,7 @@ impl StoreCtx {
         self.cert = core::ptr::null_mut();
         self.store = core::ptr::null_mut();
         self.untrusted = core::ptr::null();
+        self.rpk = core::ptr::null_mut();
     }
 
     /// Frees the built chain.
@@ -1352,6 +1357,89 @@ pub extern "C" fn X509_verify_cert_error_string(n: c_long) -> *const c_char {
     })
 }
 
+/// `X509_V_ERR_RPK_UNTRUSTED`.
+pub(crate) const ERR_RPK_UNTRUSTED: c_int = 95;
+
+/// Verification of a raw public key (OpenSSL's `verify_rpk` without DANE):
+/// nothing can vouch for it, so the callback is called once with
+/// `X509_V_ERR_RPK_UNTRUSTED` at depth 0 and no current certificate; its
+/// answer is the result (0 without a callback).
+///
+/// # Safety
+///
+/// `c`: valid context, with no other live reference.
+unsafe fn verify_rpk(c: *mut StoreCtx, cb: VerifyCb) -> c_int {
+    // SAFETY: (a)–(c) this function's contract.
+    unsafe { set_state(c, ERR_RPK_UNTRUSTED, 0, core::ptr::null_mut()) };
+    match cb {
+        // SAFETY: application callback, valid context (contract).
+        Some(f) => c_int::from(unsafe { f(0, c) } != 0),
+        None => 0,
+    }
+}
+
+/// `X509_STORE_CTX_init_rpk`: prepares the verification of the raw public
+/// key `rpk` (borrowed) with the store `st`.
+///
+/// # Safety
+///
+/// `c`: valid context; `st`: null or valid store; `rpk`: null or valid key
+/// alive until the verification.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn X509_STORE_CTX_init_rpk(
+    c: *mut StoreCtx,
+    st: *mut Store,
+    rpk: *mut crate::pkey::EvpPkey,
+) -> c_int {
+    ffi::guard(0, || {
+        // SAFETY: (a)–(c) this function's contract, forwarded unchanged.
+        if unsafe { X509_STORE_CTX_init(c, st, core::ptr::null_mut(), core::ptr::null_mut()) } != 1
+        {
+            return 0;
+        }
+        // SAFETY: (a) `c`: live context (initialised above), aligned by its
+        // `Box`; (b) valid for the whole object; (c) exclusive borrow for the
+        // call.
+        if let Some(cx) = unsafe { ctx(c) } {
+            cx.rpk = rpk;
+        }
+        1
+    })
+}
+
+/// `X509_STORE_CTX_set0_rpk`: raw public key to verify (borrowed).
+///
+/// # Safety
+///
+/// `c`: null or valid context; `rpk`: null or valid key alive until the
+/// verification.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn X509_STORE_CTX_set0_rpk(c: *mut StoreCtx, rpk: *mut crate::pkey::EvpPkey) {
+    ffi::guard((), || {
+        // SAFETY: (a) `c`: null (gives `None`) or a live object handed out by
+        // this library (C contract), aligned by its `Box`; (b) valid for the
+        // whole object; (c) exclusive borrow for the call.
+        if let Some(cx) = unsafe { ctx(c) } {
+            cx.rpk = rpk;
+        }
+    });
+}
+
+/// `X509_STORE_CTX_get0_rpk`: raw public key being verified, null if none.
+///
+/// # Safety
+///
+/// `c`: null or valid context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn X509_STORE_CTX_get0_rpk(c: *const StoreCtx) -> *mut crate::pkey::EvpPkey {
+    ffi::guard(core::ptr::null_mut(), || {
+        // SAFETY: (a) `c`: null (gives `None`) or a live object handed out by
+        // this library (C contract), aligned by its `Box`; (b) valid for the
+        // whole object; (c) shared borrow, no write to it during the call.
+        unsafe { c.as_ref() }.map_or(core::ptr::null_mut(), |cx| cx.rpk)
+    })
+}
+
 /// Current error, depth and certificate (visible to the callback).
 ///
 /// # Safety
@@ -1395,6 +1483,14 @@ fn object_for(pool: &[*mut X509], extra: &mut Vec<*mut X509>, x: &pki_x509::X509
 pub unsafe extern "C" fn X509_verify_cert(c: *mut StoreCtx) -> c_int {
     ffi::guard(-1, || {
         let cptr = c;
+        // SAFETY: (a)–(c) null or a live context (C contract), exclusive
+        // borrow released before the callback.
+        let rpk_cb =
+            unsafe { ctx(cptr) }.and_then(|cx| (!cx.rpk.is_null()).then_some(cx.verify_cb));
+        if let Some(cb) = rpk_cb {
+            // SAFETY: (a)–(c) live context (above), no other reference.
+            return unsafe { verify_rpk(cptr, cb) };
+        }
         // Local copies: no reference is kept in the context
         // during the callbacks, which read and write it.
         let (leaf_ptr, store_ptr, untrusted_ptr, params, cb) = {

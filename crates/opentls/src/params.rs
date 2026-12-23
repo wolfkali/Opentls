@@ -1,4 +1,5 @@
-//! Protocol parameters: versions, cipher suites, key exchange groups.
+//! Protocol parameters: versions, cipher suites, key exchange groups,
+//! certificate types.
 //!
 //! The façade's own enums, mapped one to one onto `tls-proto`'s (decisions.md
 //! §1.31: no core type in public signatures). They list only what the core
@@ -276,6 +277,27 @@ impl KeyExchangeGroup {
 impl core::fmt::Display for KeyExchangeGroup {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(self.name())
+    }
+}
+
+/// Kind of credential an endpoint presented (RFC 7250).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum CertificateType {
+    /// X.509 certificate chain (the default).
+    #[default]
+    X509,
+    /// Raw public key ([`RawPublicKey`](crate::RawPublicKey)).
+    RawPublicKey,
+}
+
+impl CertificateType {
+    /// Type of the core.
+    pub(crate) const fn from_core(t: tls_proto::rpk::CertificateType) -> Self {
+        match t {
+            tls_proto::rpk::CertificateType::X509 => Self::X509,
+            tls_proto::rpk::CertificateType::RawPublicKey => Self::RawPublicKey,
+        }
     }
 }
 

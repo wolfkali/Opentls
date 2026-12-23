@@ -42,6 +42,8 @@ pub struct SslSession {
     psk: Mutex<PskParts>,
     /// Identifier, dates, `sid_ctx`, server state (`session_v1.rs`).
     pub(crate) v1: super::session_v1::SessionV1,
+    /// Peer raw public key (RFC 7250, `SSL_SESSION_get0_peer_rpk`).
+    pub(crate) peer_rpk: super::conn::SessionRpk,
 }
 
 /// External PSK elements set on a session.
@@ -117,6 +119,7 @@ pub(crate) fn new_session(
         verify_result,
         not_resumable: AtomicBool::new(false),
         psk: Mutex::new(PskParts::default()),
+        peer_rpk: super::conn::SessionRpk::default(),
     });
     // SAFETY: fresh session; application `new_func` callbacks.
     if let Some(r) = unsafe { p.as_mut() } {

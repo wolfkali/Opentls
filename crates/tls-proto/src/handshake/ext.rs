@@ -28,6 +28,10 @@ pub mod typ {
     pub const SIGNATURE_ALGORITHMS: u16 = 13;
     /// `application_layer_protocol_negotiation` (RFC 7301).
     pub const ALPN: u16 = 16;
+    /// `client_certificate_type` (RFC 7250).
+    pub const CLIENT_CERTIFICATE_TYPE: u16 = 19;
+    /// `server_certificate_type` (RFC 7250).
+    pub const SERVER_CERTIFICATE_TYPE: u16 = 20;
     /// `extended_master_secret` (RFC 7627).
     pub const EXTENDED_MASTER_SECRET: u16 = 23;
     /// `record_size_limit` (RFC 8449).

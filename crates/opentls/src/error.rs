@@ -68,6 +68,8 @@ pub enum CertificateError {
     BadStatusResponse,
     /// A certificate was required but none was presented.
     Required,
+    /// The peer's raw public key (RFC 7250) is not among the trusted keys.
+    UntrustedRawPublicKey,
     /// Any other defect of the chain (malformed certificate, bad signature,
     /// path length exceeded…).
     Invalid,
@@ -83,6 +85,7 @@ impl fmt::Display for CertificateError {
             Self::BadUsage => "certificate not valid for this usage",
             Self::BadStatusResponse => "missing or unusable stapled OCSP response",
             Self::Required => "certificate required",
+            Self::UntrustedRawPublicKey => "untrusted raw public key",
             Self::Invalid => "invalid certificate chain",
         })
     }
@@ -215,6 +218,9 @@ const fn typed_reason(e: tls_proto::CertificateError) -> CertificateError {
         tls_proto::CertificateError::BadUsage => CertificateError::BadUsage,
         tls_proto::CertificateError::BadStatusResponse => CertificateError::BadStatusResponse,
         tls_proto::CertificateError::Required => CertificateError::Required,
+        tls_proto::CertificateError::UntrustedRawPublicKey => {
+            CertificateError::UntrustedRawPublicKey
+        }
         // `Invalid` and future reasons of the core.
         _ => CertificateError::Invalid,
     }

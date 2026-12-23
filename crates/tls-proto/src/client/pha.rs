@@ -28,10 +28,7 @@
 
 use super::{CertRequest, ClientConnection};
 use crate::Error;
-use crate::handshake::ext::Extensions;
-use crate::handshake::msgs::{
-    self, Certificate, CertificateEntry, CertificateRequest, CertificateVerify,
-};
+use crate::handshake::msgs::{self, Certificate, CertificateRequest, CertificateVerify};
 use crate::key_schedule::finished_verify_data;
 use crate::sigs::{SignatureScheme, tls13_signed_content};
 use crate::step::{Completion, NOT_PENDING, PendingOperation, Step, fatal};
@@ -132,23 +129,17 @@ impl ClientConnection {
         transcript.add(msg)?;
 
         // Certificate (empty if nothing suitable), same choice as during
-        // the handshake.
+        // the handshake; always X.509 (RFC 7250 types are negotiated for
+        // the handshake's `CertificateRequest` only).
         self.info.peer_ca_names.clone_from(&authorities);
         let names: Vec<&[u8]> = authorities.iter().map(Vec::as_slice).collect();
         let candidates = crate::sign::client_candidates(&self.config, &names, &schemes);
-        let chosen =
-            crate::sign::choose_client_cert(&candidates, &names, |c| c.choose_scheme(&schemes));
+        let chosen = crate::sign::choose_client_cert(&candidates, &names, |c| {
+            c.choose_scheme(&schemes).filter(|_| c.has_certificate())
+        });
         let entries = chosen
             .as_ref()
-            .map(|(c, _)| {
-                c.chain()
-                    .iter()
-                    .map(|d| CertificateEntry {
-                        cert: d.as_slice(),
-                        extensions: Extensions::new(),
-                    })
-                    .collect()
-            })
+            .map(|(c, _)| crate::sign::certificate_entries(c, false))
             .unwrap_or_default();
         let mut m = Vec::new();
         Certificate {

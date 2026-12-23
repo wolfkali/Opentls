@@ -171,6 +171,8 @@ pub(crate) struct Settings {
     /// Client: offer post-handshake authentication
     /// (`SSL_CTX_set_post_handshake_auth`).
     pub(crate) post_handshake_auth: bool,
+    /// Certificate type lists (RFC 7250, `SSL_CTX_set1_*_cert_type`).
+    pub(crate) rpk: super::conn::RpkSettings,
 }
 
 /// `client_cert_cb` of `SSL_CTX_set_client_cert_cb`.
@@ -276,6 +278,7 @@ impl Settings {
             allow_early_data_cb: (None, 0),
             v1: super::v1::SettingsV1::default(),
             post_handshake_auth: false,
+            rpk: super::conn::RpkSettings::default(),
         }
     }
 
@@ -381,6 +384,7 @@ impl Clone for Settings {
             allow_early_data_cb: self.allow_early_data_cb,
             v1: self.v1.clone(),
             post_handshake_auth: self.post_handshake_auth,
+            rpk: self.rpk.clone(),
         }
     }
 }

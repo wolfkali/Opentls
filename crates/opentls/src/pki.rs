@@ -7,9 +7,12 @@
 //! - [`SharedTrustAnchors`]: anchors shared by configurations and replaceable
 //!   while they serve (hot reload).
 //! - [`Identity`]: a certificate chain and its private key, presented to the
-//!   peer (server certificate, client certificate for mTLS). The key is
-//!   held by `formats-store` / `crypto-core` structures that wipe it on
-//!   release; it is never printed.
+//!   peer (server certificate, client certificate for mTLS), or a private key
+//!   alone presented as a raw public key (RFC 7250). The key is held by
+//!   `formats-store` / `crypto-core` structures that wipe it on release; it
+//!   is never printed.
+//! - [`RawPublicKey`]: a public key trusted as is (RFC 7250), without
+//!   certificate.
 //!
 //! Parsing is `pki-x509`'s and `formats-store`'s: strict DER, strict PEM
 //! (RFC 7468), PKCS#8 (encrypted with PBES2 only), PKCS#1 and SEC 1 keys; the
@@ -20,7 +23,7 @@
 
 use crate::error::{Error, Facade, Result};
 use crypto_core::secret::SecretBytes;
-use formats_store::key::PrivateKey;
+use formats_store::key::{PrivateKey, PublicKey};
 use pki_x509::X509;
 use pki_x509::verify::TrustStore;
 use std::path::Path;
@@ -453,6 +456,54 @@ impl Identity {
         )
     }
 
+    /// Identity made of a private key alone (unencrypted PEM, as
+    /// [`Self::from_pem`]), presented to the peer as a raw public key
+    /// (RFC 7250): see [`ServerConfig::builder_raw_public_key`](crate::ServerConfig::builder_raw_public_key)
+    /// and [`ClientConfigBuilder::client_identity`](crate::ClientConfigBuilder::client_identity).
+    ///
+    /// # Errors
+    ///
+    /// Invalid PEM or key; key without a TLS 1.3 signature scheme;
+    /// prohibited algorithm.
+    pub fn from_key_pem(key_pem: &[u8]) -> Result<Self> {
+        Self::key_only(PrivateKey::from_pem(key_pem).facade()?)
+    }
+
+    /// Like [`Self::from_key_pem`], from an unencrypted PKCS#8 private key
+    /// (DER `PrivateKeyInfo`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_key_pem`].
+    pub fn from_key_pkcs8_der(pkcs8_der: &[u8]) -> Result<Self> {
+        Self::key_only(PrivateKey::from_der(pkcs8_der).facade()?)
+    }
+
+    /// Identity of `key` alone (raw public key).
+    fn key_only(key: PrivateKey) -> Result<Self> {
+        let signer = LocalSigningKey::new(key).facade()?;
+        let certified = CertifiedKey::raw_public_key(Arc::new(signer)).facade()?;
+        Ok(Self {
+            certified: Arc::new(certified),
+        })
+    }
+
+    /// The identity's public key, as a peer trusting it as a raw public key
+    /// would configure it.
+    ///
+    /// # Errors
+    ///
+    /// Unreadable public key (in practice none).
+    pub fn raw_public_key(&self) -> Result<RawPublicKey> {
+        RawPublicKey::from_der(self.certified.spki())
+    }
+
+    /// Does the identity hold a certificate chain (otherwise a key alone)?
+    #[must_use]
+    pub fn has_certificate(&self) -> bool {
+        self.certified.has_certificate()
+    }
+
     /// Binds `chain` and `key`. The TLS stack checks that the key is the
     /// end-entity certificate's (family and public value, as OpenSSL's
     /// `X509_check_private_key`): a mismatch is
@@ -476,6 +527,64 @@ impl Identity {
             .iter()
             .map(|d| Certificate::from_trusted_der(d))
             .collect()
+    }
+}
+
+/// A public key trusted as is, without certificate (raw public key,
+/// RFC 7250): a DER `SubjectPublicKeyInfo`, kept in canonical form.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct RawPublicKey {
+    /// Canonical DER `SubjectPublicKeyInfo`.
+    der: Arc<[u8]>,
+}
+
+impl core::fmt::Debug for RawPublicKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RawPublicKey")
+            .field("len", &self.der.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RawPublicKey {
+    /// Key from its DER `SubjectPublicKeyInfo` (strict DER).
+    ///
+    /// # Errors
+    ///
+    /// Malformed or unsupported key; prohibited algorithm.
+    pub fn from_der(der: &[u8]) -> Result<Self> {
+        Self::from_key(&PublicKey::from_der(der).facade()?)
+    }
+
+    /// Key from a PEM `PUBLIC KEY` block (RFC 7468).
+    ///
+    /// # Errors
+    ///
+    /// Invalid PEM; otherwise as [`Self::from_der`].
+    pub fn from_pem(pem: &[u8]) -> Result<Self> {
+        Self::from_key(&PublicKey::from_pem(pem).facade()?)
+    }
+
+    /// Canonical form of `key`.
+    fn from_key(key: &PublicKey) -> Result<Self> {
+        Ok(Self {
+            der: key.to_der().facade()?.into(),
+        })
+    }
+
+    /// Canonical DER `SubjectPublicKeyInfo`.
+    #[must_use]
+    pub fn der(&self) -> &[u8] {
+        &self.der
+    }
+
+    /// PEM `PUBLIC KEY` block.
+    ///
+    /// # Errors
+    ///
+    /// Encoding error (in practice none).
+    pub fn to_pem(&self) -> Result<String> {
+        PublicKey::from_der(&self.der).facade()?.to_pem().facade()
     }
 }
 

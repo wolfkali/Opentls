@@ -22,6 +22,7 @@ use crate::handshake::{DEFAULT_MAX_MESSAGE_LEN, HARD_MAX_MESSAGE_LEN};
 use crate::hooks::{ClientHelloHook, MessageObserver};
 use crate::keylog::KeyLog;
 use crate::kx::NamedGroup;
+use crate::rpk::CertificateType;
 use crate::sign::{CertifiedKey, ResolvesServerCert};
 use crate::sigs::SignatureScheme;
 use crate::suites::{CipherSuite, ProtocolVersion};
@@ -128,6 +129,14 @@ pub struct ClientConfig {
     /// Offer post-handshake client authentication (RFC 8446 §4.2.6,
     /// disabled by default).
     pub(crate) post_handshake_auth: bool,
+    /// Certificate types accepted from the server, by preference
+    /// (`server_certificate_type`, RFC 7250); `None`: extension not sent,
+    /// X.509 only.
+    pub(crate) server_cert_types: Option<Vec<CertificateType>>,
+    /// Certificate types the client can present, by preference
+    /// (`client_certificate_type`, RFC 7250); `None`: extension not sent,
+    /// X.509 only.
+    pub(crate) client_cert_types: Option<Vec<CertificateType>>,
 }
 
 /// Client-side ECH.
@@ -175,7 +184,46 @@ impl ClientConfig {
             record_size_limit: None,
             observer: None,
             post_handshake_auth: false,
+            server_cert_types: None,
+            client_cert_types: None,
         }
+    }
+
+    /// Certificate types accepted from the server, by preference
+    /// (`server_certificate_type`, RFC 7250, TLS 1.3; module
+    /// [`crate::rpk`]): with [`CertificateType::RawPublicKey`], the server
+    /// may present a raw public key, checked by
+    /// [`ServerCertVerifier::verify_server_raw_public_key`]. A server that
+    /// ignores the extension presents X.509. Not sent when TLS 1.3 is not
+    /// offered.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`] for an empty or duplicate list.
+    pub fn with_server_certificate_types(
+        mut self,
+        types: &[CertificateType],
+    ) -> Result<Self, Error> {
+        self.server_cert_types = Some(crate::rpk::check_list(types)?);
+        Ok(self)
+    }
+
+    /// Certificate types the client can present, by preference
+    /// (`client_certificate_type`, RFC 7250, TLS 1.3): with
+    /// [`CertificateType::RawPublicKey`] negotiated, the client answers a
+    /// `CertificateRequest` with the raw key of its certificate (or of a
+    /// [`CertifiedKey::raw_public_key`]). Not sent when TLS 1.3 is not
+    /// offered.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`] for an empty or duplicate list.
+    pub fn with_client_certificate_types(
+        mut self,
+        types: &[CertificateType],
+    ) -> Result<Self, Error> {
+        self.client_cert_types = Some(crate::rpk::check_list(types)?);
+        Ok(self)
     }
 
     /// Reports each protocol message sent or received to `observer`
@@ -516,6 +564,14 @@ pub struct ServerConfig {
     /// TLS 1.3: no `CertificateRequest` during the handshake, client
     /// certificates only through post-handshake authentication.
     pub(crate) client_auth_post_handshake: bool,
+    /// Certificate types the server can present, by preference
+    /// (`server_certificate_type`, RFC 7250); `None`: extension ignored,
+    /// X.509 only.
+    pub(crate) server_cert_types: Option<Vec<CertificateType>>,
+    /// Certificate types accepted from the client, by preference
+    /// (`client_certificate_type`, RFC 7250); `None`: extension ignored,
+    /// X.509 only.
+    pub(crate) client_cert_types: Option<Vec<CertificateType>>,
 }
 
 impl core::fmt::Debug for ServerConfig {
@@ -563,7 +619,46 @@ impl ServerConfig {
             observer: None,
             session_store: None,
             tls12_tickets: true,
+            server_cert_types: None,
+            client_cert_types: None,
         }
+    }
+
+    /// Certificate types the server can present, by preference
+    /// (`server_certificate_type`, RFC 7250, TLS 1.3; module
+    /// [`crate::rpk`]): the first one the client also offers is used; a
+    /// client offering none of them is refused (`unsupported_certificate`);
+    /// a client without the extension gets X.509. With
+    /// [`CertificateType::RawPublicKey`] the server sends the
+    /// `SubjectPublicKeyInfo` of the resolved [`CertifiedKey`] (its
+    /// certificate's key, or a [`CertifiedKey::raw_public_key`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`] for an empty or duplicate list.
+    pub fn with_server_certificate_types(
+        mut self,
+        types: &[CertificateType],
+    ) -> Result<Self, Error> {
+        self.server_cert_types = Some(crate::rpk::check_list(types)?);
+        Ok(self)
+    }
+
+    /// Certificate types accepted from the client, by preference
+    /// (`client_certificate_type`, RFC 7250, TLS 1.3): when a certificate
+    /// is requested, the first type of the client's list that is also here
+    /// is used (no common type: `unsupported_certificate`); a raw key is
+    /// checked by [`ClientCertVerifier::verify_client_raw_public_key`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`] for an empty or duplicate list.
+    pub fn with_client_certificate_types(
+        mut self,
+        types: &[CertificateType],
+    ) -> Result<Self, Error> {
+        self.client_cert_types = Some(crate::rpk::check_list(types)?);
+        Ok(self)
     }
 
     /// TLS 1.2: no ticket issued nor accepted even if a [`Ticketer`] is set

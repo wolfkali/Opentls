@@ -1596,3 +1596,28 @@ HTTPS from the system `openssl s_server` and from the Python HTTPS server
 running on OpenTLS (`--ca-certificate`), and refuses an unknown CA and a
 wrong host name; host names resolve through the system resolver (libunbound
 is loaded, no DNSSEC validation path is used).
+
+## Raw public keys (RFC 7250) (2026-12-23)
+
+OpenSSL 3.2+ API, OpenSSL 4.0 semantics (decisions.md §1.31: the feature
+reaches the C ABI because OpenSSL has the same functions). Negotiation in
+`tls-proto` (module `rpk`), C layer in `crates/compat-openssl/src/ssl/conn/rpk.rs`.
+Differential test `libssl_rpk.c` (both endpoints in-process over memory BIOs,
+26 handshake cases plus list handling): output identical to OpenSSL 4.0.4,
+error reasons included.
+
+| Function | Symbols | Notes |
+|---|---|---|
+| type lists | `SSL_CTX_set1_client_cert_type`, `SSL_CTX_set1_server_cert_type`, `SSL_set1_client_cert_type`, `SSL_set1_server_cert_type` | list of `TLSEXT_cert_type_x509` (0) / `TLSEXT_cert_type_rpk` (2), by preference, each at most once; `NULL`, 0 turns the extension off (default: X.509 only, extension not sent); any other value, a duplicate, `NULL` with a length or a pointer with length 0 → 0 without a queued error, the previous list kept; `SSL_new` copies the context's lists |
+| readers | `SSL_CTX_get0_client_cert_type`, `SSL_CTX_get0_server_cert_type`, `SSL_get0_client_cert_type`, `SSL_get0_server_cert_type` | list owned by the object, `NULL` and 0 when off; 0 for a `NULL` output |
+| negotiated | `SSL_get_negotiated_client_cert_type`, `SSL_get_negotiated_server_cert_type` | 0 (X.509) before the handshake, when the peer did not send the extension, or when X.509 was chosen; 2 for a raw key. Server type: server preference; client type: client preference, answered only when the server requests a certificate; no common type → `unsupported_certificate` (server error "bad extension") |
+| peer key | `SSL_get0_peer_rpk`, `SSL_SESSION_get0_peer_rpk` | the peer's raw key (owned by the connection / session), `NULL` otherwise; the client keeps the server key even when verification refused it; the session of `SSL_get_session` carries it on both sides |
+| verification | `X509_STORE_CTX_get0_rpk`, `X509_STORE_CTX_set0_rpk`, `X509_STORE_CTX_init_rpk` (libcrypto) | a received raw key is verified like OpenSSL without DANE: the verify callback is called once with `ok = 0`, `X509_V_ERR_RPK_UNTRUSTED` (95), depth 0, no current certificate and the key in `X509_STORE_CTX_get0_rpk`; `SSL_get_verify_result` keeps 95 even when the callback accepts; under `SSL_VERIFY_PEER` a refusal fails the handshake ("certificate verify failed", alert `certificate_unknown`) |
+| expected keys | `SSL_add_expected_rpk` | OpenSSL's wrapper around `SSL_dane_tlsa_add(3, 1, 0)`: 0 without a queued error while DANE is not enabled on the connection, which is always the case until DANE (decisions.md §1.32) reaches the C ABI; applications that pin keys use the verify callback meanwhile |
+| identity | `SSL_use_PrivateKey`, `SSL_CTX_use_PrivateKey` | without a certificate, the key alone is the identity when the role's list contains RPK (server: `server_cert_type`, client: `client_cert_type`); a server holding only a key fails when X.509 is negotiated ("no suitable signature algorithm", alert `handshake_failure`), a client without a certificate sends an empty `Certificate` |
+
+Deviation: TLS 1.3 (and DTLS 1.3) only. In TLS 1.2 the extensions are
+neither sent nor answered, so X.509 is used; OpenSSL also negotiates raw keys
+in TLS 1.2. The server ticket does not carry the client's raw key: a
+resumption under a configuration that requires client authentication falls
+back to a full handshake.

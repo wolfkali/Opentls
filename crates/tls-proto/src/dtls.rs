@@ -799,6 +799,24 @@ impl DtlsConnection {
         tls!(&self.tls, t => t.peer_certificates())
     }
 
+    /// The peer's raw public key (RFC 7250, DTLS 1.3).
+    #[must_use]
+    pub fn peer_raw_public_key(&self) -> Option<&[u8]> {
+        tls!(&self.tls, t => t.peer_raw_public_key())
+    }
+
+    /// Negotiated server certificate type (RFC 7250).
+    #[must_use]
+    pub fn server_certificate_type(&self) -> crate::rpk::CertificateType {
+        tls!(&self.tls, t => t.server_certificate_type())
+    }
+
+    /// Negotiated client certificate type (RFC 7250).
+    #[must_use]
+    pub fn client_certificate_type(&self) -> crate::rpk::CertificateType {
+        tls!(&self.tls, t => t.client_certificate_type())
+    }
+
     /// Scheme of the peer's verified signature.
     #[must_use]
     pub fn peer_signature_scheme(&self) -> Option<crate::sigs::SignatureScheme> {

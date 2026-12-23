@@ -14,8 +14,8 @@
 
 use crate::config::{ClientConfig, ServerConfig};
 use crate::error::{Facade, Result};
-use crate::params::{CipherSuite, KeyExchangeGroup, ProtocolVersion};
-use crate::pki::Certificate;
+use crate::params::{CertificateType, CipherSuite, KeyExchangeGroup, ProtocolVersion};
+use crate::pki::{Certificate, RawPublicKey};
 use std::sync::Arc;
 
 /// A resumable client session (TLS 1.3 ticket or TLS 1.2 ticket), received
@@ -238,6 +238,27 @@ macro_rules! common_api {
                     .iter()
                     .map(|d| Certificate::from_trusted_der(d))
                     .collect()
+            }
+
+            /// The peer's raw public key (RFC 7250), when it authenticated
+            /// with one instead of a certificate chain.
+            #[must_use]
+            pub fn peer_raw_public_key(&self) -> Option<RawPublicKey> {
+                self.inner
+                    .peer_raw_public_key()
+                    .and_then(|d| RawPublicKey::from_der(d).ok())
+            }
+
+            /// Credential type negotiated for the server (RFC 7250).
+            #[must_use]
+            pub fn server_certificate_type(&self) -> CertificateType {
+                CertificateType::from_core(self.inner.server_certificate_type())
+            }
+
+            /// Credential type negotiated for the client (RFC 7250).
+            #[must_use]
+            pub fn client_certificate_type(&self) -> CertificateType {
+                CertificateType::from_core(self.inner.client_certificate_type())
             }
 
             /// Was the session resumed from a ticket?
@@ -494,6 +515,24 @@ impl Connection {
     #[must_use]
     pub fn peer_certificates(&self) -> Vec<Certificate> {
         either!(self, c => c.peer_certificates())
+    }
+
+    /// See [`ClientConnection::peer_raw_public_key`].
+    #[must_use]
+    pub fn peer_raw_public_key(&self) -> Option<RawPublicKey> {
+        either!(self, c => c.peer_raw_public_key())
+    }
+
+    /// See [`ClientConnection::server_certificate_type`].
+    #[must_use]
+    pub fn server_certificate_type(&self) -> CertificateType {
+        either!(self, c => c.server_certificate_type())
+    }
+
+    /// See [`ClientConnection::client_certificate_type`].
+    #[must_use]
+    pub fn client_certificate_type(&self) -> CertificateType {
+        either!(self, c => c.client_certificate_type())
     }
 
     /// See [`ClientConnection::is_resumed`].

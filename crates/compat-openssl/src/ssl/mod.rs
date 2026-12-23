@@ -72,6 +72,8 @@ pub(crate) mod reason {
     use core::ffi::c_int;
     /// `SSL_R_BAD_EXTENSION`.
     pub(crate) const BAD_EXTENSION: c_int = 110;
+    /// `SSL_R_NO_SUITABLE_SIGNATURE_ALGORITHM`.
+    pub(crate) const NO_SUITABLE_SIGNATURE_ALGORITHM: c_int = 118;
     /// `SSL_R_BAD_DATA`.
     pub(crate) const BAD_DATA: c_int = 390;
     /// `SSL_R_BAD_PSK`.
@@ -177,6 +179,13 @@ pub(crate) fn raise_tls(e: &Error, func: &CStr) {
             {
                 reason::PEER_DID_NOT_RETURN_A_CERTIFICATE
             }
+            // Server holding a raw key alone while X.509 was negotiated
+            // (RFC 7250; OpenSSL's `tls_choose_sigalg`).
+            Some(AlertDescription::HandshakeFailure)
+                if text.contains("no certificate for this client") =>
+            {
+                reason::NO_SUITABLE_SIGNATURE_ALGORITHM
+            }
             Some(AlertDescription::HandshakeFailure) => reason::NO_SHARED_CIPHER,
             Some(AlertDescription::EchRequired) => reason::ECH_REQUIRED,
             // Stapled OCSP missing for a must-staple certificate (RFC 7633)
@@ -187,7 +196,9 @@ pub(crate) fn raise_tls(e: &Error, func: &CStr) {
             Some(
                 AlertDescription::IllegalParameter
                 | AlertDescription::MissingExtension
-                | AlertDescription::UnsupportedExtension,
+                | AlertDescription::UnsupportedExtension
+                // No common certificate type (RFC 7250 §4.2).
+                | AlertDescription::UnsupportedCertificate,
             ) => reason::BAD_EXTENSION,
             _ => crate::err::reason::INTERNAL_ERROR,
         },
