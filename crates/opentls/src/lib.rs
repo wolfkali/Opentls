@@ -71,7 +71,13 @@
 //! - [`CtLog`], [`CtPolicy`], [`SignedCertificateTimestamp`]: Certificate
 //!   Transparency (RFC 6962) without network access.
 //! - [`verify`]: chain and host name verification outside TLS.
-//! - [`Error`], [`ErrorKind`], [`Result`]: the single error type.
+//! - [`SecurityProfile`]: the security level asked for (Standard,
+//!   post-quantum hybrid, sovereign post-quantum) instead of algorithm
+//!   names; a profile that cannot be met is [`ErrorKind::Policy`].
+//! - [`ConnectionInfo`], [`PeerIdentity`], [`AuditHook`], [`version`]:
+//!   diagnostics of what was negotiated.
+//! - [`Error`], [`ErrorKind`], [`Result`]: the single error type, with
+//!   stable numeric codes ([`Error::code`]).
 //!
 //! ## Stability
 //!
@@ -87,11 +93,15 @@ mod config;
 mod conn;
 mod ct;
 mod dane;
+mod envelope;
 mod error;
+mod info;
 mod keys;
 mod params;
 mod pki;
 mod profile;
+mod seal;
+mod sign;
 mod stream;
 pub mod verify;
 
@@ -103,7 +113,9 @@ pub use conn::{
 };
 pub use ct::{CtLog, CtPolicy, SctSource, SctStatus, SignedCertificateTimestamp};
 pub use dane::{TlsaMatchingType, TlsaRecord, TlsaSelector, TlsaUsage};
+pub use envelope::{Envelope, EnvelopeKind};
 pub use error::{CertificateError, Error, ErrorKind, Result};
+pub use info::{AuditHook, ConnectionInfo, PeerIdentity, version};
 pub use keys::{KeyPair, PublicKey};
 pub use params::{
     CertificateType, CipherSuite, KeyExchangeGroup, MaxFragmentLength, ProtocolVersion,
@@ -111,9 +123,12 @@ pub use params::{
 };
 #[allow(deprecated)]
 pub use pki::{
-    Certificate, Identity, RawPublicKey, SharedTrustAnchors, SharedTrustStore, TrustAnchors, TrustStore,
+    Certificate, Identity, RawPublicKey, SharedTrustAnchors, SharedTrustStore, TrustAnchors,
+    TrustStore,
 };
 pub use profile::SecurityProfile;
+pub use seal::{PasswordHash, PasswordKdf, SealingKey, Secret};
+pub use sign::{Signature, Signer, Verifier};
 pub use stream::{AsyncTlsStream, AsyncTransport, TlsStream};
 
 #[cfg(test)]
@@ -130,6 +145,11 @@ mod tests {
         send_sync::<crate::Identity>();
         send_sync::<crate::KeyPair>();
         send_sync::<crate::PublicKey>();
+        send_sync::<crate::SealingKey>();
+        send_sync::<crate::Secret>();
+        send_sync::<crate::Envelope>();
+        send_sync::<crate::Signature>();
+        send_sync::<crate::PasswordHash>();
         send_sync::<crate::TrustStore>();
         send_sync::<crate::SharedTrustStore>();
         send_sync::<crate::Certificate>();
@@ -140,6 +160,8 @@ mod tests {
         send_sync::<crate::TlsaRecord>();
         send_sync::<crate::ClientConnection>();
         send_sync::<crate::ServerConnection>();
+        send_sync::<crate::ConnectionInfo>();
+        send_sync::<crate::SecurityProfile>();
         send::<crate::TlsStream<std::net::TcpStream>>();
     }
 

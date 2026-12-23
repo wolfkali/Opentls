@@ -434,12 +434,7 @@ impl Envelope {
 
     /// Size of the encoding.
     fn encoded_len(&self) -> usize {
-        HEADER_LEN
-            + self
-                .fields
-                .iter()
-                .map(|f| LEN_LEN + f.len())
-                .sum::<usize>()
+        HEADER_LEN + self.fields.iter().map(|f| LEN_LEN + f.len()).sum::<usize>()
     }
 
     /// Checks the Argon2id parameters of password hashes and protected keys.
@@ -538,7 +533,11 @@ mod tests {
         assert_eq!(e.to_bytes(), b);
         assert_eq!(e.prefix(2), b[..36].to_vec());
         assert_eq!(
-            prefix_of(EnvelopeKind::Sealed, Algorithm::Aes256GcmSiv, &[&[1; 8], &[2; 12]]),
+            prefix_of(
+                EnvelopeKind::Sealed,
+                Algorithm::Aes256GcmSiv,
+                &[&[1; 8], &[2; 12]]
+            ),
             b[..36].to_vec()
         );
         assert!(!format!("{e:?}").contains("[3"));

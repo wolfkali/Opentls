@@ -17,8 +17,8 @@ use common::{Ca, HOST, PASSWORD, pump};
 use opentls::{
     AsyncTlsStream, AsyncTransport, Certificate, CertificateError, ClientAuth, ClientConfig,
     ClientConnection, EarlyDataStatus, EchKey, EchStatus, ErrorKind, Identity, KeyExchangeGroup,
-    ProtocolVersion, ProtocolVersions, ServerConfig, ServerConnection, SharedTrustStore,
-    TlsStream, TrustStore,
+    ProtocolVersion, ProtocolVersions, ServerConfig, ServerConnection, SharedTrustStore, TlsStream,
+    TrustStore,
 };
 use std::cell::RefCell;
 use std::io::{self, Read, Write};

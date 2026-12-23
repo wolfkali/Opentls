@@ -25,17 +25,27 @@
 //! key-only client [`Identity`] ([`Identity::from_key_pem`]). A raw key
 //! carries no name: it is trusted for whatever server name was asked.
 //!
-//! Validation: this module's tests; `tests/loopback.rs`.
+//! Security profiles ([`SecurityProfile`], decisions.md §1.34) restrict
+//! the key exchange groups and cipher suites of both sides
+//! ([`ClientConfigBuilder::security_profile`],
+//! [`ServerConfigBuilder::security_profile`]); a peer that cannot meet them
+//! fails the handshake with [`ErrorKind::Policy`](crate::ErrorKind::Policy).
+//! An [`AuditHook`] sees the parameters of every completed handshake.
+//!
+//! Validation: this module's tests; `tests/loopback.rs`, `tests/profiles.rs`.
 
 use crate::error::{Error, Facade, Result};
+use crate::info::AuditHook;
 use crate::params::{KeyExchangeGroup, MaxFragmentLength, ProtocolVersions};
 use crate::pki::{Identity, RawPublicKey, SharedTrustStore, TrustStore};
+use crate::profile::SecurityProfile;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tls_proto::kx::NamedGroup;
 use tls_proto::rpk::CertificateType;
 use tls_proto::sign::{CertifiedKey, ResolvesServerCert, SingleCert};
 use tls_proto::sigs::SignatureScheme;
+use tls_proto::suites::CipherSuite as CoreSuite;
 use tls_proto::ticket::{AeadTicketer, StrikeRegister};
 use tls_proto::verify::{RawPublicKeyVerifier, WebPkiVerifier};
 
@@ -69,6 +79,81 @@ fn core_groups(groups: &[KeyExchangeGroup]) -> Result<Vec<NamedGroup>> {
         return Err(Error::config("empty key exchange group list"));
     }
     Ok(groups.iter().map(|g| g.to_core()).collect())
+}
+
+/// Hybrid post-quantum groups, by preference
+/// ([`SecurityProfile::PostQuantumHybrid`]).
+const HYBRID_GROUPS: [KeyExchangeGroup; 4] = [
+    KeyExchangeGroup::X25519MlKem768,
+    KeyExchangeGroup::SecP256r1MlKem768,
+    KeyExchangeGroup::SecP384r1MlKem1024,
+    KeyExchangeGroup::MlKem1024X448,
+];
+/// Category 5 hybrid groups ([`SecurityProfile::SovereignPqc`]).
+const SOVEREIGN_GROUPS: [KeyExchangeGroup; 2] = [
+    KeyExchangeGroup::SecP384r1MlKem1024,
+    KeyExchangeGroup::MlKem1024X448,
+];
+/// AES-256 suites ([`SecurityProfile::SovereignPqc`], TLS 1.3 only).
+const SOVEREIGN_SUITES: [CoreSuite; 1] = [CoreSuite::Tls13Aes256GcmSha384];
+
+/// Groups allowed by `profile` (`None`: no restriction).
+const fn profile_groups(profile: SecurityProfile) -> Option<&'static [KeyExchangeGroup]> {
+    match profile {
+        SecurityProfile::Standard => None,
+        SecurityProfile::PostQuantumHybrid => Some(&HYBRID_GROUPS),
+        SecurityProfile::SovereignPqc => Some(&SOVEREIGN_GROUPS),
+    }
+}
+
+/// Groups and suites of a configuration (`None`: the core's defaults).
+type ProfileParameters = (Option<Vec<NamedGroup>>, Option<&'static [CoreSuite]>);
+
+/// Key exchange groups and cipher suites of a configuration under
+/// `profile` (`None`: the core's defaults), given the groups and versions
+/// the application set. A setting that contradicts the profile is a
+/// configuration error, never silently widened nor narrowed.
+fn profile_parameters(
+    profile: SecurityProfile,
+    groups: Option<&[KeyExchangeGroup]>,
+    versions: ProtocolVersions,
+) -> Result<ProfileParameters> {
+    let Some(allowed) = profile_groups(profile) else {
+        return Ok((groups.map(core_groups).transpose()?, None));
+    };
+    if versions != ProtocolVersions::Tls13Only {
+        return Err(Error::config(
+            "the security profile requires TLS 1.3 (post-quantum key exchange)",
+        ));
+    }
+    let groups = match groups {
+        Some(g) if g.iter().any(|g| !allowed.contains(g)) => {
+            return Err(Error::config(
+                "key exchange group not allowed by the security profile",
+            ));
+        }
+        Some(g) => core_groups(g)?,
+        None => core_groups(allowed)?,
+    };
+    let suites = match profile {
+        SecurityProfile::SovereignPqc => Some(&SOVEREIGN_SUITES[..]),
+        _ => None,
+    };
+    Ok((Some(groups), suites))
+}
+
+/// Optional audit hook of a configuration (`Debug` without content).
+#[derive(Clone, Default)]
+pub(crate) struct HookSlot(pub(crate) Option<Arc<dyn AuditHook>>);
+
+impl core::fmt::Debug for HookSlot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Some(AuditHook)"
+        } else {
+            "None"
+        })
+    }
 }
 
 /// Anchors of a verifier: fixed or shared (hot-swappable).
@@ -110,6 +195,10 @@ pub struct ClientConfig {
     /// Verifier over the trust anchors, if any (base of the per-connection
     /// DANE verifier, [`crate::ClientConnection::with_dane`]).
     pub(crate) anchors: Option<WebPkiVerifier>,
+    /// Security profile.
+    pub(crate) profile: SecurityProfile,
+    /// Audit hook.
+    pub(crate) audit: HookSlot,
 }
 
 impl core::fmt::Debug for ClientConfig {
@@ -151,6 +240,10 @@ pub struct ClientConfigBuilder {
     max_fragment_length: Option<MaxFragmentLength>,
     /// Certificate Transparency policy.
     ct: Option<crate::CtPolicy>,
+    /// Security profile.
+    profile: SecurityProfile,
+    /// Audit hook.
+    audit: HookSlot,
 }
 
 /// Raw-key verifier over `keys`, delegating X.509 chains to `x509`.
@@ -277,6 +370,37 @@ impl ClientConfigBuilder {
         self
     }
 
+    /// Security profile ([`SecurityProfile::Standard`] by default).
+    /// [`SecurityProfile::PostQuantumHybrid`] offers hybrid post-quantum
+    /// groups only; [`SecurityProfile::SovereignPqc`] offers
+    /// `SecP384r1MLKEM1024` and `MLKEM1024X448` only, with AES-256 suites
+    /// only. Both require TLS 1.3. A server that cannot meet the profile
+    /// fails the handshake with [`ErrorKind::Policy`](crate::ErrorKind::Policy).
+    /// [`Self::key_exchange_groups`] may narrow the profile's groups, never
+    /// widen them ([`Self::build`] refuses).
+    ///
+    /// ```no_run
+    /// # fn main() -> opentls::Result<()> {
+    /// let config = opentls::ClientConfig::builder()
+    ///     .trust_anchors(opentls::TrustStore::from_pem_file("ca.pem")?)
+    ///     .security_profile(opentls::SecurityProfile::PostQuantumHybrid)
+    ///     .build()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub const fn security_profile(mut self, profile: SecurityProfile) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    /// Calls `hook` once per completed handshake of every connection of the
+    /// configuration, with its [`ConnectionInfo`](crate::ConnectionInfo)
+    /// (see [`AuditHook`]). Replaces any previous hook.
+    pub fn audit_hook<H: AuditHook + 'static>(mut self, hook: H) -> Self {
+        self.audit = HookSlot(Some(Arc::new(hook)));
+        self
+    }
+
     /// Checks the settings and builds the configuration.
     ///
     /// # Errors
@@ -285,8 +409,11 @@ impl ClientConfigBuilder {
     /// anchors (shared anchors: empty when `build` runs) and no trusted raw
     /// key, empty group list, TLS 1.2 enabled with only post-quantum
     /// groups, invalid ALPN name (empty or longer than 255 bytes), malformed
-    /// or unsupported `ECHConfigList`.
+    /// or unsupported `ECHConfigList`; with a post-quantum security profile,
+    /// TLS 1.2 enabled or a group outside the profile.
     pub fn build(self) -> Result<ClientConfig> {
+        let (groups, suites) =
+            profile_parameters(self.profile, self.groups.as_deref(), self.versions)?;
         let x509 = match &self.anchors {
             Some(a) => Some(a.verifier("empty trust anchors")?),
             None if self.raw_keys.is_empty() => {
@@ -311,11 +438,13 @@ impl ClientConfigBuilder {
         c = c
             .with_protocol_versions(&self.versions.to_core())
             .map_err(config_error)?;
-        if let Some(groups) = &self.groups {
-            let groups = core_groups(groups)?;
+        if let Some(groups) = &groups {
             c = c
-                .with_groups(&groups, &initial_shares(&groups))
+                .with_groups(groups, &initial_shares(groups))
                 .map_err(config_error)?;
+        }
+        if let Some(suites) = suites {
+            c = c.with_cipher_suites(suites).map_err(config_error)?;
         }
         if !self.alpn.is_empty() {
             c = c.with_alpn(&alpn_refs(&self.alpn)).map_err(config_error)?;
@@ -346,6 +475,8 @@ impl ClientConfigBuilder {
         Ok(ClientConfig {
             inner: Arc::new(c),
             anchors,
+            profile: self.profile,
+            audit: self.audit,
         })
     }
 }
@@ -461,6 +592,10 @@ impl EchKey {
 pub struct ServerConfig {
     /// Configuration of the TLS stack.
     pub(crate) inner: Arc<tls_proto::config::ServerConfig>,
+    /// Security profile.
+    pub(crate) profile: SecurityProfile,
+    /// Audit hook.
+    pub(crate) audit: HookSlot,
 }
 
 impl core::fmt::Debug for ServerConfig {
@@ -484,6 +619,8 @@ impl ServerConfig {
             versions: ProtocolVersions::default(),
             groups: None,
             ech_keys: Vec::new(),
+            profile: SecurityProfile::Standard,
+            audit: HookSlot::default(),
         }
     }
 
@@ -524,6 +661,10 @@ pub struct ServerConfigBuilder {
     groups: Option<Vec<KeyExchangeGroup>>,
     /// ECH keys.
     ech_keys: Vec<EchKey>,
+    /// Security profile.
+    profile: SecurityProfile,
+    /// Audit hook.
+    audit: HookSlot,
 }
 
 impl ServerConfigBuilder {
@@ -594,6 +735,33 @@ impl ServerConfigBuilder {
         self
     }
 
+    /// Security profile ([`SecurityProfile::Standard`] by default): the
+    /// groups and suites accepted, as for
+    /// [`ClientConfigBuilder::security_profile`]. A client that cannot meet
+    /// it fails the handshake with [`ErrorKind::Policy`](crate::ErrorKind::Policy)
+    /// on the server side (the client receives `handshake_failure`).
+    ///
+    /// ```no_run
+    /// # fn main() -> opentls::Result<()> {
+    /// let identity = opentls::Identity::from_pem_files("chain.pem", "key.pem", None)?;
+    /// let config = opentls::ServerConfig::builder(identity)
+    ///     .security_profile(opentls::SecurityProfile::SovereignPqc)
+    ///     .build()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub const fn security_profile(mut self, profile: SecurityProfile) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    /// Calls `hook` once per completed handshake, as
+    /// [`ClientConfigBuilder::audit_hook`].
+    pub fn audit_hook<H: AuditHook + 'static>(mut self, hook: H) -> Self {
+        self.audit = HookSlot(Some(Arc::new(hook)));
+        self
+    }
+
     /// Checks the settings and builds the configuration.
     ///
     /// # Errors
@@ -603,9 +771,12 @@ impl ServerConfigBuilder {
     /// empty client-authentication anchors, early data without session
     /// tickets or with a zero size, SNI identity whose certificate does not
     /// cover its name, key-only identity outside
-    /// [`ServerConfig::builder_raw_public_key`], empty raw key list; random
-    /// generator failure for the ticket key.
+    /// [`ServerConfig::builder_raw_public_key`], empty raw key list; with a
+    /// post-quantum security profile, TLS 1.2 enabled or a group outside the
+    /// profile; random generator failure for the ticket key.
     pub fn build(self) -> Result<ServerConfig> {
+        let (groups, suites) =
+            profile_parameters(self.profile, self.groups.as_deref(), self.versions)?;
         if !self.raw_key && !self.identity.has_certificate() {
             return Err(Error::config(
                 "a key-only identity is served with ServerConfig::builder_raw_public_key",
@@ -625,8 +796,11 @@ impl ServerConfigBuilder {
         let mut c = tls_proto::config::ServerConfig::new(resolver)
             .with_protocol_versions(&self.versions.to_core())
             .map_err(config_error)?;
-        if let Some(groups) = &self.groups {
-            c = c.with_groups(&core_groups(groups)?).map_err(config_error)?;
+        if let Some(groups) = &groups {
+            c = c.with_groups(groups).map_err(config_error)?;
+        }
+        if let Some(suites) = suites {
+            c = c.with_cipher_suites(suites).map_err(config_error)?;
         }
         if !self.alpn.is_empty() {
             c = c.with_alpn(&alpn_refs(&self.alpn)).map_err(config_error)?;
@@ -677,7 +851,11 @@ impl ServerConfigBuilder {
             c = c
                 .with_shared_ech_keys(self.ech_keys.iter().map(|k| Arc::clone(&k.inner)).collect());
         }
-        Ok(ServerConfig { inner: Arc::new(c) })
+        Ok(ServerConfig {
+            inner: Arc::new(c),
+            profile: self.profile,
+            audit: self.audit,
+        })
     }
 }
 
@@ -804,5 +982,56 @@ mod tests {
         let list = key.and_then(|k| k.config_list());
         assert_eq!(list.ok(), core.config_list().ok());
         assert!(format!("{:?}", EchKey::generate(1, "public.example")).contains("redacted"));
+    }
+
+    #[test]
+    fn profiles_map_to_groups_and_suites() {
+        let v = ProtocolVersions::Tls13Only;
+        assert_eq!(
+            profile_parameters(SecurityProfile::Standard, None, v).ok(),
+            Some((None, None))
+        );
+        let (g, s) = profile_parameters(SecurityProfile::PostQuantumHybrid, None, v)
+            .ok()
+            .unwrap_or_default();
+        assert!(g.is_some_and(|g| g.len() == 4 && g.iter().all(|g| g.is_hybrid())));
+        assert!(s.is_none());
+        let (g, s) = profile_parameters(SecurityProfile::SovereignPqc, None, v)
+            .ok()
+            .unwrap_or_default();
+        assert_eq!(
+            g,
+            Some(vec![
+                NamedGroup::SecP384r1MlKem1024,
+                NamedGroup::MlKem1024X448
+            ])
+        );
+        assert_eq!(s, Some(&SOVEREIGN_SUITES[..]));
+        // Narrowing is allowed, widening is not.
+        let narrow = [KeyExchangeGroup::MlKem1024X448];
+        assert!(profile_parameters(SecurityProfile::SovereignPqc, Some(&narrow), v).is_ok());
+        let wide = [KeyExchangeGroup::X25519MlKem768];
+        let e = profile_parameters(SecurityProfile::SovereignPqc, Some(&wide), v).err();
+        assert_eq!(e.map(|e| e.kind()), Some(crate::ErrorKind::Config));
+        let classical = [KeyExchangeGroup::X25519];
+        let e = profile_parameters(SecurityProfile::PostQuantumHybrid, Some(&classical), v).err();
+        assert_eq!(e.map(|e| e.kind()), Some(crate::ErrorKind::Config));
+        let e = profile_parameters(
+            SecurityProfile::PostQuantumHybrid,
+            None,
+            ProtocolVersions::Tls13AndHardenedTls12,
+        )
+        .err();
+        assert_eq!(e.map(|e| e.kind()), Some(crate::ErrorKind::Config));
+        // Standard keeps the application's choice, including TLS 1.2.
+        assert!(
+            profile_parameters(
+                SecurityProfile::Standard,
+                Some(&classical),
+                ProtocolVersions::Tls13AndHardenedTls12
+            )
+            .is_ok()
+        );
+        assert_eq!(format!("{:?}", HookSlot::default()), "None");
     }
 }

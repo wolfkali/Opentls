@@ -220,9 +220,7 @@ mod tests {
         let r = "EFD48B2AACB6A8FD1140DD9CD45E81D69D2C877B56AAF991C34D0EA84EAF3716";
         let s = "F7CB1C942D657C41D436C7A1B6E29F65F3E900DBB9AFF4064DC4AB2F843ACDA8";
         // r and s have their high bit set: a zero byte precedes each in DER.
-        let expected = unhex(&format!(
-            "4F544C5301020101000000483046022100{r}022100{s}"
-        ));
+        let expected = unhex(&format!("4F544C5301020101000000483046022100{r}022100{s}"));
         assert_eq!(sig.to_bytes(), expected);
         let back = Signature::from_bytes(&expected).unwrap();
         rfc6979_key().public_key().verify(b"sample", &back).unwrap();
@@ -315,7 +313,9 @@ mod tests {
             .seal(b"x", b"")
             .unwrap();
         assert_eq!(
-            Signature::from_bytes(&sealed.to_bytes()).unwrap_err().kind(),
+            Signature::from_bytes(&sealed.to_bytes())
+                .unwrap_err()
+                .kind(),
             ErrorKind::InvalidInput
         );
     }

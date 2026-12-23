@@ -1,80 +1,63 @@
-//! Security profiles (`docs/specs/opentls-api.md` §6.1, decisions.md §1.34).
+//! Security profiles (decisions.md §1.34): an intent instead of an
+//! algorithm name.
 //!
-//! A program states an intent ([`SecurityProfile`]) instead of naming an
-//! algorithm. The algorithms behind a profile may change in a minor release
-//! when a stronger standard is adopted; a profile never weakens.
-//!
-//! Validation: this module's tests; `keys.rs` (generation per profile).
+//! Validation: this module's tests; `tests/profiles.rs` (TLS).
 
-/// Security level requested by the application.
+/// Security level an application asks for; the algorithms behind it are
+/// chosen by OpenTLS.
 ///
-/// | Profile | Identity keys | Key exchange (TLS) |
-/// | :--- | :--- | :--- |
-/// | `Standard` | ECDSA P-256 | hybrid groups preferred, classical allowed |
-/// | `PostQuantumHybrid` | ML-DSA-65 | post-quantum hybrid groups required |
-/// | `SovereignPqc` | ML-DSA-87 | `SecP384r1MLKEM1024` / `MLKEM1024X448`, AES-256 suites |
+/// The algorithms of a profile may change in a minor release when a
+/// stronger standard is adopted; a profile never weakens. A requirement of
+/// the profile that cannot be met is an error
+/// ([`ErrorKind::Policy`](crate::ErrorKind::Policy) during a handshake),
+/// never a silent downgrade.
+///
+/// | Profile | Identities | TLS key exchange | TLS suites |
+/// | :--- | :--- | :--- | :--- |
+/// | [`Standard`](Self::Standard) | ECDSA P-256 | hybrid post-quantum groups preferred, classical groups allowed | the three TLS 1.3 suites |
+/// | [`PostQuantumHybrid`](Self::PostQuantumHybrid) | ML-DSA-65 | hybrid post-quantum groups only | the three TLS 1.3 suites |
+/// | [`SovereignPqc`](Self::SovereignPqc) | ML-DSA-87 | `SecP384r1MLKEM1024`, `MLKEM1024X448` only | AES-256 only |
 ///
 /// ```
 /// use opentls::SecurityProfile;
 ///
 /// assert_eq!(SecurityProfile::default(), SecurityProfile::Standard);
-/// assert!(SecurityProfile::SovereignPqc.is_post_quantum());
-/// assert!(!SecurityProfile::Standard.is_post_quantum());
+/// assert!(SecurityProfile::PostQuantumHybrid.is_post_quantum());
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum SecurityProfile {
-    /// Widely interoperable classical identities (ECDSA P-256); TLS prefers
-    /// the post-quantum hybrid groups and still accepts classical ones.
+    /// Current defaults: post-quantum hybrid key exchange preferred,
+    /// classical algorithms still accepted.
     #[default]
     Standard,
-    /// Post-quantum identities (ML-DSA-65); TLS requires a post-quantum
-    /// hybrid key exchange.
+    /// Post-quantum hybrid key exchange required.
     PostQuantumHybrid,
-    /// Highest post-quantum level (ML-DSA-87); TLS requires
-    /// `SecP384r1MLKEM1024` or `MLKEM1024X448` and AES-256 suites.
+    /// Strongest parameters only (category 5 post-quantum key exchange,
+    /// AES-256).
     SovereignPqc,
 }
 
 impl SecurityProfile {
-    /// Does the profile require post-quantum algorithms (identities and key
-    /// exchange)?
+    /// Does the profile require post-quantum algorithms?
     #[must_use]
     pub const fn is_post_quantum(self) -> bool {
-        matches!(self, Self::PostQuantumHybrid | Self::SovereignPqc)
-    }
-
-    /// Stable name, for logs and configuration files: `standard`,
-    /// `post-quantum-hybrid`, `sovereign-pqc`.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
         match self {
-            Self::Standard => "standard",
-            Self::PostQuantumHybrid => "post-quantum-hybrid",
-            Self::SovereignPqc => "sovereign-pqc",
+            Self::Standard => false,
+            Self::PostQuantumHybrid | Self::SovereignPqc => true,
         }
-    }
-}
-
-impl core::fmt::Display for SecurityProfile {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(self.name())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::SecurityProfile;
+    use super::*;
 
     #[test]
-    fn names_and_levels() {
+    fn default_is_standard_and_classical_compatible() {
         assert_eq!(SecurityProfile::default(), SecurityProfile::Standard);
-        assert_eq!(SecurityProfile::Standard.to_string(), "standard");
-        assert_eq!(
-            SecurityProfile::PostQuantumHybrid.name(),
-            "post-quantum-hybrid"
-        );
-        assert_eq!(SecurityProfile::SovereignPqc.name(), "sovereign-pqc");
+        assert!(!SecurityProfile::Standard.is_post_quantum());
         assert!(SecurityProfile::PostQuantumHybrid.is_post_quantum());
+        assert!(SecurityProfile::SovereignPqc.is_post_quantum());
     }
 }

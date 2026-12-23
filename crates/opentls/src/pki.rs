@@ -241,10 +241,7 @@ impl TrustStore {
                 Err(e) => last = Some(e),
             }
         }
-        Err(last.map_or_else(
-            || Error::invalid("no system trust bundle"),
-            Error::from,
-        ))
+        Err(last.map_or_else(|| Error::invalid("no system trust bundle"), Error::from))
     }
 
     /// Bundles read by [`Self::system`], in order.
@@ -650,9 +647,8 @@ impl Identity {
             ));
         };
         let spki = entry.key.public_key().to_der().facade()?;
-        let is_end_entity = |der: &[u8]| {
-            pki_x509::Certificate::parse(der).is_ok_and(|c| c.spki == spki.as_slice())
-        };
+        let is_end_entity =
+            |der: &[u8]| pki_x509::Certificate::parse(der).is_ok_and(|c| c.spki == spki.as_slice());
         let (end_entity, others): (Vec<_>, Vec<_>) = p12
             .certs
             .into_iter()
@@ -692,7 +688,10 @@ impl Identity {
     /// [`ErrorKind::Crypto`](crate::ErrorKind::Crypto) if the random
     /// generator is unavailable.
     pub fn to_pkcs12(&self, password: &[u8]) -> Result<Vec<u8>> {
-        self.pkcs12_with(password, &formats_store::pkcs12::ExportParams::recommended())
+        self.pkcs12_with(
+            password,
+            &formats_store::pkcs12::ExportParams::recommended(),
+        )
     }
 
     /// PKCS#12 with `params`.

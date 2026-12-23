@@ -155,15 +155,8 @@ impl KeyPair {
     }
 
     /// The core key (shared by identities, CSR signing…).
-    #[allow(dead_code)] // Used by the signing and PKI modules.
     pub(crate) fn core(&self) -> &CorePrivateKey {
         &self.key
-    }
-
-    /// Shared core key.
-    #[allow(dead_code)] // Used by the signing and PKI modules.
-    pub(crate) fn shared(&self) -> Arc<CorePrivateKey> {
-        Arc::clone(&self.key)
     }
 
     /// Encrypted DER with `params`.
@@ -303,7 +296,6 @@ impl PublicKey {
     }
 
     /// The core key.
-    #[allow(dead_code)] // Used by the signing and PKI modules.
     pub(crate) fn core(&self) -> &CorePublicKey {
         &self.key
     }

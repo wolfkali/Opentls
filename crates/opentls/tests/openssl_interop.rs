@@ -1,7 +1,9 @@
 //! The façade against OpenSSL 4.x tools over local sockets: OpenTLS client
 //! ↔ `openssl s_server` (TLS 1.3 with hybrid post-quantum group, hardened
 //! TLS 1.2 on opt-in, wrong name refused) and `openssl s_client` ↔ OpenTLS
-//! server (chain and name verified by OpenSSL, mTLS). Ephemeral keys and
+//! server (chain and name verified by OpenSSL, mTLS), security profiles both
+//! ways (post-quantum groups negotiated with OpenSSL, `ErrorKind::Policy`
+//! against classical-only or AES-128-only OpenSSL peers). Ephemeral keys and
 //! certificates in a temporary directory removed at the end. Skipped when
 //! `openssl` 4 is missing.
 
@@ -17,8 +19,8 @@ mod common;
 
 use common::{Ca, HOST};
 use opentls::{
-    CertificateError, ClientAuth, ClientConfig, KeyExchangeGroup, ProtocolVersion,
-    ProtocolVersions, ServerConfig, TlsStream,
+    CertificateError, CipherSuite, ClientAuth, ClientConfig, ErrorKind, KeyExchangeGroup,
+    ProtocolVersion, ProtocolVersions, SecurityProfile, ServerConfig, TlsStream,
 };
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -90,9 +92,15 @@ fn connect_retry(port: u16) -> TcpStream {
 
 /// `s_server -www` for one connection with the version option `version`.
 fn s_server(cert: &Path, key: &Path, version: &str) -> (Proc, u16) {
+    s_server_with(cert, key, &[version])
+}
+
+/// `s_server -www` for one connection with the options `args`.
+fn s_server_with(cert: &Path, key: &Path, args: &[&str]) -> (Proc, u16) {
     let port = free_port();
     let child = Command::new("openssl")
-        .args(["s_server", "-quiet", version, "-www", "-naccept", "1"])
+        .args(["s_server", "-quiet", "-www", "-naccept", "1"])
+        .args(args)
         .arg("-accept")
         .arg(format!("127.0.0.1:{port}"))
         .arg("-cert")
@@ -176,6 +184,76 @@ fn opentls_client_against_openssl_server() {
     let (_srv, port) = s_server(&cert, &key, "-tls1_3");
     let e = get(&client, port, "wrong.example").err().unwrap();
     assert_eq!(e.certificate_error(), Some(CertificateError::NameMismatch));
+}
+
+#[test]
+fn security_profiles_against_openssl_server() {
+    if !have_openssl() {
+        eprintln!("openssl 4 missing: test skipped");
+        return;
+    }
+    let ca = Ca::new("Interop CA");
+    let dir = TempDir::new("profiles");
+    let p = ca.issue(&format!("DNS:{HOST}"), "serverAuth");
+    let cert = dir.write("server.pem", &p.chain);
+    let key = dir.write("server.key", &p.key);
+    let config = |profile| {
+        ClientConfig::builder()
+            .trust_anchors(ca.anchors())
+            .security_profile(profile)
+            .build()
+            .unwrap()
+    };
+
+    // PostQuantumHybrid against OpenSSL's defaults: X25519MLKEM768.
+    let (_srv, port) = s_server_with(&cert, &key, &["-tls1_3"]);
+    let (page, tls) = get(&config(SecurityProfile::PostQuantumHybrid), port, HOST).unwrap();
+    assert!(page.contains("TLSv1.3"), "{page}");
+    let info = tls.info();
+    assert!(info.is_post_quantum());
+    assert_eq!(
+        info.key_exchange_group(),
+        Some(KeyExchangeGroup::X25519MlKem768)
+    );
+
+    // OpenSSL limited to classical groups: a policy failure, never a
+    // downgrade.
+    let (_srv, port) = s_server_with(&cert, &key, &["-tls1_3", "-groups", "X25519:P-256"]);
+    let e = get(&config(SecurityProfile::PostQuantumHybrid), port, HOST)
+        .err()
+        .unwrap();
+    assert_eq!(e.kind(), ErrorKind::Policy, "{e}");
+
+    // SovereignPqc against OpenSSL offering SecP384r1MLKEM1024.
+    let (_srv, port) = s_server_with(
+        &cert,
+        &key,
+        &["-tls1_3", "-groups", "SecP384r1MLKEM1024:X25519MLKEM768"],
+    );
+    let (_, tls) = get(&config(SecurityProfile::SovereignPqc), port, HOST).unwrap();
+    let info = tls.info();
+    assert_eq!(
+        info.key_exchange_group(),
+        Some(KeyExchangeGroup::SecP384r1MlKem1024)
+    );
+    assert_eq!(info.cipher_suite(), Some(CipherSuite::Tls13Aes256GcmSha384));
+
+    // SovereignPqc against OpenSSL limited to AES-128: refused.
+    let (_srv, port) = s_server_with(
+        &cert,
+        &key,
+        &[
+            "-tls1_3",
+            "-groups",
+            "SecP384r1MLKEM1024",
+            "-ciphersuites",
+            "TLS_AES_128_GCM_SHA256",
+        ],
+    );
+    let e = get(&config(SecurityProfile::SovereignPqc), port, HOST)
+        .err()
+        .unwrap();
+    assert_eq!(e.kind(), ErrorKind::Policy, "{e}");
 }
 
 /// Façade server for one connection: reads a line, answers `pong`; returns
@@ -264,4 +342,37 @@ fn openssl_client_against_opentls_server() {
     assert!(!out.contains("pong"));
     let e = h.join().unwrap().unwrap_err();
     assert!(e.contains("certificate"), "{e}");
+}
+
+#[test]
+fn openssl_client_against_post_quantum_server() {
+    if !have_openssl() {
+        eprintln!("openssl 4 missing: test skipped");
+        return;
+    }
+    let ca = Ca::new("Interop CA");
+    let dir = TempDir::new("pq-server");
+    let ca_pem = dir.write("ca.pem", &ca.pem());
+    let server = ServerConfig::builder(ca.server())
+        .security_profile(SecurityProfile::PostQuantumHybrid)
+        .build()
+        .unwrap();
+
+    // OpenSSL's default groups start with X25519MLKEM768.
+    let (port, h) = serve_once(server.clone());
+    let (out, ok) = s_client(port, &ca_pem, &["-tls1_3"]);
+    assert!(ok && out.contains("pong"), "{out}");
+    assert_eq!(h.join().unwrap(), Ok(0));
+
+    // A classical-only s_client is refused.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let h = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        TlsStream::accept(&server, tcp).map(|_| ()).unwrap_err()
+    });
+    let (out, ok) = s_client(port, &ca_pem, &["-tls1_3", "-groups", "X25519:P-256"]);
+    assert!(!ok && !out.contains("pong"), "{out}");
+    assert_eq!(h.join().unwrap().kind(), ErrorKind::Policy);
 }
