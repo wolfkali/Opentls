@@ -1,0 +1,640 @@
+//! The OpenTLS envelope codec (`docs/specs/envelope.md`).
+//!
+//! Framing only: header (magic, version, kind, algorithm) and
+//! length-prefixed fields, with the bounds of each kind and algorithm. No
+//! cryptography here: `sign.rs` and `seal.rs` give the fields their meaning.
+//! Parsing is strict: unknown version, kind or algorithm, an algorithm of
+//! another kind, a wrong field count or length, invalid Argon2id parameters
+//! and trailing bytes are refused; an accepted input re-encodes to itself.
+//!
+//! Validation: this module's tests (vectors and every refusal); fuzz target
+//! `opentls_envelope`.
+
+use crate::error::{Error, Result};
+use core::ops::RangeInclusive;
+
+/// Magic bytes ("OTLS").
+const MAGIC: [u8; 4] = *b"OTLS";
+/// Format version.
+const VERSION: u8 = 1;
+/// Header size: magic, version, kind, algorithm.
+const HEADER_LEN: usize = 8;
+/// Size of a field length.
+const LEN_LEN: usize = 4;
+
+/// Largest sealed plaintext (1 GiB).
+pub(crate) const MAX_SEALED_PLAINTEXT: usize = 1 << 30;
+/// AEAD tag size.
+pub(crate) const TAG_LEN: usize = 16;
+/// Key id size.
+pub(crate) const KEY_ID_LEN: usize = 8;
+/// AEAD nonce size.
+pub(crate) const NONCE_LEN: usize = 12;
+/// Sealing key size.
+pub(crate) const SEALING_KEY_LEN: usize = 32;
+/// Argon2id output size (password hash, wrapping key).
+pub(crate) const HASH_LEN: usize = 32;
+/// Encoded Argon2id parameters size.
+const ARGON2_PARAMS_LEN: usize = 12;
+/// Salt bounds (password hash, protected key).
+const SALT: RangeInclusive<usize> = 16..=64;
+/// Largest envelope.
+const MAX_ENVELOPE: usize = MAX_SEALED_PLAINTEXT + 64;
+
+/// Kind of an [`Envelope`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum EnvelopeKind {
+    /// Data sealed by a [`SealingKey`](crate::SealingKey).
+    Sealed,
+    /// A detached [`Signature`](crate::Signature).
+    Signature,
+    /// A [`PasswordHash`](crate::PasswordHash).
+    PasswordHash,
+    /// A sealing key protected by a password
+    /// ([`SealingKey::to_protected`](crate::SealingKey::to_protected)).
+    ProtectedKey,
+}
+
+impl EnvelopeKind {
+    /// Wire code.
+    const fn code(self) -> u8 {
+        match self {
+            Self::Sealed => 0x01,
+            Self::Signature => 0x02,
+            Self::PasswordHash => 0x03,
+            Self::ProtectedKey => 0x04,
+        }
+    }
+
+    /// Kind of a wire code.
+    const fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            0x01 => Self::Sealed,
+            0x02 => Self::Signature,
+            0x03 => Self::PasswordHash,
+            0x04 => Self::ProtectedKey,
+            _ => return None,
+        })
+    }
+}
+
+/// Algorithm registry (`envelope.md` §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Algorithm {
+    /// AES-256-GCM-SIV.
+    Aes256GcmSiv,
+    /// ECDSA P-256 with SHA-256 (DER, RFC 6979).
+    EcdsaP256Sha256,
+    /// ECDSA P-384 with SHA-384 (DER, RFC 6979).
+    EcdsaP384Sha384,
+    /// Pure Ed25519.
+    Ed25519,
+    /// Pure Ed448.
+    Ed448,
+    /// ML-DSA-44.
+    MlDsa44,
+    /// ML-DSA-65.
+    MlDsa65,
+    /// ML-DSA-87.
+    MlDsa87,
+    /// RSASSA-PSS, SHA-256, MGF1-SHA-256, 32-byte salt.
+    RsaPssSha256,
+    /// Argon2id password hash.
+    Argon2id,
+    /// Argon2id-derived key wrapping with AES-256-GCM-SIV.
+    Argon2idAes256GcmSiv,
+}
+
+/// Every algorithm, for lookups.
+const ALGORITHMS: [Algorithm; 11] = [
+    Algorithm::Aes256GcmSiv,
+    Algorithm::EcdsaP256Sha256,
+    Algorithm::EcdsaP384Sha384,
+    Algorithm::Ed25519,
+    Algorithm::Ed448,
+    Algorithm::MlDsa44,
+    Algorithm::MlDsa65,
+    Algorithm::MlDsa87,
+    Algorithm::RsaPssSha256,
+    Algorithm::Argon2id,
+    Algorithm::Argon2idAes256GcmSiv,
+];
+
+impl Algorithm {
+    /// Wire code.
+    const fn code(self) -> u16 {
+        match self {
+            Self::Aes256GcmSiv => 0x0001,
+            Self::EcdsaP256Sha256 => 0x0101,
+            Self::EcdsaP384Sha384 => 0x0102,
+            Self::Ed25519 => 0x0103,
+            Self::Ed448 => 0x0104,
+            Self::MlDsa44 => 0x0105,
+            Self::MlDsa65 => 0x0106,
+            Self::MlDsa87 => 0x0107,
+            Self::RsaPssSha256 => 0x0108,
+            Self::Argon2id => 0x0201,
+            Self::Argon2idAes256GcmSiv => 0x0301,
+        }
+    }
+
+    /// The only kind this algorithm is valid with.
+    const fn kind(self) -> EnvelopeKind {
+        match self {
+            Self::Aes256GcmSiv => EnvelopeKind::Sealed,
+            Self::Argon2id => EnvelopeKind::PasswordHash,
+            Self::Argon2idAes256GcmSiv => EnvelopeKind::ProtectedKey,
+            _ => EnvelopeKind::Signature,
+        }
+    }
+
+    /// Signature size bounds (signature algorithms only).
+    const fn signature_len(self) -> RangeInclusive<usize> {
+        match self {
+            Self::EcdsaP256Sha256 => 8..=72,
+            Self::EcdsaP384Sha384 => 8..=104,
+            Self::Ed25519 => 64..=64,
+            Self::Ed448 => 114..=114,
+            Self::MlDsa44 => 2420..=2420,
+            Self::MlDsa65 => 3309..=3309,
+            Self::MlDsa87 => 4627..=4627,
+            Self::RsaPssSha256 => 256..=1024,
+            _ => 0..=0,
+        }
+    }
+
+    /// Algorithm of a wire code.
+    fn from_code(code: u16) -> Option<Self> {
+        ALGORITHMS.into_iter().find(|a| a.code() == code)
+    }
+}
+
+/// Field bounds of `kind` with `algorithm`, in order.
+fn field_bounds(kind: EnvelopeKind, algorithm: Algorithm) -> Vec<RangeInclusive<usize>> {
+    let fixed = |n: usize| n..=n;
+    match kind {
+        EnvelopeKind::Sealed => vec![
+            fixed(KEY_ID_LEN),
+            fixed(NONCE_LEN),
+            TAG_LEN..=MAX_SEALED_PLAINTEXT + TAG_LEN,
+        ],
+        EnvelopeKind::Signature => vec![algorithm.signature_len()],
+        EnvelopeKind::PasswordHash => vec![fixed(ARGON2_PARAMS_LEN), SALT, fixed(HASH_LEN)],
+        EnvelopeKind::ProtectedKey => vec![
+            fixed(ARGON2_PARAMS_LEN),
+            SALT,
+            fixed(KEY_ID_LEN),
+            fixed(NONCE_LEN),
+            fixed(SEALING_KEY_LEN + TAG_LEN),
+        ],
+    }
+}
+
+/// Argon2id cost parameters (`envelope.md` §2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Argon2Cost {
+    /// Memory, KiB.
+    pub(crate) memory_kib: u32,
+    /// Passes.
+    pub(crate) passes: u32,
+    /// Lanes.
+    pub(crate) lanes: u32,
+}
+
+impl Argon2Cost {
+    /// 64 MiB, 3 passes, 4 lanes (RFC 9106 §4, second setting).
+    pub(crate) const STANDARD: Self = Self {
+        memory_kib: 65_536,
+        passes: 3,
+        lanes: 4,
+    };
+    /// 128 MiB, 4 passes, 4 lanes.
+    pub(crate) const SOVEREIGN: Self = Self {
+        memory_kib: 131_072,
+        passes: 4,
+        lanes: 4,
+    };
+
+    /// Checks the bounds of `envelope.md` §2.
+    pub(crate) fn check(self) -> Result<Self> {
+        let ok = (19_456..=1_048_576).contains(&self.memory_kib)
+            && (2..=16).contains(&self.passes)
+            && (1..=16).contains(&self.lanes)
+            && u64::from(self.memory_kib) >= 8 * u64::from(self.lanes);
+        if ok {
+            Ok(self)
+        } else {
+            Err(Error::invalid("Argon2id parameters out of bounds"))
+        }
+    }
+
+    /// 12-byte encoding.
+    pub(crate) fn encode(self) -> [u8; ARGON2_PARAMS_LEN] {
+        let mut out = [0u8; ARGON2_PARAMS_LEN];
+        for (chunk, v) in out
+            .chunks_exact_mut(4)
+            .zip([self.memory_kib, self.passes, self.lanes])
+        {
+            chunk.copy_from_slice(&v.to_be_bytes());
+        }
+        out
+    }
+
+    /// Reads and checks the 12-byte encoding.
+    pub(crate) fn decode(b: &[u8]) -> Result<Self> {
+        let word = |i: usize| -> Result<u32> {
+            b.get(i..i + 4)
+                .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                .map(u32::from_be_bytes)
+                .ok_or_else(|| Error::invalid("truncated Argon2id parameters"))
+        };
+        if b.len() != ARGON2_PARAMS_LEN {
+            return Err(Error::invalid("Argon2id parameters must be 12 bytes"));
+        }
+        Self {
+            memory_kib: word(0)?,
+            passes: word(4)?,
+            lanes: word(8)?,
+        }
+        .check()
+    }
+}
+
+/// A self-describing OpenTLS envelope: sealed data, signature, password
+/// hash or protected key (`docs/specs/envelope.md`).
+///
+/// Parsing is strict: an unknown version, kind or algorithm, a wrong field
+/// size and trailing bytes are refused
+/// ([`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput)).
+///
+/// ```
+/// use opentls::{Envelope, EnvelopeKind, SealingKey};
+///
+/// let key = SealingKey::generate()?;
+/// let bytes = key.seal(b"secret", b"context")?.to_bytes();
+/// let envelope = Envelope::from_bytes(&bytes)?;
+/// assert_eq!(envelope.kind(), EnvelopeKind::Sealed);
+/// assert_eq!(envelope.key_id(), Some(key.id()));
+/// assert!(Envelope::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+/// # Ok::<(), opentls::Error>(())
+/// ```
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Envelope {
+    /// Kind.
+    kind: EnvelopeKind,
+    /// Algorithm (valid for `kind`).
+    algorithm: Algorithm,
+    /// Fields, within their bounds.
+    fields: Vec<Vec<u8>>,
+}
+
+impl core::fmt::Debug for Envelope {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Envelope")
+            .field("kind", &self.kind)
+            .field("algorithm", &self.algorithm)
+            .field("len", &self.encoded_len())
+            .finish()
+    }
+}
+
+impl Envelope {
+    /// Parses an envelope (`envelope.md` §4).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for any
+    /// input that is not exactly one valid version-1 envelope.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_ENVELOPE {
+            return Err(Error::invalid("envelope too large"));
+        }
+        let (header, mut rest) = bytes
+            .split_first_chunk::<HEADER_LEN>()
+            .ok_or_else(|| Error::invalid("truncated envelope header"))?;
+        let [m0, m1, m2, m3, version, kind, a0, a1] = *header;
+        if [m0, m1, m2, m3] != MAGIC {
+            return Err(Error::invalid("not an OpenTLS envelope"));
+        }
+        if version != VERSION {
+            return Err(Error::invalid("unsupported envelope version"));
+        }
+        let kind =
+            EnvelopeKind::from_code(kind).ok_or_else(|| Error::invalid("unknown envelope kind"))?;
+        let algorithm = Algorithm::from_code(u16::from_be_bytes([a0, a1]))
+            .ok_or_else(|| Error::invalid("unknown envelope algorithm"))?;
+        let bounds = check_kind(kind, algorithm)?;
+        let mut fields = Vec::with_capacity(bounds.len());
+        for range in &bounds {
+            let (len, tail) = rest
+                .split_first_chunk::<LEN_LEN>()
+                .ok_or_else(|| Error::invalid("truncated envelope field"))?;
+            let len = usize::try_from(u32::from_be_bytes(*len))
+                .map_err(|_| Error::invalid("envelope field too large"))?;
+            if !range.contains(&len) {
+                return Err(Error::invalid("envelope field length out of bounds"));
+            }
+            let (value, tail) = tail
+                .split_at_checked(len)
+                .ok_or_else(|| Error::invalid("truncated envelope field"))?;
+            fields.push(value.to_vec());
+            rest = tail;
+        }
+        if !rest.is_empty() {
+            return Err(Error::invalid("trailing bytes after the envelope"));
+        }
+        let env = Self {
+            kind,
+            algorithm,
+            fields,
+        };
+        env.check_params()?;
+        Ok(env)
+    }
+
+    /// Encoding (`envelope.md` §1).
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.encoded_len());
+        self.encode_prefix(self.fields.len(), &mut out);
+        out
+    }
+
+    /// Kind of the envelope.
+    #[must_use]
+    pub const fn kind(&self) -> EnvelopeKind {
+        self.kind
+    }
+
+    /// Identifier of the sealing key, for sealed data and protected keys
+    /// (`None` for the other kinds): selects the key to open with.
+    #[must_use]
+    pub fn key_id(&self) -> Option<[u8; KEY_ID_LEN]> {
+        let index = match self.kind {
+            EnvelopeKind::Sealed => 0,
+            EnvelopeKind::ProtectedKey => 2,
+            _ => return None,
+        };
+        self.field(index)
+            .and_then(|f| <[u8; KEY_ID_LEN]>::try_from(f).ok())
+    }
+
+    /// New envelope; the fields are checked as when parsing.
+    pub(crate) fn new(
+        kind: EnvelopeKind,
+        algorithm: Algorithm,
+        fields: Vec<Vec<u8>>,
+    ) -> Result<Self> {
+        let bounds = check_kind(kind, algorithm)?;
+        if bounds.len() != fields.len()
+            || bounds
+                .iter()
+                .zip(&fields)
+                .any(|(r, f)| !r.contains(&f.len()))
+        {
+            return Err(Error::invalid("envelope field length out of bounds"));
+        }
+        let env = Self {
+            kind,
+            algorithm,
+            fields,
+        };
+        env.check_params()?;
+        Ok(env)
+    }
+
+    /// Algorithm.
+    pub(crate) const fn algorithm(&self) -> Algorithm {
+        self.algorithm
+    }
+
+    /// Field `index` (bounds already checked).
+    pub(crate) fn field(&self, index: usize) -> Option<&[u8]> {
+        self.fields.get(index).map(Vec::as_slice)
+    }
+
+    /// Encoding of the header and of the first `count` fields.
+    #[cfg(test)]
+    pub(crate) fn prefix(&self, count: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.encode_prefix(count, &mut out);
+        out
+    }
+
+    /// Encoding of the header and the first `count` fields into `out`.
+    fn encode_prefix(&self, count: usize, out: &mut Vec<u8>) {
+        encode_parts(
+            self.kind,
+            self.algorithm,
+            self.fields.iter().take(count).map(Vec::as_slice),
+            out,
+        );
+    }
+
+    /// Size of the encoding.
+    fn encoded_len(&self) -> usize {
+        HEADER_LEN
+            + self
+                .fields
+                .iter()
+                .map(|f| LEN_LEN + f.len())
+                .sum::<usize>()
+    }
+
+    /// Checks the Argon2id parameters of password hashes and protected keys.
+    fn check_params(&self) -> Result<()> {
+        if matches!(
+            self.kind,
+            EnvelopeKind::PasswordHash | EnvelopeKind::ProtectedKey
+        ) {
+            Argon2Cost::decode(self.field(0).unwrap_or_default())?;
+        }
+        Ok(())
+    }
+}
+
+/// Encoding of a header and of `fields` (all or the first ones): the AEAD
+/// associated data of sealed data and protected keys is such a prefix
+/// (`envelope.md` §5).
+pub(crate) fn prefix_of(kind: EnvelopeKind, algorithm: Algorithm, fields: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_parts(kind, algorithm, fields.iter().copied(), &mut out);
+    out
+}
+
+/// Appends the header and `fields` to `out`.
+fn encode_parts<'a>(
+    kind: EnvelopeKind,
+    algorithm: Algorithm,
+    fields: impl Iterator<Item = &'a [u8]>,
+    out: &mut Vec<u8>,
+) {
+    out.extend_from_slice(&MAGIC);
+    out.push(VERSION);
+    out.push(kind.code());
+    out.extend_from_slice(&algorithm.code().to_be_bytes());
+    for f in fields {
+        // Field lengths are bounded by 2^30 + 16 (checked on construction
+        // and by the callers), so they fit in 32 bits.
+        let len = u32::try_from(f.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(f);
+    }
+}
+
+/// Field bounds of `kind` with `algorithm`, refusing an algorithm of
+/// another kind.
+fn check_kind(kind: EnvelopeKind, algorithm: Algorithm) -> Result<Vec<RangeInclusive<usize>>> {
+    if algorithm.kind() != kind {
+        return Err(Error::invalid(
+            "envelope algorithm not valid for the envelope kind",
+        ));
+    }
+    Ok(field_bounds(kind, algorithm))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ErrorKind;
+
+    /// Encodes a raw envelope (header fields and values) without checks.
+    fn raw(version: u8, kind: u8, alg: u16, fields: &[&[u8]]) -> Vec<u8> {
+        let mut out = b"OTLS".to_vec();
+        out.push(version);
+        out.push(kind);
+        out.extend_from_slice(&alg.to_be_bytes());
+        for f in fields {
+            out.extend_from_slice(&u32::try_from(f.len()).unwrap().to_be_bytes());
+            out.extend_from_slice(f);
+        }
+        out
+    }
+
+    /// A valid sealed envelope.
+    fn sealed() -> Vec<u8> {
+        raw(1, 1, 1, &[&[1; 8], &[2; 12], &[3; 20]])
+    }
+
+    fn refused(b: &[u8]) {
+        let e = Envelope::from_bytes(b).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e}");
+    }
+
+    #[test]
+    fn sealed_vector_round_trip() {
+        let b = sealed();
+        // Known layout: header then three length-prefixed fields.
+        assert_eq!(
+            &b[..16],
+            &[
+                0x4F, 0x54, 0x4C, 0x53, 0x01, 0x01, 0x00, 0x01, 0, 0, 0, 8, 1, 1, 1, 1
+            ]
+        );
+        let e = Envelope::from_bytes(&b).unwrap();
+        assert_eq!(e.kind(), EnvelopeKind::Sealed);
+        assert_eq!(e.key_id(), Some([1; 8]));
+        assert_eq!(e.to_bytes(), b);
+        assert_eq!(e.prefix(2), b[..36].to_vec());
+        assert_eq!(
+            prefix_of(EnvelopeKind::Sealed, Algorithm::Aes256GcmSiv, &[&[1; 8], &[2; 12]]),
+            b[..36].to_vec()
+        );
+        assert!(!format!("{e:?}").contains("[3"));
+    }
+
+    #[test]
+    fn every_refusal() {
+        let good = sealed();
+        refused(&[]);
+        refused(&good[..7]);
+        // Wrong magic.
+        let mut b = good.clone();
+        b[0] = b'X';
+        refused(&b);
+        // Unknown version (0 and 2).
+        for v in [0, 2] {
+            let mut b = good.clone();
+            b[4] = v;
+            refused(&b);
+        }
+        // Unknown kind.
+        let mut b = good.clone();
+        b[5] = 9;
+        refused(&b);
+        // Unknown algorithm, algorithm of another kind.
+        refused(&raw(1, 1, 0x0002, &[&[1; 8], &[2; 12], &[3; 20]]));
+        refused(&raw(1, 1, 0x0103, &[&[1; 8], &[2; 12], &[3; 20]]));
+        refused(&raw(1, 2, 0x0001, &[&[0; 64]]));
+        // Wrong field lengths, missing field.
+        refused(&raw(1, 1, 1, &[&[1; 7], &[2; 12], &[3; 20]]));
+        refused(&raw(1, 1, 1, &[&[1; 8], &[2; 12], &[3; 15]]));
+        refused(&raw(1, 1, 1, &[&[1; 8], &[2; 12]]));
+        refused(&raw(1, 2, 0x0103, &[&[0; 63]]));
+        refused(&raw(1, 2, 0x0106, &[&[0; 3308]]));
+        // Trailing bytes, truncation.
+        let mut b = good.clone();
+        b.push(0);
+        refused(&b);
+        refused(&good[..good.len() - 1]);
+        // A length announcing more than the input.
+        let mut b = good;
+        b[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+        refused(&b);
+    }
+
+    #[test]
+    fn argon2_parameters_bounds() {
+        let ok = Argon2Cost {
+            memory_kib: 19_456,
+            passes: 2,
+            lanes: 1,
+        };
+        let hash = |c: Argon2Cost| raw(1, 3, 0x0201, &[&c.encode(), &[0; 16], &[0; 32]]);
+        assert!(Envelope::from_bytes(&hash(ok)).is_ok());
+        assert!(Envelope::from_bytes(&hash(Argon2Cost::STANDARD)).is_ok());
+        for bad in [
+            Argon2Cost {
+                memory_kib: 19_455,
+                ..ok
+            },
+            Argon2Cost { passes: 1, ..ok },
+            Argon2Cost { passes: 17, ..ok },
+            Argon2Cost { lanes: 0, ..ok },
+            Argon2Cost { lanes: 17, ..ok },
+            Argon2Cost {
+                memory_kib: 1_048_577,
+                ..ok
+            },
+        ] {
+            refused(&hash(bad));
+        }
+        // Salt bounds.
+        refused(&raw(1, 3, 0x0201, &[&ok.encode(), &[0; 15], &[0; 32]]));
+        refused(&raw(1, 3, 0x0201, &[&ok.encode(), &[0; 65], &[0; 32]]));
+        assert_eq!(Argon2Cost::decode(&ok.encode()).unwrap(), ok);
+        assert!(Argon2Cost::decode(&[0; 11]).is_err());
+    }
+
+    #[test]
+    fn construction_checks_like_parsing() {
+        assert!(Envelope::new(EnvelopeKind::Sealed, Algorithm::Ed25519, vec![]).is_err());
+        assert!(
+            Envelope::new(
+                EnvelopeKind::Signature,
+                Algorithm::Ed25519,
+                vec![vec![0; 63]]
+            )
+            .is_err()
+        );
+        let e = Envelope::new(
+            EnvelopeKind::Signature,
+            Algorithm::Ed25519,
+            vec![vec![7; 64]],
+        )
+        .unwrap();
+        assert_eq!(e.key_id(), None);
+        assert_eq!(Envelope::from_bytes(&e.to_bytes()).unwrap(), e);
+    }
+}

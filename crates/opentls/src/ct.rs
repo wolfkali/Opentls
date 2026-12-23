@@ -16,7 +16,7 @@
 //! # fn main() -> opentls::Result<()> {
 //! let logs = opentls::CtLog::from_openssl_log_list(&std::fs::read("ct_log_list.cnf")?)?;
 //! let config = opentls::ClientConfig::builder()
-//!     .trust_anchors(opentls::TrustAnchors::from_pem_file("ca.pem")?)
+//!     .trust_anchors(opentls::TrustStore::from_pem_file("ca.pem")?)
 //!     .certificate_transparency(opentls::CtPolicy { logs, min_scts: 2 })
 //!     .build()?;
 //! # let _ = config;

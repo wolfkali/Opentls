@@ -20,7 +20,7 @@
 //! use std::net::TcpStream;
 //!
 //! fn main() -> opentls::Result<()> {
-//!     let anchors = opentls::TrustAnchors::from_pem_file("ca.pem")?;
+//!     let anchors = opentls::TrustStore::from_pem_file("ca.pem")?;
 //!     let config = opentls::ClientConfig::builder()
 //!         .trust_anchors(anchors)
 //!         .alpn_protocols(["http/1.1"])
@@ -62,7 +62,7 @@
 //!
 //! - [`ClientConfig`], [`ServerConfig`] and their builders: immutable,
 //!   shared configurations.
-//! - [`TrustAnchors`], [`SharedTrustAnchors`] (hot reload), [`Identity`],
+//! - [`TrustStore`], [`SharedTrustStore`] (hot reload), [`Identity`],
 //!   [`Certificate`]: PKI inputs (PEM, DER, PKCS#8 including PBES2-encrypted
 //!   keys); [`RawPublicKey`]: keys trusted without certificate (RFC 7250).
 //! - [`TlsStream`] (blocking, `std::io`), [`AsyncTlsStream`] (`Poll` based,
@@ -109,7 +109,10 @@ pub use params::{
     CertificateType, CipherSuite, KeyExchangeGroup, MaxFragmentLength, ProtocolVersion,
     ProtocolVersions,
 };
-pub use pki::{Certificate, Identity, RawPublicKey, SharedTrustAnchors, TrustAnchors};
+#[allow(deprecated)]
+pub use pki::{
+    Certificate, Identity, RawPublicKey, SharedTrustAnchors, SharedTrustStore, TrustAnchors, TrustStore,
+};
 pub use profile::SecurityProfile;
 pub use stream::{AsyncTlsStream, AsyncTransport, TlsStream};
 
@@ -127,8 +130,8 @@ mod tests {
         send_sync::<crate::Identity>();
         send_sync::<crate::KeyPair>();
         send_sync::<crate::PublicKey>();
-        send_sync::<crate::TrustAnchors>();
-        send_sync::<crate::SharedTrustAnchors>();
+        send_sync::<crate::TrustStore>();
+        send_sync::<crate::SharedTrustStore>();
         send_sync::<crate::Certificate>();
         send_sync::<crate::RawPublicKey>();
         send_sync::<crate::EchKey>();

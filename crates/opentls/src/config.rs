@@ -9,8 +9,8 @@
 //! hybrid post-quantum groups first, the three TLS 1.3 AEAD suites, GREASE,
 //! no 0-RTT. One façade default differs: a server issues session tickets
 //! unless [`ServerConfigBuilder::session_tickets`] turns them off. The peer's
-//! chain is always verified against the configured [`TrustAnchors`] (or
-//! [`SharedTrustAnchors`], replaceable while in service) with the RFC 9525
+//! chain is always verified against the configured [`TrustStore`] (or
+//! [`SharedTrustStore`], replaceable while in service) with the RFC 9525
 //! host name check: there is no setting that disables verification.
 //!
 //! A server can hold several identities chosen by the name the client asks
@@ -29,7 +29,7 @@
 
 use crate::error::{Error, Facade, Result};
 use crate::params::{KeyExchangeGroup, MaxFragmentLength, ProtocolVersions};
-use crate::pki::{Identity, RawPublicKey, SharedTrustAnchors, TrustAnchors};
+use crate::pki::{Identity, RawPublicKey, SharedTrustStore, TrustStore};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tls_proto::kx::NamedGroup;
@@ -75,14 +75,14 @@ fn core_groups(groups: &[KeyExchangeGroup]) -> Result<Vec<NamedGroup>> {
 #[derive(Debug, Clone)]
 enum Anchors {
     /// Fixed when the configuration is built.
-    Fixed(TrustAnchors),
+    Fixed(TrustStore),
     /// Replaceable while in service.
-    Shared(SharedTrustAnchors),
+    Shared(SharedTrustStore),
 }
 
 impl Anchors {
     /// Current set of anchors.
-    fn current(&self) -> TrustAnchors {
+    fn current(&self) -> TrustStore {
         match self {
             Self::Fixed(a) => a.clone(),
             Self::Shared(s) => s.current(),
@@ -168,16 +168,16 @@ fn raw_key_verifier(
 
 impl ClientConfigBuilder {
     /// Anchors that the server's chain must lead to (required).
-    pub fn trust_anchors(mut self, anchors: TrustAnchors) -> Self {
+    pub fn trust_anchors(mut self, anchors: TrustStore) -> Self {
         self.anchors = Some(Anchors::Fixed(anchors));
         self
     }
 
     /// Like [`Self::trust_anchors`], with anchors that can be replaced while
-    /// the configuration serves ([`SharedTrustAnchors::replace`]): each new
+    /// the configuration serves ([`SharedTrustStore::replace`]): each new
     /// handshake verifies the server against the anchors current at that
     /// time. Replaces any [`Self::trust_anchors`] setting.
-    pub fn shared_trust_anchors(mut self, anchors: SharedTrustAnchors) -> Self {
+    pub fn shared_trust_anchors(mut self, anchors: SharedTrustStore) -> Self {
         self.anchors = Some(Anchors::Shared(anchors));
         self
     }
@@ -361,19 +361,19 @@ fn config_error(e: tls_proto::Error) -> Error {
 pub enum ClientAuth {
     /// A client certificate issued under these anchors is required; a
     /// client without one is refused (`certificate_required`).
-    Required(TrustAnchors),
+    Required(TrustStore),
     /// A client certificate is requested and, if presented, verified
     /// against these anchors; a client without one is accepted.
-    Optional(TrustAnchors),
+    Optional(TrustStore),
     /// As [`Self::Required`], with anchors replaceable while the
     /// configuration serves. The authorities named in the
     /// `CertificateRequest` are those current when the configuration is
     /// built.
-    RequiredShared(SharedTrustAnchors),
+    RequiredShared(SharedTrustStore),
     /// As [`Self::Optional`], with anchors replaceable while the
     /// configuration serves (authority names as for
     /// [`Self::RequiredShared`]).
-    OptionalShared(SharedTrustAnchors),
+    OptionalShared(SharedTrustStore),
     /// The client must present one of these keys as a raw public key
     /// (RFC 7250, TLS 1.3); a client without one is refused.
     RequiredRawPublicKeys(Vec<RawPublicKey>),
@@ -750,7 +750,7 @@ impl ResolvesServerCert for SniCerts {
 }
 
 /// DER subject names of the anchors.
-fn anchor_subjects(anchors: &TrustAnchors) -> Result<Vec<Vec<u8>>> {
+fn anchor_subjects(anchors: &TrustStore) -> Result<Vec<Vec<u8>>> {
     anchors
         .store()
         .certificates()
@@ -784,7 +784,7 @@ mod tests {
         let e = ClientConfig::builder().build().err();
         assert_eq!(e.map(|e| e.kind()), Some(crate::ErrorKind::Config));
         let e = ClientConfig::builder()
-            .trust_anchors(TrustAnchors::new())
+            .trust_anchors(TrustStore::new())
             .build()
             .err();
         assert_eq!(e.map(|e| e.kind()), Some(crate::ErrorKind::Config));

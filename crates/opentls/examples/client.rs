@@ -21,7 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr = std::env::var("OPENTLS_ADDR").unwrap_or_else(|_| "127.0.0.1:8443".to_owned());
 
     let config = opentls::ClientConfig::builder()
-        .trust_anchors(opentls::TrustAnchors::from_pem_file(&ca)?)
+        .trust_anchors(opentls::TrustStore::from_pem_file(&ca)?)
         .alpn_protocols(["echo"])
         .build()?;
 

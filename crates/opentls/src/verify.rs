@@ -1,7 +1,7 @@
 //! Certificate chain verification outside TLS.
 //!
 //! [`verify_server_chain`] / [`verify_client_chain`] run `pki-x509`'s RFC 5280
-//! path validation against [`TrustAnchors`], for the TLS server or client
+//! path validation against [`TrustStore`], for the TLS server or client
 //! usage, plus (server side) the RFC 9525 identity check on the end-entity
 //! certificate's `subjectAltName` (DNS name or IP address; never the
 //! `commonName`). It is the same validation the TLS connections apply.
@@ -10,7 +10,7 @@
 //! chain, wrong name, unknown anchor, expired certificate).
 
 use crate::error::{CertificateError, Error, ErrorKind, Facade, Result};
-use crate::pki::{Certificate, TrustAnchors};
+use crate::pki::{Certificate, TrustStore};
 use pki_x509::verify::{Purpose, VerifyError, VerifyParams, verify};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -54,7 +54,7 @@ impl VerifiedChain {
 /// representable range.
 pub fn verify_server_chain(
     chain: &[Certificate],
-    anchors: &TrustAnchors,
+    anchors: &TrustStore,
     host_name: Option<&str>,
     at: Option<SystemTime>,
 ) -> Result<VerifiedChain> {
@@ -80,7 +80,7 @@ pub fn verify_server_chain(
 /// As [`verify_server_chain`].
 pub fn verify_client_chain(
     chain: &[Certificate],
-    anchors: &TrustAnchors,
+    anchors: &TrustStore,
     at: Option<SystemTime>,
 ) -> Result<VerifiedChain> {
     verify_path(chain, anchors, Purpose::SslClient, at)
@@ -89,7 +89,7 @@ pub fn verify_client_chain(
 /// Path validation for `purpose`.
 fn verify_path(
     chain: &[Certificate],
-    anchors: &TrustAnchors,
+    anchors: &TrustStore,
     purpose: Purpose,
     at: Option<SystemTime>,
 ) -> Result<VerifiedChain> {
