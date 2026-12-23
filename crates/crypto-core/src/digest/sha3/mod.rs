@@ -304,7 +304,7 @@ impl<const RATE: usize> BatchXof<RATE> {
 
 impl<const RATE: usize> Drop for BatchXof<RATE> {
     fn drop(&mut self) {
-        zeroize(&mut self.prefix);
+        crate::sys::zeroize_bytes(&mut self.prefix);
     }
 }
 
@@ -357,13 +357,21 @@ pub(crate) fn shake_batch<const RATE: usize>(
             zeroize(&mut block);
         }
         let mut prefixes: Vec<Vec<u8>> = (0..group.len())
-            .map(|_| Vec::with_capacity(nblocks * RATE))
+            .map(|_| vec![0u8; nblocks * RATE])
             .collect();
-        for _ in 0..nblocks {
+        for blk in 0..nblocks {
             crate::arch::keccak_f1600_x8(&mut st.0);
+            // Direct 8-byte stores into the preallocated prefixes (one
+            // `extend_from_slice` per word cost more than the permutation).
             for (i, p) in prefixes.iter_mut().enumerate() {
-                for w in st.0.iter().take(words) {
-                    p.extend_from_slice(&w.get(i).copied().unwrap_or(0).to_le_bytes());
+                let dst = p.get_mut(blk * RATE..(blk + 1) * RATE).unwrap_or(&mut []);
+                for (d, w) in dst
+                    .as_chunks_mut::<8>()
+                    .0
+                    .iter_mut()
+                    .zip(st.0.iter().take(words))
+                {
+                    *d = w.get(i).copied().unwrap_or(0).to_le_bytes();
                 }
             }
         }
@@ -389,6 +397,79 @@ pub(crate) fn shake_batch<const RATE: usize>(
         }
     }
     out
+}
+
+/// Streaming variant of [`shake_batch`] for rejection samplers: the SHAKE
+/// (rate `RATE`) of each entry of `inputs` is squeezed block by block, **8
+/// XOFs per permutation** (`arch::keccak_f1600_x8`), and each output block is
+/// handed to `sink(index, block)`, which returns `true` while XOF `index`
+/// needs more output. A group of 8 keeps permuting until all its XOFs are
+/// done (the extra lanes cost nothing: one 8-way permutation for all). Same
+/// bytes, in the same order, as separate XOFs; no intermediate buffer (the
+/// per-block copy and the states are wiped: the inputs may be secret).
+/// Inputs of `RATE` bytes or more take the scalar sponge.
+pub(crate) fn shake_batch_until<const RATE: usize>(
+    inputs: &[&[u8]],
+    mut sink: impl FnMut(usize, &[u8; RATE]) -> bool,
+) {
+    let words = RATE / 8;
+    let mut block = Wiped::new([0u8; RATE]);
+    for (g, group) in inputs.chunks(8).enumerate() {
+        let base = 8 * g;
+        if group.iter().any(|m| m.len() >= RATE) {
+            for (i, m) in group.iter().enumerate() {
+                let mut s = Sponge::<RATE>::new();
+                s.absorb(m);
+                s.pad(DOMAIN_SHAKE);
+                loop {
+                    s.squeeze(&mut block.0);
+                    if !sink(base + i, &block.0) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        // Word-major states: st[j][i] = word j of state i.
+        let mut st = Wiped::new([[0u64; 8]; 25]);
+        for (i, m) in group.iter().enumerate() {
+            block.0.fill(0);
+            let n = copy_at(&mut block.0, 0, m);
+            if let Some(b) = block.0.get_mut(n) {
+                *b ^= DOMAIN_SHAKE;
+            }
+            if let Some(b) = block.0.last_mut() {
+                *b ^= 0x80;
+            }
+            for (w, bytes) in st.0.iter_mut().zip(block.0.as_chunks::<8>().0) {
+                if let Some(x) = w.get_mut(i) {
+                    *x = u64::from_le_bytes(*bytes);
+                }
+            }
+        }
+        let mut live = [false; 8];
+        for l in live.iter_mut().take(group.len()) {
+            *l = true;
+        }
+        while live.contains(&true) {
+            crate::arch::keccak_f1600_x8(&mut st.0);
+            for (i, l) in live.iter_mut().enumerate() {
+                if !*l {
+                    continue;
+                }
+                for (d, w) in block
+                    .0
+                    .as_chunks_mut::<8>()
+                    .0
+                    .iter_mut()
+                    .zip(st.0.iter().take(words))
+                {
+                    *d = w.get(i).copied().unwrap_or(0).to_le_bytes();
+                }
+                *l = sink(base + i, &block.0);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -452,6 +533,41 @@ mod batch_tests {
                         b.read(y);
                         assert_eq!(got, want, "{count} inputs, {nblocks} blocks");
                     }
+                }
+            }
+        }
+        check::<168>();
+        check::<136>();
+    }
+
+    /// Streaming batched XOFs match separate XOFs: 1 to 17 inputs, a
+    /// different number of blocks per XOF, and an over-long input (scalar
+    /// path).
+    #[test]
+    fn batched_shake_until_matches_scalar() {
+        fn check<const RATE: usize>() {
+            for count in [1usize, 7, 8, 9, 17] {
+                let seeds: Vec<Vec<u8>> = (0..count)
+                    .map(|i| (0..(34 + i % 3)).map(|b| (b * 5 + i * 11) as u8).collect())
+                    .collect();
+                let mut refs: Vec<&[u8]> = seeds.iter().map(Vec::as_slice).collect();
+                let long = vec![0xa5u8; RATE + 3];
+                if count == 9 {
+                    refs.push(&long);
+                }
+                let want_blocks = |i: usize| 1 + (i * 7) % 5;
+                let mut got: Vec<Vec<u8>> = vec![Vec::new(); refs.len()];
+                shake_batch_until::<RATE>(&refs, |i, b| {
+                    got[i].extend_from_slice(b);
+                    got[i].len() < want_blocks(i) * RATE
+                });
+                for (i, m) in refs.iter().enumerate() {
+                    let mut s = Sponge::<RATE>::new();
+                    s.absorb(m);
+                    s.pad(DOMAIN_SHAKE);
+                    let mut want = vec![0u8; want_blocks(i) * RATE];
+                    s.squeeze(&mut want);
+                    assert_eq!(got[i], want, "{count} inputs, XOF {i}");
                 }
             }
         }

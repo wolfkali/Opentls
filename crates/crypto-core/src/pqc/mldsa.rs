@@ -439,7 +439,9 @@ fn rej_ntt_poly(rho: &[u8; 32], s: u8, r: u8) -> Poly {
     rej_ntt_poly_from(|b| rd.read(b))
 }
 
-/// RejNTTPoly rejection over a SHAKE128 stream read block by block (`read`).
+/// RejNTTPoly rejection over a SHAKE128 stream read block by block (`read`):
+/// literal FIPS 204 form, reference for [`rej_ntt_step`].
+#[cfg(test)]
 fn rej_ntt_poly_from(mut read: impl FnMut(&mut [u8; 168])) -> Poly {
     let mut a = [0u32; N];
     let mut n = 0;
@@ -459,9 +461,63 @@ fn rej_ntt_poly_from(mut read: impl FnMut(&mut [u8; 168])) -> Poly {
     a
 }
 
-/// `s₁ ‖ s₂`: RejBoundedPoly(ρ', r) for `r < n`, the `n` SHAKE256 XOFs in
-/// one batch (8-way Keccak, 2 blocks ahead: 272 bytes, almost always
-/// enough), same bytes as separate XOFs.
+/// RejNTTPoly (algorithm 30) step: consumes one SHAKE128 block, appending
+/// the accepted coefficients to `a[*n..]`; returns `true` while the
+/// polynomial is incomplete. Branch-free on the candidate (the slot is
+/// always written, the count advances by the acceptance bit; a rejected
+/// value is overwritten by the next candidate): same coefficients as the
+/// literal form.
+fn rej_ntt_step(a: &mut Poly, n: &mut usize, block: &[u8; 168]) -> bool {
+    for c in block.as_chunks::<3>().0 {
+        if *n >= N {
+            break;
+        }
+        let v = u32::from(c[0]) | (u32::from(c[1]) << 8) | (u32::from(c[2] & 0x7f) << 16);
+        if let Some(slot) = a.get_mut(*n) {
+            *slot = v;
+        }
+        *n += (v.wrapping_sub(Q) >> 31) as usize;
+    }
+    *n < N
+}
+
+/// RejBoundedPoly (algorithm 31) step: consumes one SHAKE256 block (two
+/// nibbles per byte, low first), appending the accepted coefficients
+/// `η − (b mod 5)` (η = 2, `b < 15`) or `η − b` (η = 4, `b < 9`), modulo
+/// `q`, to `a[*n..]`; returns `true` while the polynomial is incomplete.
+/// **Branch-free on the nibble** (`s₁`, `s₂` are secret): the value and the
+/// acceptance bit are computed arithmetically (`b mod 5` by multiplication,
+/// canonical representative by a masked addition of `q`), the slot is
+/// always written and the count advances by the acceptance bit. Same
+/// coefficients as the literal form.
+fn rej_bounded_step(a: &mut Poly, n: &mut usize, block: &[u8; 136], eta: u32) -> bool {
+    let (limit, two) = if eta == 2 {
+        (15u32, true)
+    } else {
+        (9u32, false)
+    };
+    for &z in block {
+        for b in [u32::from(z & 0x0f), u32::from(z >> 4)] {
+            if *n >= N {
+                return false;
+            }
+            // b mod 5 for b < 16: ⌊b·205 / 1024⌋ = ⌊b / 5⌋ (exact for b < 1024).
+            let r = if two { b - 5 * ((b * 205) >> 10) } else { b };
+            let t = eta as i32 - r as i32;
+            let v = (t + ((t >> 31) & Q as i32)) as u32;
+            if let Some(slot) = a.get_mut(*n) {
+                *slot = v;
+            }
+            *n += (b.wrapping_sub(limit) >> 31) as usize;
+        }
+    }
+    *n < N
+}
+
+/// `s₁ ‖ s₂`: RejBoundedPoly(ρ', r) for `r < n`, the `n` SHAKE256 XOFs
+/// squeezed 8 per permutation (`digest::sha3::shake_batch_until`, 8-way
+/// Keccak), block by block until every polynomial is complete: same bytes
+/// as separate XOFs. Seeds wiped; the caller wipes the result.
 fn rej_bounded_batch(rho: &[u8; 64], n: usize, eta: u32) -> Vec<Poly> {
     let mut seeds = Wiped::new([0u8; 66 * 2 * MAXV]);
     for (r, sd) in seeds
@@ -483,14 +539,21 @@ fn rej_bounded_batch(rho: &[u8; 64], n: usize, eta: u32) -> Vec<Poly> {
         .take(n)
         .map(|sd| sd.as_slice())
         .collect();
-    crate::digest::sha3::shake_batch::<136>(&refs, 2)
-        .into_iter()
-        .map(|mut x| rej_bounded_from(|b| x.read(b), eta))
-        .collect()
+    let mut out = vec![[0u32; N]; n];
+    let mut fill = [0usize; 2 * MAXV];
+    crate::digest::sha3::shake_batch_until::<136>(&refs, |i, block| {
+        match (out.get_mut(i), fill.get_mut(i)) {
+            (Some(a), Some(c)) => rej_bounded_step(a, c, block, eta),
+            _ => false,
+        }
+    });
+    out
 }
 
 /// RejBoundedPoly (algorithm 31) over a SHAKE256(ρ' ‖ r₁₆) stream read
-/// block by block.
+/// block by block: literal FIPS 204 form, reference for
+/// [`rej_bounded_step`].
+#[cfg(test)]
 fn rej_bounded_from(mut read: impl FnMut(&mut [u8; 136]), eta: u32) -> Poly {
     let mut a = [0u32; N];
     let mut n = 0;
@@ -552,10 +615,10 @@ fn sample_in_ball(seed: &[u8], tau: usize) -> Poly {
 
 /// ExpandA: `Â[r][s] = RejNTTPoly(ρ ‖ s ‖ r)`, stored row-major
 /// (`a[r·l + s]`).
-/// The k·l SHAKE128 XOFs are computed in batches of 8
-/// (`digest::sha3::shake_batch`, 8-way Keccak), 5 blocks ahead (840 bytes;
-/// 768 almost always suffice), any remainder via the continued sponge: same
-/// bytes as separate XOFs.
+/// The k·l SHAKE128 XOFs are squeezed 8 per permutation
+/// (`digest::sha3::shake_batch_until`, 8-way Keccak) and sampled block by
+/// block, without intermediate buffers, until every polynomial is complete:
+/// same bytes as separate XOFs.
 fn expand_a(rho: &[u8; 32], k: usize, l: usize) -> Vec<Poly> {
     let seeds: Vec<[u8; 34]> = (0..k * l)
         .map(|t| {
@@ -567,10 +630,15 @@ fn expand_a(rho: &[u8; 32], k: usize, l: usize) -> Vec<Poly> {
         })
         .collect();
     let refs: Vec<&[u8]> = seeds.iter().map(|s| s.as_slice()).collect();
-    crate::digest::sha3::shake_batch::<168>(&refs, 5)
-        .into_iter()
-        .map(|mut r| rej_ntt_poly_from(|b| r.read(b)))
-        .collect()
+    let mut out = vec![[0u32; N]; k * l];
+    let mut fill = vec![0usize; k * l];
+    crate::digest::sha3::shake_batch_until::<168>(&refs, |i, block| {
+        match (out.get_mut(i), fill.get_mut(i)) {
+            (Some(a), Some(c)) => rej_ntt_step(a, c, block),
+            _ => false,
+        }
+    });
+    out
 }
 
 /// Maximum number of polynomials in a vector (`k ≤ 8`, `l ≤ 7`).
@@ -730,21 +798,32 @@ impl SecNtt {
 // Encodings
 // ---------------------------------------------------------------------------
 
-/// SimpleBitPack (FIPS 204 algorithm 16): `bits` bits per value.
+/// SimpleBitPack (FIPS 204 algorithm 16): `bits` bits per value
+/// (`bits ≤ 32`, values `< 2^bits`). Output by 32-bit words (the
+/// accumulator never exceeds `31 + bits < 64` bits), then the remaining
+/// whole bytes: same bytes as the byte-by-byte form
+/// (`pack_matches_bytewise`). The flushes depend only on `bits`.
 fn pack(vals: impl Iterator<Item = u32>, bits: u32, out: &mut [u8]) {
     let mut acc = 0u64;
     let mut n = 0u32;
-    let mut o = out.iter_mut();
+    let mut at = 0usize;
     for v in vals {
         acc |= u64::from(v) << n;
         n += bits;
-        while n >= 8 {
-            if let Some(b) = o.next() {
-                *b = acc as u8;
-            }
-            acc >>= 8;
-            n -= 8;
+        if n >= 32 {
+            crate::util::copy_at(out, at, &(acc as u32).to_le_bytes());
+            at += 4;
+            acc >>= 32;
+            n -= 32;
         }
+    }
+    while n >= 8 {
+        if let Some(b) = out.get_mut(at) {
+            *b = acc as u8;
+        }
+        at += 1;
+        acc >>= 8;
+        n -= 8;
     }
 }
 
@@ -1898,6 +1977,91 @@ mod batch_matrix_tests {
         }
     }
 
+    /// `s₁ ‖ s₂` via the batched, branch-free sampler identical to
+    /// element-by-element literal RejBoundedPoly (η = 2 and 4, 1 to 17
+    /// polynomials, 40 seeds: both acceptance paths and second blocks).
+    #[test]
+    fn batched_rej_bounded_matches_scalar() {
+        for eta in [2u32, 4] {
+            for seed in 0..40u8 {
+                let rho: [u8; 64] = core::array::from_fn(|i| (i as u8).wrapping_mul(29) ^ seed);
+                for n in [1usize, 8, 11, 15] {
+                    let got = rej_bounded_batch(&rho, n, eta);
+                    for (r, g) in got.iter().enumerate() {
+                        let mut x = Shake256::new();
+                        x.update(&rho);
+                        x.update(&(r as u16).to_le_bytes());
+                        let mut rd = x.finalize_xof();
+                        let want = rej_bounded_from(|b| rd.read(b), eta);
+                        assert_eq!(*g, want, "eta {eta}, seed {seed}, r {r}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Branch-free RejNTTPoly step on adversarial blocks (candidates
+    /// `q − 1`, `q`, `2²³ − 1`, high bit set) identical to the literal form.
+    #[test]
+    fn rej_ntt_step_matches_literal_on_edge_values() {
+        let cands = [Q - 1, Q, Q + 1, (1 << 23) - 1, 0, 1];
+        for s in 0..64usize {
+            let mut stream = Vec::new();
+            for j in 0..2000usize {
+                let v = cands[(j * 7 + s) % cands.len()] | (((j + s) as u32 & 1) << 23);
+                stream.extend_from_slice(&v.to_le_bytes()[..3]);
+            }
+            let mut pos = 0;
+            let want = rej_ntt_poly_from(|b| {
+                b.copy_from_slice(&stream[pos..pos + 168]);
+                pos += 168;
+            });
+            let (mut a, mut n, mut pos) = ([0u32; N], 0usize, 0usize);
+            while rej_ntt_step(&mut a, &mut n, stream[pos..pos + 168].try_into().unwrap()) {
+                pos += 168;
+            }
+            assert_eq!(a, want, "{s}");
+        }
+    }
+
+    /// Word-wise SimpleBitPack identical to the byte-by-byte form, for every
+    /// width used by ML-DSA (and odd lengths).
+    #[test]
+    fn pack_matches_bytewise() {
+        fn bytewise(vals: &[u32], bits: u32, out: &mut [u8]) {
+            let (mut acc, mut n, mut o) = (0u64, 0u32, out.iter_mut());
+            for &v in vals {
+                acc |= u64::from(v) << n;
+                n += bits;
+                while n >= 8 {
+                    if let Some(b) = o.next() {
+                        *b = acc as u8;
+                    }
+                    acc >>= 8;
+                    n -= 8;
+                }
+            }
+        }
+        let mut x = 0x1234_5678u32;
+        for bits in [3u32, 4, 6, 10, 13, 18, 20] {
+            for count in [N, 8, 7, 1] {
+                let vals: Vec<u32> = (0..count)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 17;
+                        x ^= x << 5;
+                        x & ((1 << bits) - 1)
+                    })
+                    .collect();
+                let len = (count * bits as usize).div_ceil(8);
+                let (mut a, mut b) = (vec![0u8; len], vec![0u8; len]);
+                pack(vals.iter().copied(), bits, &mut a);
+                bytewise(&vals, bits, &mut b);
+                assert_eq!(a, b, "{bits} bits, {count} values");
+            }
+        }
+    }
+
     /// ExpandA via batched XOFs identical to element-by-element RejNTTPoly.
     #[test]
     fn batched_expand_a_matches_scalar() {
@@ -2253,6 +2417,32 @@ mod ct_probes {
                 black_box(r);
             },
         );
+        // RejBoundedPoly step (s₁, s₂ sampling): one block, the high nibble
+        // of each byte rejected (≤ 136 coefficients, the polynomial never
+        // completes inside the block: the stopping point, which only reveals
+        // how many bytes were consumed, is not what is measured); class 0 has
+        // a fixed low nibble, class 1 a random one (accepted or rejected,
+        // every residue mod 5).
+        for eta in [2u32, 4] {
+            assert_constant_time(
+                &format!("ML-DSA RejBoundedPoly step, η = {eta}"),
+                100_000,
+                4,
+                |cl, r| {
+                    let mut b = [0xf2u8; 136];
+                    if cl == 1 {
+                        b.iter_mut()
+                            .for_each(|x| *x = 0xf0 | (r.next() as u8 & 0x0f));
+                    }
+                    b
+                },
+                |b| {
+                    let (mut a, mut n) = ([0u32; N], 0usize);
+                    black_box(rej_bounded_step(&mut a, &mut n, b, eta));
+                    black_box((a, n));
+                },
+            );
+        }
         let ps = MlDsaParams::MlDsa65;
         assert_constant_time(
             "ML-DSA-65 skDecode and [−η, η] check",
