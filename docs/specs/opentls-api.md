@@ -279,3 +279,91 @@ in this workspace (no Tokio dependency).
   mTLS); skipped without `openssl` 4.
 - Documentation tests (`no_run` quick starts) and the `server` / `client`
   examples, which run against each other.
+
+## 6. High-level API in five blocks (`decisions.md` §1.34)
+
+Frozen list of the public entry points to reach. Names are binding; method
+details (extra getters, builder setters with conservative defaults) may be
+added in the same spirit. Rules: no algorithm name, key size, nonce or tag
+length in any signature; no plaintext export of a private or sealing key;
+every enum `#[non_exhaustive]`; a policy that cannot be met is a typed error.
+Each item is also exposed through `opentls-ffi` (§7).
+
+### 6.1 Identities and keys
+
+| # | Item | Contract | Core mapping |
+| :- | :--- | :--- | :--- |
+| 1 | `SecurityProfile` | `Standard`, `PostQuantumHybrid`, `SovereignPqc` (`#[non_exhaustive]`, `Default` = `Standard`); `is_post_quantum()` | — |
+| 2 | `KeyPair::generate(profile)` | new private key for the profile (P-256, ML-DSA-65, ML-DSA-87) | `crypto_core::ec`, `crypto_core::pqc::mldsa`, `formats_store::key` |
+| 3 | `KeyPair::from_pem(text, password: Option<&[u8]>)` / `from_pkcs8_der` / `from_encrypted_pkcs8_der` | import (unencrypted PKCS#8 accepted on import) | `formats_store::pkcs8` |
+| 4 | `KeyPair::to_encrypted_pkcs8_pem(password)` / `_der` | the only export: PBES2 (PBKDF2-HMAC-SHA-256, AES-256-CBC as §1.12 allows) | `formats_store::pkcs8` |
+| 5 | `KeyPair::public_key()` → `PublicKey` | `from_pem`, `from_der`, `to_pem`, `to_der`, `profile()` when known | `formats_store::spki` |
+| 6 | `Identity::from_pem` / `from_pem_with_password` / `from_pkcs12(der, password)` | chain + key; key must match the end-entity certificate | `formats_store::pkcs12`, `tls_proto::sign::CertifiedKey` |
+| 7 | `Identity::to_encrypted_pkcs8_pem(password)`, `Identity::to_pkcs12(password)` | export, encrypted only | `formats_store` |
+| 8 | `TrustStore` (renames `TrustAnchors`), `TrustStore::system()`, `SharedTrustStore` (renames `SharedTrustAnchors`) | `system()` reads the distribution bundle (`/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/certs/ca-certificates.crt`); error if none | `pki_x509::verify::TrustStore` |
+
+### 6.2 Signatures and encryption at rest
+
+| # | Item | Contract | Core mapping |
+| :- | :--- | :--- | :--- |
+| 9 | trait `Signer` (`KeyPair`, `Identity`) | `sign(data) -> Result<Signature>` | `crypto_core` signatures (ECDSA deterministic RFC 6979, ML-DSA hedged) |
+| 10 | trait `Verifier` (`PublicKey`, `Certificate`) | `verify(data, &Signature) -> Result<()>`; the algorithm comes from the key, a signature envelope naming another one is refused | idem |
+| 11 | `Signature` | envelope (kind "signature"): `from_bytes`, `to_bytes` | `docs/specs/envelope.md` |
+| 12 | `SealingKey::generate()` | 256-bit key, `SealingKey::id()` (public 8-byte identifier) | `crypto_core::aead` (AES-256-GCM-SIV) |
+| 13 | `SealingKey::seal(plaintext, aad) -> Envelope` | random nonce, key id in the envelope | idem |
+| 14 | `SealingKey::open(&Envelope, aad) -> Result<Zeroizing plaintext>` | wrong key, AAD or tampering: `ErrorKind::Decryption` | idem |
+| 15 | `SealingKey::to_protected(password)` / `from_protected(bytes, password)` | export only under Argon2id + AES-256-GCM-SIV (envelope kind "protected key") | `crypto_core::kdf::argon2` |
+| 16 | `Envelope` | `from_bytes`, `to_bytes`, `kind()`; unknown version / kind / algorithm refused | `docs/specs/envelope.md` |
+| 17 | `PasswordHash::new(password)` / `verify(password)` / `to_bytes` / `from_bytes` | Argon2id, random salt, constant-time comparison | `crypto_core::kdf::argon2` |
+| 18 | `PasswordKdf::derive(password, salt) -> SealingKey` | Argon2id with the profile's parameters; salt ≥ 16 bytes | idem |
+
+### 6.3 TLS / DTLS sessions and QUIC-TLS
+
+| # | Item | Contract | Core mapping |
+| :- | :--- | :--- | :--- |
+| 19 | `ClientConfig::builder()` | existing (§3) plus `security_profile(profile)` | `tls_proto::config` |
+| 20 | `ServerConfig::builder(identity)` | existing (§3) plus `security_profile(profile)` | idem |
+| 21 | `SecurityProfile` applied to TLS | `Standard`: defaults; `PostQuantumHybrid`: hybrid groups only (handshake fails with `ErrorKind::Policy` otherwise); `SovereignPqc`: `SecP384r1MLKEM1024`, `MLKEM1024X448`, AES-256 suites | `tls_proto::kx`, `tls_proto::suites` |
+| 22 | `ClientConnection`, `ServerConnection` | existing I/O-free connections | `tls_proto::client`, `server` |
+| 23 | `TlsStream`, `AsyncTlsStream` | existing | `tls_proto::stream` |
+| 24 | `DtlsClientConnection`, `DtlsServerConnection` | I/O-free DTLS 1.3 (hardened DTLS 1.2 on request): `read_datagram`, `take_datagrams`, `send`, `recv`, `handle_timeout`, `next_timeout`, `info()` | `tls_proto::dtls` |
+| 25 | `QuicTlsClient`, `QuicTlsServer` | TLS for an external QUIC stack (RFC 9001 §4): `read_handshake(level, data)`, `write_handshake`, `keys(level)` (secrets in a wiped type), `transport_parameters` | `tls_proto::quic` |
+| 26 | ECH, 0-RTT, ALPN, OCSP stapling | existing builder settings (§3) | — |
+
+### 6.4 PKI and validation
+
+| # | Item | Contract | Core mapping |
+| :- | :--- | :--- | :--- |
+| 27 | `Certificate` | existing (§3), plus `public_key()`, `subject_alt_names()` | `pki_x509` |
+| 28 | `CertificateChain` | `from_pem`, `certificates()` | — |
+| 29 | `CertificateChain::verify(&TrustStore, Purpose, time: Option<SystemTime>) -> VerifiedChain` | `Purpose::Server(name)`, `Purpose::Client`, `Purpose::Any`; replaces `verify::verify_server_chain` / `verify_client_chain` (kept as deprecated aliases) | `pki_x509::verify`, `hostname` |
+| 30 | `CsrBuilder::new()` | `subject_common_name`, `organization`, `country`, `dns_name`, `ip_address`, `email`; `build(&KeyPair) -> CertificateRequest` | `pki_x509::csr`, `issue` |
+| 31 | `CertificateRequest` | `from_pem`, `to_pem`, `to_der`, `verify_signature()` | `pki_x509::csr` |
+| 32 | `Crl`, `OcspResponse` | `from_der`, `from_pem` (CRL) | `pki_x509::crl`, `ocsp` |
+| 33 | `RevocationStatus::check(&cert, &issuer, RevocationSource, time)` | `RevocationSource::{Crl(&Crl), Ocsp(&OcspResponse)}`; result `Good`, `Revoked { reason, time }`, `Unknown`; a bad signature or stale data is an error, never `Good` | `pki_x509::crl`, `ocsp` |
+
+### 6.5 Diagnostics and errors
+
+| # | Item | Contract | Core mapping |
+| :- | :--- | :--- | :--- |
+| 34 | `ConnectionInfo` | one snapshot: `protocol_version`, `cipher_suite`, `key_exchange_group`, `alpn_protocol`, `is_resumed`, `early_data_status`, `ech_status`, `peer_identity`, `is_post_quantum` | — |
+| 35 | `info()` on every connection (TLS, DTLS, QUIC-TLS) and stream | returns `ConnectionInfo` | — |
+| 36 | `PeerIdentity` | `None`, `Certificates(Vec<Certificate>)`, `RawPublicKey(RawPublicKey)` | — |
+| 37 | `ConnectionInfo::is_post_quantum()` | true when the key exchange is hybrid or pure ML-KEM; signature algorithm reported separately (`peer_signature_is_post_quantum`) | — |
+| 38 | `Error` | existing, plus `ErrorKind::Policy` | — |
+| 39 | `ErrorKind`, `CertificateError` | existing, `#[non_exhaustive]` | — |
+| 40 | `AuditHook` (trait) | `ServerConfigBuilder::audit_hook`, `ClientConfigBuilder::audit_hook`: called once per completed handshake with `&ConnectionInfo`; no secret passed | — |
+| 41 | `Error::code()` | stable numeric code per `ErrorKind`, shared with the FFI | — |
+| 42 | `version()` | crate version and core build information | — |
+
+## 7. C FFI (`opentls-ffi`, `decisions.md` §1.34)
+
+Specified in `docs/specs/opentls-ffi.md`. Summary: `libopentls.so.0`,
+header `include/opentls.h`, prefix `otls_`, opaque handles with
+`otls_*_free`, `otls_status` return codes equal to `Error::code()`,
+`otls_last_error_message()` per thread, buffers passed as `(ptr, len)` and
+returned through caller-provided buffers with a size query (or
+`otls_buffer` objects freed by `otls_buffer_free`, wiped when they held a
+secret), no callbacks except the TLS transport and audit hook, panic guard
+and pointer / length validation on every entry point (CLAUDE.md §0.3).
+Python binding: `bindings/python/opentls` (`ctypes`, no dependency).
