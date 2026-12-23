@@ -9,7 +9,10 @@ mod common;
 
 use common::{hex, openssl, openssl_available, test_bytes, try_openssl, unhex};
 use crypto_core::digest::{DigestAlgorithm, Sha256, Sha512};
-use crypto_core::kdf::{hkdf, hkdf_expand, hkdf_extract, pbkdf2_hmac};
+use crypto_core::kdf::{
+    HkdfPrk, hkdf, hkdf_expand, hkdf_extract, pbkdf2_hmac, tls13_expand_label,
+    tls13_expand_label_with,
+};
 use crypto_core::mac::{Hmac, HmacAny};
 
 // ------------------------------------------------------------ RFC vectors
@@ -34,6 +37,64 @@ fn hkdf_rfc5869_case1() {
         hex(&okm),
         "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
     );
+}
+
+/// A PRK keyed once ([`HkdfPrk`]) expands exactly as `hkdf_expand` and
+/// `tls13_expand_label`, for every length class and repeated use.
+#[test]
+fn hkdf_prk_matches_one_shot_expand() {
+    // RFC 5869 case 1 through the keyed form.
+    let prk = unhex("077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5");
+    let info: Vec<u8> = (0xf0..=0xf9).collect();
+    let keyed = HkdfPrk::new(DigestAlgorithm::Sha256, &prk).unwrap();
+    let mut okm = [0u8; 42];
+    keyed.expand(&info, &mut okm).unwrap();
+    assert_eq!(
+        hex(&okm),
+        "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+    );
+    for alg in [
+        DigestAlgorithm::Sha256,
+        DigestAlgorithm::Sha384,
+        DigestAlgorithm::Sha512,
+    ] {
+        let prk = test_bytes(alg.output_len(), 7);
+        let keyed = HkdfPrk::new(alg, &prk).unwrap();
+        for len in [1, 12, 16, 31, 32, 33, 48, 64, 65, 200] {
+            for info in [&b""[..], b"label", &[0x5a; 300]] {
+                let mut a = vec![0u8; len];
+                let mut b = vec![0u8; len];
+                hkdf_expand(alg, &prk, info, &mut a).unwrap();
+                keyed.expand(info, &mut b).unwrap();
+                assert_eq!(a, b, "{alg:?} {len}");
+                let mut c = vec![0u8; len];
+                let mut d = vec![0u8; len];
+                tls13_expand_label(
+                    alg,
+                    &prk,
+                    b"tls13 ",
+                    b"key",
+                    info.get(..32).unwrap_or(info),
+                    &mut c,
+                )
+                .unwrap();
+                tls13_expand_label_with(
+                    &keyed,
+                    b"tls13 ",
+                    b"key",
+                    info.get(..32).unwrap_or(info),
+                    &mut d,
+                )
+                .unwrap();
+                assert_eq!(c, d);
+            }
+        }
+        let mut empty = [0u8; 0];
+        assert!(keyed.expand(b"", &mut empty).is_err());
+        let mut long = vec![0u8; 255 * alg.output_len() + 1];
+        assert!(keyed.expand(b"", &mut long).is_err());
+    }
+    assert!(HkdfPrk::new(DigestAlgorithm::Shake128, b"k").is_err());
 }
 
 #[test]

@@ -20,6 +20,6 @@ mod pbkdf2;
 mod tls;
 
 pub use argon2::{Argon2Params, Argon2Variant, MAX_MEMORY_KIB as ARGON2_MAX_MEMORY_KIB, argon2};
-pub use hkdf::{hkdf, hkdf_expand, hkdf_extract};
+pub use hkdf::{HkdfPrk, hkdf, hkdf_expand, hkdf_extract};
 pub use pbkdf2::pbkdf2_hmac;
-pub use tls::{tls12_prf, tls13_expand_label, tls13_extract};
+pub use tls::{tls12_prf, tls13_expand_label, tls13_expand_label_with, tls13_extract};

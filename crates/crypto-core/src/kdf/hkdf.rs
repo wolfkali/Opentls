@@ -47,22 +47,88 @@ pub fn hkdf_expand(
     okm: &mut [u8],
 ) -> Result<(), Error> {
     crate::selftest::gate(crate::selftest::Family::Kdf)?;
+    check_okm(alg, okm)?;
+    HkdfPrk::new(alg, prk)?.expand(info, okm)
+}
+
+/// Refuses an empty output, one longer than `255 × HashLen`, or an XOF.
+fn check_okm(alg: DigestAlgorithm, okm: &[u8]) -> Result<(), Error> {
     let hash_len = alg.output_len();
     if okm.is_empty() || hash_len == 0 || okm.len() > 255 * hash_len {
         return Err(Error::InvalidLength);
     }
-    let keyed = HmacAny::new(alg, prk)?;
-    let mut t = Wiped::new([0u8; MAX_OUTPUT_LEN]);
-    let mut t_len = 0usize;
-    for (i, chunk) in okm.chunks_mut(hash_len).enumerate() {
-        let mut mac = keyed.duplicate();
-        mac.update(t.get(..t_len).unwrap_or(&[]));
-        mac.update(info);
-        mac.update(&[(i as u8).wrapping_add(1)]);
-        t_len = mac.finalize_into(&mut t)?;
-        copy_at(chunk, 0, &t);
-    }
     Ok(())
+}
+
+/// A PRK keyed once for any number of HKDF-Expand calls: the HMAC state after
+/// absorbing `PRK ⊕ ipad` / `PRK ⊕ opad` is kept, each expansion copies it
+/// instead of hashing the two pad blocks again. Output identical to
+/// [`hkdf_expand`] with the same PRK.
+///
+/// Used by the TLS 1.3 key schedule, which expands each secret several times
+/// (traffic secrets, key, IV, `finished`, …). The keyed state is derived from
+/// the secret: wiped on drop (the hash contexts zeroize themselves), never
+/// printed, no implicit `Clone` (decisions.md §1.1).
+pub struct HkdfPrk {
+    /// HMAC keyed with the PRK, never finalized itself.
+    keyed: HmacAny,
+}
+
+impl HkdfPrk {
+    /// Keys HMAC-`alg` with `prk`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] for an XOF.
+    pub fn new(alg: DigestAlgorithm, prk: &[u8]) -> Result<Self, Error> {
+        crate::selftest::gate(crate::selftest::Family::Kdf)?;
+        Ok(Self {
+            keyed: HmacAny::new(alg, prk)?,
+        })
+    }
+
+    /// Hash function.
+    #[must_use]
+    pub fn algorithm(&self) -> DigestAlgorithm {
+        self.keyed.algorithm()
+    }
+
+    /// Explicit copy of the keyed state.
+    #[must_use]
+    pub fn duplicate(&self) -> Self {
+        Self {
+            keyed: self.keyed.duplicate(),
+        }
+    }
+
+    /// HKDF-Expand: fills all of `okm` from this PRK and `info`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidLength`] if `okm` is empty or exceeds
+    /// `255 × HashLen` bytes.
+    pub fn expand(&self, info: &[u8], okm: &mut [u8]) -> Result<(), Error> {
+        let alg = self.algorithm();
+        check_okm(alg, okm)?;
+        let hash_len = alg.output_len();
+        let mut t = Wiped::new([0u8; MAX_OUTPUT_LEN]);
+        let mut t_len = 0usize;
+        for (i, chunk) in okm.chunks_mut(hash_len).enumerate() {
+            let mut mac = self.keyed.duplicate();
+            mac.update(t.get(..t_len).unwrap_or(&[]));
+            mac.update(info);
+            mac.update(&[(i as u8).wrapping_add(1)]);
+            t_len = mac.finalize_into(&mut t)?;
+            copy_at(chunk, 0, &t);
+        }
+        Ok(())
+    }
+}
+
+impl core::fmt::Debug for HkdfPrk {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "HkdfPrk<{}> {{ .. }}", self.algorithm().name())
+    }
 }
 
 /// Full HKDF (extract then expand): fills `okm`.
