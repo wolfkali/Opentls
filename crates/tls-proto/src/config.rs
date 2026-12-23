@@ -296,6 +296,16 @@ impl ClientConfig {
         }
     }
 
+    /// Replaces the verifier of the server's certificate, keeping every
+    /// other setting (a per-destination verifier, such as one carrying the
+    /// destination's DANE TLSA records, on a copy of a shared
+    /// configuration).
+    #[must_use]
+    pub fn with_verifier(mut self, verifier: Arc<dyn ServerCertVerifier>) -> Self {
+        self.verifier = verifier;
+        self
+    }
+
     /// Certificate types accepted from the server, by preference
     /// (`server_certificate_type`, RFC 7250, TLS 1.3; module
     /// [`crate::rpk`]): with [`CertificateType::RawPublicKey`], the server

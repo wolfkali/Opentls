@@ -86,6 +86,7 @@
 mod config;
 mod conn;
 mod ct;
+mod dane;
 mod error;
 mod params;
 mod pki;
@@ -99,6 +100,7 @@ pub use conn::{
     ClientConnection, Connection, EarlyDataStatus, EchStatus, ServerConnection, Session,
 };
 pub use ct::{CtLog, CtPolicy, SctSource, SctStatus, SignedCertificateTimestamp};
+pub use dane::{TlsaMatchingType, TlsaRecord, TlsaSelector, TlsaUsage};
 pub use error::{CertificateError, Error, ErrorKind, Result};
 pub use params::{
     CertificateType, CipherSuite, KeyExchangeGroup, MaxFragmentLength, ProtocolVersion,
@@ -126,6 +128,7 @@ mod tests {
         send_sync::<crate::EchKey>();
         send_sync::<crate::Error>();
         send_sync::<crate::Session>();
+        send_sync::<crate::TlsaRecord>();
         send_sync::<crate::ClientConnection>();
         send_sync::<crate::ServerConnection>();
         send::<crate::TlsStream<std::net::TcpStream>>();

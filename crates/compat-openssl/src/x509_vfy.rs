@@ -6,7 +6,13 @@
 //! (`X509_V_ERR_*`), same texts, same `verify_cb(ok, ctx)` callback on
 //! each anomaly and at each verified depth.
 //!
-//! The expected identity (`X509_VERIFY_PARAM_set1_host`, `_set1_email`,
+//! DANE (decisions.md §1.32): a TLSA set attached by `libssl` (OpenSSL's
+//! `X509_STORE_CTX_set0_dane`, internal here) is handed to `pki_x509`'s
+//! verification, which follows OpenSSL's `dane_verify`; a raw public key
+//! is then matched against the DANE-EE(3) SPKI(1) records
+//! (`dane_verify_rpk`).
+//!
+//! The expected identity (`X509_VERIFY_PARAM_set1_host`, `_add1_host`, `_set1_email`,
 //! `_set1_ip_asc`) is checked after the chain, following RFC 9525
 //! (`pki_x509::hostname`: neither fallback to the subject nor partial wildcard).
 //!
@@ -80,6 +86,9 @@ pub struct Param {
     flags: c_ulong,
     /// Expected host name.
     host: Option<Vec<u8>>,
+    /// Further accepted host names (`X509_VERIFY_PARAM_add1_host`), after
+    /// `host`; cleared with it by `X509_VERIFY_PARAM_set1_host`.
+    more_hosts: Vec<Vec<u8>>,
     /// `X509_check_host` flags.
     hostflags: c_uint,
     /// Expected email address.
@@ -164,6 +173,7 @@ pub(crate) unsafe fn param_overlay(dst: *mut Param, src: *const Param) {
     }
     if s.host.is_some() {
         d.host.clone_from(&s.host);
+        d.more_hosts.clone_from(&s.more_hosts);
     }
     if s.email.is_some() {
         d.email.clone_from(&s.email);
@@ -365,7 +375,41 @@ pub unsafe extern "C" fn X509_VERIFY_PARAM_set1_host(
         // function's caller: its `# Safety` contract (pointers null or valid
         // for their lengths, exclusive access for the call) covers that of
         // `text`.
-        p.host = unsafe { text(name, namelen) };
+        p.host = unsafe { text(name, namelen) }.filter(|h| !h.is_empty());
+        p.more_hosts.clear();
+        1
+    })
+}
+
+/// `X509_VERIFY_PARAM_add1_host`: one more accepted host name (`name`
+/// null or empty: nothing added, success).
+///
+/// # Safety
+///
+/// As [`X509_VERIFY_PARAM_set1_host`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn X509_VERIFY_PARAM_add1_host(
+    p: *mut Param,
+    name: *const c_char,
+    namelen: usize,
+) -> c_int {
+    ffi::guard(0, || {
+        // SAFETY: (a)–(c) the pointer arguments come unchanged from this
+        // function's caller: its `# Safety` contract (pointers null or valid
+        // for their lengths, exclusive access for the call) covers that of
+        // `param`.
+        let Some(p) = (unsafe { param(p) }) else {
+            return 0;
+        };
+        // SAFETY: (a)–(c) as above, for `text`.
+        let Some(h) = (unsafe { text(name, namelen) }).filter(|h| !h.is_empty()) else {
+            return 1;
+        };
+        if p.host.is_none() {
+            p.host = Some(h);
+        } else {
+            p.more_hosts.push(h);
+        }
         1
     })
 }
@@ -932,6 +976,11 @@ pub struct StoreCtx {
     /// Raw public key to verify instead of a certificate (RFC 7250,
     /// `X509_STORE_CTX_init_rpk`; borrowed, as OpenSSL).
     rpk: *mut crate::pkey::EvpPkey,
+    /// TLSA records of the peer (set by `libssl`, OpenSSL's
+    /// `X509_STORE_CTX_set0_dane`); never empty when present.
+    pub(crate) dane: Option<std::sync::Arc<pki_x509::dane::Dane>>,
+    /// DANE match of the last verification (`mdpth`, `mtlsa`, `mcert`).
+    pub(crate) dane_match: Option<pki_x509::dane::DaneMatch>,
 }
 
 impl StoreCtx {
@@ -951,6 +1000,8 @@ impl StoreCtx {
             extra: Vec::new(),
             ex: crate::ex_data::Attached::empty(crate::ex_data::CLASS_X509_STORE_CTX),
             rpk: core::ptr::null_mut(),
+            dane: None,
+            dane_match: None,
         }
     }
 
@@ -967,6 +1018,7 @@ impl StoreCtx {
         self.store = core::ptr::null_mut();
         self.untrusted = core::ptr::null();
         self.rpk = core::ptr::null_mut();
+        self.dane = None;
     }
 
     /// Frees the built chain.
@@ -1378,6 +1430,61 @@ unsafe fn verify_rpk(c: *mut StoreCtx, cb: VerifyCb) -> c_int {
     }
 }
 
+/// Raw public key verification with DANE (OpenSSL's `dane_verify_rpk`):
+/// `X509_V_OK` if a DANE-EE(3) SPKI(1) record matches the key, otherwise
+/// `X509_V_ERR_DANE_NO_MATCH` (65), at depth 0; the callback is called once
+/// with `ok` = match, and decides (the match alone without a callback).
+///
+/// # Safety
+///
+/// `c`: valid context, with no other live reference; `rpk`: valid key.
+unsafe fn dane_verify_rpk(
+    c: *mut StoreCtx,
+    cb: VerifyCb,
+    rpk: *mut crate::pkey::EvpPkey,
+    dane: &pki_x509::dane::Dane,
+) -> c_int {
+    // SAFETY: (a)–(c) valid key (contract), shared borrow for the call.
+    let spki = unsafe { rpk.as_ref() }
+        .and_then(crate::pkey::EvpPkey::store_public)
+        .and_then(|k| k.to_der().ok());
+    let Some(spki) = spki else {
+        // SAFETY: (a)–(c) this function's contract.
+        unsafe { set_state(c, VerifyError::UNSPECIFIED.0, 0, core::ptr::null_mut()) };
+        return -1;
+    };
+    let m = dane.match_raw_public_key(&spki).and_then(|index| {
+        Some(pki_x509::dane::DaneMatch {
+            depth: 0,
+            index,
+            record: dane.record(index)?.clone(),
+            certificate: None,
+        })
+    });
+    let ok = m.is_some();
+    let err = if ok { 0 } else { VerifyError::DANE_NO_MATCH.0 };
+    // SAFETY: (a)–(c) this function's contract.
+    unsafe { set_state(c, err, 0, core::ptr::null_mut()) };
+    // SAFETY: (a)–(c) as above.
+    if let Some(cx) = unsafe { c.as_mut() } {
+        cx.dane_match = m;
+    }
+    let r = match cb {
+        // SAFETY: application callback, valid context (contract).
+        Some(f) => c_int::from(unsafe { f(c_int::from(ok), c) } != 0),
+        None => c_int::from(ok),
+    };
+    // OpenSSL's safety net: a failure never leaves `X509_V_OK`.
+    if r <= 0
+        // SAFETY: (a)–(c) as above.
+        && let Some(cx) = unsafe { c.as_mut() }
+        && cx.error == 0
+    {
+        cx.error = VerifyError::UNSPECIFIED.0;
+    }
+    r
+}
+
 /// `X509_STORE_CTX_init_rpk`: prepares the verification of the raw public
 /// key `rpk` (borrowed) with the store `st`.
 ///
@@ -1485,9 +1592,16 @@ pub unsafe extern "C" fn X509_verify_cert(c: *mut StoreCtx) -> c_int {
         let cptr = c;
         // SAFETY: (a)–(c) null or a live context (C contract), exclusive
         // borrow released before the callback.
-        let rpk_cb =
-            unsafe { ctx(cptr) }.and_then(|cx| (!cx.rpk.is_null()).then_some(cx.verify_cb));
-        if let Some(cb) = rpk_cb {
+        let rpk_cb = unsafe { ctx(cptr) }.and_then(|cx| {
+            cx.dane_match = None;
+            (!cx.rpk.is_null()).then(|| (cx.verify_cb, cx.rpk, cx.dane.clone()))
+        });
+        if let Some((cb, rpk, dane)) = rpk_cb {
+            if let Some(d) = dane {
+                // SAFETY: (a)–(c) live context and key (above), no other
+                // reference.
+                return unsafe { dane_verify_rpk(cptr, cb, rpk, &d) };
+            }
             // SAFETY: (a)–(c) live context (above), no other reference.
             return unsafe { verify_rpk(cptr, cb) };
         }
@@ -1502,13 +1616,9 @@ pub unsafe extern "C" fn X509_verify_cert(c: *mut StoreCtx) -> c_int {
                 return -1;
             };
             cx.clear_chain();
-            (
-                cx.cert,
-                cx.store,
-                cx.untrusted,
-                cx.param.clone(),
-                cx.verify_cb,
-            )
+            let mut param = cx.param.clone();
+            param.params.dane.clone_from(&cx.dane);
+            (cx.cert, cx.store, cx.untrusted, param, cx.verify_cb)
         };
         // SAFETY: certificate held by the context.
         let Some(leaf_pki) = (unsafe { x509(leaf_ptr) }).and_then(X509::pki) else {
@@ -1546,13 +1656,20 @@ pub unsafe extern "C" fn X509_verify_cert(c: *mut StoreCtx) -> c_int {
         // signatures (first `ok` event).
         // Certificate DNS name matching the expected host: the peer name
         // recorded by OpenSSL's `check_hosts` (`X509_VERIFY_PARAM_get0_peername`).
-        let matched = params.host.as_ref().and_then(|h| {
-            leaf_pki
-                .cert()
-                .ok()
-                .and_then(|c| hostname::check_dns(&c, h, params.hostflags))
+        // A DANE-EE(3) match with `DANE_FLAG_NO_DANE_EE_NAMECHECKS` skips
+        // `check_id` altogether (OpenSSL's `dane_verify`).
+        let skip_id = params
+            .params
+            .dane
+            .as_ref()
+            .is_some_and(|d| !d.ee_name_checks() && d.matches_end_entity(&leaf_pki));
+        let matched = params.host.as_ref().filter(|_| !skip_id).and_then(|h| {
+            let c = leaf_pki.cert().ok()?;
+            core::iter::once(h)
+                .chain(&params.more_hosts)
+                .find_map(|h| hostname::check_dns(&c, h, params.hostflags))
         });
-        let id_mismatch = leaf_pki.cert().ok().and_then(|c| {
+        let id_mismatch = leaf_pki.cert().ok().filter(|_| !skip_id).and_then(|c| {
             if params.host.is_some() && matched.is_none() {
                 Some(ERR_HOSTNAME_MISMATCH)
             } else if params
@@ -1646,6 +1763,7 @@ pub unsafe extern "C" fn X509_verify_cert(c: *mut StoreCtx) -> c_int {
         };
         cx.chain = chain;
         cx.extra = extra;
+        cx.dane_match = outcome.dane.clone();
         cx.current_issuer = core::ptr::null_mut();
         cx.error = outcome.error.0;
         cx.error_depth = c_int::try_from(outcome.error_depth).unwrap_or(0);

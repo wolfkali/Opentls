@@ -468,6 +468,8 @@ pub struct SslCtx {
     /// Certificate Transparency log store (owned, never null after
     /// `SSL_CTX_new` unless allocation failed).
     pub(crate) ctlog_store: *mut crate::ct::CtLogStore,
+    /// DANE matching types and flags (`SSL_CTX_dane_*`).
+    pub(crate) dane: super::conn::dane::CtxDane,
 }
 
 impl Drop for SslCtx {
@@ -596,6 +598,7 @@ pub unsafe extern "C" fn SSL_CTX_new(meth: *const SslMethod) -> *mut SslCtx {
                 client_ca: crate::stack::new_stack(),
                 v1: super::v1::CtxV1::new(),
                 ctlog_store: crate::ct::CTLOG_STORE_new(),
+                dane: super::conn::dane::CtxDane::default(),
             });
             // SAFETY: fresh context; application `new_func` callbacks.
             if let Some(c) = unsafe { ctx_mut(p) } {

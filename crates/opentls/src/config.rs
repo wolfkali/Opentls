@@ -107,6 +107,9 @@ impl Anchors {
 pub struct ClientConfig {
     /// Configuration of the TLS stack.
     pub(crate) inner: Arc<tls_proto::config::ClientConfig>,
+    /// Verifier over the trust anchors, if any (base of the per-connection
+    /// DANE verifier, [`crate::ClientConnection::with_dane`]).
+    pub(crate) anchors: Option<WebPkiVerifier>,
 }
 
 impl core::fmt::Debug for ClientConfig {
@@ -291,6 +294,7 @@ impl ClientConfigBuilder {
             }
             None => None,
         };
+        let anchors = x509.clone();
         let mut c = if self.raw_keys.is_empty() {
             let verifier = x509.ok_or_else(|| Error::config("no trust anchors configured"))?;
             tls_proto::config::ClientConfig::new(Arc::new(verifier))
@@ -339,7 +343,10 @@ impl ClientConfigBuilder {
         if let Some(p) = &self.ct {
             c = c.with_ct_policy(p.to_core());
         }
-        Ok(ClientConfig { inner: Arc::new(c) })
+        Ok(ClientConfig {
+            inner: Arc::new(c),
+            anchors,
+        })
     }
 }
 

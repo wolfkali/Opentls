@@ -348,6 +348,42 @@ impl ClientConnection {
         Self::open(config, server_name, Some(session))
     }
 
+    /// Like [`Self::new`], authenticating the server with the TLSA records
+    /// of the destination (DANE, RFC 6698 / RFC 7671, see
+    /// [`TlsaRecord`](crate::TlsaRecord)), resolved and DNSSEC-validated by
+    /// the application. DANE-EE(3) records accept a matching certificate or
+    /// raw public key on its own (no chain, no dates, no name: RFC 7671
+    /// §5.1); DANE-TA(2) records designate the trust anchor of the chain
+    /// (no trust store needed; the name is checked); PKIX-TA(0) /
+    /// PKIX-EE(1) records constrain the usual validation against the
+    /// configuration's anchors. A server nothing matches is refused with
+    /// [`CertificateError::DaneMismatch`](crate::CertificateError::DaneMismatch).
+    /// The records replace the configuration's trusted raw public keys for
+    /// this connection; no session is resumed.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for an
+    /// empty record list or an invalid server name; random generator
+    /// failure.
+    pub fn with_dane(
+        config: &ClientConfig,
+        server_name: &str,
+        records: &[crate::TlsaRecord],
+    ) -> Result<Self> {
+        let set = crate::dane::core_set(records)?;
+        let base = config.anchors.clone().unwrap_or_else(|| {
+            tls_proto::verify::WebPkiVerifier::new(pki_x509::verify::TrustStore::new())
+        });
+        let core = (*config.inner)
+            .clone()
+            .with_verifier(Arc::new(base.with_dane(set)));
+        let inner =
+            tls_proto::client::ClientConnection::with_session(Arc::new(core), server_name, None)
+                .facade()?;
+        Ok(Self { inner })
+    }
+
     /// Common constructor.
     fn open(config: &ClientConfig, server_name: &str, session: Option<Session>) -> Result<Self> {
         let inner = tls_proto::client::ClientConnection::with_session(

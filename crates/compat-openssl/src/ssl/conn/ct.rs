@@ -12,8 +12,9 @@
 //!   order) are validated against the context's log store
 //!   (`SSL_CTX_set_ctlog_list_file`...), with the leaf and its issuer from
 //!   the verified chain, and handed to the callback with the state
-//!   released. Skipped (as OpenSSL) when the chain did not verify or has a
-//!   single certificate. Refusal (0 or negative): `X509_V_ERR_NO_VALID_SCTS`
+//!   released. Skipped (as OpenSSL) when the chain did not verify, has a
+//!   single certificate, or was authenticated by a DANE-TA / DANE-EE
+//!   record. Refusal (0 or negative): `X509_V_ERR_NO_VALID_SCTS`
 //!   recorded for `SSL_get_verify_result`, and with `SSL_VERIFY_PEER` the
 //!   handshake fails (`handshake_failure`, `SSL_R_CALLBACK_FAILED`).
 //! - Server: `SSL_CTX_use_serverinfo` / `SSL_CTX_use_serverinfo_ex` with a
@@ -208,7 +209,7 @@ impl Inner {
     fn ct_prepare(&mut self) -> Option<Job> {
         let cb = self.s.ct.cb?;
         let arg = self.s.ct.arg;
-        if self.verify_result != 0 {
+        if self.verify_result != 0 || self.dane.matched_dane_usage() {
             return None;
         }
         // SAFETY: (a)–(c) null or the verified chain owned by the connection,

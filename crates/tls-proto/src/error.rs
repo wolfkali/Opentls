@@ -42,6 +42,10 @@ pub enum CertificateError {
     /// from distinct logs than required (decisions.md §1.32;
     /// `handshake_failure`, as OpenSSL's `SSL_R_NO_VALID_SCTS`).
     CtPolicy,
+    /// No DANE TLSA record of the destination matches the chain
+    /// (RFC 6698, RFC 7671; OpenSSL's `X509_V_ERR_DANE_NO_MATCH`;
+    /// `bad_certificate`).
+    DaneMismatch,
     /// Any other defect (unreadable certificate, bad signature, path length
     /// exceeded…; `bad_certificate`).
     Invalid,

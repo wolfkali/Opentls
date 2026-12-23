@@ -28,6 +28,8 @@
 //!   without configuration, `-addext` form).
 //! - [`verify`]: path validation (RFC 5280 §6), trust store, name
 //!   constraints, policies, revocation checks.
+//! - [`dane`]: DANE TLSA records (RFC 6698, RFC 7671) supplied by the
+//!   application, applied by [`verify`] (decisions.md §1.32).
 //! - [`punycode`]: A-label decoding (RFC 3492).
 //! - [`display`]: C API text output (`X509_print_ex`, `X509_NAME_print_ex`,
 //!   `X509_NAME_hash_ex`…), identical to OpenSSL.
@@ -52,6 +54,7 @@ pub mod certificate;
 pub mod crl;
 pub mod csr;
 pub mod ct;
+pub mod dane;
 pub mod display;
 mod error;
 pub mod extension;
