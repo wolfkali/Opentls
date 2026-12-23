@@ -11,12 +11,15 @@ use crate::ffi::{self, Out, c_bool};
 use crate::info::OtlsConnectionInfo;
 use core::ffi::{c_char, c_int};
 use opentls::{ClientConnection, Connection, ServerConnection};
+use std::collections::VecDeque;
 
 /// Opaque `otls_connection`: client or server side.
 #[derive(Debug)]
 pub struct OtlsConnection {
     /// Connection of the native API.
     pub(crate) inner: Connection,
+    /// Sessions received and not taken yet (client side).
+    pub(crate) sessions: VecDeque<opentls::Session>,
 }
 
 /// Forwards a call to the side held by a [`Connection`].
@@ -54,6 +57,7 @@ pub unsafe extern "C" fn otls_client_connection_new(
         unsafe {
             out.set_handle(OtlsConnection {
                 inner: Connection::Client(c),
+                sessions: VecDeque::new(),
             });
         }
         Ok(())
@@ -79,6 +83,7 @@ pub unsafe extern "C" fn otls_server_connection_new(
         unsafe {
             out.set_handle(OtlsConnection {
                 inner: Connection::Server(c),
+                sessions: VecDeque::new(),
             });
         }
         Ok(())

@@ -86,6 +86,21 @@ else
     echo "opentls-ffi: C and Python tests skipped (cc missing)"
 fi
 
+# Frozen public surfaces (decisions.md §1.34): the `opentls` Rust API
+# (rustdoc JSON, nightly) and the libopentls.so.0 C ABI (symbols, soname,
+# opentls.h) against their committed snapshots; the parsers' unit tests.
+python3 -I -m unittest discover -s scripts/tests -p 'test_*.py' -q
+if has_nightly; then
+    python3 -I scripts/check-api-surface.py
+else
+    echo "opentls: public API check skipped (nightly toolchain missing)"
+fi
+if command -v cc > /dev/null && command -v readelf > /dev/null; then
+    python3 -I scripts/check-abi-surface.py
+else
+    echo "opentls-ffi: ABI check skipped (cc or readelf missing)"
+fi
+
 # Opt-in heavy steps.
 if ((math)); then
     scripts/verify-math.sh

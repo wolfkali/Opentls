@@ -441,5 +441,205 @@ class BindingSafety(unittest.TestCase):
         del sc
 
 
+def quic_run(c, s):
+    """QUIC handshake; returns the server's first error or None."""
+    err = None
+    for _ in range(32):
+        moved = False
+        while (m := c.write_handshake()) is not None:
+            moved = True
+            if err is None:
+                try:
+                    s.read_handshake(*m)
+                except opentls.OpenTLSError as e:
+                    err = e
+        while (m := s.write_handshake()) is not None:
+            moved = True
+            c.read_handshake(*m)
+        if not moved:
+            break
+    return err
+
+
+def dtls_run(c, s, max_size=1200):
+    """DTLS handshake with retransmission timers fired as needed."""
+    now = 0
+    for _ in range(64):
+        moved = False
+        for a, b in ((c, s), (s, c)):
+            for d in a.take_datagrams(now):
+                assert len(d) <= max_size
+                moved = True
+                b.read_datagram(now, d)
+        if moved:
+            continue
+        if c.is_established and s.is_established:
+            return
+        due = [t for t in (c.next_timeout(), s.next_timeout()) if t is not None]
+        if not due:
+            return
+        now = max(now, min(due))
+        c.handle_timeout(now)
+        s.handle_timeout(now)
+
+
+class SessionsAndExporters(unittest.TestCase):
+    LABEL = b"EXPORTER-test"
+
+    def test_tls_resumption_exporter_key_update(self):
+        cc = opentls.ClientConfig(store())
+        sc = opentls.ServerConfig(server_identity())
+        c = opentls.ClientConnection(cc, "server.example")
+        s = opentls.ServerConnection(sc)
+        with self.assertRaises(opentls.OpenTLSError) as e:
+            c.export_keying_material(self.LABEL, 32)
+        self.assertEqual(e.exception.status, opentls.ERR_INVALID_INPUT)
+        pump(c, s)
+        k = c.export_keying_material(self.LABEL, 32, b"ctx")
+        self.assertEqual(len(k), 32)
+        self.assertEqual(k, s.export_keying_material(self.LABEL, 32, b"ctx"))
+        self.assertNotEqual(k, c.export_keying_material(self.LABEL, 32))
+        for bad in (0, 16385):
+            with self.assertRaises(opentls.OpenTLSError):
+                c.export_keying_material(self.LABEL, bad)
+        c.key_update()
+        pump(c, s)
+        c.send(b"after")
+        pump(c, s)
+        self.assertEqual(s.recv(), b"after")
+        self.assertIsNone(s.take_session())
+        session = c.take_session()
+        self.assertEqual(session.server_name, "server.example")
+        self.assertTrue(session.is_valid)
+        self.assertIsNone(session.quic_transport_parameters)
+        c = opentls.ClientConnection(cc, "server.example", session=session)
+        s = opentls.ServerConnection(sc)
+        pump(c, s)
+        self.assertTrue(c.info().is_resumed and s.info().is_resumed)
+        with self.assertRaises(opentls.OpenTLSError) as e:
+            opentls.ClientConnection(cc, "server.example", session=session)
+        self.assertEqual(e.exception.status, opentls.ERR_INVALID_INPUT)
+
+    def test_stream_resumption_and_exporter(self):
+        cc = opentls.ClientConfig(store())
+        sc = opentls.ServerConfig(server_identity())
+        session = None
+        for expect_resumed in (False, True):
+            a, b = socket.socketpair()
+            errors, exported = [], []
+
+            def serve():
+                try:
+                    with opentls.TlsStream.accept(sc, b.fileno()) as s:
+                        s.write(s.read())
+                        exported.append(s.export_keying_material(self.LABEL, 16))
+                        self.assertEqual(s.read(), b"")
+                except Exception as e:  # reported by the main thread
+                    errors.append(e)
+
+            t = threading.Thread(target=serve)
+            t.start()
+            with opentls.TlsStream.connect(cc, "server.example", a.fileno(),
+                                           session=session) as s:
+                s.write(b"hi")
+                self.assertEqual(s.read(), b"hi")
+                self.assertEqual(s.info().is_resumed, expect_resumed)
+                mine = s.export_keying_material(self.LABEL, 16)
+                session = s.take_session()
+                s.shutdown()
+            t.join()
+            self.assertEqual(errors, [])
+            self.assertEqual(exported, [mine])
+            self.assertIsNotNone(session)
+            a.close()
+            b.close()
+
+    def test_dtls_settings_peer_resumption(self):
+        with self.assertRaises(opentls.OpenTLSError) as e:
+            opentls.ClientConfig(store(), dtls_max_datagram_size=100)
+        self.assertEqual(e.exception.status, opentls.ERR_CONFIG)
+        with self.assertRaises(opentls.OpenTLSError) as e:
+            opentls.ServerConfig(server_identity(), dtls_retransmission_timeout=(2000, 1000))
+        self.assertEqual(e.exception.status, opentls.ERR_CONFIG)
+        cc = opentls.ClientConfig(store(), alpn=[b"coap"], dtls_max_datagram_size=600,
+                                  dtls_retransmission_timeout=(250, 4000))
+        sc = opentls.ServerConfig(server_identity(), alpn=[b"coap"],
+                                  dtls_max_datagram_size=600)
+        with self.assertRaises(opentls.OpenTLSError) as e:
+            opentls.DtlsServerConnection(sc, peer_address="192.0.2.1")
+        self.assertEqual(e.exception.status, opentls.ERR_INVALID_INPUT)
+        c = opentls.DtlsClientConnection(cc, "server.example")
+        self.assertEqual(c.next_timeout(), 250)
+        s = opentls.DtlsServerConnection(sc, peer_address="192.0.2.1:5684")
+        s.read_datagram(0, b"not a client hello")
+        dtls_run(c, s, 600)
+        self.assertTrue(c.is_established and s.is_established)
+        self.assertEqual(c.export_keying_material(self.LABEL, 24),
+                         s.export_keying_material(self.LABEL, 24))
+        c.key_update()
+        dtls_run(c, s, 600)
+        c.send(b"after")
+        for d in c.take_datagrams(0):
+            s.read_datagram(0, d)
+        self.assertEqual(s.recv(), b"after")
+        session = c.take_session()
+        self.assertIsNotNone(session)
+        self.assertIsNone(s.take_session())
+        c = opentls.DtlsClientConnection(cc, "server.example", session=session)
+        s = opentls.DtlsServerConnection(sc)
+        dtls_run(c, s, 600)
+        self.assertTrue(c.info().is_resumed)
+
+    def test_quic_zero_rtt_and_responder(self):
+        cc = opentls.ClientConfig(store(), alpn=[b"h3"], early_data=True)
+        sc = opentls.ServerConfig(server_identity(), alpn=[b"h3"], early_data=16384)
+        c = opentls.QuicTlsClient(cc, "server.example", b"\x01")
+        s = opentls.QuicTlsServer(sc, b"\x02")
+        self.assertIsNone(c.keys(opentls.LEVEL_ZERO_RTT))
+        with self.assertRaises(opentls.OpenTLSError):
+            s.read_handshake(opentls.LEVEL_ZERO_RTT, b"x")
+        s = opentls.QuicTlsServer(sc, b"\x02")
+        self.assertIsNone(quic_run(c, s))
+        self.assertEqual(c.export_keying_material(self.LABEL, 32),
+                         s.export_keying_material(self.LABEL, 32))
+        session = c.take_session()
+        self.assertEqual(session.quic_transport_parameters, b"\x02")
+        self.assertIsNone(s.take_session())
+
+        c = opentls.QuicTlsClient(cc, "server.example", b"\x01", session=session)
+        early = c.keys(opentls.LEVEL_ZERO_RTT)
+        self.assertEqual(early.level, opentls.LEVEL_ZERO_RTT)
+        self.assertIsNone(early.read_secret)
+        s = opentls.QuicTlsServer(sc, b"\x02")
+        self.assertIsNone(quic_run(c, s))
+        self.assertEqual(s.keys(opentls.LEVEL_ZERO_RTT).read_secret, early.write_secret)
+        self.assertEqual(c.info().early_data_status, opentls.EARLY_DATA_ACCEPTED)
+
+        seen = []
+
+        def responder(client):
+            seen.append(client)
+            return b"\x0a" + client
+
+        c = opentls.QuicTlsClient(cc, "server.example", b"\x01")
+        s = opentls.QuicTlsServer(sc, responder=responder, zero_rtt_context=b"v1")
+        self.assertIsNone(quic_run(c, s))
+        self.assertEqual(seen, [b"\x01"])
+        self.assertEqual(c.peer_transport_parameters, b"\x0a\x01")
+
+        c = opentls.QuicTlsClient(cc, "server.example", b"\x01")
+        s = opentls.QuicTlsServer(sc, responder=lambda client: None)
+        self.assertIsNotNone(quic_run(c, s))
+        self.assertEqual(s.crypto_error_code, 0x12F)
+        with self.assertRaises(opentls.OpenTLSError):
+            opentls.QuicTlsServer(sc, responder=responder, zero_rtt_context=bytes(4097))
+
+    def test_verified_chain_ends(self):
+        chain = opentls.CertificateChain.from_pem(read("server.pem"))
+        v = chain.verify(store(), opentls.PURPOSE_SERVER, "server.example")
+        self.assertEqual(v.end_entity.to_der(), chain.certificates[0].to_der())
+        self.assertEqual(v.anchor.to_der(), v.certificates[-1].to_der())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

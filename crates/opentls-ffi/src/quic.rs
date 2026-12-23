@@ -17,6 +17,8 @@ const LEVEL_INITIAL: c_int = 0;
 const LEVEL_HANDSHAKE: c_int = 1;
 /// `OTLS_LEVEL_ONE_RTT`.
 const LEVEL_ONE_RTT: c_int = 2;
+/// `OTLS_LEVEL_ZERO_RTT` (keys only, never handshake data).
+const LEVEL_ZERO_RTT: c_int = 3;
 
 /// `OTLS_LEVEL_*` value to the native type.
 fn level(v: c_int) -> Result<EncryptionLevel, Failure> {
@@ -24,6 +26,7 @@ fn level(v: c_int) -> Result<EncryptionLevel, Failure> {
         LEVEL_INITIAL => Ok(EncryptionLevel::Initial),
         LEVEL_HANDSHAKE => Ok(EncryptionLevel::Handshake),
         LEVEL_ONE_RTT => Ok(EncryptionLevel::OneRtt),
+        LEVEL_ZERO_RTT => Ok(EncryptionLevel::ZeroRtt),
         _ => Err(Failure::invalid("level", "unknown OTLS_LEVEL_* value")),
     }
 }
@@ -34,12 +37,13 @@ const fn level_code(l: EncryptionLevel) -> c_int {
         EncryptionLevel::Initial => LEVEL_INITIAL,
         EncryptionLevel::Handshake => LEVEL_HANDSHAKE,
         EncryptionLevel::OneRtt => LEVEL_ONE_RTT,
+        EncryptionLevel::ZeroRtt => LEVEL_ZERO_RTT,
         _ => 255,
     }
 }
 
 /// Either side.
-enum Side {
+pub(crate) enum Side {
     /// Client side.
     Client(QuicTlsClient),
     /// Server side.
@@ -59,7 +63,9 @@ macro_rules! either {
 /// Opaque `otls_quic_tls`.
 pub struct OtlsQuicTls {
     /// Endpoint of the native API.
-    side: Side,
+    pub(crate) side: Side,
+    /// Sessions received and not taken yet (client side).
+    pub(crate) sessions: std::collections::VecDeque<opentls::Session>,
 }
 
 impl core::fmt::Debug for OtlsQuicTls {
@@ -104,6 +110,7 @@ pub unsafe extern "C" fn otls_quic_tls_client_new(
             out_handle(out, || {
                 Ok(OtlsQuicTls {
                     side: Side::Client(QuicTlsClient::new(&config.inner, name, tp)?),
+                    sessions: std::collections::VecDeque::new(),
                 })
             })
         }
@@ -133,6 +140,7 @@ pub unsafe extern "C" fn otls_quic_tls_server_new(
             out_handle(out, || {
                 Ok(OtlsQuicTls {
                     side: Side::Server(QuicTlsServer::new(&config.inner, tp)?),
+                    sessions: std::collections::VecDeque::new(),
                 })
             })
         }

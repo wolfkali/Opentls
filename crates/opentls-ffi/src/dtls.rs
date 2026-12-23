@@ -20,7 +20,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// Either side.
-enum Side {
+pub(crate) enum Side {
     /// Client side.
     Client(DtlsClientConnection),
     /// Server side.
@@ -40,11 +40,13 @@ macro_rules! either {
 /// Opaque `otls_dtls_connection`.
 pub struct OtlsDtlsConnection {
     /// Connection of the native API.
-    side: Side,
+    pub(crate) side: Side,
     /// Time origin of the `now_ms` values.
-    origin: Instant,
+    pub(crate) origin: Instant,
     /// Datagrams produced but not taken yet.
     pending: VecDeque<Vec<u8>>,
+    /// Sessions received and not taken yet (client side).
+    pub(crate) sessions: VecDeque<opentls::Session>,
 }
 
 impl core::fmt::Debug for OtlsDtlsConnection {
@@ -55,7 +57,7 @@ impl core::fmt::Debug for OtlsDtlsConnection {
 
 impl OtlsDtlsConnection {
     /// Instant of `now_ms` milliseconds after the origin.
-    fn at(&self, now_ms: u64) -> Result<Instant, Failure> {
+    pub(crate) fn at(&self, now_ms: u64) -> Result<Instant, Failure> {
         self.origin
             .checked_add(Duration::from_millis(now_ms))
             .ok_or_else(|| Failure::invalid("now_ms", "out of range"))
@@ -68,11 +70,12 @@ impl OtlsDtlsConnection {
 }
 
 /// Wraps a new connection.
-fn wrap(side: Side, origin: Instant) -> OtlsDtlsConnection {
+pub(crate) fn wrap(side: Side, origin: Instant) -> OtlsDtlsConnection {
     OtlsDtlsConnection {
         side,
         origin,
         pending: VecDeque::new(),
+        sessions: VecDeque::new(),
     }
 }
 

@@ -168,7 +168,7 @@ fn push_alpn(list: &mut Vec<Vec<u8>>, p: &[u8]) -> Result<(), Failure> {
 #[derive(Debug, Clone, Default)]
 pub struct OtlsClientConfigBuilder {
     /// Settings made so far.
-    inner: opentls::ClientConfigBuilder,
+    pub(crate) inner: opentls::ClientConfigBuilder,
     /// ALPN protocols, in preference order.
     alpn: Vec<Vec<u8>>,
 }
@@ -185,7 +185,7 @@ pub struct OtlsClientConfig {
 #[derive(Debug, Clone)]
 pub struct OtlsServerConfigBuilder {
     /// Settings made so far.
-    inner: opentls::ServerConfigBuilder,
+    pub(crate) inner: opentls::ServerConfigBuilder,
     /// ALPN protocols, in preference order.
     alpn: Vec<Vec<u8>>,
 }
@@ -221,7 +221,7 @@ pub unsafe extern "C" fn otls_client_config_builder_new(
 /// # Safety
 ///
 /// `b` NULL or live, not used concurrently.
-unsafe fn client_update(
+pub(crate) unsafe fn client_update(
     b: *mut OtlsClientConfigBuilder,
     f: impl FnOnce(&mut OtlsClientConfigBuilder) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
@@ -515,7 +515,7 @@ pub unsafe extern "C" fn otls_server_config_builder_new(
 /// # Safety
 ///
 /// `b` NULL or live, not used concurrently.
-unsafe fn server_update(
+pub(crate) unsafe fn server_update(
     b: *mut OtlsServerConfigBuilder,
     f: impl FnOnce(&mut OtlsServerConfigBuilder) -> Result<(), Failure>,
 ) -> Result<(), Failure> {

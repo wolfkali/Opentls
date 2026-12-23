@@ -6,7 +6,9 @@
 //! [`PublicKey`] and [`Certificate`]) takes the algorithm from its own key
 //! and refuses an envelope naming another one. The algorithm follows the
 //! key: ECDSA P-256 / P-384 (deterministic nonces, RFC 6979), Ed25519,
-//! Ed448, ML-DSA-44 / 65 / 87 (hedged), RSASSA-PSS with SHA-256. The
+//! Ed448, ML-DSA-44 / 65 / 87 (hedged), RSASSA-PSS with SHA-256 and the
+//! twelve SLH-DSA parameter sets of FIPS 205 (hedged; imported keys only,
+//! no [`SecurityProfile`](crate::SecurityProfile) generates them). The
 //! signatures themselves are `formats-store`'s.
 //!
 //! Validation: this module's tests (vectors, round trips, every refusal).
@@ -38,7 +40,7 @@ pub trait Signer {
     /// # Errors
     ///
     /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for a
-    /// key without an envelope signature algorithm (SLH-DSA, RSA-PSS key
+    /// key without an envelope signature algorithm (RSA-PSS key
     /// restricted to other parameters);
     /// [`ErrorKind::Crypto`](crate::ErrorKind::Crypto) if signing fails.
     fn sign(&self, data: &[u8]) -> Result<Signature>;
@@ -134,6 +136,10 @@ fn algorithm_for(key: &CorePublicKey) -> Result<(Algorithm, SignatureAlgorithm)>
             };
             (alg, SignatureAlgorithm::MlDsa(k.params()))
         }
+        CorePublicKey::SlhDsa(k) => (
+            Algorithm::SlhDsa(k.params()),
+            SignatureAlgorithm::SlhDsa(k.params()),
+        ),
         CorePublicKey::Rsa(_) | CorePublicKey::RsaPss { .. } => (
             Algorithm::RsaPssSha256,
             SignatureAlgorithm::RsaPss(PssParams::for_digest(DigestAlgorithm::Sha256)),
@@ -321,6 +327,125 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             ErrorKind::InvalidInput
+        );
+    }
+
+    /// SLH-DSA key of `params`, imported through PKCS#8 PEM as an
+    /// application would (no profile generates SLH-DSA).
+    fn slh_key(params: crypto_core::pqc::SlhDsaParams) -> KeyPair {
+        let core = CorePrivateKey::generate(KeySpec::SlhDsa(params)).unwrap();
+        let pem = core.to_pem().unwrap();
+        KeyPair::from_pem(pem.expose_secret(), None).unwrap()
+    }
+
+    /// Round trip, envelope code and refusals for one SLH-DSA set.
+    fn slh_round_trip(params: crypto_core::pqc::SlhDsaParams, code: u16) {
+        let key = slh_key(params);
+        assert_eq!(key.profile(), None);
+        let sig = key.sign(b"firmware").unwrap();
+        let bytes = sig.to_bytes();
+        assert_eq!(&bytes[6..8], &code.to_be_bytes());
+        assert_eq!(bytes.len(), 12 + params.sig_len());
+        let pk = key.public_key();
+        pk.verify(b"firmware", &Signature::from_bytes(&bytes).unwrap())
+            .unwrap();
+        assert_eq!(
+            pk.verify(b"firmwarf", &sig).unwrap_err().kind(),
+            ErrorKind::BadSignature
+        );
+        let mut tampered = bytes.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert_eq!(
+            pk.verify(b"firmware", &Signature::from_bytes(&tampered).unwrap())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::BadSignature
+        );
+        // Truncated value: refused by the envelope bounds.
+        let mut short = bytes[..bytes.len() - 1].to_vec();
+        let len = u32::try_from(params.sig_len() - 1).unwrap();
+        short[8..12].copy_from_slice(&len.to_be_bytes());
+        assert_eq!(
+            Signature::from_bytes(&short).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+
+    /// The six fast ("f") SLH-DSA sets: sign, verify, refusals.
+    #[test]
+    fn slh_dsa_fast_sets() {
+        use crypto_core::pqc::SlhDsaParams as P;
+        for (params, code) in [
+            (P::Sha2_128f, 0x010A),
+            (P::Sha2_192f, 0x010C),
+            (P::Sha2_256f, 0x010E),
+            (P::Shake128f, 0x0110),
+            (P::Shake192f, 0x0112),
+            (P::Shake256f, 0x0114),
+        ] {
+            slh_round_trip(params, code);
+        }
+    }
+
+    /// The six small ("s") SLH-DSA sets: slow key generation and signing
+    /// in debug builds, run with `cargo test --release -- --ignored`.
+    #[test]
+    #[ignore = "slow: SLH-DSA small sets (run with --release -- --ignored)"]
+    fn slh_dsa_small_sets() {
+        use crypto_core::pqc::SlhDsaParams as P;
+        for (params, code) in [
+            (P::Sha2_128s, 0x0109),
+            (P::Sha2_192s, 0x010B),
+            (P::Sha2_256s, 0x010D),
+            (P::Shake128s, 0x010F),
+            (P::Shake192s, 0x0111),
+            (P::Shake256s, 0x0113),
+        ] {
+            slh_round_trip(params, code);
+        }
+    }
+
+    /// An SLH-DSA signature relabelled as another set, or checked with
+    /// another key or family, is refused.
+    #[test]
+    fn slh_dsa_mismatches_are_refused() {
+        use crypto_core::pqc::SlhDsaParams as P;
+        let sha = slh_key(P::Sha2_128f);
+        let shake = slh_key(P::Shake128f);
+        let sig = sha.sign(b"m").unwrap();
+        // Same size, other set: the algorithm does not match the key.
+        let relabelled = Signature {
+            envelope: Envelope::new(
+                EnvelopeKind::Signature,
+                Algorithm::SlhDsa(P::Shake128f),
+                vec![sig.value().to_vec()],
+            )
+            .unwrap(),
+        };
+        let e = sha.public_key().verify(b"m", &relabelled).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::BadSignature);
+        assert_eq!(
+            shake.public_key().verify(b"m", &sig).unwrap_err().kind(),
+            ErrorKind::BadSignature
+        );
+        assert_eq!(
+            shake
+                .public_key()
+                .verify(b"m", &relabelled)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::BadSignature
+        );
+        let other = slh_key(P::Sha2_128f);
+        assert_eq!(
+            other.public_key().verify(b"m", &sig).unwrap_err().kind(),
+            ErrorKind::BadSignature
+        );
+        let ml = KeyPair::generate(SecurityProfile::PostQuantumHybrid).unwrap();
+        assert_eq!(
+            ml.public_key().verify(b"m", &sig).unwrap_err().kind(),
+            ErrorKind::BadSignature
         );
     }
 }

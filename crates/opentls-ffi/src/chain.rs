@@ -41,7 +41,7 @@ pub struct OtlsCertificateChain {
 #[derive(Debug, Clone)]
 pub struct OtlsVerifiedChain {
     /// Verified path of the native API.
-    inner: VerifiedChain,
+    pub(crate) inner: VerifiedChain,
 }
 
 /// Opaque `otls_csr_builder`.

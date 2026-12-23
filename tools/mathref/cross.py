@@ -16,6 +16,7 @@ reproducible with `--seed`.
 import random
 
 import aes
+import argon2
 import chacha
 import edwards
 import hmackdf
@@ -101,6 +102,37 @@ def case_aead(seed, i):
         out.append((f"kw {h(kek)} {h(k)}", "eq", [aes.kw_wrap(kek, k).hex()]))
         k = rng.randbytes(rng.randrange(1, 70))
         out.append((f"kwp {h(kek)} {h(k)}", "eq", [aes.kwp_wrap(kek, k).hex()]))
+    return out
+
+
+def case_argon2(seed, i):
+    """Small parameter sets (memory 8p to 8p + 63 KiB, 1 to 3 passes, 1 to 4
+    lanes, tags of 4 to 129 bytes: both branches of H'), every variant,
+    both versions, with and without secret and associated data; the thread
+    count (1 to lanes) must not change the result. Refusals: salt below 8
+    bytes, memory below 8 x lanes, zero passes, tag below 4 bytes."""
+    rng = _rng(seed, "argon2", i)
+    out = []
+    var = ("d", "i", "id")[i % 3]
+    version = 0x10 if i % 7 == 0 else 0x13
+    p = rng.randrange(1, 5)
+    m, t = 8 * p + rng.randrange(0, 64), rng.randrange(1, 4)
+    tag_len = rng.choice((4, 16, 32, 64, 65, rng.randrange(4, 130)))
+    pw, salt = rng.randbytes(rng.randrange(0, 40)), rng.randbytes(rng.randrange(8, 40))
+    secret = rng.randbytes(rng.randrange(0, 17)) if i % 2 else b""
+    ad = rng.randbytes(rng.randrange(0, 17)) if i % 4 < 2 else b""
+    threads = rng.randrange(1, p + 1)
+
+    def req(pw_, salt_, t_, m_, p_, n_):
+        return f"argon2 {var} {version} {h(pw_)} {h(salt_)} {h(secret)} {h(ad)} {t_} {m_} {p_} {n_} {threads}"
+
+    tag = argon2.argon2(argon2.VARIANTS[var], pw, salt, t, m, p, tag_len, secret, ad, version)
+    out.append((req(pw, salt, t, m, p, tag_len), "eq", [tag.hex()]))
+    if i % 5 == 0:
+        out.append((req(pw, salt[:7], t, m, p, tag_len), "err", None))
+        out.append((req(pw, salt, t, 8 * p - 1, p, tag_len), "err", None))
+        out.append((req(pw, salt, 0, m, p, tag_len), "err", None))
+        out.append((req(pw, salt, t, m, p, 3), "err", None))
     return out
 
 
@@ -263,6 +295,7 @@ FAMILIES = {
     "SHA-2 / SHA-3 / SHAKE": (case_hash, lambda nf, npq: nf),
     "HMAC / HKDF / PBKDF2": (case_mac_kdf, lambda nf, npq: nf),
     "AES-GCM / AES-GCM-SIV / ChaCha20-Poly1305 / AES-KW / KWP": (case_aead, lambda nf, npq: nf),
+    "Argon2d / Argon2i / Argon2id (versions 0x10, 0x13)": (case_argon2, lambda nf, npq: max(3, nf // 4)),
     "X25519 / X448": (case_xdh, lambda nf, npq: max(1, nf // 4)),
     "Ed25519 / Ed448": (case_eddsa, lambda nf, npq: max(1, nf // 4)),
     "ECDSA (RFC 6979 + random) / ECDH, P-256 / P-384": (case_ecdsa, lambda nf, npq: max(2, nf // 4)),

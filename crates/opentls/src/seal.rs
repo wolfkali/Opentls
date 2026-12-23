@@ -559,7 +559,9 @@ mod tests {
         "4f544c530101000100000008e1d11d47b68e55250000000c242424242424242424242424";
     /// Sealed envelope of "OpenTLS" (key 0x42 × 32, nonce 0x24 × 12, AAD
     /// "aad"); cross-checked with an independent AES-GCM-SIV and HMAC
-    /// implementation (Python `cryptography`).
+    /// implementation (Python `cryptography`), and recomputed from
+    /// `envelope.md` by the pure-Python reference (`tools/mathref/envelope.py`,
+    /// step 4 of `scripts/verify-mathref.sh`, `docs/specs/mathref.md`).
     const SEALED_VECTOR: &str = concat!(
         "4f544c530101000100000008e1d11d47b68e55250000000c242424242424242424242424",
         "00000017f6fb0a4510e76ad47b2a4cfd454aea2d03f21e7586502f"
@@ -663,7 +665,9 @@ mod tests {
     }
 
     /// Password hash of "password" (salt 0x01 × 16, 19 MiB, 2 passes,
-    /// 1 lane).
+    /// 1 lane). Independently confirmed: recomputed from `envelope.md` and
+    /// RFC 9106 by the pure-Python reference Argon2id
+    /// (`tools/mathref/argon2.py`, `envelope.py`; `scripts/verify-mathref.sh`).
     const PASSWORD_HASH_VECTOR: &str = concat!(
         "4f544c53010302010000000c00004c000000000200000001",
         "0000001001010101010101010101010101010101",
@@ -690,13 +694,71 @@ mod tests {
         );
     }
 
-    /// The default parameters (64 MiB, 3 passes, 4 lanes) work end to end.
+    /// Known answer: the fixed key protected by "password" (salt 0x03 × 16,
+    /// nonce 0x04 × 12, minimum parameters).
+    #[test]
+    fn protected_key_vector() {
+        let key = fixed_key();
+        let bytes = key
+            .protect_with(b"password", MIN, [3; 16], [4; 12])
+            .unwrap();
+        assert_eq!(hex(&bytes), PROTECTED_KEY_VECTOR);
+        let back = SealingKey::from_protected(&unhex(PROTECTED_KEY_VECTOR), b"password").unwrap();
+        assert_eq!(back.id(), key.id());
+    }
+
+    /// Protected-key envelope of the key 0x42 × 32 ("password", salt
+    /// 0x03 × 16, nonce 0x04 × 12, 19 MiB, 2 passes, 1 lane). Independently
+    /// confirmed by the pure-Python reference (Argon2id, AES-256-GCM-SIV,
+    /// HMAC-SHA-256; `tools/mathref/envelope.py`, `scripts/verify-mathref.sh`).
+    const PROTECTED_KEY_VECTOR: &str = concat!(
+        "4f544c53010403010000000c00004c000000000200000001",
+        "0000001003030303030303030303030303030303",
+        "00000008e1d11d47b68e5525",
+        "0000000c040404040404040404040404",
+        "00000030d72083f972e4a53262858c495e4d0684d3d0b3392f2df7e3083cece27d85a67f",
+        "7a5fe4cde62ecd92a496fa738494f2d2"
+    );
+
+    /// Known answer: id of the key derived from "password" and the salt
+    /// 0x09 × 16 with the minimum parameters.
+    #[test]
+    fn kdf_vector() {
+        let key = derive_with(b"password", &[9; 16], MIN).unwrap();
+        assert_eq!(hex(&key.id()), KDF_KEY_ID_MIN);
+    }
+
+    /// Key ids of `PasswordKdf` keys ("password", salt 0x09 × 16): minimum
+    /// parameters, `Standard` (64 MiB, 3 passes, 4 lanes) and `SovereignPqc`
+    /// (128 MiB, 4 passes, 4 lanes). The id (HMAC-SHA-256 of the key) pins
+    /// the derived key. Independently confirmed by the pure-Python reference
+    /// Argon2id (`tools/mathref/envelope.py`; the two profile values with
+    /// `scripts/verify-mathref.sh --slow`).
+    const KDF_KEY_ID_MIN: &str = "3318050892f89de2";
+    const KDF_KEY_ID_STANDARD: &str = "4e19d44588e7bc89";
+    const KDF_KEY_ID_SOVEREIGN: &str = "5c772538a30d2d24";
+
+    /// The default parameters (64 MiB, 3 passes, 4 lanes) work end to end
+    /// and give the known `Standard` key.
     #[test]
     fn default_parameters() {
         let h = PasswordHash::new(b"pw").unwrap();
         h.verify(b"pw").unwrap();
-        let k = PasswordKdf::default().derive(b"pw", &[5; 16]).unwrap();
+        let k = PasswordKdf::default()
+            .derive(b"password", &[9; 16])
+            .unwrap();
+        assert_eq!(hex(&k.id()), KDF_KEY_ID_STANDARD);
         let p = k.to_protected(b"pw2").unwrap();
         assert_eq!(SealingKey::from_protected(&p, b"pw2").unwrap().id(), k.id());
+    }
+
+    /// The `SovereignPqc` parameters (128 MiB, 4 passes, 4 lanes) give the
+    /// known key (separate test: runs in parallel with the others).
+    #[test]
+    fn sovereign_kdf_vector() {
+        let s = PasswordKdf::new(SecurityProfile::SovereignPqc)
+            .derive(b"password", &[9; 16])
+            .unwrap();
+        assert_eq!(hex(&s.id()), KDF_KEY_ID_SOVEREIGN);
     }
 }
