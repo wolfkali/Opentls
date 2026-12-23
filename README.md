@@ -260,6 +260,7 @@ Everything runs from the repository root. Durations were measured on the machine
 | `scripts/verify-math.sh` | mathematical proofs, including the full-domain ones (2³² and 3 × 2³²) ignored by default | — | 21 s + build |
 | `scripts/ct-audit.sh [section]` | constant-time audit (dudect): harness controls, internal ML-KEM / ML-DSA / RSA-OAEP probes, 25 API sections | quiet machine (load < 1.5) | 35 s + build |
 | `python3 -I scripts/bench_vs_openssl.py [filter]` | performance against `openssl speed` | `openssl` 4.0 | ~4 min |
+| `scripts/bench-e2e.sh [--profile]` | end-to-end TLS through nginx, server on OpenTLS vs on the system OpenSSL (clients always on OpenSSL): full and resumed handshakes per second, bulk throughput per AEAD, key exchange groups, server CPU and kernel share; `--profile` adds `perf` profiles | `NGINX_BIN`, `ab`, `curl`, `openssl` 4.0; `perf` for `--profile`; quiet machine | ~10 min + build |
 | `cargo bench -p crypto-core --bench primitives` (also `formats-store`, `pki-x509`, `tls-proto`) | fixed-iteration micro-benchmarks | — | ~1 – 3 min each |
 | `scripts/cli-diff.sh` | `opentls` CLI against the `openssl` CLI (588 checks) | `openssl` 4.0 | 103 s |
 | `scripts/compat-openssl-diff.sh` | C ABI: 89 C programs run on the system OpenSSL and on OpenTLS, outputs compared byte for byte (`policy_*.c` against `.expected` files) | OpenSSL 4.0 headers, `cc` | ~3 – 5 min |
