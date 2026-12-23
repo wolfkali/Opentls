@@ -129,11 +129,13 @@ impl<T: Copy + Default> LockedBuf<T> {
 
 impl<T: Copy + Default> Drop for LockedBuf<T> {
     fn drop(&mut self) {
-        // Wipe the whole usable area (fallback as well as mapping);
-        // the mapping is then unlocked and released by `Region`.
+        // Wipe the bytes ever exposed (`as_slice` / `as_mut_slice` only
+        // reach the first `len` elements; the rest of the mapping is
+        // still the kernel's zero fill), then the mapping is unlocked and
+        // released by `Region`. The heap fallback is wiped whole.
         match &mut self.storage {
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            Storage::Mapped(r) => r.wipe(),
+            Storage::Mapped(r) => r.wipe(self.len.saturating_mul(Self::ELEM)),
             Storage::Heap(b) => zeroize(b),
         }
     }
@@ -266,12 +268,15 @@ mod imp {
             self.mid()
         }
 
-        /// Wipes the usable area.
-        pub(super) fn wipe(&mut self) {
+        /// Wipes the first `bytes` bytes of the usable area (all of it
+        /// if `bytes` exceeds it).
+        pub(super) fn wipe(&mut self, bytes: usize) {
             let mid = self.mid();
-            // SAFETY: `mid .. mid + usable` is the usable area, readable and
-            // writable, exclusively owned (`&mut self`).
-            let s = unsafe { core::slice::from_raw_parts_mut(mid, self.usable) };
+            let len = bytes.min(self.usable);
+            // SAFETY: `mid .. mid + len` lies within the usable area
+            // (`len ≤ usable`), readable and writable, exclusively owned
+            // (`&mut self`).
+            let s = unsafe { core::slice::from_raw_parts_mut(mid, len) };
             zeroize(s);
         }
     }
@@ -311,5 +316,29 @@ mod tests {
         assert!(b.is_locked(), "mlock unavailable (RLIMIT_MEMLOCK?)");
         let empty = LockedBuf::<u8>::zeroed(0);
         assert!(empty.as_slice().is_empty());
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg_attr(
+        miri,
+        ignore = "Miri does not emulate mmap/mprotect with PROT_NONE guard pages"
+    )]
+    fn wipe_covers_every_exposed_byte() {
+        // `Drop` wipes `len · size_of::<T>()` bytes: all that `as_slice` /
+        // `as_mut_slice` can ever reach.
+        let mut b = LockedBuf::<u64>::zeroed(3);
+        b.as_mut_slice().fill(u64::MAX);
+        let exposed = core::mem::size_of_val(b.as_slice());
+        if let super::Storage::Mapped(r) = &mut b.storage {
+            r.wipe(exposed);
+        }
+        assert!(b.as_slice().iter().all(|&x| x == 0));
+        // A length beyond the usable area is clamped.
+        b.as_mut_slice().fill(1);
+        if let super::Storage::Mapped(r) = &mut b.storage {
+            r.wipe(usize::MAX);
+        }
+        assert!(b.as_slice().iter().all(|&x| x == 0));
     }
 }

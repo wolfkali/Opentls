@@ -175,6 +175,202 @@ Reading the table:
    instruction count with `perf stat -e instructions`):
    `cargo bench -p crypto-core --bench primitives -- [FILTER] [SCALE]`.
 
+## End-to-end (nginx)
+
+`scripts/bench-e2e.sh` measures whole TLS connections through a real
+server. The same unmodified nginx binary runs once on the system OpenSSL
+4.0.4 and once on OpenTLS (`LD_LIBRARY_PATH=target/opentls`, as
+`scripts/system-integration.sh` does). Every client (`ab`,
+`openssl s_time`, `curl`) stays on the system OpenSSL, so only the server
+library changes.
+
+### Method
+
+- **Measures**:
+  - full TLS 1.3 handshakes per second: `ab`, one new connection per
+    request, no keep-alive, no resumption, ECDSA P-256 and RSA-2048
+    certificates, with 1 worker and with one worker per server CPU;
+  - the same for each key exchange group (X25519, X25519MLKEM768, P-256);
+  - serial `openssl s_time -new` (full handshake) and `-reuse` (ticket
+    resumption);
+  - bulk download of a 100 MB file, 8 times over one HTTP/1.1 keep-alive
+    connection (`curl`), for AES-128-GCM, AES-256-GCM and
+    ChaCha20-Poly1305, with 1 stream and with one stream per worker.
+- **Fixed settings**: the group and the cipher suite are forced on both
+  ends (nginx `ssl_ecdh_curve` / `ssl_conf_command Ciphersuites`, and a
+  client `OPENSSL_CONF` or `curl --curves` / `--tls13-ciphers`), so there
+  is no HelloRetryRequest. Handshakes use TLS_AES_256_GCM_SHA384 and,
+  except in the groups section, X25519MLKEM768. Otherwise nginx keeps its
+  defaults: both libraries send 2 session tickets per full handshake.
+- **Placement**: nginx runs on one logical CPU per core of the first half
+  of the cores (their SMT siblings stay idle), the clients on the other
+  half (`taskset`, `worker_cpu_affinity auto`).
+- **Repetitions**: 3 runs per measure. The two libraries alternate
+  (OpenSSL then OpenTLS, then the reverse) and nginx restarts for every
+  run. The table gives medians.
+- **Server CPU**: besides the rate, the script reads the CPU time of the
+  nginx workers from `/proc`. "Per server CPU s" is handshakes (or MB) per
+  CPU second. It does not depend on which side is the bottleneck, so it is
+  the figure to compare on a busy machine. "Kernel %" is the system-time
+  share of that CPU time.
+- **`--profile`**: runs `perf record` on nginx with 1 worker, once during
+  the handshake load and once during the AES-128-GCM bulk load, for each
+  library. nginx runs as a single process under perf. Samples and call
+  chains are user-space only (`cpu-clock:u --user-callchains`, enough at
+  `perf_event_paranoid` 2): kernel time is not in the profile, only in the
+  "kernel %" column. Without perf installed, an unpacked `perf` package
+  works: `dnf download perf`, `rpm2cpio … | cpio -id`, then `PERF=path`.
+- **Command** for official figures, on a quiet machine:
+
+  ```sh
+  NGINX_BIN=/path/to/nginx scripts/bench-e2e.sh --profile > e2e.md
+  ```
+
+### Indicative results (2026-12-23, busy machine)
+
+> **Indicative, busy machine**: the 1-minute load was 8.6 to 10.4 while
+> other builds ran. Absolute rates are not meaningful; the "per server
+> CPU s" ratios and the kernel share are more robust. Same machine as
+> above, nginx 1.30.9 (Fedora 45), commit 92394436 (with the wipe change
+> below). Server on CPUs 0,1, clients on 2,3,6,7, "workers=2" = one
+> worker per server CPU.
+
+| Measure | Unit | OpenSSL 4 | OpenTLS | ratio | OpenSSL per server CPU s | OpenTLS per server CPU s | ratio | kernel % (OpenSSL / OpenTLS) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| full handshake, ecdsa, X25519MLKEM768, workers=1 | hs/s | 1093 | 828 | 0.76 | 1278 | 879 | 0.69 | 14 / 58 |
+| full handshake, ecdsa, X25519MLKEM768, workers=2 | hs/s | 1423 | 1392 | 0.98 | 1282 | 852 | 0.66 | 15 / 58 |
+| full handshake, rsa, X25519MLKEM768, workers=1 | hs/s | 715 | 248 | 0.35 | 761 | 277 | 0.36 | 9 / 27 |
+| full handshake, rsa, X25519MLKEM768, workers=2 | hs/s | 1350 | 431 | 0.32 | 744 | 271 | 0.36 | 9 / 27 |
+| full handshake, ecdsa, X25519, workers=1 | hs/s | 1188 | 800 | 0.67 | 1593 | 942 | 0.59 | 17 / 61 |
+| full handshake, ecdsa, X25519MLKEM768, workers=1 | hs/s | 669 | 556 | 0.83 | 1252 | 834 | 0.67 | 15 / 58 |
+| full handshake, ecdsa, P-256, workers=1 | hs/s | 1395 | 792 | 0.57 | 1587 | 908 | 0.57 | 16 / 55 |
+| s_time -new (serial), ecdsa, X25519MLKEM768 | conn/s | 650 | 594 | 0.91 | 1569 | 1074 | 0.68 | 14 / 56 |
+| s_time -reuse (serial), ecdsa, X25519MLKEM768 | conn/s | 1157 | 1246 | 1.08 | 2142 | 2139 | 1.00 | 16 / 58 |
+| bulk AES-128-GCM, 1 stream, workers=1 | MB/s | 871 | 1053 | 1.21 | 1472 | 1375 | 0.93 | 61 / 64 |
+| bulk AES-128-GCM, 2 streams, workers=2 | MB/s | 1597 | 1087 | 0.68 | 1261 | 1311 | 1.04 | 62 / 62 |
+| bulk AES-256-GCM, 1 stream, workers=1 | MB/s | 833 | 877 | 1.05 | 1104 | 1291 | 1.17 | 66 / 57 |
+| bulk AES-256-GCM, 2 streams, workers=2 | MB/s | 1391 | 1471 | 1.06 | 1311 | 1342 | 1.02 | 59 / 57 |
+| bulk ChaCha20-Poly1305, 1 stream, workers=1 | MB/s | 782 | 781 | 1.00 | 1023 | 987 | 0.96 | 49 / 52 |
+| bulk ChaCha20-Poly1305, 2 streams, workers=2 | MB/s | 776 | 1135 | 1.46 | 1017 | 1062 | 1.04 | 47 / 45 |
+
+What the table shows:
+
+- **Bulk**: on par. Server efficiency is 0.93 to 1.17 of OpenSSL. In both
+  libraries about 60 % of the worker's CPU is kernel time (socket copies).
+- **Resumption**: on par (1.00).
+- **Full handshakes**: behind. 0.57 to 0.69 of OpenSSL's efficiency with
+  ECDSA, 0.36 with RSA-2048. The primitives do not explain it: RSA-2048
+  signing is at 1.06 in the table above, and P-256 signing (0.74) is only
+  8.5 % of the handshake profile. The P-256 group row is also lower
+  because P-256 ECDH is at 0.63 – 0.65. Most of the gap comes from the
+  surrounding code, analysed below.
+
+### Profile findings (handshake: ECDSA P-256, X25519MLKEM768, 1 worker)
+
+Kernel time: the OpenTLS worker spends 55 – 61 % of its CPU in the kernel
+on full handshakes, against 14 – 17 % for OpenSSL. In one direct
+measurement (8 136 handshakes) OpenTLS used 201 µs of user time and 267 µs
+of system time per handshake; OpenSSL used 266 µs user and 46 µs system.
+**OpenTLS's user-space code is already faster than OpenSSL's; the
+handshake gap is kernel time.**
+
+Main user-space items (share of the worker's user samples):
+
+| Item | Share | Where |
+|---|---:|---|
+| Key exchange + ML-KEM encapsulation (`HybridEncapsKey::encapsulate`, X25519 ladder) | 13 % | primitives |
+| ECDSA signing | 8.5 % | primitives |
+| HKDF (`hkdf_expand`), of which re-keying HMAC (`HmacAny::new`) | 13 %, 7.9 % | `crates/crypto-core/src/kdf/hkdf.rs:54`, called by `crates/tls-proto/src/key_schedule.rs:79` |
+| Wiping locked buffers (`sys::zeroize`) | 12.6 % before the fix below, 4.5 % after | `crates/crypto-core/src/sys/locked.rs` |
+| Rebuilding the certificate and key for every connection (`Inner::start` → `certified_parts`) | 10 % (ECDSA), **48 % (RSA)** | `crates/compat-openssl/src/ssl/conn.rs:1161`, `:829`, `:854` |
+| Session tickets (`send_tickets`: derivation, sealing, a temporary `SSL_SESSION`) | 7.7 % | `crates/tls-proto/src/server.rs:1755`, `crates/compat-openssl/src/ssl/session_cache.rs:234` |
+| Transcript hash | 2.2 % | primitives |
+
+Bulk (AES-128-GCM): `gcm_stitched::seal` takes 43 % of user samples,
+against 50 % for `ossl_aes_gcm_encrypt_avx512` in OpenSSL. `memmove`
+takes 28 % (OpenSSL: 18 %): nginx's own copy (12 %, the same in both),
+then two copies that OpenSSL does not make: `Inner::send` (8 %) and
+`RecordCipher::seal` (7.4 %).
+
+### Waste outside the primitives and proposals
+
+Estimated gains are in server CPU per full handshake (ECDSA unless
+stated), from the profile shares above; to be confirmed by A/B runs on a
+quiet machine.
+
+1. **A locked region for every short-lived secret** (the largest item).
+   - What happens: every `SecretBytes` (each `Secret::expand_label` output,
+     `extract`, the resumption PSK, ticket state) is its own
+     `mmap` + `mprotect` + `madvise` + `mlock`, then `munlock` + `munmap`
+     (`crates/crypto-core/src/sys/locked.rs`, `Region::new` / `Drop`).
+     That is six system calls and a page fault for 32 – 48 bytes, about 20
+     times per handshake, and it accounts for most of the 55 – 61 % kernel
+     share.
+   - Proposal: a per-thread pool of locked pages cut into fixed slots
+     (64 / 128 bytes) inside `sys/`, with slots wiped on release and pages
+     kept mapped. This keeps the S5 guarantees (no swap, no core dump,
+     wiped). Alternatively, keep `mlock` only for long-lived keys and put
+     per-connection secrets on the zeroized heap, as the module
+     documentation already intends ("reserved for long-lived secrets") and
+     as OpenSSL does.
+   - Estimated gain: −40 to −50 % of handshake CPU, i.e. ECDSA handshakes
+     on par with or above OpenSSL. This touches decisions.md §1.1 (S5), so
+     it needs a decision.
+2. **Certificate and key rebuilt for every connection**.
+   - What happens: `Inner::certified` (`crates/compat-openssl/src/ssl/conn.rs:1161`)
+     calls `certified_parts` for every `SSL`. That re-encodes the
+     certificate (`X509::encode`, `:806`), rebuilds the private key from
+     the `EVP_PKEY` (`EvpPkey::store_private`,
+     `crates/compat-openssl/src/pkey.rs:5276`) and re-parses the
+     certificate's public key (`CertifiedKey::new`). For ECDSA that means
+     computing d·G again (`EcPrivateKey::from_limbs`); for RSA it means
+     computing two Montgomery contexts (`Monty::new`) for the private key
+     and one for the public key.
+   - Proposal: cache the `Arc<CertifiedKey>` in the `SSL_CTX` and clear it
+     whenever the certificate, chain, key or sigalgs change. `Arc` already
+     makes sharing free.
+   - Estimated gain: −10 % (ECDSA), **−45 % (RSA)** of handshake user CPU,
+     i.e. roughly double the RSA handshake rate.
+3. **HMAC re-keyed for every HKDF-Expand-Label**.
+   - What happens: each `hkdf_expand` hashes the ipad / opad blocks again
+     for the same PRK (`crates/crypto-core/src/kdf/hkdf.rs:54`). A handshake
+     makes about 20 expansions from 5 PRKs.
+   - Proposal: keep the keyed `HmacAny` state with each `Secret` in
+     `tls-proto` (the PBKDF2 trick).
+   - Estimated gain: −3 to −4 % of user CPU.
+4. **Extra copies on the write path** (bulk).
+   - `RecordCipher::seal` (`crates/tls-proto/src/record/cipher.rs:220`)
+     copies the plaintext into the output and then encrypts in place. An
+     out-of-place seal would save one pass over the data.
+   - `Inner::send` (`crates/compat-openssl/src/ssl/conn.rs:1462`) copies
+     `take_tls()` into `self.out` even when `self.out` is empty. Moving the
+     vector instead (or swapping buffers to keep their capacity) saves one
+     more pass, and so would `drain(..n)` at `:1471` after partial writes.
+   - Estimated gain: −10 to −15 % of bulk server CPU.
+5. **Allocations per read and per record**.
+   - `Inner::fill` (`conn.rs:1495`) allocates a zeroed 16.5 KiB `Vec` on
+     every transport read, then copies it into `inbuf`.
+   - `take_tls` (`crates/tls-proto/src/conn.rs:896`) hands over the
+     outgoing vector with `mem::take`, so the next record reallocates.
+   - Proposal: reuse buffers owned by the connection.
+   - Estimated gain: 1 – 3 %.
+6. **Ticket issuance**.
+   - What happens: each ticket builds a full `ServerSession`, encodes it,
+     creates and frees a temporary `SSL_SESSION`
+     (`session_cache.rs:234` → `v1_adopt_session` → `SSL_SESSION_free`)
+     and decodes the session it has just encrypted.
+   - Proposal: skip the round trip when no new-session callback or
+     internal cache is configured.
+   - Estimated gain: 2 – 4 %.
+
+Implemented (separate commit, A/B evidence in its message):
+`LockedBuf::drop` now wipes only the bytes the buffer ever exposed
+(`len · size_of::<T>()`) instead of the whole 4 KiB page, one volatile
+byte at a time. Every byte that held a secret is still wiped. The rest of
+the page was never reachable and is unmapped right after. Result: wiping
+fell from 12.6 % to 4.5 % of user samples, and user CPU per handshake from
+275 to 257 µs (median of 4 alternated pairs, busy machine).
+
 ## Batch 1 — AES, AES-GCM, GHASH/POLYVAL (2026-11-30)
 
 ### Results (MB/s, higher = better)
