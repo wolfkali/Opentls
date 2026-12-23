@@ -41,6 +41,7 @@
 //! Validation: `crates/compat-openssl/tests/diff/libssl_*.c` (same program linked
 //! against OpenSSL's `libssl` and OpenTLS's, identical outputs).
 
+pub(crate) mod cert_cache;
 pub mod cert_slots;
 pub mod conf;
 pub mod conn;

@@ -7,7 +7,7 @@
 //! Tests: `tests/kdf_oracles.rs` (`tls_kdfs_match_openssl`,
 //! `tls12_prf_matches_openssl`).
 
-use super::{hkdf_expand, hkdf_extract};
+use super::{HkdfPrk, hkdf_expand, hkdf_extract};
 use crate::Error;
 use crate::digest::{DigestAlgorithm, MAX_OUTPUT_LEN, hash};
 use crate::mac::HmacAny;
@@ -30,18 +30,49 @@ pub fn tls13_expand_label(
     context: &[u8],
     out: &mut [u8],
 ) -> Result<(), Error> {
-    let len = u16::try_from(out.len()).map_err(|_| Error::InvalidLength)?;
+    let mut info = [0u8; 514];
+    let n = hkdf_label(out.len(), prefix_, label, context, &mut info)?;
+    hkdf_expand(alg, secret, prefix(&info, n), out)
+}
+
+/// [`tls13_expand_label`] with a secret already keyed ([`HkdfPrk`]): same
+/// output, without hashing the HMAC pad blocks again.
+///
+/// # Errors
+///
+/// As [`tls13_expand_label`].
+pub fn tls13_expand_label_with(
+    secret: &HkdfPrk,
+    prefix_: &[u8],
+    label: &[u8],
+    context: &[u8],
+    out: &mut [u8],
+) -> Result<(), Error> {
+    crate::selftest::gate(crate::selftest::Family::Kdf)?;
+    let mut info = [0u8; 514];
+    let n = hkdf_label(out.len(), prefix_, label, context, &mut info)?;
+    secret.expand(prefix(&info, n), out)
+}
+
+/// `HkdfLabel` (RFC 8446 §7.1) for an output of `len` bytes, written to
+/// `info` (at most 2 + 1 + 255 + 1 + 255 bytes); returns its length.
+fn hkdf_label(
+    len: usize,
+    prefix_: &[u8],
+    label: &[u8],
+    context: &[u8],
+    info: &mut [u8; 514],
+) -> Result<usize, Error> {
+    let len = u16::try_from(len).map_err(|_| Error::InvalidLength)?;
     let label_len = u8::try_from(prefix_.len() + label.len()).map_err(|_| Error::InvalidLength)?;
     let ctx_len = u8::try_from(context.len()).map_err(|_| Error::InvalidLength)?;
-    // At most 2 + 1 + 255 + 1 + 255 bytes.
-    let mut info = [0u8; 514];
-    let mut at = copy_at(&mut info, 0, &len.to_be_bytes());
-    at += copy_at(&mut info, at, &[label_len]);
-    at += copy_at(&mut info, at, prefix_);
-    at += copy_at(&mut info, at, label);
-    at += copy_at(&mut info, at, &[ctx_len]);
-    at += copy_at(&mut info, at, context);
-    hkdf_expand(alg, secret, prefix(&info, at), out)
+    let mut at = copy_at(info, 0, &len.to_be_bytes());
+    at += copy_at(info, at, &[label_len]);
+    at += copy_at(info, at, prefix_);
+    at += copy_at(info, at, label);
+    at += copy_at(info, at, &[ctx_len]);
+    at += copy_at(info, at, context);
+    Ok(at)
 }
 
 /// TLS 1.3 extraction (`EXTRACT_ONLY` mode of `TLS13-KDF`), as in OpenSSL:

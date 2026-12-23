@@ -583,8 +583,15 @@ pub(crate) struct Inner {
     wio: Io,
     /// Bytes read from the transport not yet taken by the connection.
     inbuf: Vec<u8>,
-    /// Bytes to write to the transport.
+    /// Bytes to write to the transport (records, already protected); the
+    /// first `out_pos` were written. Swapped with the connection's own
+    /// buffer when empty (`append_tls`), so neither side reallocates.
     out: Vec<u8>,
+    /// Bytes of `out` already written (partial writes).
+    out_pos: usize,
+    /// Transport read buffer, allocated on the first read and reused (it
+    /// only ever holds bytes as received: records, protected or not).
+    rbuf: Vec<u8>,
     /// Application data read by `SSL_peek`.
     peeked: Vec<u8>,
     /// `SSL_ERROR_*` of the last call.
@@ -832,12 +839,39 @@ fn x509_from_der(der: &[u8]) -> *mut X509 {
         .map_or(core::ptr::null_mut(), |x| crate::x509::from_pki(&x))
 }
 
-/// Certificate and key of `s`, if both are set.
+/// Certificate and key of `s`, if both are set; built once and then taken
+/// from the settings' cache while they are unchanged (`cert_cache.rs`).
 fn certified_from(s: &Settings) -> Option<Arc<CertifiedKey>> {
-    // SAFETY: (a)–(c) certificates and key held by the settings (null or
-    // live), read only.
-    unsafe { certified_parts(s.cert, &s.chain, s.key, s.sigalgs.as_deref()) }
-        .map(|ck| s.ct.attach(ck))
+    if s.cert.is_null() || s.key.is_null() {
+        return None;
+    }
+    let mut chain = Vec::with_capacity(1 + s.chain.len());
+    for &x in core::iter::once(&s.cert).chain(&s.chain) {
+        // SAFETY: (a)–(c) certificates held by the settings (null or live),
+        // read only.
+        chain.push(unsafe { x509_der(x) }?);
+    }
+    // SAFETY: (a) `s.key` non-null (checked above), a live key held by the
+    // settings, aligned by its `Box`; (b) valid for the whole object; (c)
+    // shared borrow, the key is not modified during the call (C API rule).
+    let key = unsafe { s.key.as_ref() }?;
+    let inputs = super::cert_cache::Inputs {
+        chain: &chain,
+        key,
+        key_addr: s.key as usize,
+        sigalgs: s.sigalgs.as_deref(),
+        sct: s.ct.serverinfo(),
+    };
+    if let Some(c) = s.certified_cache.get(&inputs) {
+        return Some(c);
+    }
+    // SAFETY: (a)–(c) live key held by the settings, read only.
+    let signer = unsafe { signer_for(s.key, s.sigalgs.as_deref()) }?;
+    let certified = Arc::new(CertifiedKey::new(chain.clone(), signer).ok()?);
+    // Serverinfo SCT list (Certificate Transparency), part of the cache key.
+    let certified = s.ct.attach(certified);
+    s.certified_cache.put(&inputs, &certified);
+    Some(certified)
 }
 
 /// Certificate (with its chain) and key ready for `tls-proto`, the key
@@ -1483,20 +1517,26 @@ impl Inner {
     /// OpenSSL; application data records are not flushed).
     fn send(&mut self, bio_flush: bool) -> Result<(), Stop> {
         if let Some(c) = &mut self.conn {
-            let more = on_conn!(c, |x| x.take_tls());
-            self.out.extend_from_slice(&more);
+            let out = &mut self.out;
+            on_conn!(c, |x| x.append_tls(out));
         }
-        let wrote = !self.out.is_empty();
-        while !self.out.is_empty() {
-            match self.wio.write(&self.out) {
+        let wrote = self.out_pos < self.out.len();
+        loop {
+            let pending = self.out.get(self.out_pos..).unwrap_or_default();
+            if pending.is_empty() {
+                break;
+            }
+            match self.wio.write(pending) {
                 IoOutcome::Done(0) => return Err(Stop::Syscall(0)),
                 IoOutcome::Failed(e) => return Err(Stop::Syscall(e)),
-                IoOutcome::Done(n) => {
-                    self.out.drain(..n.min(self.out.len()));
-                }
+                IoOutcome::Done(n) => self.out_pos += n.min(pending.len()),
                 IoOutcome::WouldBlock => return Err(Stop::WantWrite),
             }
         }
+        // All written: empty again (capacity kept, handed to the connection
+        // by the next `append_tls`).
+        self.out.clear();
+        self.out_pos = 0;
         if bio_flush
             && wrote
             && let Io::Bio(b) = self.wio
@@ -1516,12 +1556,14 @@ impl Inner {
 
     /// Reads the transport.
     fn fill(&mut self) -> Result<(), Stop> {
-        let mut buf = vec![0u8; READ_CHUNK];
-        match self.rio.read(&mut buf) {
+        if self.rbuf.len() != READ_CHUNK {
+            self.rbuf = vec![0u8; READ_CHUNK];
+        }
+        match self.rio.read(&mut self.rbuf) {
             IoOutcome::Done(0) => Err(Stop::Eof),
             IoOutcome::Done(n) => {
                 self.inbuf
-                    .extend_from_slice(buf.get(..n).unwrap_or_default());
+                    .extend_from_slice(self.rbuf.get(..n).unwrap_or_default());
                 Ok(())
             }
             IoOutcome::WouldBlock => Err(Stop::WantRead),
@@ -2210,6 +2252,8 @@ pub unsafe extern "C" fn SSL_new(ctx: *mut SslCtx) -> *mut Ssl {
                 wio: Io::None,
                 inbuf: Vec::new(),
                 out: Vec::new(),
+                out_pos: 0,
+                rbuf: Vec::new(),
                 peeked: Vec::new(),
                 last_error: ERROR_NONE,
                 verify_result: 0,

@@ -21,9 +21,10 @@ use crate::alert::AlertDescription;
 use crate::suites::AeadAlgorithm;
 use crate::transcript::HashValue;
 use crypto_core::digest::{DigestAlgorithm, MAX_OUTPUT_LEN};
-use crypto_core::kdf::{hkdf_extract, tls13_expand_label};
+use crypto_core::kdf::{HkdfPrk, hkdf_extract, tls13_expand_label_with};
 use crypto_core::mac::HmacAny;
 use crypto_core::secret::{SecretArray, SecretBytes};
+use std::sync::OnceLock;
 
 /// Prefix of TLS 1.3 labels.
 const PREFIX: &[u8] = b"tls13 ";
@@ -34,6 +35,11 @@ pub struct Secret {
     alg: DigestAlgorithm,
     /// Secret bytes.
     bytes: SecretBytes,
+    /// HMAC keyed with `bytes`, built on the first expansion and reused by
+    /// the next ones (a secret is expanded several times: traffic secrets,
+    /// key, IV, `finished`…). Derived from the secret: wiped on drop.
+    /// Boxed: the hash states are large, a `Secret` stays small to move.
+    prk: OnceLock<Box<HkdfPrk>>,
 }
 
 impl Secret {
@@ -60,42 +66,48 @@ impl Secret {
         if bytes.len() != alg.output_len() {
             return Err(Error::InvalidConfig("incorrect secret length"));
         }
-        Ok(Self {
+        Ok(Self::new(alg, SecretBytes::from_slice(bytes)))
+    }
+
+    /// Secret of `alg` holding `bytes` (length checked by the callers).
+    const fn new(alg: DigestAlgorithm, bytes: SecretBytes) -> Self {
+        Self {
             alg,
-            bytes: SecretBytes::from_slice(bytes),
-        })
+            bytes,
+            prk: OnceLock::new(),
+        }
     }
 
     /// Explicit duplication.
     #[must_use]
     pub fn duplicate(&self) -> Self {
-        Self {
-            alg: self.alg,
-            bytes: self.bytes.duplicate(),
+        Self::new(self.alg, self.bytes.duplicate())
+    }
+
+    /// The secret keyed for HKDF-Expand (built once).
+    fn prk(&self) -> Result<&HkdfPrk, Error> {
+        if let Some(p) = self.prk.get() {
+            return Ok(p);
         }
+        let p = Box::new(HkdfPrk::new(self.alg, self.expose_secret())?);
+        // Another thread may have set it meanwhile: same value either way.
+        Ok(self.prk.get_or_init(|| p))
     }
 
     /// `HKDF-Expand-Label(self, label, context, len)`.
     fn expand_label(&self, label: &[u8], context: &[u8], len: usize) -> Result<SecretBytes, Error> {
         let mut out = SecretBytes::zeroed(len);
-        tls13_expand_label(
-            self.alg,
-            self.expose_secret(),
-            PREFIX,
-            label,
-            context,
-            out.expose_secret_mut(),
-        )?;
+        tls13_expand_label_with(self.prk()?, PREFIX, label, context, out.expose_secret_mut())?;
         Ok(out)
     }
 
     /// `Derive-Secret(self, label, context)` for an already computed
     /// `context` digest (RFC 8446 §7.1).
     fn derive(&self, label: &[u8], context: &[u8]) -> Result<Self, Error> {
-        Ok(Self {
-            alg: self.alg,
-            bytes: self.expand_label(label, context, self.alg.output_len())?,
-        })
+        Ok(Self::new(
+            self.alg,
+            self.expand_label(label, context, self.alg.output_len())?,
+        ))
     }
 
     /// `Derive-Secret(self, label, "")`.
@@ -128,7 +140,7 @@ fn extract(alg: DigestAlgorithm, salt: &[u8], ikm: Option<&[u8]>) -> Result<Secr
     };
     let mut bytes = SecretBytes::zeroed(alg.output_len());
     hkdf_extract(alg, salt, ikm, bytes.expose_secret_mut())?;
-    Ok(Secret { alg, bytes })
+    Ok(Secret::new(alg, bytes))
 }
 
 /// Schedule stage.
@@ -339,10 +351,10 @@ pub fn check_finished(base: &Secret, transcript: &HashValue, received: &[u8]) ->
 ///
 /// `crypto-core` error.
 pub fn next_traffic_secret(secret: &Secret) -> Result<Secret, Error> {
-    Ok(Secret {
-        alg: secret.alg,
-        bytes: secret.expand_label(b"traffic upd", b"", secret.alg.output_len())?,
-    })
+    Ok(Secret::new(
+        secret.alg,
+        secret.expand_label(b"traffic upd", b"", secret.alg.output_len())?,
+    ))
 }
 
 /// Resumption PSK associated with the ticket with nonce `ticket_nonce`
@@ -352,14 +364,14 @@ pub fn next_traffic_secret(secret: &Secret) -> Result<Secret, Error> {
 ///
 /// `crypto-core` error (nonce longer than 255 bytes).
 pub fn resumption_psk(resumption_master: &Secret, ticket_nonce: &[u8]) -> Result<Secret, Error> {
-    Ok(Secret {
-        alg: resumption_master.alg,
-        bytes: resumption_master.expand_label(
+    Ok(Secret::new(
+        resumption_master.alg,
+        resumption_master.expand_label(
             b"resumption",
             ticket_nonce,
             resumption_master.alg.output_len(),
         )?,
-    })
+    ))
 }
 
 /// Keying material exporter (RFC 8446 §7.5):
@@ -377,14 +389,7 @@ pub fn export_keying_material(
 ) -> Result<(), Error> {
     let derived = exporter_master.derive_empty(label)?;
     let ctx = HashValue::of(derived.alg, context)?;
-    tls13_expand_label(
-        derived.alg,
-        derived.expose_secret(),
-        PREFIX,
-        b"exporter",
-        ctx.as_slice(),
-        out,
-    )?;
+    tls13_expand_label_with(derived.prk()?, PREFIX, b"exporter", ctx.as_slice(), out)?;
     Ok(())
 }
 

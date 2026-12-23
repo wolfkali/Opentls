@@ -181,6 +181,9 @@ pub(crate) struct Settings {
     /// Certificate / key pairs of the other key types (OpenSSL's
     /// per-type slots; `cert` / `key` hold the current one).
     pub(crate) slots: super::cert_slots::Parked,
+    /// Certified key built from `cert`, `chain`, `key` and `sigalgs`
+    /// (shared with the clones: the context and its connections).
+    pub(crate) certified_cache: super::cert_cache::CertCache,
 }
 
 /// `client_cert_cb` of `SSL_CTX_set_client_cert_cb`.
@@ -290,6 +293,7 @@ impl Settings {
             max_fragment_len: 0,
             ct: super::conn::CtSettings::default(),
             slots: super::cert_slots::Parked::default(),
+            certified_cache: super::cert_cache::CertCache::default(),
         }
     }
 
@@ -399,6 +403,7 @@ impl Clone for Settings {
             max_fragment_len: self.max_fragment_len,
             ct: self.ct.clone(),
             slots: self.slots.clone(),
+            certified_cache: self.certified_cache.clone(),
         }
     }
 }
