@@ -7,6 +7,7 @@ import json
 import os
 
 import aes
+import argon2
 import chacha
 import edwards
 import hmackdf
@@ -330,6 +331,35 @@ def wycheproof_pqc(rep, quick):
         rep.check(ok == (t["result"] == "valid"), f"ML-DSA-44 verify tc {t['tcId']}")
 
 
+# RFC 9106 §5: password 0x01 x 32, salt 0x02 x 16, secret 0x03 x 8, associated
+# data 0x04 x 12, 3 passes, 32 KiB, 4 lanes, 32-byte tag, version 0x13.
+ARGON2_RFC9106 = (
+    (argon2.ARGON2D, "Argon2d", "512b391b6f1162975371d30919734294f868e3be3984f3c1a13a4db9fabe4acb"),
+    (argon2.ARGON2I, "Argon2i", "c814d9d1dc7f37aa13f0d77f2494bda1c8de6b016dd388d29952a4c4672b6ce8"),
+    (argon2.ARGON2ID, "Argon2id", "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"),
+)
+# Reference implementation (phc-winner-argon2, `src/test.c`): Argon2i of
+# "password" / "somesalt", 2 passes, 256 KiB: version 0x10 (no XOR with the
+# previous pass) and 0x13, 1 and 2 lanes.
+ARGON2_PHC = (
+    (0x10, 1, "fd4dd83d762c49bdeaf57c47bdcd0c2f1babf863fdeb490df63ede9975fccf06"),
+    (0x13, 1, "89e9029f4637b295beb027056a7336c414fadd43f6b208645281cb214a56452f"),
+    (0x13, 2, "4ff5ce2769a1d7f4c8a491df09d41a9fbe90e5eb02155a13e4c01e20cd4eab61"),
+)
+
+
+def argon2_kats(rep):
+    rep.section("KAT RFC 9106 §5 and reference implementation: Argon2d / Argon2i / Argon2id")
+    if not _first():
+        return
+    for variant, name, tag in ARGON2_RFC9106:
+        out = argon2.argon2(variant, b"\x01" * 32, b"\x02" * 16, 3, 32, 4, 32, b"\x03" * 8, b"\x04" * 12)
+        rep.check(out.hex() == tag, f"RFC 9106 §5 {name}")
+    for version, lanes, tag in ARGON2_PHC:
+        out = argon2.argon2(argon2.ARGON2I, b"password", b"somesalt", 2, 256, lanes, 32, version=version)
+        rep.check(out.hex() == tag, f"phc-winner-argon2 Argon2i v{version:#x}, {lanes} lane(s)")
+
+
 def shard_task(args):
     """Worker entry point: runs every section on one shard of the vectors
     and returns the recorded `(section, ok, label)` results."""
@@ -341,6 +371,7 @@ def shard_task(args):
     wycheproof_sym(rec)
     wycheproof_asym(rec, quick)
     wycheproof_pqc(rec, quick)
+    argon2_kats(rec)
     return rec.records
 
 
