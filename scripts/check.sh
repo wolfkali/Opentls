@@ -32,7 +32,8 @@ has_nightly() { rustup run nightly rustc --version > /dev/null 2>&1; }
 
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-# C boundary: every entry point catches panics (CLAUDE.md §0.3).
+# C boundaries (compat-openssl, opentls-ffi): every entry point catches
+# panics (CLAUDE.md §0.3); opentls.h matches the exported functions.
 python3 scripts/check-ffi-guard.py
 # Internal documentation: valid links (decisions.md §1.8).
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --quiet
@@ -71,6 +72,13 @@ if [[ -f /usr/include/openssl/evp.h ]] && command -v cc > /dev/null; then
     fi
 else
     echo "compat-openssl: differential tests skipped (OpenSSL 4.0 headers or cc missing)"
+fi
+# C ABI of the native API (opentls-ffi, decisions.md §1.34): C tests
+# against libopentls.so.0 and the Python ctypes binding tests.
+if command -v cc > /dev/null; then
+    scripts/opentls-ffi-tests.sh
+else
+    echo "opentls-ffi: C and Python tests skipped (cc missing)"
 fi
 
 # Opt-in heavy steps.

@@ -13,6 +13,7 @@ sections 2 to 4 keep the analysis that led to the choice.
 | `opentls` (CLI) | `cargo build --release -p cli` | `libc.so.6`, `libgcc_s.so.1` only: the Rust crates are linked statically, the binary does **not** load `libcrypto.so.4` |
 | `libcrypto.so.4` | `scripts/build-libcrypto.sh` | libc, libgcc_s; soname `libcrypto.so.4`, symbol node `OPENSSL_4.0.0` |
 | `libssl.so.4` | `scripts/build-libssl.sh` | `libcrypto.so.4` (trampolines into it); soname `libssl.so.4` |
+| `libopentls.so.0` | `scripts/build-opentls-ffi.sh` | libc, libgcc_s; soname `libopentls.so.0`, symbol node `OPENTLS_0`; C ABI of the native API (`docs/specs/opentls-ffi.md`, decisions.md §1.34), header `include/opentls.h` |
 
 The `opentls` binary therefore needs no `rpath` and no loader configuration:
 it can go to `/usr/bin/opentls` as is. The whole question concerns the two
@@ -136,8 +137,8 @@ the remapping, the absolute source path ends up in `opentls` and
 
 | Package | File | Content |
 | :--- | :--- | :--- |
-| `opentls` (main) | `opentls-<version>-1.<dist>.x86_64.rpm`, `opentls_<version>_amd64.deb` | `/usr/bin/opentls`, `/usr/bin/opentls-run`, `<privlib>/libcrypto.so.4`, `<privlib>/libssl.so.4`, licence and documentation |
-| `opentls-devel` (RPM) / `opentls-dev` (Debian) | `opentls-devel-<version>-1.<dist>.x86_64.rpm`, `opentls-dev_<version>_amd64.deb` | `<privlib>/libcrypto.so` → `libcrypto.so.4`, `<privlib>/libssl.so` → `libssl.so.4`, `opentls.pc` (in `/usr/lib64/pkgconfig/`, Debian `/usr/lib/x86_64-linux-gnu/pkgconfig/`) |
+| `opentls` (main) | `opentls-<version>-1.<dist>.x86_64.rpm`, `opentls_<version>_amd64.deb` | `/usr/bin/opentls`, `/usr/bin/opentls-run`, `<privlib>/libcrypto.so.4`, `<privlib>/libssl.so.4`, `<privlib>/libopentls.so.0`, `<privlib>/python/opentls/__init__.py` (ctypes binding: `PYTHONPATH=<privlib>/python`), licence and documentation |
+| `opentls-devel` (RPM) / `opentls-dev` (Debian) | `opentls-devel-<version>-1.<dist>.x86_64.rpm`, `opentls-dev_<version>_amd64.deb` | `<privlib>/libcrypto.so` → `libcrypto.so.4`, `<privlib>/libssl.so` → `libssl.so.4`, `<privlib>/libopentls.so` → `libopentls.so.0`, `<privlib>/include/opentls.h`, `opentls.pc` (in `/usr/lib64/pkgconfig/`, Debian `/usr/lib/x86_64-linux-gnu/pkgconfig/`) |
 
 `<privlib>` is `/usr/lib64/opentls` (RPM) or
 `/usr/lib/x86_64-linux-gnu/opentls` (Debian). The version is the one of

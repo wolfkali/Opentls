@@ -1,0 +1,33 @@
+[package]
+name = "opentls-ffi"
+description = "OpenTLS — C ABI of the native Rust API (libopentls.so.0, opentls.h, prefix otls_)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+# `staticlib`: archive linked by `scripts/build-opentls-ffi.sh` into
+# `libopentls.so.0` with its soname and the `OPENTLS_0` symbol version
+# script (rustc imposes its own version script on a `cdylib`).
+# `cdylib`: plain shared library for quick local use (no soname).
+# `rlib`: Rust tests and the fuzz targets.
+[lib]
+name = "opentls_ffi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+# Depends on the native API only (decisions.md §1.34): never on
+# compat-openssl nor on the core crates; no third-party dependency (§1.3).
+[dependencies]
+opentls = { path = "../opentls" }
+
+# Test PKI generator (`examples/gen_test_pki.rs`) for the C and Python
+# tests: certificates with subjectAltName are not issued by `opentls` yet.
+[dev-dependencies]
+crypto-core = { path = "../crypto-core" }
+formats-store = { path = "../formats-store" }
+pki-x509 = { path = "../pki-x509" }
+
+[lints]
+workspace = true

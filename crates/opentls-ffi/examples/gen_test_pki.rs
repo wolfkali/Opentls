@@ -1,0 +1,167 @@
+//! Ephemeral test PKI for the C and Python tests of `opentls-ffi`
+//! (`scripts/opentls-ffi-tests.sh`): a CA, a server certificate for
+//! `server.example` and a client certificate, with fresh P-256 keys on every
+//! run (never committed). Issued through the core crates because the
+//! native API has no certificate issuance yet.
+//!
+//! Writes into DIR: `ca.pem`, `other-ca.pem` (an unrelated CA),
+//! `server.pem`, `server.key`, `server-enc.key` (PBES2, password in
+//! `password.txt`), `client.pem`, `client.key`.
+//!
+//! Usage: `cargo run -p opentls-ffi --example gen_test_pki -- DIR`
+
+use crypto_core::ec::{EcCurve, EcPrivateKey};
+use formats_store::der::Time;
+use formats_store::key::PrivateKey;
+use pki_x509::X509;
+use pki_x509::issue::{CertBuilder, Issuer};
+use pki_x509::name::{NameBuilder, StringMask};
+use std::path::Path;
+
+/// Error of this tool (text).
+type Res<T> = Result<T, String>;
+
+/// Turns any error into this tool's error.
+trait Ctx<T> {
+    /// Error as text.
+    fn ctx(self) -> Res<T>;
+}
+
+impl<T, E: core::fmt::Debug> Ctx<T> for Result<T, E> {
+    fn ctx(self) -> Res<T> {
+        self.map_err(|e| format!("{e:?}"))
+    }
+}
+
+/// Password of `server-enc.key`.
+const PASSWORD: &[u8] = b"correct horse battery staple";
+
+/// DER distinguished name `CN=cn`.
+fn dn(cn: &str) -> Res<Vec<u8>> {
+    let mut b = NameBuilder::new(StringMask::default());
+    let o = formats_store::oid::from_openssl_name("CN").ctx().ctx()?;
+    b.push(
+        formats_store::oid::ObjectIdentifier::from_content(&o).ctx()?,
+        cn,
+        false,
+    )
+    .ctx()?;
+    b.to_der().ctx()
+}
+
+/// Extension list in `CertBuilder::add_extensions` form.
+fn entries(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    list.iter()
+        .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+        .collect()
+}
+
+/// Fresh P-256 key.
+fn p256() -> Res<PrivateKey> {
+    Ok(PrivateKey::Ec(EcPrivateKey::generate(EcCurve::P256).ctx()?))
+}
+
+/// Self-signed CA named `name`, with its key.
+fn ca(name: &str) -> Res<(X509, PrivateKey)> {
+    let key = p256().ctx()?;
+    let spki = key.public_key().to_der().ctx()?;
+    let now = Time::now().ctx()?.unix();
+    let mut b = CertBuilder {
+        serial: vec![1],
+        issuer: dn(name).ctx()?,
+        subject: dn(name).ctx()?,
+        not_before: Time::from_unix(now - 3600).ctx()?,
+        not_after: Time::from_unix(now + 86_400).ctx()?,
+        spki: spki.clone(),
+        extensions: Vec::new(),
+        force_v1: false,
+    };
+    b.add_extensions(
+        &entries(&[
+            ("basicConstraints", "critical,CA:TRUE"),
+            ("keyUsage", "critical,keyCertSign,cRLSign"),
+            ("subjectKeyIdentifier", "hash"),
+        ]),
+        Issuer::SelfIssued { issuer_spki: &spki },
+    )
+    .ctx()?;
+    let cert = b.sign(&key, None).ctx()?;
+    Ok((cert, key))
+}
+
+/// End entity `cn` for `san`, usage `eku`, issued by `ca`.
+fn issue(
+    ca: &(X509, PrivateKey),
+    cn: &str,
+    san: &str,
+    eku: &str,
+    serial: u8,
+) -> Res<(X509, PrivateKey)> {
+    let key = p256().ctx()?;
+    let now = Time::now().ctx()?.unix();
+    let issuer = ca.0.cert().ctx()?.subject.raw.to_vec();
+    let mut b = CertBuilder {
+        serial: vec![serial],
+        issuer,
+        subject: dn(cn).ctx()?,
+        not_before: Time::from_unix(now - 60).ctx()?,
+        not_after: Time::from_unix(now + 86_400).ctx()?,
+        spki: key.public_key().to_der().ctx()?,
+        extensions: Vec::new(),
+        force_v1: false,
+    };
+    b.add_extensions(
+        &entries(&[
+            ("basicConstraints", "critical,CA:FALSE"),
+            ("keyUsage", "critical,digitalSignature"),
+            ("extendedKeyUsage", eku),
+            ("subjectAltName", san),
+            ("authorityKeyIdentifier", "keyid"),
+        ]),
+        Issuer::Ca(&ca.0),
+    )
+    .ctx()?;
+    let cert = b.sign(&ca.1, None).ctx()?;
+    Ok((cert, key))
+}
+
+/// Writes `data` to `dir/name`.
+fn write(dir: &Path, name: &str, data: &[u8]) -> Res<()> {
+    std::fs::write(dir.join(name), data).ctx()?;
+    Ok(())
+}
+
+fn main() -> Res<()> {
+    let dir = std::env::args().nth(1).ok_or("usage: gen_test_pki DIR")?;
+    let dir = Path::new(&dir);
+    std::fs::create_dir_all(dir).ctx()?;
+    let root = ca("OpenTLS FFI Test CA").ctx()?;
+    let other = ca("Unrelated CA").ctx()?;
+    write(dir, "ca.pem", root.0.to_pem().ctx()?.as_bytes()).ctx()?;
+    write(dir, "other-ca.pem", other.0.to_pem().ctx()?.as_bytes()).ctx()?;
+    let server = issue(
+        &root,
+        "server.example",
+        "DNS:server.example",
+        "serverAuth",
+        2,
+    )
+    .ctx()?;
+    write(dir, "server.pem", server.0.to_pem().ctx()?.as_bytes()).ctx()?;
+    write(dir, "server.key", server.1.to_pem().ctx()?.expose_secret()).ctx()?;
+    let params = formats_store::pkcs5::Pbes2Params::openssl_default();
+    let enc = server.1.to_encrypted_pem(PASSWORD, &params).ctx()?;
+    write(dir, "server-enc.key", enc.expose_secret()).ctx()?;
+    write(dir, "password.txt", PASSWORD).ctx()?;
+    let client = issue(
+        &root,
+        "client.example",
+        "DNS:client.example",
+        "clientAuth",
+        3,
+    )
+    .ctx()?;
+    write(dir, "client.pem", client.0.to_pem().ctx()?.as_bytes()).ctx()?;
+    write(dir, "client.key", client.1.to_pem().ctx()?.expose_secret()).ctx()?;
+    Ok(())
+}

@@ -1,0 +1,45 @@
+//! # opentls-ffi: C ABI of the native OpenTLS API
+//!
+//! `libopentls.so.0` and `include/opentls.h` (decisions.md §1.34,
+//! `docs/specs/opentls-ffi.md`): the `opentls` crate for other programming
+//! languages. Symbols are prefixed `otls_`; objects are opaque handles freed
+//! by their own `otls_*_free`; functions return an `otls_status` (0 = OK)
+//! with a per-thread last error; variable-length results come back as
+//! `otls_buffer` objects.
+//!
+//! ## Layout
+//!
+//! - [`ffi`], panic guard, pointer / length / C string checks, handles;
+//! - [`error`], status codes, last error, version;
+//! - [`buffer`], `otls_buffer`;
+//! - [`pki`], certificates, trust stores, identities;
+//! - [`config`], client and server configurations;
+//! - [`conn`], I/O-free connections;
+//! - [`info`], negotiated parameters (`otls_connection_info`);
+//! - [`stream`], blocking stream over a caller-owned file descriptor.
+//!
+//! ## `unsafe`
+//!
+//! Allowed in this crate only, with `compat-openssl` (CLAUDE.md §0.1,
+//! decisions.md §1.34): every entry point receives raw pointers. Access to
+//! caller memory goes through [`ffi`], which checks nullness and lengths
+//! (cap [`ffi::MAX_INPUT`]) and bounds C strings ([`ffi::MAX_CSTRING`]); one
+//! unsafe operation per block, each with a `// SAFETY:` comment. Every entry
+//! point is wrapped in `catch_unwind` (`ffi::call`, `ffi::guard`): no
+//! panic crosses the C boundary (checked by `scripts/check-ffi-guard.py`).
+//! No cryptographic, PKI or protocol logic: everything is `opentls`.
+//!
+//! Building the shared library: `scripts/build-opentls-ffi.sh`; C and
+//! Python tests: `scripts/opentls-ffi-tests.sh`.
+
+// The C ABI requires raw pointers (CLAUDE.md §0.1, decisions.md §1.34).
+#![allow(unsafe_code)]
+
+pub mod buffer;
+pub mod config;
+pub mod conn;
+pub mod error;
+pub mod ffi;
+pub mod info;
+pub mod pki;
+pub mod stream;

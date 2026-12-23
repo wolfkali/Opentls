@@ -401,8 +401,8 @@ Specified in `docs/specs/opentls-ffi.md`. Summary: `libopentls.so.0`,
 header `include/opentls.h`, prefix `otls_`, opaque handles with
 `otls_*_free`, `otls_status` return codes equal to `Error::code()`,
 `otls_last_error_message()` per thread, buffers passed as `(ptr, len)` and
-returned through caller-provided buffers with a size query (or
-`otls_buffer` objects freed by `otls_buffer_free`, wiped when they held a
-secret), no callbacks except the TLS transport and audit hook, panic guard
-and pointer / length validation on every entry point (CLAUDE.md §0.3).
+variable-length results returned as `otls_buffer` objects freed (and
+wiped) by `otls_buffer_free`, without size queries, no callbacks except
+the TLS transport and audit hook, panic guard and pointer / length
+validation on every entry point (CLAUDE.md §0.3).
 Python binding: `bindings/python/opentls` (`ctypes`, no dependency).

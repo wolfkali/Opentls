@@ -15,6 +15,10 @@
 # private libcrypto.so.4, not by openssl-libs.
 %global __provides_exclude_from ^%{privlibdir}/.*$
 %global __requires_exclude ^lib(crypto|ssl)\\.so\\.4.*$
+# The Python module of libopentls.so.0 lives in the private directory, not
+# in the interpreter's path: no byte-compilation, no automatic dependency.
+%global _python_bytecompile_extra 0
+%global __brp_python_bytecompile %{nil}
 
 Name:           opentls
 Version:        %{opentls_version}
@@ -27,23 +31,25 @@ ExclusiveArch:  x86_64
 OpenTLS is a modular Rust implementation of the cryptography, PKI, TLS and
 command-line functions of OpenSSL. This package ships the opentls command,
 and OpenSSL 4.0 compatible libcrypto.so.4 and libssl.so.4 in the private
-directory %{privlibdir}. The system OpenSSL is never replaced: no loader
+directory %{privlibdir}, plus libopentls.so.0, the C ABI of the native
+OpenTLS API, and its Python module (%{privlibdir}/python). The system OpenSSL is never replaced: no loader
 configuration is installed, and a program runs on OpenTLS only on request,
 through the opentls-run launcher.
 
 %package devel
 Summary:        Files for building programs against the OpenTLS libraries
 Requires:       %{name}%{?_isa} = %{version}-%{release}
-# OpenTLS ships no headers: it implements the OpenSSL 4.0 ABI, whose headers
-# come from the system OpenSSL development package.
+# The OpenSSL 4.0 ABI headers come from the system OpenSSL development
+# package; OpenTLS only ships opentls.h, the header of its native C ABI.
 Requires:       openssl-devel >= 1:4.0
 Requires:       pkgconfig
 
 %description devel
-pkg-config file (opentls.pc) and development symlinks libcrypto.so and
-libssl.so in %{privlibdir}, for programs linked with a RUNPATH on the
-OpenTLS libraries (pkg-config --cflags --libs opentls). Headers are the
-OpenSSL 4.0 headers of openssl-devel.
+pkg-config file (opentls.pc), development symlinks libcrypto.so,
+libssl.so and libopentls.so, and the opentls.h header of the native C ABI
+(%{privlibdir}/include) in %{privlibdir}, for programs linked with a RUNPATH on the
+OpenTLS libraries (pkg-config --cflags --libs opentls). Headers of the
+OpenSSL 4.0 ABI are those of openssl-devel.
 
 %prep
 cp -p %{stagedir}/LICENSE %{stagedir}/README.md %{stagedir}/packaging.md .
@@ -56,6 +62,10 @@ install -D -p -m 0755 %{stagedir}/opentls %{buildroot}%{_bindir}/opentls
 install -D -p -m 0755 %{stagedir}/opentls-run %{buildroot}%{_bindir}/opentls-run
 install -D -p -m 0755 %{stagedir}/libcrypto.so.4 %{buildroot}%{privlibdir}/libcrypto.so.4
 install -D -p -m 0755 %{stagedir}/libssl.so.4 %{buildroot}%{privlibdir}/libssl.so.4
+install -D -p -m 0755 %{stagedir}/libopentls.so.0 %{buildroot}%{privlibdir}/libopentls.so.0
+install -D -p -m 0644 %{stagedir}/opentls_python_init.py %{buildroot}%{privlibdir}/python/opentls/__init__.py
+install -D -p -m 0644 %{stagedir}/opentls.h %{buildroot}%{privlibdir}/include/opentls.h
+ln -s libopentls.so.0 %{buildroot}%{privlibdir}/libopentls.so
 ln -s libcrypto.so.4 %{buildroot}%{privlibdir}/libcrypto.so
 ln -s libssl.so.4 %{buildroot}%{privlibdir}/libssl.so
 install -D -p -m 0644 %{stagedir}/opentls.pc %{buildroot}%{_libdir}/pkgconfig/opentls.pc
@@ -77,10 +87,14 @@ exit 0
 %dir %{privlibdir}
 %{privlibdir}/libcrypto.so.4
 %{privlibdir}/libssl.so.4
+%{privlibdir}/libopentls.so.0
+%{privlibdir}/python
 
 %files devel
 %{privlibdir}/libcrypto.so
 %{privlibdir}/libssl.so
+%{privlibdir}/libopentls.so
+%{privlibdir}/include
 %{_libdir}/pkgconfig/opentls.pc
 
 %changelog

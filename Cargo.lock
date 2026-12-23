@@ -43,6 +43,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "opentls-ffi"
+version = "0.1.0"
+dependencies = [
+ "crypto-core",
+ "formats-store",
+ "opentls",
+ "pki-x509",
+]
+
+[[package]]
 name = "pki-x509"
 version = "0.1.0"
 dependencies = [

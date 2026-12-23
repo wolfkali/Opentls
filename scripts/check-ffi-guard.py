@@ -1,16 +1,24 @@
 #!/usr/bin/env python3
-"""Checks that every compat-openssl `pub (unsafe) extern "C" fn` (macros
-included) is entirely wrapped in `ffi::guard` (catch_unwind): no panic
-crosses the C boundary (CLAUDE.md §0.3, decisions.md §1.1,
-docs/specs/compat-openssl.md §2).
+"""Checks that every `pub (unsafe) extern "C" fn` of the two C ABIs
+(compat-openssl, opentls-ffi; macros included) is entirely wrapped in a
+panic guard (catch_unwind): no panic crosses the C boundary (CLAUDE.md
+§0.3, decisions.md §1.1, §1.34, docs/specs/compat-openssl.md §2,
+docs/specs/opentls-ffi.md §3).
 
 Accepted body: optional comments and `const` items (evaluated at compile
 time), then one call `ffi::guard(…)` / `crate::ffi::guard(…)` / `guard(…)`
-as the tail expression, with nothing after it. A guard call appearing only
-in a comment, after other statements, or followed by more code is
-rejected. Otherwise lists the functions and exits with 1.
+(opentls-ffi also `ffi::call(…)`, the status-returning guard) as the tail
+expression, with nothing after it. A guard call appearing only in a
+comment, after other statements, or followed by more code is rejected.
 
-Usage: scripts/check-ffi-guard.py [root, default crates/compat-openssl/src]
+For opentls-ffi, also checks that the exported functions and the
+functions declared in `crates/opentls-ffi/include/opentls.h` are the same
+set (hand-written header kept in step with the code).
+
+Lists the offending functions and exits with 1 on any failure.
+
+Usage: scripts/check-ffi-guard.py [root…]
+  (default: crates/compat-openssl/src and crates/opentls-ffi/src)
 """
 import glob
 import re
@@ -25,7 +33,7 @@ EXEMPT = {
 FN = re.compile(
     r'pub (?:unsafe )?extern "C" fn ([\w$]+)\s*(\((?:[^()]|\([^()]*\))*\))\s*(?:->\s*([^{]+?))?\s*\{'
 )
-GUARD = re.compile(r"(?:(?:crate::)?ffi::)?guard\s*\(")
+GUARD = re.compile(r"(?:(?:crate::)?ffi::)?(?:guard|call)\s*\(")
 CONST = re.compile(r"const\s+\w+\s*:")
 OPEN = {"(": ")", "[": "]", "{": "}"}
 
@@ -124,22 +132,58 @@ def process(path):
     return missing
 
 
-def main():
-    root = sys.argv[1] if len(sys.argv) > 1 else "crates/compat-openssl/src"
-    total = []
+HEADER = "crates/opentls-ffi/include/opentls.h"
+HEADER_FN = re.compile(r"\b(otls_\w+)\s*\(")
+# Entry points declared through a macro: `getter!(/// doc…\n otls_name, …)`.
+MACRO_FN = re.compile(r"\w+!\(\s*(?:///[^\n]*\n\s*)*(otls_\w+)\s*,")
+
+
+def header_functions(path):
+    """Functions declared in the C header `path` (comments removed)."""
+    src = open(path).read()
+    src = re.sub(r"/\*.*?\*/", " ", src, flags=re.S)
+    src = re.sub(r"//[^\n]*", " ", src)
+    return set(HEADER_FN.findall(src))
+
+
+def check_root(root):
+    """Guard check of one crate; returns (failures, exported names)."""
+    failures = []
+    names = set()
     count = 0
     for f in sorted(glob.glob(f"{root}/**/*.rs", recursive=True)):
-        count += len(FN.findall(open(f).read()))
+        src = open(f).read()
+        found = FN.findall(src)
+        count += len(found)
+        names.update(n for n, _, _ in found if not n.startswith("$"))
+        names.update(MACRO_FN.findall(src))
         for name in process(f):
-            total.append(f"{f}: {name}")
-    for t in total:
-        print(t)
-    if total:
-        print(f"{len(total)} of {count} entry point(s) not wrapped in ffi::guard (catch_unwind)",
-              file=sys.stderr)
-        sys.exit(1)
+            failures.append(f"{f}: {name} not wrapped in a panic guard (catch_unwind)")
     if count == 0:
-        print(f"no extern \"C\" entry point found under {root}", file=sys.stderr)
+        failures.append(f"no extern \"C\" entry point found under {root}")
+    return failures, names
+
+
+def main():
+    roots = sys.argv[1:] or ["crates/compat-openssl/src", "crates/opentls-ffi/src"]
+    failures = []
+    for root in roots:
+        f, names = check_root(root)
+        failures += f
+        if "opentls-ffi" in root:
+            exported = {n for n in names if n.startswith("otls_")}
+            declared = header_functions(HEADER)
+            for n in sorted(exported - declared):
+                failures.append(f"{HEADER}: exported function {n} not declared")
+            for n in sorted(declared - exported):
+                failures.append(f"{HEADER}: declared function {n} not exported")
+            if names != exported:
+                for n in sorted(names - exported):
+                    failures.append(f"{root}: entry point {n} lacks the otls_ prefix")
+    for t in failures:
+        print(t)
+    if failures:
+        print(f"{len(failures)} C boundary check failure(s)", file=sys.stderr)
         sys.exit(1)
 
 

@@ -7,10 +7,12 @@
 #   target/packages/opentls_<version>_amd64.deb                   main package
 #   target/packages/opentls-dev_<version>_amd64.deb               option B
 #
-# Layout: /usr/bin/opentls, /usr/bin/opentls-run, libcrypto.so.4 and
-# libssl.so.4 in the private directory /usr/lib64/opentls (Debian:
-# /usr/lib/x86_64-linux-gnu/opentls); development symlinks and opentls.pc in
-# the -devel / -dev package. No ld.so.conf.d entry, no ldconfig call.
+# Layout: /usr/bin/opentls, /usr/bin/opentls-run, libcrypto.so.4,
+# libssl.so.4, libopentls.so.0 (C ABI of the native API, decisions.md §1.34)
+# and its Python module python/opentls/ in the private directory
+# /usr/lib64/opentls (Debian: /usr/lib/x86_64-linux-gnu/opentls);
+# development symlinks, include/opentls.h and opentls.pc in the -devel / -dev
+# package. No ld.so.conf.d entry, no ldconfig call.
 #
 # Tools: rpmbuild and dpkg-deb (no network, no fakeroot: dpkg-deb
 # --root-owner-group). SOURCE_DATE_EPOCH (default: last commit date) fixes
@@ -53,7 +55,7 @@ if [ "$build" = 1 ]; then
     scripts/build-release.sh
 fi
 artefacts="${CARGO_TARGET_DIR:-target/reproducible}/opentls"
-for f in opentls libcrypto.so.4 libssl.so.4; do
+for f in opentls libcrypto.so.4 libssl.so.4 libopentls.so.0 include/opentls.h; do
     if [ ! -f "$artefacts/$f" ]; then
         echo "error: $artefacts/$f missing (run scripts/build-release.sh)" >&2
         exit 1
@@ -73,7 +75,10 @@ stage_common() { # $1 = directory, $2 = private library directory
     install -p -m 0755 "$artefacts/opentls" "$d/opentls"
     install -p -m 0755 "$artefacts/libcrypto.so.4" "$d/libcrypto.so.4"
     install -p -m 0755 "$artefacts/libssl.so.4" "$d/libssl.so.4"
-    strip --strip-unneeded "$d/opentls" "$d/libcrypto.so.4" "$d/libssl.so.4"
+    install -p -m 0755 "$artefacts/libopentls.so.0" "$d/libopentls.so.0"
+    install -p -m 0644 "$artefacts/include/opentls.h" "$d/opentls.h"
+    install -p -m 0644 bindings/python/opentls/__init__.py "$d/opentls_python_init.py"
+    strip --strip-unneeded "$d/opentls" "$d/libcrypto.so.4" "$d/libssl.so.4" "$d/libopentls.so.0"
     sed "s|@PRIVLIBDIR@|$privlibdir|g" packaging/opentls-run.in > "$d/opentls-run"
     chmod 0755 "$d/opentls-run"
     sed -e "s|@PRIVLIBDIR@|$privlibdir|g" -e "s|@VERSION@|$version|g" \
@@ -109,7 +114,7 @@ if [ "$want_deb" = 1 ]; then
     stage_common "$stage" "$privlibdir"
 
     # Minimum glibc: highest GLIBC_x.y symbol version needed by the binaries.
-    glibc=$(objdump -T "$stage/opentls" "$stage/libcrypto.so.4" "$stage/libssl.so.4" \
+    glibc=$(objdump -T "$stage/opentls" "$stage/libcrypto.so.4" "$stage/libssl.so.4" "$stage/libopentls.so.0" \
         | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -u -V | tail -n 1)
     depends="libc6 (>= $glibc), libgcc-s1"
 
@@ -148,6 +153,8 @@ if [ "$want_deb" = 1 ]; then
     install -D -p -m 0755 "$stage/opentls-run" "$r/usr/bin/opentls-run"
     install -D -p -m 0644 "$stage/libcrypto.so.4" "$r$privlibdir/libcrypto.so.4"
     install -D -p -m 0644 "$stage/libssl.so.4" "$r$privlibdir/libssl.so.4"
+    install -D -p -m 0644 "$stage/libopentls.so.0" "$r$privlibdir/libopentls.so.0"
+    install -D -p -m 0644 "$stage/opentls_python_init.py" "$r$privlibdir/python/opentls/__init__.py"
     doc_files "$r" opentls
     install -D -p -m 0755 packaging/deb/postinst "$r/DEBIAN/postinst"
     install -D -p -m 0755 packaging/deb/prerm "$r/DEBIAN/prerm"
@@ -158,6 +165,8 @@ if [ "$want_deb" = 1 ]; then
     mkdir -p "$r$privlibdir"
     ln -s libcrypto.so.4 "$r$privlibdir/libcrypto.so"
     ln -s libssl.so.4 "$r$privlibdir/libssl.so"
+    ln -s libopentls.so.0 "$r$privlibdir/libopentls.so"
+    install -D -p -m 0644 "$stage/opentls.h" "$r$privlibdir/include/opentls.h"
     install -D -p -m 0644 "$stage/opentls.pc" "$r/usr/lib/x86_64-linux-gnu/pkgconfig/opentls.pc"
     doc_files "$r" opentls-dev
     finish_deb "$r" packaging/deb/control-dev.in "opentls-dev_${version}_amd64.deb"
