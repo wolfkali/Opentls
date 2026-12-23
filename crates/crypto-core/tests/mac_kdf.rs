@@ -264,3 +264,60 @@ fn pbkdf2_matches_openssl() {
         );
     }
 }
+
+/// Reference PBKDF2 straight from RFC 8018 §5.2 over the public HMAC API.
+fn pbkdf2_reference(alg: DigestAlgorithm, pass: &[u8], salt: &[u8], iter: u64, out: &mut [u8]) {
+    let h_len = alg.output_len();
+    for (i, chunk) in out.chunks_mut(h_len).enumerate() {
+        let mut mac = HmacAny::new(alg, pass).unwrap();
+        mac.update(salt);
+        mac.update(&(i as u32 + 1).to_be_bytes());
+        let mut u = vec![0u8; h_len];
+        mac.finalize_into(&mut u).unwrap();
+        let mut t = u.clone();
+        for _ in 1..iter {
+            let mut mac = HmacAny::new(alg, pass).unwrap();
+            mac.update(&u);
+            mac.finalize_into(&mut u).unwrap();
+            t.iter_mut().zip(&u).for_each(|(a, b)| *a ^= b);
+        }
+        chunk.copy_from_slice(&t[..chunk.len()]);
+    }
+}
+
+/// The dedicated SHA-2 loops (precomputed pad states, two compressions per
+/// iteration) agree with a plain RFC 8018 implementation for key lengths
+/// around the block size, multi-block and truncated outputs.
+#[test]
+fn pbkdf2_fast_path_matches_generic_hmac() {
+    let algs = [
+        DigestAlgorithm::Sha256,
+        DigestAlgorithm::Sha384,
+        DigestAlgorithm::Sha512,
+        DigestAlgorithm::Sha3_256,
+    ];
+    for (a, alg) in algs.into_iter().enumerate() {
+        for (k, plen) in [0usize, 1, 32, 63, 64, 65, 127, 128, 129, 300]
+            .into_iter()
+            .enumerate()
+        {
+            for iter in [1u64, 2, 3, 17] {
+                for out_len in [1usize, 32, 48, 64, 65, 129] {
+                    let seed = (a * 1000 + k * 10) as u64 + iter;
+                    let pass = test_bytes(plen, seed);
+                    let salt = test_bytes(k * 7, seed + 1);
+                    let mut ours = vec![0u8; out_len];
+                    let mut reference = vec![0u8; out_len];
+                    pbkdf2_hmac(alg, &pass, &salt, iter, &mut ours).unwrap();
+                    pbkdf2_reference(alg, &pass, &salt, iter, &mut reference);
+                    assert_eq!(
+                        ours,
+                        reference,
+                        "{} plen={plen} it={iter} out={out_len}",
+                        alg.name()
+                    );
+                }
+            }
+        }
+    }
+}
