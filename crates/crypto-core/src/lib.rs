@@ -65,6 +65,8 @@ mod error;
 pub mod hpke;
 pub mod kdf;
 pub mod mac;
+#[cfg(test)]
+mod mathref_dump;
 pub mod paseto;
 pub mod policy;
 pub mod pqc;

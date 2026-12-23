@@ -175,7 +175,7 @@ pub(crate) const ZETAS: [i16; 128] = {
 
 /// `ζ^(2·BitRev7(i) + 1)·2¹⁶ mod q` (base product, Montgomery form).
 #[allow(clippy::indexing_slicing)]
-const GAMMAS: [i16; 128] = {
+pub(crate) const GAMMAS: [i16; 128] = {
     let mut g = [0i16; 128];
     let mut i = 0;
     while i < 128 {

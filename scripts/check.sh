@@ -8,19 +8,22 @@
 #   --ct-audit     constant-time audit (scripts/ct-audit.sh, decisions.md §1.1;
 #                  needs a quiet machine, a lone "PROBABLE LEAK" is re-run);
 #   --math         full-domain mathematical proofs (scripts/verify-math.sh);
+#   --mathref      independent Python reference: parameters and cross-checks
+#                  (scripts/verify-mathref.sh, about 1.5 min + build);
 #   --all          all of the above.
-# Usage: scripts/check.sh [--fuzz-smoke] [--ct-audit] [--math] [--all]
+# Usage: scripts/check.sh [--fuzz-smoke] [--ct-audit] [--math] [--mathref] [--all]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-fuzz_smoke=0 ct_audit=0 math=0
+fuzz_smoke=0 ct_audit=0 math=0 mathref=0
 for arg in "$@"; do
     case $arg in
         --fuzz-smoke) fuzz_smoke=1 ;;
         --ct-audit) ct_audit=1 ;;
         --math) math=1 ;;
-        --all) fuzz_smoke=1 ct_audit=1 math=1 ;;
-        -h | --help) sed -n '2,12p' "$0"; exit 0 ;;
+        --mathref) mathref=1 ;;
+        --all) fuzz_smoke=1 ct_audit=1 math=1 mathref=1 ;;
+        -h | --help) sed -n '2,14p' "$0"; exit 0 ;;
         *) echo "check.sh: unknown option '$arg'" >&2; exit 2 ;;
     esac
 done
@@ -73,6 +76,9 @@ fi
 # Opt-in heavy steps.
 if ((math)); then
     scripts/verify-math.sh
+fi
+if ((mathref)); then
+    scripts/verify-mathref.sh
 fi
 if ((ct_audit)); then
     scripts/ct-audit.sh

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Independent mathematical reference (tools/mathref/, docs/specs/mathref.md):
+# pure Python 3 (standard library only, written from the standards, not
+# from the Rust code) that
+#   1. validates itself against the published vectors of the repository
+#      (NIST ACVP samples, Wycheproof, RFC 7748 / 8032);
+#   2. checks the mathematical parameters (primality, curve equations,
+#      orders and cofactors, roots of unity, field polynomials) and compares
+#      the OpenTLS constant tables with their recomputed definition;
+#   3. cross-checks OpenTLS outputs (examples/mathref_oracle, public
+#      crypto-core API) against the reference on pseudo-random inputs.
+# This is an independent cross-check, not a formal proof.
+#
+# Usage: scripts/verify-mathref.sh [run.py options], e.g. --n-fast 50
+#        --n-pqc 6 --quick (faster), --seed X, --only ML-DSA, -v.
+# Non-zero exit code on failure.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
+cargo build -q --release -p crypto-core --example mathref_oracle
+dump=$(mktemp)
+trap 'rm -f "$dump"' EXIT
+# Internal constant tables (ignored test, not part of the public API).
+cargo test -q --release -p crypto-core --lib mathref_dump -- --ignored --nocapture > "$dump"
+grep -q '^MATHREF ' "$dump" || { echo "mathref: empty table dump" >&2; exit 1; }
+
+exec python3 -I tools/mathref/run.py \
+    --oracle target/release/examples/mathref_oracle --dump "$dump" "$@"

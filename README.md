@@ -126,7 +126,7 @@ What is **active at run time** in production builds versus **only in tests/CI**:
 
 | At run time (default) | Only in tests / CI |
 | :--- | :--- |
-| Known-answer self-test of each algorithm family before first use, permanent error state on failure | Mathematical proofs (`scripts/verify-math.sh`) |
+| Known-answer self-test of each algorithm family before first use, permanent error state on failure | Mathematical proofs (`scripts/verify-math.sh`), independent Python reference (`scripts/verify-mathref.sh`) |
 | Signature verified before release: Ed25519, Ed448, deterministic (RFC 6979) ECDSA | Constant-time audit, dudect (`scripts/ct-audit.sh`) |
 | RSA: private result re-checked with the public exponent, plus blinding | Fuzzing (`scripts/fuzz.sh`) |
 | EC: points from secret scalar multiplications checked on the curve | Miri on `arch/` and `sys/` |
@@ -258,6 +258,7 @@ Everything runs from the repository root. Durations were measured on the machine
 | `cargo test -p opentls` | native Rust API: loopback client ↔ server (I/O-free, TCP, async), failures by category, resumption, 0-RTT, ECH, interop with `openssl s_server` / `s_client`; `cargo run -p opentls --example server` / `--example client` run against each other | `openssl` 4.0 for interop (skipped otherwise) | ~5 s |
 | `cargo test -p crypto-core --test wycheproof --test acvp` and `cargo test -p formats-store --test wycheproof` | vendored Project Wycheproof vectors (AEADs, AES-KW/KWP, HKDF, HMAC, ECDH, X25519/X448, EdDSA, RSA, ECDSA DER, ML-KEM, ML-DSA) and NIST ACVP samples (SHA-2/3, SHAKE, HMAC, HKDF, AES-GCM/-SIV); refused parameters asserted as refused | — | ~10 s (release) |
 | `scripts/verify-math.sh` | mathematical proofs, including the full-domain ones (2³² and 3 × 2³²) ignored by default | — | 21 s + build |
+| `scripts/verify-mathref.sh` | independent pure-Python reference written from the standards ([`docs/specs/mathref.md`](docs/specs/mathref.md)): validated first against the ACVP / Wycheproof / RFC vectors, then parameter checks (primality, curve orders and cofactors, roots of unity, field polynomials, OpenTLS constant tables recomputed) and cross-checks of OpenTLS outputs on pseudo-random inputs (14 300 checks); a cross-check, not a formal proof | Python 3 | ~1.5 min + build |
 | `scripts/ct-audit.sh [section]` | constant-time audit (dudect): harness controls, internal ML-KEM / ML-DSA / RSA-OAEP probes, 25 API sections | quiet machine (load < 1.5) | 35 s + build |
 | `python3 -I scripts/bench_vs_openssl.py [filter]` | performance against `openssl speed` | `openssl` 4.0 | ~4 min |
 | `scripts/bench-e2e.sh [--profile]` | end-to-end TLS through nginx, server on OpenTLS vs on the system OpenSSL (clients always on OpenSSL): full and resumed handshakes per second, bulk throughput per AEAD, key exchange groups, server CPU and kernel share; `--profile` adds `perf` profiles | `NGINX_BIN`, `ab`, `curl`, `openssl` 4.0; `perf` for `--profile`; quiet machine | ~10 min + build |
@@ -277,7 +278,7 @@ Everything runs from the repository root. Durations were measured on the machine
 # Everything a pull request must pass (fmt, clippy, ffi guard, docs, tests debug + release,
 # fuzz build check, Miri, cli-diff, compat-openssl-diff, libssl-interop):
 scripts/check.sh
-scripts/check.sh --math --ct-audit --fuzz-smoke     # or: scripts/check.sh --all
+scripts/check.sh --math --mathref --ct-audit --fuzz-smoke   # or: scripts/check.sh --all
 
 # Static checks only
 cargo fmt --all -- --check
