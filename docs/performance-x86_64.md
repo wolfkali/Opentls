@@ -1381,3 +1381,17 @@ the locked allocation of its 32-byte result (`SecretBytes`: `mmap` +
 | ML-DSA key generation | 0.60 – 0.88 | sign + verify consistency test (FIPS 140-3 IG 10.3.A) kept; signing and verification 6 to 12 times faster than OpenSSL |
 | SecP256r1MLKEM768 encapsulation | 0.84 | latency of the P-256 product (`ecp_nistz256` organisation), frozen |
 | X25519 (1.4 – 1.5), X25519MLKEM768 (1.6 – 1.8), ML-KEM (2.3 – 2.6), ML-DSA signature/verification, SLH-DSA, SHA3-256 (1.44 – 1.49), SHA-256 (1.03 – 1.08), RSA (signature 1.02 – 1.19, verification 1.9 – 2.2) | 1.02 – 12 | already faster than OpenSSL |
+
+## Wave 1 — official figures (2026-12-23, quiet machine)
+
+Measured by the coordinator after merging O1 and O2, load < 1, with `python3 -I scripts/bench_vs_openssl.py` against OpenSSL 4.0.4 (same environment as above). They supersede the provisional figures of the two previous sections. `scripts/ct-audit.sh` was run twice: every section below 4.5 except Argon2id (data-dependent by design).
+
+| algorithm | operation | unit | OpenTLS | OpenSSL (accelerated) | ratio | OpenSSL (unaccelerated) | ratio |
+|---|---|---|---:|---:|---:|---:|---:|
+| p256 | ecdsa-sign | op/s | 57 409 | 58 013 | 0.99 | 51 496 | 1.11 |
+| p256 | ecdsa-verify | op/s | 21 237 | 18 774 | 1.13 | 17 508 | 1.21 |
+| p256 | ecdh | op/s | 16 576 | 24 297 | 0.68 | 22 248 | 0.75 |
+| ed448 | sign | op/s | 5 392 | 5 647 | 0.95 | 5 345 | 1.01 |
+| ed448 | verify | op/s | 4 839 | 5 774 | 0.84 | 5 516 | 0.88 |
+| x448 | derive | op/s | 5 971 | 6 051 | 0.99 | 5 493 | 1.09 |
+| pbkdf2-sha256 | derive | op/s | 17.8 | 11.4 | 1.56 | 3.9 | 4.55 |

@@ -156,14 +156,14 @@ Columns:
 | **SHA3-256/384/512, SHAKE128/256** | FIPS 202 vectors; differential vs `openssl dgst` and Go | 1.24 | SHA3: **1.37 – 1.38** |
 | **HMAC** (SHA-2) | RFC 4231 vectors; differential vs `openssl mac` and Go | 2.58 | HMAC-SHA-256 **0.94 – 1.03** |
 | **HKDF**, TLS 1.2 PRF | RFC 5869 vectors; differential vs `openssl kdf` and Go | 1.36 (PRF not audited) | no `openssl speed` equivalent |
-| **PBKDF2-HMAC** (SHA-256+) | known values; differential vs `openssl kdf` and Go | 0.78 | **0.64 – 0.71** (slower) |
+| **PBKDF2-HMAC** (SHA-256+) | known values; differential vs `openssl kdf` and Go | 0.78 | **1.56** (wave 1: dedicated two-compression loop) |
 | **Argon2id / d / i** | RFC 9106 vectors; differential vs `openssl kdf` | Argon2i 1.31; Argon2id/d **data-dependent by design** (RFC 9106 §3.4) | Argon2id 64 MiB, t=3: **1.42 – 1.43** |
 | **DRBG** (CTR / HMAC / Hash) | NIST CAVP 14.3 vectors (`tests/data/drbg_cavp.txt`); fork safety | not audited | not measured |
-| **P-256** ECDH / ECDSA | **Proofs**: field arithmetic vs exact integers, primality of p and n, curve parameters; RFC 6979 signatures byte-identical to OpenSSL; Go oracle with invalid points | 1.66 | sign **0.74**, verify **0.88 – 0.95**, ECDH **0.63 – 0.65** (slower: OpenSSL has dedicated `ecp_nistz256` assembly) |
+| **P-256** ECDH / ECDSA | **Proofs**: field arithmetic vs exact integers, primality of p and n, curve parameters; RFC 6979 signatures byte-identical to OpenSSL; Go oracle with invalid points | 1.66 | sign **0.99**, verify **1.13**, ECDH **0.68** (ECDH slower: OpenSSL has dedicated `ecp_nistz256` assembly and incomplete formulas; OpenTLS keeps complete formulas, §1.7) |
 | **P-384** ECDH / ECDSA | same as P-256 | 2.22 | sign **2.39 – 2.44**, verify **1.53**, ECDH **1.07 – 1.09** |
 | **X25519** | **Proofs**: limb bounds (no overflow in any composition), exact-integer checks, curve parameters; RFC 7748 vectors; Go oracle with low-order points | 1.68 | **1.46 – 1.47** |
 | **Ed25519** | same proofs; RFC 8032 vectors, signatures byte-identical to OpenSSL; Go oracle | 1.74 (verify: public data) | sign **0.95 – 1.01** (includes verify-after-sign), verify **3.11 – 3.19** |
-| **X448 / Ed448** | **Proofs**: field limb bounds, exact integers, Edwards448 parameters; RFC 7748 / 8032 vectors; differential vs OpenSSL | 2.15 / 2.20 | X448 **1.01 – 1.03**; Ed448 sign **0.74 – 0.75**, verify **0.86 – 0.89** |
+| **X448 / Ed448** | **Proofs**: field limb bounds, exact integers, Edwards448 parameters; RFC 7748 / 8032 vectors; differential vs OpenSSL | 2.15 / 2.20 | X448 **1.01 – 1.03**; Ed448 sign **0.95**, verify **0.84** |
 | **RSA 2048–4096** (PSS, OAEP, PKCS#1 v1.5 signatures) | keys pass `openssl pkey -check`; signatures byte-identical; PSS / OAEP cross-verified; Go oracle | PSS 1.38, v1.5 sign 1.44, **OAEP decryption ≤ 2.81** (failure causes, plaintext and its length, after the 2026-12-22 fix; see note 4) | 2048: sign **1.06**, verify **1.77 – 1.89**; 4096: sign **1.09 – 1.10**, verify **2.24 – 2.27** |
 | **Bignum** (behind `BN_*`) | Montgomery arithmetic checked on generic odd moduli | 1.63 | not measured |
 | **ML-KEM-512/768/1024** | **Proofs**: Barrett (all 2¹⁶ inputs), `fqmul` on the **full 2³² domain**, Compress/Decompress exhaustive, NTT bounds and equality with the FIPS 203 definition; byte-identical to OpenSSL; Go oracle | 2.78 (9 internal probes), decapsulation 1.18 | ML-KEM-768: keygen **1.33**, encaps **2.52 – 2.57**, decaps **2.44 – 2.66** |
