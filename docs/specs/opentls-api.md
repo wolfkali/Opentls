@@ -119,6 +119,26 @@ reason (`tls_proto::CertificateError`: `UnknownIssuer`, `Expired`,
 verifiers, alerts chosen by the peer) are categorised by alert, never by
 message text.
 
+### 3.4 Raw public keys (RFC 7250)
+
+Promoted under §1.31 because OpenSSL has the same feature (decisions.md
+§1.30 note). TLS 1.3 only. `RawPublicKey` (canonical DER
+`SubjectPublicKeyInfo`: `from_der`, `from_pem`, `der`, `to_pem`);
+key-only identities `Identity::from_key_pem` / `from_key_pkcs8_der`,
+`Identity::raw_public_key`, `Identity::has_certificate`. Client:
+`ClientConfigBuilder::trusted_raw_public_keys` (alone: only these keys are
+accepted and no anchors are needed; with anchors: raw key preferred, X.509
+chain still verified as usual); a key-only `client_identity` is presented
+as a raw key. Server: `ServerConfig::builder_raw_public_key(identity)`
+(key-only identity, or a certified one whose chain still serves clients
+that do not accept raw keys; `ServerConfig::builder` refuses a key-only
+identity), `ClientAuth::RequiredRawPublicKeys` / `OptionalRawPublicKeys`.
+Connections: `peer_raw_public_key`, `server_certificate_type`,
+`client_certificate_type` (`CertificateType::{X509, RawPublicKey}`,
+non-exhaustive). Refusal: `CertificateError::UntrustedRawPublicKey`. A raw
+key carries no name: it is trusted for any server name. Validation:
+`tests/raw_public_keys.rs`.
+
 ## 4. Not exposed yet (existing in the core)
 
 Kept out of the first version to stay small; each can be added without a
@@ -133,7 +153,7 @@ trust store loader does not exist in the core; the C ABI's default paths are
 ## 5. Promotion of features that need a new API
 
 As decided in §1.31: a feature that needs a new API (Exported
-Authenticators RFC 9261, Raw Public Keys RFC 7250, certificate compression
+Authenticators RFC 9261, Raw Public Keys RFC 7250 (done, §3.4), certificate compression
 RFC 8879, Delegated Credentials RFC 9345, LMS / XMSS, DANE / TLSA without I/O,
 Certificate Transparency, batch APIs, named validation profiles) is promoted
 by its own entry in `decisions.md`, implemented in the core crate that owns

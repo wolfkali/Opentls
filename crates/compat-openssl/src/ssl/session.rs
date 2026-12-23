@@ -42,6 +42,8 @@ pub struct SslSession {
     psk: Mutex<PskParts>,
     /// Identifier, dates, `sid_ctx`, server state (`session_v1.rs`).
     pub(crate) v1: super::session_v1::SessionV1,
+    /// Peer raw public key (RFC 7250, `SSL_SESSION_get0_peer_rpk`).
+    pub(crate) peer_rpk: super::conn::SessionRpk,
     /// `max_fragment_length` code negotiated by the connection that made
     /// the session (0: none; `SSL_SESSION_get_max_fragment_length`).
     pub(crate) max_fragment_len: core::sync::atomic::AtomicU8,
@@ -120,6 +122,7 @@ pub(crate) fn new_session(
         verify_result,
         not_resumable: AtomicBool::new(false),
         psk: Mutex::new(PskParts::default()),
+        peer_rpk: super::conn::SessionRpk::default(),
         max_fragment_len: core::sync::atomic::AtomicU8::new(0),
     });
     // SAFETY: fresh session; application `new_func` callbacks.

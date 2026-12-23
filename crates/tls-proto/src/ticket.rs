@@ -804,6 +804,9 @@ pub struct StoredSession {
     pub(crate) alpn: Option<Vec<u8>>,
     /// Server certificates (DER, end entity first).
     pub(crate) peer_certs: Vec<Vec<u8>>,
+    /// Server raw public key (RFC 7250), kept in memory only (not in the
+    /// DER session format).
+    pub(crate) peer_rpk: Option<Vec<u8>>,
     /// Early data allowed by the ticket (0: no 0-RTT;
     /// `0xffff_ffff` in QUIC, RFC 9001 §4.6.1).
     pub(crate) max_early_data: u32,
@@ -827,6 +830,12 @@ impl core::fmt::Debug for StoredSession {
 }
 
 impl StoredSession {
+    /// The server's raw public key (RFC 7250) of the original session.
+    #[must_use]
+    pub fn peer_raw_public_key(&self) -> Option<&[u8]> {
+        self.peer_rpk.as_deref()
+    }
+
     /// Does the session carry a ticket (otherwise a TLS 1.2 session
     /// identifier, RFC 5246 §7.4.1.2)?
     #[must_use]
@@ -857,6 +866,7 @@ impl StoredSession {
             server_name: self.server_name.clone(),
             alpn: self.alpn.clone(),
             peer_certs: self.peer_certs.clone(),
+            peer_rpk: self.peer_rpk.clone(),
             max_early_data: self.max_early_data,
             quic_params: self.quic_params.clone(),
             trust_generation: self.trust_generation,
@@ -1092,6 +1102,7 @@ mod tests {
             server_name: "a".to_owned(),
             alpn: None,
             peer_certs: Vec::new(),
+            peer_rpk: None,
             max_early_data: 0,
             quic_params: None,
             trust_generation: 0,

@@ -346,7 +346,41 @@ fn verify_cert_sig(
             "unsupported certificate public key",
         )
     })?;
-    if !matches(scheme, &key) {
+    verify_key_sig(&key, scheme, message, signature, matches)
+}
+
+/// Verifies a TLS 1.3 `CertificateVerify` signature with the raw public
+/// key `spki` (DER `SubjectPublicKeyInfo`, RFC 7250).
+///
+/// # Errors
+///
+/// `bad_certificate` for an unreadable key, `illegal_parameter` if the
+/// scheme does not suit the key, `decrypt_error` if the signature is wrong.
+pub fn verify_with_raw_public_key(
+    spki: &[u8],
+    scheme: SignatureScheme,
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), Error> {
+    let key = crate::rpk::parse_raw_public_key(spki)?;
+    verify_key_sig(
+        &key,
+        scheme,
+        message,
+        signature,
+        SignatureScheme::matches_key,
+    )
+}
+
+/// Signature check with `key`, under the matching rule `matches`.
+fn verify_key_sig(
+    key: &PublicKey,
+    scheme: SignatureScheme,
+    message: &[u8],
+    signature: &[u8],
+    matches: fn(SignatureScheme, &PublicKey) -> bool,
+) -> Result<(), Error> {
+    if !matches(scheme, key) {
         return Err(Error::illegal("signature scheme incompatible with the key"));
     }
     key.verify(&scheme.algorithm(), message, signature)

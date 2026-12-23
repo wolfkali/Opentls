@@ -16,6 +16,9 @@
 //!   `openssl ech`;
 //! - TLS 1.3 external PSK in both directions (OpenTLS client ↔
 //!   `s_server -psk -nocert`, `s_client -psk` ↔ OpenTLS server);
+//! - raw public keys (RFC 7250) in both directions, server and client keys
+//!   (`s_server` / `s_client -enable_server_rpk -enable_client_rpk`,
+//!   `-expected-rpks`);
 //! - hardened DTLS 1.2 over UDP in both directions (OpenTLS client ↔
 //!   `s_server -dtls1_2 -listen`, `s_client -dtls1_2` ↔ OpenTLS server),
 //!   with a *cookie*;
@@ -1546,6 +1549,129 @@ fn must_staple_with_openssl() {
             "{version}: {e:?}"
         );
     }
+}
+
+/// Raw public keys (RFC 7250) in both directions: OpenTLS client ↔
+/// `s_server -enable_server_rpk -enable_client_rpk` (the server's key is
+/// its certificate's), `s_client -enable_server_rpk -expected-rpks
+/// -enable_client_rpk` ↔ OpenTLS server holding a key alone and requiring
+/// the client's raw key.
+#[test]
+fn raw_public_keys_with_openssl() {
+    use tls_proto::rpk::CertificateType::RawPublicKey;
+    use tls_proto::sign::{CertifiedKey, LocalSigningKey};
+    use tls_proto::verify::RawPublicKeyVerifier;
+    if !have_openssl() {
+        eprintln!("openssl 4.x absent: test skipped");
+        return;
+    }
+    let ca = Ca::new("Interop CA");
+    let dir = TempDir::new("rpk");
+    let (x, k) = ca.issue(
+        Kind::Ed25519,
+        &format!("DNS:{HOST}"),
+        "serverAuth",
+        (-60, 86_400),
+    );
+    let (cert, key) = (dir.path("srv.pem"), dir.path("srv.key"));
+    std::fs::write(&cert, x.to_pem().unwrap()).unwrap();
+    std::fs::write(&key, k.to_pem().unwrap().expose_secret()).unwrap();
+    let server_spki = k.public_key().to_der().unwrap();
+    let (cx, ck) = ca.issue(
+        Kind::P256,
+        "DNS:client.example",
+        "clientAuth",
+        (-60, 86_400),
+    );
+    let client_spki = ck.public_key().to_der().unwrap();
+    let (ccert, ckey) = (dir.path("cli.pem"), dir.path("cli.key"));
+    std::fs::write(&ccert, cx.to_pem().unwrap()).unwrap();
+    std::fs::write(&ckey, ck.to_pem().unwrap().expose_secret()).unwrap();
+    let client_key = Arc::new(
+        CertifiedKey::raw_public_key(Arc::new(LocalSigningKey::new(ck).unwrap())).unwrap(),
+    );
+
+    // OpenTLS client ↔ s_server.
+    let (_p, port) = s_server(
+        &cert,
+        &key,
+        &["-enable_server_rpk", "-enable_client_rpk", "-verify", "1"],
+    );
+    let config = ClientConfig::new(Arc::new(
+        RawPublicKeyVerifier::new(&[&server_spki]).unwrap(),
+    ))
+    .with_server_certificate_types(&[RawPublicKey])
+    .unwrap()
+    .with_client_certificate_types(&[RawPublicKey])
+    .unwrap()
+    .with_client_auth(Arc::clone(&client_key));
+    let (c, page) = get_status(config, port);
+    assert!(page.starts_with("HTTP/1.0 200 ok"), "{page}");
+    assert_eq!(c.peer_raw_public_key(), Some(server_spki.as_slice()));
+    assert_eq!(c.client_certificate_type(), RawPublicKey);
+
+    // s_client ↔ OpenTLS server (key alone), client raw key required.
+    let srv_key =
+        Arc::new(CertifiedKey::raw_public_key(Arc::new(LocalSigningKey::new(k).unwrap())).unwrap());
+    let config = Arc::new(
+        ServerConfig::new(Arc::new(SingleCert(srv_key)))
+            .with_server_certificate_types(&[RawPublicKey])
+            .unwrap()
+            .with_client_auth(Arc::new(
+                RawPublicKeyVerifier::new(&[&client_spki]).unwrap(),
+            ))
+            .with_client_certificate_types(&[RawPublicKey])
+            .unwrap(),
+    );
+    let pub_pem = dir.path("srv.pub");
+    std::fs::write(
+        &pub_pem,
+        formats_store::key::PublicKey::from_der(&server_spki)
+            .unwrap()
+            .to_pem()
+            .unwrap(),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut s = ServerConnection::new(config);
+        let r = handshake(&mut s, &mut sock);
+        let peer = s.peer_raw_public_key().map(<[u8]>::to_vec);
+        if r.is_ok() {
+            s.send(b"pong\n").unwrap();
+            s.close().unwrap();
+            flush(&mut s, &mut sock);
+        }
+        (r, peer)
+    });
+    let out = Command::new("openssl")
+        .args(["s_client", "-tls1_3", "-verify_return_error"])
+        .args(["-enable_server_rpk", "-enable_client_rpk"])
+        .arg("-expected-rpks")
+        .arg(&pub_pem)
+        .arg("-cert")
+        .arg(&ccert)
+        .arg("-key")
+        .arg(&ckey)
+        .arg("-connect")
+        .arg(format!("127.0.0.1:{port}"))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (r, peer) = server.join().unwrap();
+    r.unwrap();
+    assert_eq!(peer.as_deref(), Some(client_spki.as_slice()));
+    assert!(
+        out.contains("Server-to-client raw public key negotiated"),
+        "{out}"
+    );
+    assert!(out.contains("Verification: OK"), "{out}");
 }
 
 /// `max_fragment_length` (RFC 6066 §4) both ways: OpenTLS client asking

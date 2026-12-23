@@ -622,6 +622,12 @@ impl ClientConnection {
     /// Expected deferred operation.
     fn pending_op(&self) -> Option<PendingOperation<'_>> {
         match &self.state {
+            State::VerifyingCert(_) if self.info.peer_rpk.is_some() => {
+                Some(PendingOperation::VerifyServerRawPublicKey {
+                    spki: self.info.peer_rpk.as_deref()?,
+                    server_name: &self.server_name,
+                })
+            }
             State::VerifyingCert(h) => {
                 let (leaf, rest) = self.info.peer_certs.split_first()?;
                 Some(PendingOperation::VerifyServerCertificate {
@@ -897,6 +903,19 @@ impl ClientConnection {
                 w.bytes(&q.local_params);
                 Ok(())
             })?;
+        }
+        // Certificate types (RFC 7250): TLS 1.3 only.
+        if tls13 {
+            if let Some(t) = &cfg.client_cert_types {
+                e.push_with(typ::CLIENT_CERTIFICATE_TYPE, |w| {
+                    crate::rpk::write_offer(w, t)
+                })?;
+            }
+            if let Some(t) = &cfg.server_cert_types {
+                e.push_with(typ::SERVER_CERTIFICATE_TYPE, |w| {
+                    crate::rpk::write_offer(w, t)
+                })?;
+            }
         }
         if cfg.request_ocsp {
             // CertificateStatusRequest: ocsp(1), no list and no extension.
@@ -1240,6 +1259,10 @@ impl ClientConnection {
         if let Some(o) = resumed.as_deref() {
             self.info.resumed = true;
             self.info.peer_certs.clone_from(&o.peer_certs);
+            self.info.peer_rpk.clone_from(&o.peer_rpk);
+            if o.peer_rpk.is_some() {
+                self.info.server_cert_type = crate::rpk::CertificateType::RawPublicKey;
+            }
         }
         if let Some(p) = &external {
             self.info.external_psk = Some(p.identity().to_vec());
@@ -1434,6 +1457,12 @@ impl ClientConnection {
         if own_limit.is_some() {
             allowed.push(typ::RECORD_SIZE_LIMIT);
         }
+        if self.config.client_cert_types.is_some() {
+            allowed.push(typ::CLIENT_CERTIFICATE_TYPE);
+        }
+        if self.config.server_cert_types.is_some() {
+            allowed.push(typ::SERVER_CERTIFICATE_TYPE);
+        }
         let own_mfl = self
             .config
             .max_fragment_length
@@ -1442,6 +1471,18 @@ impl ClientConnection {
             allowed.push(typ::MAX_FRAGMENT_LENGTH);
         }
         ee.extensions.check_only(&allowed)?;
+        if let (Some(d), Some(offered)) = (
+            ee.extensions.get(typ::SERVER_CERTIFICATE_TYPE),
+            &self.config.server_cert_types,
+        ) {
+            self.info.server_cert_type = crate::rpk::check_answer(d, offered)?;
+        }
+        if let (Some(d), Some(offered)) = (
+            ee.extensions.get(typ::CLIENT_CERTIFICATE_TYPE),
+            &self.config.client_cert_types,
+        ) {
+            self.info.client_cert_type = crate::rpk::check_answer(d, offered)?;
+        }
         if let (Some(d), Some(own)) = (ee.extensions.get(typ::MAX_FRAGMENT_LENGTH), own_mfl) {
             let got = crate::config::check_echoed_max_fragment_length(
                 d,
@@ -1552,6 +1593,24 @@ impl ClientConnection {
             .entries
             .split_first()
             .ok_or(Error::decode("server certificate absent"))?;
+        if self.info.server_cert_type == crate::rpk::CertificateType::RawPublicKey {
+            // RFC 7250 §3: a single entry, the SubjectPublicKeyInfo.
+            if !rest.is_empty() {
+                return Err(Error::illegal("several raw public keys"));
+            }
+            leaf.extensions.check_only(&[])?;
+            crate::rpk::parse_raw_public_key(leaf.cert)?;
+            let step = self
+                .config
+                .verifier
+                .verify_server_raw_public_key(leaf.cert, &self.server_name)?;
+            self.info.peer_rpk = Some(leaf.cert.to_vec());
+            h.transcript.add(msg)?;
+            return Ok(match step {
+                Step::Ready(()) => State::CertificateVerify(h),
+                Step::Deferred => State::VerifyingCert(h),
+            });
+        }
         let ocsp = self.stapled_ocsp(leaf)?;
         for e in rest {
             e.extensions.check_only(&[])?;
@@ -1605,16 +1664,20 @@ impl ClientConnection {
         let scheme = SignatureScheme::from_u16(cv.scheme)
             .filter(|s| self.config.schemes.contains(s))
             .ok_or(Error::illegal("signature scheme not offered"))?;
-        let leaf = self
-            .info
-            .peer_certs
-            .first()
-            .ok_or(Error::internal("server certificate absent"))?;
         let th = h.transcript.current_hash()?;
         let content = tls13_signed_content(true, th.as_slice());
-        self.config
-            .verifier
-            .verify_signature(leaf, scheme, &content, cv.signature)?;
+        if let Some(spki) = &self.info.peer_rpk {
+            crate::sigs::verify_with_raw_public_key(spki, scheme, &content, cv.signature)?;
+        } else {
+            let leaf = self
+                .info
+                .peer_certs
+                .first()
+                .ok_or(Error::internal("server certificate absent"))?;
+            self.config
+                .verifier
+                .verify_signature(leaf, scheme, &content, cv.signature)?;
+        }
         self.info.peer_signature = Some(scheme);
         h.transcript.add(msg)?;
         Ok(State::Finished(h))
@@ -1668,19 +1731,14 @@ impl ClientConnection {
         self.info.peer_ca_names.clone_from(&authorities);
         let names: Vec<&[u8]> = authorities.iter().map(Vec::as_slice).collect();
         let candidates = crate::sign::client_candidates(&self.config, &names, &schemes);
-        let chosen =
-            crate::sign::choose_client_cert(&candidates, &names, |c| c.choose_scheme(&schemes));
+        let rpk = self.info.client_cert_type == crate::rpk::CertificateType::RawPublicKey;
+        let chosen = crate::sign::choose_client_cert(&candidates, &names, |c| {
+            c.choose_scheme(&schemes)
+                .filter(|_| rpk || c.has_certificate())
+        });
         let entries = chosen
             .as_ref()
-            .map(|(c, _)| {
-                c.chain()
-                    .iter()
-                    .map(|d| CertificateEntry {
-                        cert: d.as_slice(),
-                        extensions: Extensions::new(),
-                    })
-                    .collect()
-            })
+            .map(|(c, _)| crate::sign::certificate_entries(c, rpk))
             .unwrap_or_default();
         let mut m = Vec::new();
         Certificate {
@@ -1776,6 +1834,7 @@ impl ClientConnection {
             server_name: self.server_name.clone(),
             alpn: self.info.alpn.clone(),
             peer_certs: self.info.peer_certs.clone(),
+            peer_rpk: self.info.peer_rpk.clone(),
             max_early_data,
             quic_params: self
                 .core

@@ -311,29 +311,47 @@ impl Inner {
     fn dtls_pending(&mut self, func: &CStr) -> Result<bool, Stop> {
         let job = match self.dtls_conn().and_then(DtlsConnection::pending_operation) {
             None => return Ok(false),
+            Some(PendingOperation::VerifyServerRawPublicKey { spki, .. }) => (
+                super::rpk::Job::Rpk(spki.to_vec()),
+                Vec::new(),
+                Vec::new(),
+                PURPOSE_SSL_SERVER,
+            ),
+            Some(PendingOperation::VerifyClientRawPublicKey { spki }) => (
+                super::rpk::Job::Rpk(spki.to_vec()),
+                Vec::new(),
+                Vec::new(),
+                PURPOSE_SSL_CLIENT,
+            ),
             Some(PendingOperation::VerifyServerCertificate {
                 end_entity,
                 intermediates,
                 ocsp_response,
                 ..
-            }) => (
-                self.keep_stapled(ocsp_response),
-                end_entity.to_vec(),
-                intermediates.iter().map(|d| d.to_vec()).collect::<Vec<_>>(),
-                PURPOSE_SSL_SERVER,
-            ),
+            }) => {
+                self.keep_stapled(ocsp_response);
+                (
+                    super::rpk::Job::Chain,
+                    end_entity.to_vec(),
+                    intermediates.iter().map(|d| d.to_vec()).collect::<Vec<_>>(),
+                    PURPOSE_SSL_SERVER,
+                )
+            }
             Some(PendingOperation::VerifyClientCertificate {
                 end_entity,
                 intermediates,
             }) => (
-                (),
+                super::rpk::Job::Chain,
                 end_entity.to_vec(),
                 intermediates.iter().map(|d| d.to_vec()).collect::<Vec<_>>(),
                 PURPOSE_SSL_CLIENT,
             ),
             Some(_) => return Err(self.dtls_fatal(&Error::internal("unexpected operation"), func)),
         };
-        let completion = self.verify_peer(&job.1, &job.2, job.3);
+        let completion = match &job.0 {
+            super::rpk::Job::Rpk(spki) => self.verify_peer_rpk(spki, job.3),
+            super::rpk::Job::Chain => self.verify_peer(&job.1, &job.2, job.3),
+        };
         let completion = self.defer_for_status(completion)?;
         let r = self
             .dtls

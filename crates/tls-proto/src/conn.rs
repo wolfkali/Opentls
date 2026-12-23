@@ -1298,6 +1298,28 @@ macro_rules! connection_api {
                 &self.info.peer_certs
             }
 
+            /// The peer's raw public key (DER `SubjectPublicKeyInfo`,
+            /// RFC 7250), when it presented one instead of a certificate.
+            #[must_use]
+            pub fn peer_raw_public_key(&self) -> Option<&[u8]> {
+                self.info.peer_rpk.as_deref()
+            }
+
+            /// Negotiated server certificate type (RFC 7250): X.509 unless
+            /// both sides agreed on a raw public key.
+            #[must_use]
+            pub const fn server_certificate_type(&self) -> crate::rpk::CertificateType {
+                self.info.server_cert_type
+            }
+
+            /// Negotiated client certificate type (RFC 7250): X.509 unless
+            /// the server requested a certificate and both sides agreed on
+            /// a raw public key.
+            #[must_use]
+            pub const fn client_certificate_type(&self) -> crate::rpk::CertificateType {
+                self.info.client_cert_type
+            }
+
             /// Authorities (DER subject `Name`) named by the server in its
             /// `CertificateRequest` (`certificate_authorities`); empty on
             /// the server side, if no certificate was requested or if the
@@ -1458,6 +1480,12 @@ pub(crate) struct Negotiated {
     pub(crate) max_fragment_length: Option<crate::config::MaxFragmentLength>,
     /// The peer's certificates.
     pub(crate) peer_certs: Vec<Vec<u8>>,
+    /// The peer's raw public key (DER `SubjectPublicKeyInfo`, RFC 7250).
+    pub(crate) peer_rpk: Option<Vec<u8>>,
+    /// Negotiated server certificate type (RFC 7250; X.509 by default).
+    pub(crate) server_cert_type: crate::rpk::CertificateType,
+    /// Negotiated client certificate type (RFC 7250; X.509 by default).
+    pub(crate) client_cert_type: crate::rpk::CertificateType,
     /// Authorities named by the server's `CertificateRequest` (DER `Name`,
     /// client side; empty if none was named or no certificate requested).
     pub(crate) peer_ca_names: Vec<Vec<u8>>,

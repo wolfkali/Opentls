@@ -550,7 +550,8 @@ impl ClientConnection {
                 let names: Vec<&[u8]> = authorities.iter().map(Vec::as_slice).collect();
                 let candidates = crate::sign::client_candidates(&self.config, &names, &schemes);
                 let chosen = crate::sign::choose_client_cert(&candidates, &names, |c| {
-                    let s = c.choose_scheme(&schemes)?;
+                    // Raw public keys are TLS 1.3 only (module `rpk`).
+                    let s = c.choose_scheme(&schemes).filter(|_| c.has_certificate())?;
                     let needed = match s.tls12_auth()? {
                         Tls12Auth::Ecdsa => CERT_TYPE_ECDSA_SIGN,
                         Tls12Auth::Rsa => CERT_TYPE_RSA_SIGN,
@@ -702,6 +703,7 @@ impl ClientConnection {
                 server_name: self.server_name.clone(),
                 alpn: self.info.alpn.clone(),
                 peer_certs: self.info.peer_certs.clone(),
+                peer_rpk: None,
                 max_early_data: 0,
                 quic_params: None,
                 trust_generation: self.info.trust_generation,

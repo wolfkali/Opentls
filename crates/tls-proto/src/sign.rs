@@ -91,10 +91,14 @@ impl SigningKey for LocalSigningKey {
     }
 }
 
-/// Certificate chain and associated key.
+/// Certificate chain and associated key, or a key alone presented as a raw
+/// public key (RFC 7250, [`CertifiedKey::raw_public_key`]).
 pub struct CertifiedKey {
-    /// DER certificates, end entity first.
+    /// DER certificates, end entity first (empty for a raw key alone).
     chain: Vec<Vec<u8>>,
+    /// DER `SubjectPublicKeyInfo` presented when a raw public key is
+    /// negotiated: the end-entity certificate's, or the key's.
+    spki: Vec<u8>,
     /// Signing key.
     key: Arc<dyn SigningKey>,
     /// OCSP response (DER) to staple, if any.
@@ -143,10 +147,52 @@ impl CertifiedKey {
             }
         }
         Ok(Self {
+            spki: cert.spki.to_vec(),
             chain,
             key,
             ocsp: None,
         })
+    }
+
+    /// Key presented only as a raw public key (RFC 7250, no certificate):
+    /// usable when the peer negotiates `RawPublicKey`, ignored (or the
+    /// handshake fails, for a server) when X.509 is negotiated. OpenSSL's
+    /// `SSL_use_PrivateKey` without a certificate.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`] when the key's public key is unknown
+    /// ([`SigningKey::public_key`] gives `None`) or cannot be encoded.
+    pub fn raw_public_key(key: Arc<dyn SigningKey>) -> Result<Self, Error> {
+        let public = key.public_key().ok_or(Error::InvalidConfig(
+            "raw public key: the key's public part is unknown",
+        ))?;
+        if !key.schemes().iter().any(|s| s.matches_key(&public)) {
+            return Err(Error::InvalidConfig(
+                "raw public key: no TLS 1.3 signature scheme for this key",
+            ));
+        }
+        let spki = public
+            .to_der()
+            .map_err(|_| Error::InvalidConfig("raw public key: unencodable key"))?;
+        Ok(Self {
+            chain: Vec::new(),
+            spki,
+            key,
+            ocsp: None,
+        })
+    }
+
+    /// DER `SubjectPublicKeyInfo` sent when a raw public key is negotiated.
+    #[must_use]
+    pub fn spki(&self) -> &[u8] {
+        &self.spki
+    }
+
+    /// Does it hold a certificate chain (otherwise a raw key alone)?
+    #[must_use]
+    pub fn has_certificate(&self) -> bool {
+        !self.chain.is_empty()
     }
 
     /// Adds an OCSP response to staple.
@@ -300,6 +346,28 @@ impl ResolvesServerCert for SingleCert {
         schemes: &[SignatureScheme],
     ) -> Option<Arc<CertifiedKey>> {
         self.0.choose_scheme(schemes).map(|_| Arc::clone(&self.0))
+    }
+}
+
+/// Entries of a TLS 1.3 `Certificate` message without extensions: the
+/// `SubjectPublicKeyInfo` alone when a raw public key is negotiated
+/// (`rpk`, RFC 7250 §3), the chain otherwise.
+pub(crate) fn certificate_entries(
+    c: &CertifiedKey,
+    rpk: bool,
+) -> Vec<crate::handshake::msgs::CertificateEntry<'_>> {
+    if rpk {
+        vec![entry(c.spki())]
+    } else {
+        c.chain().iter().map(|d| entry(d)).collect()
+    }
+}
+
+/// `Certificate` entry `d` without extensions.
+const fn entry(d: &[u8]) -> crate::handshake::msgs::CertificateEntry<'_> {
+    crate::handshake::msgs::CertificateEntry {
+        cert: d,
+        extensions: crate::handshake::ext::Extensions::new(),
     }
 }
 

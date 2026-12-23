@@ -171,6 +171,8 @@ pub(crate) struct Settings {
     /// Client: offer post-handshake authentication
     /// (`SSL_CTX_set_post_handshake_auth`).
     pub(crate) post_handshake_auth: bool,
+    /// Certificate type lists (RFC 7250, `SSL_CTX_set1_*_cert_type`).
+    pub(crate) rpk: super::conn::RpkSettings,
     /// Client: `max_fragment_length` code requested
     /// (`SSL_CTX_set_tlsext_max_fragment_length`; 0: disabled).
     pub(crate) max_fragment_len: u8,
@@ -282,6 +284,7 @@ impl Settings {
             allow_early_data_cb: (None, 0),
             v1: super::v1::SettingsV1::default(),
             post_handshake_auth: false,
+            rpk: super::conn::RpkSettings::default(),
             max_fragment_len: 0,
             slots: super::cert_slots::Parked::default(),
         }
@@ -389,6 +392,7 @@ impl Clone for Settings {
             allow_early_data_cb: self.allow_early_data_cb,
             v1: self.v1.clone(),
             post_handshake_auth: self.post_handshake_auth,
+            rpk: self.rpk.clone(),
             max_fragment_len: self.max_fragment_len,
             slots: self.slots.clone(),
         }

@@ -269,6 +269,10 @@ impl ServerConnection {
                 let certified = cfg
                     .resolver
                     .resolve_checked(self.server_name.as_deref(), &usable)?;
+                if !certified.has_certificate() {
+                    // Raw public keys are TLS 1.3 only (module `rpk`).
+                    return Err(no_common("no certificate for this client"));
+                }
                 let scheme = certified
                     .choose_scheme(&usable)
                     .ok_or(no_common("no common signature scheme"))?;
