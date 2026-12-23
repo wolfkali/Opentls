@@ -34,6 +34,7 @@
 //!
 //! Validation: this module's tests; `tests/loopback.rs`, `tests/profiles.rs`.
 
+use crate::dtls::DtlsSettings;
 use crate::error::{Error, Facade, Result};
 use crate::info::AuditHook;
 use crate::params::{KeyExchangeGroup, MaxFragmentLength, ProtocolVersions};
@@ -41,6 +42,7 @@ use crate::pki::{Identity, RawPublicKey, SharedTrustStore, TrustStore};
 use crate::profile::SecurityProfile;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use tls_proto::kx::NamedGroup;
 use tls_proto::rpk::CertificateType;
 use tls_proto::sign::{CertifiedKey, ResolvesServerCert, SingleCert};
@@ -199,6 +201,8 @@ pub struct ClientConfig {
     pub(crate) profile: SecurityProfile,
     /// Audit hook.
     pub(crate) audit: HookSlot,
+    /// DTLS settings.
+    pub(crate) dtls: DtlsSettings,
 }
 
 impl core::fmt::Debug for ClientConfig {
@@ -244,6 +248,8 @@ pub struct ClientConfigBuilder {
     profile: SecurityProfile,
     /// Audit hook.
     audit: HookSlot,
+    /// DTLS settings.
+    dtls: DtlsSettings,
 }
 
 /// Raw-key verifier over `keys`, delegating X.509 chains to `x509`.
@@ -401,17 +407,52 @@ impl ClientConfigBuilder {
         self
     }
 
+    /// Maximum size of the DTLS datagrams this configuration's connections
+    /// produce, in bytes: the path MTU available to DTLS (default 1200,
+    /// safe everywhere). `build()` refuses a value outside 256 to 16,384
+    /// with [`ErrorKind::Config`](crate::ErrorKind::Config). No effect on
+    /// TLS and QUIC.
+    pub const fn dtls_max_datagram_size(mut self, bytes: usize) -> Self {
+        self.dtls.max_datagram_size = bytes;
+        self
+    }
+
+    /// DTLS retransmission timer: a lost flight is sent again after
+    /// `initial` (default 1 s), the delay doubling up to `max` (default
+    /// 60 s). `build()` refuses `initial` outside 100 ms to 10 s, or `max`
+    /// below `initial` or above 120 s, with
+    /// [`ErrorKind::Config`](crate::ErrorKind::Config). The 60-second limit
+    /// on the whole handshake is unchanged.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// let store = opentls::TrustStore::new();
+    /// let refused = opentls::ClientConfig::builder()
+    ///     .trust_anchors(store)
+    ///     .dtls_retransmission_timeout(Duration::from_millis(10), Duration::from_secs(1))
+    ///     .build();
+    /// assert_eq!(refused.unwrap_err().kind(), opentls::ErrorKind::Config);
+    /// ```
+    pub const fn dtls_retransmission_timeout(mut self, initial: Duration, max: Duration) -> Self {
+        self.dtls.initial_timeout = initial;
+        self.dtls.max_timeout = max;
+        self
+    }
+
     /// Checks the settings and builds the configuration.
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Config`](crate::ErrorKind::Config): no or empty trust
+    /// [`ErrorKind::Config`](crate::ErrorKind::Config): DTLS settings out of
+    /// bounds, no or empty trust
     /// anchors (shared anchors: empty when `build` runs) and no trusted raw
     /// key, empty group list, TLS 1.2 enabled with only post-quantum
     /// groups, invalid ALPN name (empty or longer than 255 bytes), malformed
     /// or unsupported `ECHConfigList`; with a post-quantum security profile,
     /// TLS 1.2 enabled or a group outside the profile.
     pub fn build(self) -> Result<ClientConfig> {
+        self.dtls.check()?;
         let (groups, suites) =
             profile_parameters(self.profile, self.groups.as_deref(), self.versions)?;
         let x509 = match &self.anchors {
@@ -477,6 +518,7 @@ impl ClientConfigBuilder {
             anchors,
             profile: self.profile,
             audit: self.audit,
+            dtls: self.dtls,
         })
     }
 }
@@ -596,6 +638,8 @@ pub struct ServerConfig {
     pub(crate) profile: SecurityProfile,
     /// Audit hook.
     pub(crate) audit: HookSlot,
+    /// DTLS settings.
+    pub(crate) dtls: DtlsSettings,
 }
 
 impl core::fmt::Debug for ServerConfig {
@@ -621,6 +665,7 @@ impl ServerConfig {
             ech_keys: Vec::new(),
             profile: SecurityProfile::Standard,
             audit: HookSlot::default(),
+            dtls: DtlsSettings::default(),
         }
     }
 
@@ -665,6 +710,8 @@ pub struct ServerConfigBuilder {
     profile: SecurityProfile,
     /// Audit hook.
     audit: HookSlot,
+    /// DTLS settings.
+    dtls: DtlsSettings,
 }
 
 impl ServerConfigBuilder {
@@ -762,11 +809,27 @@ impl ServerConfigBuilder {
         self
     }
 
+    /// Maximum size of the DTLS datagrams, as
+    /// [`ClientConfigBuilder::dtls_max_datagram_size`].
+    pub const fn dtls_max_datagram_size(mut self, bytes: usize) -> Self {
+        self.dtls.max_datagram_size = bytes;
+        self
+    }
+
+    /// DTLS retransmission timer, as
+    /// [`ClientConfigBuilder::dtls_retransmission_timeout`].
+    pub const fn dtls_retransmission_timeout(mut self, initial: Duration, max: Duration) -> Self {
+        self.dtls.initial_timeout = initial;
+        self.dtls.max_timeout = max;
+        self
+    }
+
     /// Checks the settings and builds the configuration.
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Config`](crate::ErrorKind::Config): empty group list,
+    /// [`ErrorKind::Config`](crate::ErrorKind::Config): DTLS settings out of
+    /// bounds, empty group list,
     /// TLS 1.2 enabled with only post-quantum groups, invalid ALPN name,
     /// empty client-authentication anchors, early data without session
     /// tickets or with a zero size, SNI identity whose certificate does not
@@ -775,6 +838,7 @@ impl ServerConfigBuilder {
     /// post-quantum security profile, TLS 1.2 enabled or a group outside the
     /// profile; random generator failure for the ticket key.
     pub fn build(self) -> Result<ServerConfig> {
+        self.dtls.check()?;
         let (groups, suites) =
             profile_parameters(self.profile, self.groups.as_deref(), self.versions)?;
         if !self.raw_key && !self.identity.has_certificate() {
@@ -855,6 +919,7 @@ impl ServerConfigBuilder {
             inner: Arc::new(c),
             profile: self.profile,
             audit: self.audit,
+            dtls: self.dtls,
         })
     }
 }

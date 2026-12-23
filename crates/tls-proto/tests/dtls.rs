@@ -575,6 +575,27 @@ fn client_hello_version_is_read() {
     assert_eq!(c.version(), DtlsVersion::Dtls12);
     assert_eq!(client_hello_version(b"\x17\xfe\xfd"), None);
     assert_eq!(client_hello_version(&buf[..20]), None);
+    // ClientHello (or a fragment of one) at epoch 0, nothing else.
+    use tls_proto::dtls::is_client_hello;
+    assert!(is_client_hello(&buf));
+    assert!(!is_client_hello(&buf[..20])); // truncated record
+    assert!(!is_client_hello(&buf[..13]));
+    assert!(!is_client_hello(b"\x17\xfe\xfd"));
+    assert!(!is_client_hello(&[0u8; 64]));
+    let mut other = buf.clone();
+    other[13] = 2; // ServerHello
+    assert!(!is_client_hello(&other));
+    let mut epoch1 = buf.clone();
+    epoch1[4] = 1;
+    assert!(!is_client_hello(&epoch1));
+    // First fragment: message number 0 and the client random.
+    use tls_proto::dtls::client_hello_start;
+    let (seq, random) = client_hello_start(&buf).unwrap();
+    assert_eq!(seq, 0);
+    assert_eq!(&random[..], &buf[27..59]);
+    assert_eq!(client_hello_start(&other), None);
+    assert_eq!(client_hello_start(&epoch1), None);
+    assert_eq!(client_hello_start(&buf[..20]), None);
 }
 
 /// Plaintext (epoch 0) alert or ACK forged after the key change: ignored,

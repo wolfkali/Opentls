@@ -25,6 +25,22 @@
 //! handshake that does not finish within 60 seconds fails, replayed and
 //! forged records are dropped. ECH and 0-RTT are not available in DTLS.
 //!
+//! Settings of the configuration, within safe bounds (`build()` refuses
+//! other values with [`ErrorKind::Config`]):
+//! [`ClientConfigBuilder::dtls_max_datagram_size`](crate::ClientConfigBuilder::dtls_max_datagram_size)
+//! (path MTU, 256 to 16,384 bytes, default 1200) and
+//! [`ClientConfigBuilder::dtls_retransmission_timeout`](crate::ClientConfigBuilder::dtls_retransmission_timeout)
+//! (first delay 100 ms to 10 s, default 1 s, doubling up to a maximum of
+//! that first delay to 120 s, default 60 s), with the same methods on
+//! [`ServerConfigBuilder`](crate::ServerConfigBuilder).
+//!
+//! **Cookie and peer address.** A [`DtlsServerConnection`] serves one
+//! client: the application routes datagrams by source address, so a cookie
+//! issued by one object is only ever checked by that object. Creating it
+//! with [`DtlsServerConnection::for_peer`] also binds the DTLS 1.2 cookie
+//! to the peer's address (RFC 6347 §4.2.1), so a cookie obtained from one
+//! address is refused from another even if datagrams are misrouted.
+//!
 //! Validation: this module's tests and `tests/dtls_quic.rs` (loopback with
 //! loss, reordering and retransmission, cookie, resumption, failures,
 //! interoperability with OpenSSL's DTLS 1.2).
@@ -36,9 +52,95 @@ use crate::info::{ConnectionInfo, PeerIdentity, post_quantum_signature};
 use crate::params::{CipherSuite, KeyExchangeGroup, ProtocolVersion};
 use crate::pki::{Certificate, RawPublicKey};
 use crate::profile::SecurityProfile;
+use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tls_proto::dtls::{DtlsConfig, DtlsConnection, DtlsState, DtlsVersion};
+
+/// Smallest accepted maximum datagram size (bytes).
+const MIN_DATAGRAM: usize = 256;
+/// Largest accepted maximum datagram size (bytes): one TLS record at most.
+const MAX_DATAGRAM: usize = 16_384;
+/// Shortest accepted first retransmission delay.
+const MIN_INITIAL_RTO: Duration = Duration::from_millis(100);
+/// Longest accepted first retransmission delay.
+const MAX_INITIAL_RTO: Duration = Duration::from_secs(10);
+/// Longest accepted retransmission delay.
+const MAX_RTO: Duration = Duration::from_secs(120);
+
+/// DTLS settings of a configuration (datagram size, retransmission timer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DtlsSettings {
+    /// Maximum size of the datagrams produced (path MTU).
+    pub(crate) max_datagram_size: usize,
+    /// First retransmission delay.
+    pub(crate) initial_timeout: Duration,
+    /// Largest retransmission delay (the delay doubles up to it).
+    pub(crate) max_timeout: Duration,
+}
+
+impl Default for DtlsSettings {
+    /// The core's defaults: 1200 bytes, 1 s doubling up to 60 s.
+    fn default() -> Self {
+        let d = DtlsConfig::default();
+        Self {
+            max_datagram_size: d.mtu,
+            initial_timeout: d.initial_timeout,
+            max_timeout: d.max_timeout,
+        }
+    }
+}
+
+impl DtlsSettings {
+    /// Refuses values outside the safe bounds (`ErrorKind::Config`).
+    pub(crate) fn check(&self) -> Result<()> {
+        if !(MIN_DATAGRAM..=MAX_DATAGRAM).contains(&self.max_datagram_size) {
+            return Err(Error::config(
+                "DTLS maximum datagram size must be 256 to 16384 bytes",
+            ));
+        }
+        if !(MIN_INITIAL_RTO..=MAX_INITIAL_RTO).contains(&self.initial_timeout) {
+            return Err(Error::config(
+                "DTLS first retransmission delay must be 100 ms to 10 s",
+            ));
+        }
+        if !(self.initial_timeout..=MAX_RTO).contains(&self.max_timeout) {
+            return Err(Error::config(
+                "DTLS maximum retransmission delay must be the first delay to 120 s",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Core settings for `version`.
+    fn core(&self, version: DtlsVersion) -> DtlsConfig {
+        DtlsConfig {
+            version,
+            mtu: self.max_datagram_size,
+            initial_timeout: self.initial_timeout,
+            max_timeout: self.max_timeout,
+            ..DtlsConfig::default()
+        }
+    }
+}
+
+/// Cookie context of a peer address (DTLS 1.2 cookie binding): family,
+/// address bytes, port.
+fn cookie_context(peer: SocketAddr) -> Vec<u8> {
+    let mut out = Vec::with_capacity(19);
+    match peer {
+        SocketAddr::V4(a) => {
+            out.push(4);
+            out.extend_from_slice(&a.ip().octets());
+        }
+        SocketAddr::V6(a) => {
+            out.push(6);
+            out.extend_from_slice(&a.ip().octets());
+        }
+    }
+    out.extend_from_slice(&peer.port().to_be_bytes());
+    out
+}
 use tls_proto::suites::ProtocolVersion as CoreVersion;
 
 /// The client configuration of the core restricted to `version`, or a
@@ -158,7 +260,7 @@ macro_rules! dtls_api {
             /// order (handshake flights, retransmissions, acknowledgements,
             /// application data, alerts). Call it after every other call.
             pub fn take_datagrams(&mut self, now: Instant) -> Vec<Vec<u8>> {
-                let mut out = Vec::new();
+                let mut out = self.take_pending();
                 if let Some(c) = self.conn_mut() {
                     let mut buf = Vec::new();
                     while c.poll_transmit(now, &mut buf).is_some() {
@@ -495,13 +597,10 @@ impl DtlsClientConnection {
         now: Instant,
     ) -> Result<Self> {
         let core = client_core_for(config, version)?;
-        let dtls = DtlsConfig {
-            version: match version {
-                CoreVersion::Tls12 => DtlsVersion::Dtls12,
-                CoreVersion::Tls13 => DtlsVersion::Dtls13,
-            },
-            ..DtlsConfig::default()
-        };
+        let dtls = config.dtls.core(match version {
+            CoreVersion::Tls12 => DtlsVersion::Dtls12,
+            CoreVersion::Tls13 => DtlsVersion::Dtls13,
+        });
         let inner = DtlsConnection::client(core, server_name, dtls, session.map(|s| s.inner), now)
             .facade()?;
         Ok(Self {
@@ -539,6 +638,12 @@ impl DtlsClientConnection {
         Some(&self.inner)
     }
 
+    /// Datagrams produced outside the core connection (none on the client
+    /// side).
+    const fn take_pending(&mut self) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+
     /// The core connection, mutable.
     const fn conn_mut(&mut self) -> Option<&mut DtlsConnection> {
         Some(&mut self.inner)
@@ -548,15 +653,39 @@ impl DtlsClientConnection {
 /// Server side of a DTLS connection, without I/O: one object per client
 /// (the application routes datagrams by source address).
 ///
-/// The core connection starts with the first datagram, whose `ClientHello`
-/// selects the version (DTLS 1.2 only when the configuration enables it).
-/// A cookie is always demanded first: until [`Self::hello_accepted`], the
-/// object holds no handshake state for the client, so an application can
-/// drop objects of clients that never answer the cookie.
+/// The core connection starts with a `ClientHello`, which selects the
+/// version (DTLS 1.2 only when the configuration enables it). A cookie is
+/// always demanded first: until [`Self::hello_accepted`], the object holds
+/// no handshake state for the client, so an application can drop objects
+/// of clients that never answer the cookie.
+///
+/// Until a `ClientHello` with a valid cookie is accepted, the object stays
+/// open to a new start (`docs/specs/opentls-api.md` §6.3 item 24):
+/// datagrams that are not a `ClientHello` (or a fragment of one) are
+/// ignored; a DTLS 1.2 `ClientHello` without a valid cookie only gets a
+/// `HelloVerifyRequest` (stateless, the cookie key being the object's), so
+/// it never pins the version; a new DTLS 1.3 `ClientHello` (message number
+/// 0, another `random` than the pending one: not a retransmission), a
+/// `ClientHello` of the other version, or any `ClientHello` after the
+/// pending connection failed, starts a fresh connection. A forged first datagram therefore does not
+/// lock the real client out. Residual limit: an attacker able to send
+/// datagrams from the client's address between the server's
+/// `HelloRetryRequest` and the client's second `ClientHello` can still
+/// make that DTLS 1.3 handshake fail (the client then starts again).
 pub struct DtlsServerConnection {
-    /// Configuration, until the first datagram.
+    /// Configuration, until a `ClientHello` is accepted.
     config: Option<ServerConfig>,
-    /// Connection of the core, from the first datagram.
+    /// Cookie context (encoded peer address), if bound.
+    cookie_context: Option<Vec<u8>>,
+    /// DTLS 1.2 cookie key of this object (stateless `HelloVerifyRequest`).
+    cookie_key: Option<Arc<tls_proto::dtls::DtlsCookieKey>>,
+    /// Datagrams of discarded stateless connections, not taken yet.
+    pending: Vec<Vec<u8>>,
+    /// A `ClientHello` with a valid cookie has been accepted.
+    started: bool,
+    /// `random` of the first `ClientHello` of the pending connection.
+    hello_random: Option<[u8; 32]>,
+    /// Connection of the core, from the first `ClientHello`.
     inner: Option<DtlsConnection>,
     /// Profile and audit hook of the configuration.
     audit: Audit,
@@ -573,13 +702,57 @@ impl core::fmt::Debug for DtlsServerConnection {
 dtls_api!(DtlsServerConnection);
 
 impl DtlsServerConnection {
-    /// Prepares a server connection for one client.
+    /// Prepares a server connection for one client. The application must
+    /// route every datagram from that client's address, and only those, to
+    /// this object (the cookie it issues is checked by this object alone);
+    /// prefer [`Self::for_peer`], which also binds the cookie to the
+    /// address.
     #[must_use]
     pub fn new(config: &ServerConfig) -> Self {
         Self {
             config: Some(config.clone()),
+            cookie_context: None,
+            cookie_key: None,
+            pending: Vec::new(),
+            started: false,
+            hello_random: None,
             inner: None,
             audit: Audit::new(config.profile, &config.audit),
+        }
+    }
+
+    /// Prepares a server connection for the client at `peer` (the source
+    /// address of its datagrams): as [`Self::new`], with the DTLS 1.2
+    /// cookie bound to `peer` (RFC 6347 §4.2.1), so a `ClientHello`
+    /// replaying a cookie obtained from another address is answered with a
+    /// new `HelloVerifyRequest` instead of being accepted. The DTLS 1.3
+    /// cookie is random and kept by this object, hence bound to it.
+    ///
+    /// ```no_run
+    /// use std::collections::HashMap;
+    /// use std::net::{SocketAddr, UdpSocket};
+    /// use std::time::Instant;
+    ///
+    /// fn serve(config: &opentls::ServerConfig, socket: &UdpSocket) -> opentls::Result<()> {
+    ///     let mut clients: HashMap<SocketAddr, opentls::DtlsServerConnection> = HashMap::new();
+    ///     let mut buf = [0u8; 2048];
+    ///     loop {
+    ///         let (n, peer) = socket.recv_from(&mut buf)?;
+    ///         let conn = clients
+    ///             .entry(peer)
+    ///             .or_insert_with(|| opentls::DtlsServerConnection::for_peer(config, peer));
+    ///         conn.read_datagram(Instant::now(), &buf[..n])?;
+    ///         for d in conn.take_datagrams(Instant::now()) {
+    ///             socket.send_to(&d, peer)?;
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    #[must_use]
+    pub fn for_peer(config: &ServerConfig, peer: SocketAddr) -> Self {
+        Self {
+            cookie_context: Some(cookie_context(peer)),
+            ..Self::new(config)
         }
     }
 
@@ -590,29 +763,12 @@ impl DtlsServerConnection {
     /// Fatal error of the connection (protocol violation, refused client
     /// certificate, alert received…): the matching alert is queued (send it
     /// with [`Self::take_datagrams`]) and the connection stays unusable.
-    /// Invalid datagrams are dropped without error.
+    /// Invalid datagrams are dropped without error. Before a `ClientHello`
+    /// is accepted, a failure does not close the object: a later valid
+    /// `ClientHello` starts afresh.
     pub fn read_datagram(&mut self, now: Instant, datagram: &[u8]) -> Result<()> {
-        if let Some(config) = self.config.take() {
-            let allows12 = config
-                .inner
-                .protocol_versions()
-                .contains(&CoreVersion::Tls12);
-            let version = match tls_proto::dtls::client_hello_version(datagram) {
-                Some(DtlsVersion::Dtls12) if allows12 => DtlsVersion::Dtls12,
-                _ => DtlsVersion::Dtls13,
-            };
-            let core = server_core_for(
-                &config,
-                match version {
-                    DtlsVersion::Dtls12 => CoreVersion::Tls12,
-                    DtlsVersion::Dtls13 => CoreVersion::Tls13,
-                },
-            )?;
-            let dtls = DtlsConfig {
-                version,
-                ..DtlsConfig::default()
-            };
-            self.inner = Some(DtlsConnection::server(core, dtls, now).facade()?);
+        if let (false, Some(config)) = (self.started, self.config.clone()) {
+            return self.read_before_start(&config, now, datagram);
         }
         match self.inner.as_mut() {
             Some(c) => {
@@ -623,13 +779,117 @@ impl DtlsServerConnection {
         }
     }
 
+    /// A datagram before any `ClientHello` is accepted (see the type's
+    /// documentation).
+    fn read_before_start(
+        &mut self,
+        config: &ServerConfig,
+        now: Instant,
+        datagram: &[u8],
+    ) -> Result<()> {
+        if !tls_proto::dtls::is_client_hello(datagram) {
+            return Ok(());
+        }
+        let allows12 = config
+            .inner
+            .protocol_versions()
+            .contains(&CoreVersion::Tls12);
+        let pending = self
+            .inner
+            .as_ref()
+            .filter(|c| !c.is_closed())
+            .map(DtlsConnection::version);
+        let version = match tls_proto::dtls::client_hello_version(datagram) {
+            Some(DtlsVersion::Dtls12) if allows12 => DtlsVersion::Dtls12,
+            Some(_) => DtlsVersion::Dtls13,
+            // A later fragment: the pending connection's version.
+            None => pending.unwrap_or(DtlsVersion::Dtls13),
+        };
+        // A first ClientHello fragment with a new random is a new start, not
+        // a retransmission nor the answer to the cookie.
+        let start = tls_proto::dtls::client_hello_start(datagram);
+        let fresh_hello = matches!(start, Some((0, r)) if Some(r) != self.hello_random);
+        let reuse =
+            pending == Some(DtlsVersion::Dtls13) && version == DtlsVersion::Dtls13 && !fresh_hello;
+        if !reuse {
+            self.inner = Some(self.start(config, version, now)?);
+            self.hello_random = start.map(|(_, r)| r);
+        }
+        let conn = self.feed(now, datagram);
+        let Some(c) = conn.as_ref() else {
+            return Ok(());
+        };
+        let accepted = c.hello_accepted() && !c.is_closed();
+        let strict = self.audit.strict();
+        if accepted {
+            self.started = true;
+            self.config = None;
+            self.inner = conn;
+            return self.after_datagram();
+        }
+        let result = failure(c, strict);
+        if version == DtlsVersion::Dtls12 {
+            // Stateless HelloVerifyRequest: keep the answer, not the
+            // connection.
+            if let Some(mut c) = conn {
+                let mut buf = Vec::new();
+                while c.poll_transmit(now, &mut buf).is_some() {
+                    self.pending.push(core::mem::take(&mut buf));
+                }
+            }
+            self.inner = None;
+        } else {
+            self.inner = conn;
+        }
+        result
+    }
+
+    /// Passes `datagram` to the current core connection, which is taken
+    /// out of `self` (put it back or drop it).
+    fn feed(&mut self, now: Instant, datagram: &[u8]) -> Option<DtlsConnection> {
+        let mut c = self.inner.take()?;
+        c.recv(now, datagram);
+        Some(c)
+    }
+
+    /// A new core connection of `version` for this client.
+    fn start(
+        &mut self,
+        config: &ServerConfig,
+        version: DtlsVersion,
+        now: Instant,
+    ) -> Result<DtlsConnection> {
+        let core = server_core_for(
+            config,
+            match version {
+                DtlsVersion::Dtls12 => CoreVersion::Tls12,
+                DtlsVersion::Dtls13 => CoreVersion::Tls13,
+            },
+        )?;
+        let mut dtls = config.dtls.core(version);
+        if version == DtlsVersion::Dtls12 {
+            let key = match &self.cookie_key {
+                Some(k) => Arc::clone(k),
+                None => {
+                    let k = Arc::new(tls_proto::dtls::DtlsCookieKey::generate().facade()?);
+                    self.cookie_key = Some(Arc::clone(&k));
+                    k
+                }
+            };
+            dtls.cookie_key = Some(key);
+        }
+        let mut conn = DtlsConnection::server(core, dtls, now).facade()?;
+        if let Some(context) = &self.cookie_context {
+            conn.set_cookie_context(context).facade()?;
+        }
+        Ok(conn)
+    }
+
     /// Has a `ClientHello` with a valid cookie been accepted (handshake
     /// started with this client)?
     #[must_use]
-    pub fn hello_accepted(&self) -> bool {
-        self.inner
-            .as_ref()
-            .is_some_and(DtlsConnection::hello_accepted)
+    pub const fn hello_accepted(&self) -> bool {
+        self.started
     }
 
     /// Server name requested by the client (SNI).
@@ -641,6 +901,11 @@ impl DtlsServerConnection {
     /// The core connection.
     const fn conn(&self) -> Option<&DtlsConnection> {
         self.inner.as_ref()
+    }
+
+    /// Datagrams of discarded stateless connections (`HelloVerifyRequest`).
+    fn take_pending(&mut self) -> Vec<Vec<u8>> {
+        core::mem::take(&mut self.pending)
     }
 
     /// The core connection, mutable.

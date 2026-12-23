@@ -44,15 +44,21 @@ pub enum EncryptionLevel {
     Handshake,
     /// 1-RTT packets (application data, `NewSessionTicket`).
     OneRtt,
+    /// 0-RTT packets (early data on resumption, RFC 9001 §4.6): never
+    /// carries handshake data; [`QuicTlsClient::keys`] /
+    /// [`QuicTlsServer::keys`] give its secret (client: write, server:
+    /// read) once 0-RTT is offered / accepted.
+    ZeroRtt,
 }
 
 impl EncryptionLevel {
-    /// Level of the core.
-    const fn to_core(self) -> Level {
+    /// Level of the core (none for 0-RTT, which carries no handshake data).
+    const fn to_core(self) -> Option<Level> {
         match self {
-            Self::Initial => Level::Initial,
-            Self::Handshake => Level::Handshake,
-            Self::OneRtt => Level::OneRtt,
+            Self::Initial => Some(Level::Initial),
+            Self::Handshake => Some(Level::Handshake),
+            Self::OneRtt => Some(Level::OneRtt),
+            Self::ZeroRtt => None,
         }
     }
 
@@ -65,12 +71,13 @@ impl EncryptionLevel {
         }
     }
 
-    /// Index in the per-level slots.
-    const fn index(self) -> usize {
+    /// Index in the per-level slots (0-RTT has none).
+    const fn index(self) -> Option<usize> {
         match self {
-            Self::Initial => 0,
-            Self::Handshake => 1,
-            Self::OneRtt => 2,
+            Self::Initial => Some(0),
+            Self::Handshake => Some(1),
+            Self::OneRtt => Some(2),
+            Self::ZeroRtt => None,
         }
     }
 }
@@ -138,7 +145,7 @@ impl KeySlots {
     /// Files `change` under its level.
     fn put(&mut self, change: KeyChange) {
         let level = EncryptionLevel::from_core(change.level);
-        let Some(slot) = self.0.get_mut(level.index()) else {
+        let Some(slot) = level.index().and_then(|i| self.0.get_mut(i)) else {
             return;
         };
         let keys = slot.get_or_insert_with(|| QuicKeys {
@@ -157,15 +164,15 @@ impl KeySlots {
 
     /// Removes the secrets of `level`.
     fn take(&mut self, level: EncryptionLevel) -> Option<QuicKeys> {
-        self.0.get_mut(level.index())?.take()
+        self.0.get_mut(level.index()?)?.take()
     }
 }
 
 /// Methods shared by [`QuicTlsClient`] and [`QuicTlsServer`]; the type has
-/// an `inner` field (core connection), a `slots: KeySlots` field and a
-/// `local: Vec<u8>` field.
+/// an `inner` field (core connection) and a `slots: KeySlots` field;
+/// `$client` tells the side (direction of the 0-RTT secret).
 macro_rules! quic_api {
-    ($t:ty) => {
+    ($t:ty, $client:expr) => {
         impl $t {
             /// Passes handshake bytes received at `level` (contents of
             /// CRYPTO frames, in order and without gaps) and processes them.
@@ -177,9 +184,12 @@ macro_rules! quic_api {
             /// expected one…): close the QUIC connection with
             /// [`Self::crypto_error_code`].
             pub fn read_handshake(&mut self, level: EncryptionLevel, data: &[u8]) -> Result<()> {
+                let Some(core_level) = level.to_core() else {
+                    return Err(Error::invalid("QUIC: no handshake data at the 0-RTT level"));
+                };
                 let r = self
                     .inner
-                    .quic_read_handshake(level.to_core(), data)
+                    .quic_read_handshake(core_level, data)
                     .and_then(|()| self.inner.process());
                 if r.is_ok() && self.audit.due(!self.inner.is_handshaking()) {
                     let info = self.info();
@@ -201,17 +211,43 @@ macro_rules! quic_api {
             /// (one or both directions); `None` if there are none. Call it
             /// after [`Self::read_handshake`] for the `Handshake` and
             /// `OneRtt` levels; the `Initial` level never has TLS secrets.
+            ///
+            /// `ZeroRtt`: the 0-RTT secret, once (client: write secret,
+            /// available right after creation when resuming a session that
+            /// allows 0-RTT with a configuration that enables early data;
+            /// server: read secret, after the `ClientHello` when it accepts
+            /// 0-RTT). Use it only as RFC 9001 §4.6 allows: 0-RTT data may
+            /// be replayed and is not forward secret.
             pub fn keys(&mut self, level: EncryptionLevel) -> Option<QuicKeys> {
+                if level == EncryptionLevel::ZeroRtt {
+                    let (suite, secret) = self.inner.quic_zero_rtt_key()?;
+                    let (write, read) = if $client {
+                        (Some(secret), None)
+                    } else {
+                        (None, Some(secret))
+                    };
+                    return Some(QuicKeys {
+                        level,
+                        suite: CipherSuite::from_core(suite),
+                        write,
+                        read,
+                    });
+                }
                 while let Some(change) = self.inner.quic_next_key() {
                     self.slots.put(change);
                 }
                 self.slots.take(level)
             }
 
-            /// The local transport parameters, as given at creation.
+            /// The local transport parameters: as given at creation, or as
+            /// chosen by the server's responder
+            /// ([`QuicTlsServer::with_responder`]) once the client's
+            /// arrived (empty before).
             #[must_use]
             pub fn local_transport_parameters(&self) -> &[u8] {
-                &self.local
+                self.inner
+                    .quic_local_transport_parameters()
+                    .unwrap_or_default()
             }
 
             /// The peer's transport parameters (encoded by its QUIC stack),
@@ -365,8 +401,6 @@ pub struct QuicTlsClient {
     audit: Audit,
     /// Secrets not yet taken.
     slots: KeySlots,
-    /// Local transport parameters.
-    local: Vec<u8>,
 }
 
 impl core::fmt::Debug for QuicTlsClient {
@@ -377,7 +411,7 @@ impl core::fmt::Debug for QuicTlsClient {
     }
 }
 
-quic_api!(QuicTlsClient);
+quic_api!(QuicTlsClient, true);
 
 impl QuicTlsClient {
     /// Starts the handshake with `server_name` (DNS name or IP address,
@@ -400,7 +434,14 @@ impl QuicTlsClient {
     }
 
     /// Like [`Self::new`], offering to resume `session` (from
-    /// [`Self::take_sessions`] of an earlier QUIC connection).
+    /// [`Self::take_sessions`] of an earlier QUIC connection). With a
+    /// configuration that enables early data
+    /// ([`ClientConfigBuilder::enable_early_data`](crate::ClientConfigBuilder::enable_early_data))
+    /// and a session that allows it, 0-RTT is offered: its secret is
+    /// [`Self::keys`]`(EncryptionLevel::ZeroRtt)`, and the QUIC stack must
+    /// respect the server limits remembered in
+    /// [`Session::quic_transport_parameters`] (RFC 9000 §7.4.1). The
+    /// outcome is [`ConnectionInfo::early_data_status`].
     ///
     /// # Errors
     ///
@@ -433,7 +474,6 @@ impl QuicTlsClient {
             inner,
             audit: Audit::new(config.profile, &config.audit),
             slots: KeySlots::default(),
-            local: transport_parameters.to_vec(),
         })
     }
 
@@ -462,8 +502,6 @@ pub struct QuicTlsServer {
     audit: Audit,
     /// Secrets not yet taken.
     slots: KeySlots,
-    /// Local transport parameters.
-    local: Vec<u8>,
 }
 
 impl core::fmt::Debug for QuicTlsServer {
@@ -474,12 +512,19 @@ impl core::fmt::Debug for QuicTlsServer {
     }
 }
 
-quic_api!(QuicTlsServer);
+quic_api!(QuicTlsServer, false);
 
 impl QuicTlsServer {
     /// Prepares the server side of one QUIC connection, with the local
     /// `transport_parameters` (encoded by the QUIC stack, sent in
     /// `EncryptedExtensions`).
+    ///
+    /// 0-RTT (with a configuration accepting early data,
+    /// [`ServerConfigBuilder::early_data`](crate::ServerConfigBuilder::early_data)):
+    /// the tickets remember `transport_parameters`, and 0-RTT is accepted
+    /// only from a ticket issued with the same parameters (RFC 9001
+    /// §4.6.2); its read secret is
+    /// [`Self::keys`]`(EncryptionLevel::ZeroRtt)`.
     ///
     /// # Errors
     ///
@@ -488,14 +533,69 @@ impl QuicTlsServer {
     /// transport parameters longer than 4096 bytes.
     pub fn new(config: &ServerConfig, transport_parameters: &[u8]) -> Result<Self> {
         let core = server_core_for(config, CoreVersion::Tls13)?;
-        let inner =
+        let mut inner =
             tls_proto::server::ServerConnection::new_quic(core, transport_parameters.to_vec())
                 .facade()?;
+        inner.quic_set_zero_rtt_context(transport_parameters.to_vec());
         Ok(Self {
             inner,
             audit: Audit::new(config.profile, &config.audit),
             slots: KeySlots::default(),
-            local: transport_parameters.to_vec(),
+        })
+    }
+
+    /// Prepares the server side of one QUIC connection whose transport
+    /// parameters are chosen once the client's are known: `responder`
+    /// receives the client's parameters (encoded by its QUIC stack) during
+    /// [`Self::read_handshake`] of the `ClientHello` and returns the
+    /// server's (at most 4096 bytes), or `None` to refuse them (the
+    /// handshake then fails with `illegal_parameter`, `CRYPTO_ERROR`
+    /// 0x012f). Called at most once, on the thread driving the connection.
+    ///
+    /// `zero_rtt_context` replaces the parameters as the 0-RTT context
+    /// (see [`Self::new`]): the values the client remembers for 0-RTT
+    /// (RFC 9000 §7.4.1), which the tickets record and which must be equal
+    /// for 0-RTT to be accepted. It must not depend on the client's
+    /// parameters.
+    ///
+    /// ```
+    /// # fn run(config: &opentls::ServerConfig) -> opentls::Result<()> {
+    /// let server = opentls::QuicTlsServer::with_responder(config, b"limits-v1", |client| {
+    ///     // Decode `client`, then answer (here: a fixed encoding).
+    ///     let _ = client;
+    ///     Some(vec![0x01, 0x04, 0x80, 0x00, 0x75, 0x30])
+    /// })?;
+    /// # let _ = server;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`]; a `zero_rtt_context` longer than 4096 bytes is
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput).
+    pub fn with_responder<F>(
+        config: &ServerConfig,
+        zero_rtt_context: &[u8],
+        responder: F,
+    ) -> Result<Self>
+    where
+        F: Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
+    {
+        if zero_rtt_context.len() > tls_proto::quic::tls::MAX_TRANSPORT_PARAMETERS_LEN {
+            return Err(Error::invalid("QUIC: 0-RTT context longer than 4096 bytes"));
+        }
+        let core = server_core_for(config, CoreVersion::Tls13)?;
+        let mut inner = tls_proto::server::ServerConnection::new_quic_responder(
+            core,
+            Box::new(Responder(responder)),
+        )
+        .facade()?;
+        inner.quic_set_zero_rtt_context(zero_rtt_context.to_vec());
+        Ok(Self {
+            inner,
+            audit: Audit::new(config.profile, &config.audit),
+            slots: KeySlots::default(),
         })
     }
 
@@ -508,6 +608,23 @@ impl QuicTlsServer {
     /// Encrypted Client Hello outcome (not reported on the server side).
     const fn ech(&self) -> EchStatus {
         EchStatus::NotOffered
+    }
+}
+
+/// A façade closure as the core's transport parameters responder.
+struct Responder<F>(F);
+
+impl<F> tls_proto::quic::tls::TransportParametersResponder for Responder<F>
+where
+    F: Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync,
+{
+    fn respond(&self, client: &[u8]) -> core::result::Result<Vec<u8>, tls_proto::Error> {
+        (self.0)(client).ok_or_else(|| {
+            tls_proto::Error::protocol(
+                tls_proto::alert::AlertDescription::IllegalParameter,
+                "QUIC transport parameters refused by the application",
+            )
+        })
     }
 }
 
@@ -524,8 +641,10 @@ mod tests {
             EncryptionLevel::Handshake,
             EncryptionLevel::OneRtt,
         ] {
-            assert_eq!(EncryptionLevel::from_core(l.to_core()), l);
+            assert_eq!(EncryptionLevel::from_core(l.to_core().unwrap()), l);
         }
+        assert_eq!(EncryptionLevel::ZeroRtt.to_core(), None);
+        assert_eq!(EncryptionLevel::ZeroRtt.index(), None);
     }
 
     #[test]
