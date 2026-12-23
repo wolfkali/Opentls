@@ -91,6 +91,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "opentls"
+version = "0.1.0"
+dependencies = [
+ "crypto-core",
+ "formats-store",
+ "pki-x509",
+ "tls-proto",
+]
+
+[[package]]
 name = "opentls-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -98,6 +108,7 @@ dependencies = [
  "crypto-core",
  "formats-store",
  "libfuzzer-sys",
+ "opentls",
  "pki-x509",
  "tls-proto",
 ]

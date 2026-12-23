@@ -107,6 +107,7 @@ fn main() {
         write(root, "tls-session", &format!("post-handshake-{sel}"), &s);
     }
     revocation_and_pkcs12(root, &ca);
+    envelopes(root);
     println!("corpus written to {}", root.display());
 }
 
@@ -317,4 +318,40 @@ fn revocation_and_pkcs12(root: &Path, ca: &pki::Ca) {
         formats_store::pkcs12::export(None, None, &[&ca_der, &leaf_der], None, b"pw", &params)
             .unwrap();
     write(root, "compat-pkcs12", "certs-only", der.expose_secret());
+}
+
+/// opentls-envelope: one envelope of each kind (docs/specs/envelope.md).
+fn envelopes(root: &Path) {
+    use opentls::{KeyPair, PasswordHash, SealingKey, SecurityProfile, Signer};
+    let key = SealingKey::generate().unwrap();
+    write(
+        root,
+        "opentls-envelope",
+        "sealed",
+        &key.seal(b"plaintext", b"aad").unwrap().to_bytes(),
+    );
+    write(
+        root,
+        "opentls-envelope",
+        "protected-key",
+        &key.to_protected(b"password").unwrap(),
+    );
+    write(
+        root,
+        "opentls-envelope",
+        "password-hash",
+        &PasswordHash::new(b"password").unwrap().to_bytes(),
+    );
+    for profile in [
+        SecurityProfile::Standard,
+        SecurityProfile::PostQuantumHybrid,
+    ] {
+        let sig = KeyPair::generate(profile).unwrap().sign(b"data").unwrap();
+        write(
+            root,
+            "opentls-envelope",
+            &format!("signature-{profile:?}"),
+            &sig.to_bytes(),
+        );
+    }
 }

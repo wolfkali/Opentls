@@ -130,9 +130,14 @@ caller keeps the profile and the salt.
 
 ## 7. Validation
 
-Known-answer vectors (`crates/opentls/tests/envelope.rs`): a sealed
-envelope with a fixed key and nonce, deterministic ECDSA P-256 and Ed25519
-signatures, a password hash with fixed salt; each refusal of §4 (version,
-kind, algorithm, kind/algorithm mismatch, length, parameters, trailing
-bytes). Fuzz target `opentls_envelope` (`fuzz/fuzz_targets`): parsing
-never panics and every accepted input re-encodes to itself.
+Known-answer vectors, in the unit tests of `crates/opentls/src`:
+`seal.rs` (a sealed envelope with a fixed key, nonce and AAD,
+cross-checked with an independent AES-GCM-SIV and HMAC implementation; a
+password hash with a fixed salt and the minimum parameters), `sign.rs`
+(ECDSA P-256 with RFC 6979 §A.2.5 and Ed25519 with RFC 8032 §7.1 test 1,
+inside version-1 signature envelopes), `envelope.rs` (layout and each
+refusal of §4: magic, version, kind, algorithm, kind / algorithm mismatch,
+length, Argon2id parameters, salt, truncation, trailing bytes). Fuzz target
+`opentls-envelope` (`fuzz/fuzz_targets/opentls_envelope.rs`, seeds from
+`gen-seeds`): parsing never panics, every accepted input re-encodes to
+itself, and the typed readers agree with the generic parser on the kind.

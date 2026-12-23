@@ -68,6 +68,12 @@
 //! - [`TlsStream`] (blocking, `std::io`), [`AsyncTlsStream`] (`Poll` based,
 //!   no executor dependency), [`ClientConnection`] / [`ServerConnection`]
 //!   (I/O-free core for event loops and custom transports).
+//! - [`SecurityProfile`], [`KeyPair`], [`PublicKey`]: keys generated for a
+//!   security intent; exported only encrypted.
+//! - [`Signer`], [`Verifier`], [`Signature`]; [`SealingKey`], [`Envelope`],
+//!   [`PasswordHash`], [`PasswordKdf`], [`Secret`]: signatures, encryption at
+//!   rest and passwords in the self-describing OpenTLS envelope
+//!   (`docs/specs/envelope.md`).
 //! - [`CtLog`], [`CtPolicy`], [`SignedCertificateTimestamp`]: Certificate
 //!   Transparency (RFC 6962) without network access.
 //! - [`CertificateChain`] (verified for a [`Purpose`] into a
