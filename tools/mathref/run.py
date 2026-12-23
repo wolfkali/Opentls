@@ -29,6 +29,7 @@ sys.dont_write_bytecode = True  # no __pycache__ in the source tree
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import cross  # noqa: E402
+import envelope  # noqa: E402
 import kats  # noqa: E402
 import params  # noqa: E402
 from util import Oracle, Report, load_dump  # noqa: E402
@@ -44,13 +45,17 @@ def main():
     ap.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1), help="worker processes (default min(4, CPUs))")
     ap.add_argument("--quick", action="store_true", help="sample of the KAT files only")
     ap.add_argument("--only", nargs="*", help="cross-check families whose name contains one of these words")
-    ap.add_argument("--skip", nargs="*", default=[], choices=["kats", "params", "cross"], help="steps to skip")
+    ap.add_argument("--skip", nargs="*", default=[], choices=["kats", "params", "cross", "envelope"], help="steps to skip")
+    ap.add_argument("--slow", action="store_true", help="also the envelope vectors with the profile parameters (64 / 128 MiB, up to about 4 min)")
     ap.add_argument("-v", "--verbose", action="store_true", help="print every check")
     a = ap.parse_args()
 
     rep = Report(a.verbose)
     t0 = time.monotonic()
     with multiprocessing.Pool(a.jobs) as pool:
+        # Envelope vectors (Argon2id with 19 MiB or more): started first so
+        # that they run while the other steps proceed.
+        env = None if "envelope" in a.skip else envelope.start(pool, a.slow)
         if "kats" not in a.skip:
             print("== 1. Python reference against published vectors")
             kats.run(rep, a.quick, pool, 4 * a.jobs)
@@ -69,6 +74,10 @@ def main():
             cross.run(rep, oracle, pool, a.seed, a.n_fast, a.n_pqc, a.only)
             rep.end()
             print(f"   {oracle.requests} OpenTLS requests")
+        if env is not None:
+            print("== 4. OpenTLS envelope vectors against the reference")
+            envelope.report(rep, env, a.slow)
+            rep.end()
 
     passed = sum(s[1] for s in rep.sections)
     failed = sum(s[2] for s in rep.sections)

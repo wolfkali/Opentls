@@ -21,7 +21,7 @@ use crypto_core::curve25519::{
 };
 use crypto_core::digest::{DigestAlgorithm, Hasher, hash};
 use crypto_core::ec::{EcCurve, EcPrivateKey, EcPublicKey, EcdsaNonce};
-use crypto_core::kdf::{hkdf, pbkdf2_hmac};
+use crypto_core::kdf::{Argon2Params, Argon2Variant, argon2, hkdf, pbkdf2_hmac};
 use crypto_core::mac::HmacAny;
 use crypto_core::pqc::{
     MlDsaParams, MlDsaPrivateKey, MlDsaPublicKey, MlKemDecapsKey, MlKemEncapsKey, MlKemParams,
@@ -88,6 +88,19 @@ impl Args<'_> {
     /// Digest name argument `i`.
     fn d(&self, i: usize) -> Result<DigestAlgorithm, String> {
         DigestAlgorithm::from_name(self.s(i)?).map_err(e)
+    }
+    /// Decimal `u32` argument `i`.
+    fn u(&self, i: usize) -> Result<u32, String> {
+        u32::try_from(self.n(i)?).map_err(|_| format!("argument {i}: u32 expected"))
+    }
+    /// Argon2 variant argument `i` (`d`, `i`, `id`).
+    fn argon2_variant(&self, i: usize) -> Result<Argon2Variant, String> {
+        match self.s(i)? {
+            "d" => Ok(Argon2Variant::Argon2d),
+            "i" => Ok(Argon2Variant::Argon2i),
+            "id" => Ok(Argon2Variant::Argon2id),
+            o => Err(format!("unknown Argon2 variant {o}")),
+        }
     }
     /// Curve name argument `i`.
     fn curve(&self, i: usize) -> Result<EcCurve, String> {
@@ -173,6 +186,24 @@ fn run(op: &str, a: &Args<'_>, rsa: &mut Option<RsaPrivateKey>) -> Reply {
         "pbkdf2" => {
             let mut out = vec![0u8; a.n(4)?];
             pbkdf2_hmac(a.d(0)?, &a.b(1)?, &a.b(2)?, a.n(3)? as u64, &mut out).map_err(e)?;
+            one(&out)
+        }
+        // argon2 <d|i|id> <version> <password> <salt> <secret> <ad>
+        //        <passes> <memory KiB> <lanes> <tag length> <threads>
+        "argon2" => {
+            let (pw, salt, secret, ad) = (a.b(2)?, a.b(3)?, a.b(4)?, a.b(5)?);
+            let p = Argon2Params {
+                secret: &secret,
+                ad: &ad,
+                version: a.u(1)?,
+                iterations: a.u(6)?,
+                memory_kib: a.u(7)?,
+                lanes: a.u(8)?,
+                threads: a.u(10)?,
+                ..Argon2Params::new(a.argon2_variant(0)?, &pw, &salt)
+            };
+            let mut out = vec![0u8; a.n(9)?];
+            argon2(&p, &mut out).map_err(e)?;
             one(&out)
         }
         "gcm_seal" => {
