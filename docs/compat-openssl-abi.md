@@ -1678,3 +1678,48 @@ OpenSSL 4.0.4):
 Deviation: the chain (`SSL_CTX_add0_chain_cert`, `*_chain_file`) is shared
 by all slots, and the handshake serves the current slot only (OpenSSL picks
 among the slots by signature algorithm).
+
+## Certificate Transparency (decisions.md §1.32) (2026-12-23)
+
+OpenSSL 4.0 names and semantics; parsing, log list files and SCT
+verification live in `pki_x509::ct` (modules `src/ct.rs` for libcrypto,
+`src/ssl/conn/ct.rs` for libssl). Differential test `libssl_ct.c`
+(identical to OpenSSL 4.0.4): log list loading with valid, missing and
+broken entries and their errors, `CTLOG_new_from_base64`, policy context
+accessors, handshakes in TLS 1.3 and 1.2 with SCTs from serverinfo (v1 and
+v2) and from the certificate extension, permissive / strict / application
+callbacks, `SSL_get_verify_result`, and for each SCT its source, entry
+type, version, log, timestamp, signature NID and validation status.
+
+| Group | Symbols | Notes |
+|---|---|---|
+| SCT (libcrypto) | `SCT_free`, `SCT_LIST_free`, `SCT_get_version`, `SCT_get_log_entry_type`, `SCT_get0_log_id`, `SCT_get_timestamp`, `SCT_get_signature_nid`, `SCT_get0_extensions`, `SCT_get0_signature`, `SCT_get_source`, `SCT_get_validation_status`, `SCT_validation_status_string`, `SCT_validate`, `SCT_LIST_validate` | entry type set by the source (X.509v3 extension: precertificate; TLS extension and OCSP: certificate); statuses and their order as OpenSSL's `SCT_validate` |
+| logs (libcrypto) | `CTLOG_new_from_base64`, `CTLOG_free`, `CTLOG_get0_name`, `CTLOG_get0_log_id`, `CTLOG_get0_public_key`, `CTLOG_STORE_new`, `CTLOG_STORE_free`, `CTLOG_STORE_load_file`, `CTLOG_STORE_load_default_file`, `CTLOG_STORE_get0_log_by_id` | a file with an invalid entry keeps the valid logs and returns 0 (`CT_R_LOG_CONF_INVALID`, preceded by `CONF_R_NO_VALUE` + `CT_R_LOG_CONF_MISSING_KEY` / `_DESCRIPTION`, or `CT_R_BASE64_DECODE_ERROR` + `CT_R_LOG_CONF_INVALID_KEY`); missing file: system, `BIO_R_NO_SUCH_FILE`, `CONF_R_NO_SUCH_FILE`, `CT_R_LOG_CONF_INVALID`; default file `$CTLOG_FILE`, else `/etc/pki/tls/ct_log_list.cnf` |
+| policy context (libcrypto) | `CT_POLICY_EVAL_CTX_new`, `_free`, `_get0_cert`, `_set1_cert`, `_get0_issuer`, `_set1_issuer`, `_get0_log_store`, `_set_shared_CTLOG_STORE`, `_get_time`, `_set_time` | default time: now + 300 s, in ms |
+| libssl | `SSL_CTX_enable_ct`, `SSL_enable_ct`, `SSL_CTX_ct_is_enabled`, `SSL_ct_is_enabled`, `SSL_CTX_set_ct_validation_callback`, `SSL_set_ct_validation_callback`, `SSL_get0_peer_scts`, `SSL_CTX_set_default_ctlog_list_file`, `SSL_CTX_set_ctlog_list_file`, `SSL_CTX_set0_ctlog_store`, `SSL_CTX_get0_ctlog_store`, `SSL_CTX_use_serverinfo`, `SSL_CTX_use_serverinfo_ex` | a callback makes the client request SCTs; `SSL_set_ct_validation_callback` also requests OCSP stapling; invalid mode: `SSL_R_INVALID_CT_VALIDATION_TYPE`; validation after the chain (and the OCSP callback), skipped when the chain failed or has one certificate; refusal: `X509_V_ERR_NO_VALID_SCTS` and, with `SSL_VERIFY_PEER`, `handshake_failure` with `SSL_R_CALLBACK_FAILED` (strict: `SSL_R_NO_VALID_SCTS` first); `SSL_get0_peer_scts`: TLS extension, OCSP, certificate extension, each reversed as OpenSSL's `ct_move_scts`, null before any source |
+
+Deviations:
+
+- serverinfo accepts only `signed_certificate_timestamp` (18) entries with a
+  well-formed, non-empty SCT list (anything else:
+  `SSL_R_INVALID_SERVERINFO_DATA`); one serverinfo per context, not per
+  certificate slot; `SSL_use_serverinfo*` are not provided;
+- with `SSL_VERIFY_NONE`, a refusal records `X509_V_ERR_NO_VALID_SCTS` and
+  the handshake completes with an empty error queue (OpenSSL 4.0.4 also
+  completes on the client side but sends a `handshake_failure` alert that
+  ends the connection for the server);
+- log keys: ECDSA P-256 or RSA ≥ 2048 only (others:
+  `CT_R_LOG_CONF_INVALID_KEY`); an SCT is valid only if its algorithm byte
+  matches the log key type; log list files use a strict subset of the
+  configuration syntax (no variables, quotes, escapes);
+- `CTLOG_STORE_get0_log_by_id` compares the first `len` bytes (at most 32)
+  and never reads beyond `len` (OpenSSL reads 32 bytes whatever `len`);
+- several OCSP single responses carrying SCTs: their SCTs are reversed as
+  one list (OpenSSL reverses each response's list); not applied to DTLS;
+  the DANE-TA / DANE-EE skip of OpenSSL's `ssl_validate_ct` is not
+  reproduced yet; `SCT_print`, `SCT_LIST_print`, `SCT_new*`, `o2i_SCT*` /
+  `i2o_SCT*` and `CTLOG_new` are not provided (no target program uses
+  them);
+- the CT error reason strings (`ERR_LIB_CT`) are absent from the error
+  string table: codes are exact, `ERR_error_string` prints them as
+  numbers.

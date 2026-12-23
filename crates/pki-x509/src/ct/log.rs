@@ -157,6 +157,24 @@ pub struct LogListFile {
     /// or key, or key refused). OpenSSL's `CTLOG_STORE_load_file` keeps the
     /// valid ones but reports failure when this is not zero.
     pub invalid_entries: usize,
+    /// Why each invalid entry was refused, in order.
+    pub problems: Vec<LogEntryProblem>,
+    /// The default section has no `enabled_logs` (no log is read; OpenSSL
+    /// refuses the file).
+    pub missing_enabled_logs: bool,
+}
+
+/// Why an enabled log of a log list file was not loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogEntryProblem {
+    /// No `description`.
+    MissingDescription,
+    /// No `key`.
+    MissingKey,
+    /// `key` is not base64.
+    InvalidBase64,
+    /// The key is unreadable or refused by [`CtLog::from_spki_der`].
+    InvalidKey,
 }
 
 /// Parsed file: `(section, name, value)` in order.
@@ -225,30 +243,41 @@ fn parse_conf(text: &str) -> Result<Conf<'_>, Error> {
 /// # Errors
 ///
 /// [`Error::InvalidCtLog`]: file larger than [`MAX_LOG_LIST_FILE`], not
-/// UTF-8, outside the supported syntax, without `enabled_logs`, or naming
-/// more than [`MAX_LOGS`] logs. An enabled log that cannot be loaded is not
-/// an error: it is counted in [`LogListFile::invalid_entries`].
+/// UTF-8, outside the supported syntax, or naming more than [`MAX_LOGS`]
+/// logs. Neither a missing `enabled_logs` ([`LogListFile::missing_enabled_logs`])
+/// nor an enabled log that cannot be loaded ([`LogListFile::invalid_entries`])
+/// is an error here: the caller decides (OpenSSL refuses the file).
 pub fn parse_log_list_file(text: &[u8]) -> Result<LogListFile, Error> {
     if text.len() > MAX_LOG_LIST_FILE {
         return Err(Error::InvalidCtLog);
     }
     let text = core::str::from_utf8(text).map_err(|_| Error::InvalidCtLog)?;
     let conf = parse_conf(text)?;
-    let enabled = conf
-        .get(DEFAULT, "enabled_logs")
-        .ok_or(Error::InvalidCtLog)?;
     let mut out = LogListFile::default();
+    let Some(enabled) = conf.get(DEFAULT, "enabled_logs") else {
+        out.missing_enabled_logs = true;
+        return Ok(out);
+    };
     for name in enabled.split(',').map(str::trim).filter(|n| !n.is_empty()) {
         if out.logs.len() + out.invalid_entries >= MAX_LOGS {
             return Err(Error::InvalidCtLog);
         }
-        let log = conf.get(name, "description").and_then(|d| {
-            conf.get(name, "key")
-                .and_then(|k| CtLog::from_base64(d, k.as_bytes()).ok())
-        });
+        let log = match (conf.get(name, "description"), conf.get(name, "key")) {
+            (None, _) => Err(LogEntryProblem::MissingDescription),
+            (Some(_), None) => Err(LogEntryProblem::MissingKey),
+            (Some(d), Some(k)) => match formats_store::base64::decode_public_to_vec(k.as_bytes()) {
+                Ok(der) if !der.is_empty() => {
+                    CtLog::from_spki_der(d, &der).map_err(|_| LogEntryProblem::InvalidKey)
+                }
+                _ => Err(LogEntryProblem::InvalidBase64),
+            },
+        };
         match log {
-            Some(l) => out.logs.push(l),
-            None => out.invalid_entries += 1,
+            Ok(l) => out.logs.push(l),
+            Err(p) => {
+                out.invalid_entries += 1;
+                out.problems.push(p);
+            }
         }
     }
     Ok(out)

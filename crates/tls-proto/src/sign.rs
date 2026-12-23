@@ -437,3 +437,54 @@ pub(crate) fn choose_client_cert(
     }
     fallback
 }
+
+/// One extension of an OpenSSL serverinfo block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerInfoEntry<'a> {
+    /// `SSL_EXT_*` contexts (v2); for v1, OpenSSL's synthesised context
+    /// (`ClientHello` and TLS 1.2 `ServerHello`, TLS 1.2 and earlier only).
+    pub context: u32,
+    /// Extension type.
+    pub extension_type: u16,
+    /// Extension data.
+    pub data: &'a [u8],
+}
+
+/// `SSL_EXT_TLS1_2_AND_BELOW_ONLY | SSL_EXT_CLIENT_HELLO |
+/// SSL_EXT_TLS1_2_SERVER_HELLO | SSL_EXT_IGNORE_ON_RESUMPTION`: context of
+/// a v1 serverinfo entry.
+pub const SERVERINFO_V1_CONTEXT: u32 = 0x0004 | 0x0080 | 0x0100 | 0x0010;
+
+/// Parses an OpenSSL serverinfo block (`SSL_CTX_use_serverinfo_ex`):
+/// version 1 entries `{type u16, length u16, data}`, version 2 entries
+/// `{context u32, type u16, length u16, data}`, back to back.
+///
+/// # Errors
+///
+/// [`Error::InvalidConfig`]: unknown version, empty or truncated block.
+pub fn parse_serverinfo(version: u32, mut data: &[u8]) -> Result<Vec<ServerInfoEntry<'_>>, Error> {
+    let bad = |(): ()| Error::InvalidConfig("invalid serverinfo data");
+    if data.is_empty() || !(1..=2).contains(&version) {
+        return Err(bad(()));
+    }
+    let mut out = Vec::new();
+    while !data.is_empty() {
+        let mut r = crate::codec::Reader::new(data);
+        let context = if version == 2 {
+            r.u32().map_err(|_| bad(()))?
+        } else {
+            SERVERINFO_V1_CONTEXT
+        };
+        let extension_type = r.u16().map_err(|_| bad(()))?;
+        let d = r
+            .bytes(crate::codec::LenPrefix::U16, 0, 0xffff)
+            .map_err(|_| bad(()))?;
+        out.push(ServerInfoEntry {
+            context,
+            extension_type,
+            data: d,
+        });
+        data = r.rest();
+    }
+    Ok(out)
+}

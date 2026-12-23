@@ -139,6 +139,22 @@ non-exhaustive). Refusal: `CertificateError::UntrustedRawPublicKey`. A raw
 key carries no name: it is trusted for any server name. Validation:
 `tests/raw_public_keys.rs`.
 
+### 3.5 Certificate Transparency (RFC 6962)
+
+Promoted by decisions.md §1.32, no network access. `CtLog`
+(`from_spki_der`, `from_openssl_log_list` for an OpenSSL `ct_log_list.cnf`
+text, refused if any entry is invalid; `with_validity`, `name`, `log_id`);
+keys ECDSA P-256 or RSA ≥ 2048 only. Client:
+`ClientConfigBuilder::certificate_transparency(CtPolicy { logs, min_scts })`
+requests SCTs and requires at least `min_scts` valid SCTs from distinct
+logs (TLS extension, stapled OCSP response, certificate extension); refusal
+`CertificateError::CertificateTransparency`. Off by default.
+`ClientConnection::peer_signed_certificate_timestamps()` lists every SCT
+seen (`SignedCertificateTimestamp`: `log_id`, `log_name`, `timestamp`,
+`source`: `SctSource`, `status`: `SctStatus`, both non-exhaustive). Server:
+`Identity::with_signed_certificate_timestamps(list)` sends a serialized SCT
+list to clients that ask. Validation: `tests/ct.rs`.
+
 ## 4. Not exposed yet (existing in the core)
 
 Kept out of the first version to stay small; each can be added without a
@@ -155,7 +171,7 @@ trust store loader does not exist in the core; the C ABI's default paths are
 As decided in §1.31: a feature that needs a new API (Exported
 Authenticators RFC 9261, Raw Public Keys RFC 7250 (done, §3.4), certificate compression
 RFC 8879, Delegated Credentials RFC 9345, LMS / XMSS, DANE / TLSA without I/O,
-Certificate Transparency, batch APIs, named validation profiles) is promoted
+Certificate Transparency (done, §3.5), batch APIs, named validation profiles) is promoted
 by its own entry in `decisions.md`, implemented in the core crate that owns
 it, then exposed **first** in `opentls` (new builder method or type, the
 façade's own types only). It reaches the C ABI only if OpenSSL has the same

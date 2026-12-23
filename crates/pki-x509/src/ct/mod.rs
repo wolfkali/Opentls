@@ -38,7 +38,7 @@
 //! [`SctStatus::UnknownVersion`]), as OpenSSL does. An empty list is
 //! accepted (OpenSSL's `o2i_SCT_LIST`): it simply brings no SCT.
 //!
-//! ## Verification ([`verify`])
+//! ## Verification ([`SctVerifier`], [`CtPolicy`])
 //!
 //! Logs come from the application ([`CtLog`], or the OpenSSL
 //! `ct_log_list.cnf` format through [`parse_log_list_file`]); there is no
@@ -54,7 +54,9 @@
 mod log;
 mod verify;
 
-pub use log::{CtLog, LogListFile, MAX_LOG_LIST_FILE, MAX_LOGS, parse_log_list_file};
+pub use log::{
+    CtLog, LogEntryProblem, LogListFile, MAX_LOG_LIST_FILE, MAX_LOGS, parse_log_list_file,
+};
 pub use verify::{CtEvaluation, CtPolicy, SctVerifier, ValidatedSct};
 
 use formats_store::der::{self, Reader, Tag};

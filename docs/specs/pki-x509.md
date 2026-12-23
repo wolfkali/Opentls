@@ -54,6 +54,17 @@
 - **OCSP**: parsing and generation of OCSP requests/responses, verification of the responder signature (`OCSPSigning` or issuer), freshness check (`thisUpdate` / `nextUpdate`) and support for *nonce* / *stapled* response supplied by the caller.
 - **Network decoupling**: `pki-x509` evaluates CRLs/OCSP responses supplied in memory or locally; any HTTP/LDAP retrieval belongs to a higher layer or to the CLI/application.
 
+## 4 bis. Certificate Transparency (*RFC 6962*, decisions.md §1.32) — 2026-12-23
+
+Module `ct`, no network access (no log list download, no inclusion proof).
+
+- **Sources**: SCT lists from the certificate extension `1.3.6.1.4.1.11129.2.4.2` (precertificate SCTs: signed over the TBS without that extension and the SHA-256 of the issuer's `SubjectPublicKeyInfo`), the TLS `signed_certificate_timestamp` extension (18) and the OCSP `SingleResponse` extension `1.3.6.1.4.1.11129.2.4.5` (certificate SCTs). `certificate_scts`, `ocsp_response_scts`, `parse_sct_list`, `encode_sct_list`, `extension_value`, `precert_tbs`.
+- **Strictness and caps**: list ≤ 65535 bytes and ≤ 1024 SCTs, every element non-empty and length-exact; v1 SCTs must use SHA-256 with ECDSA or RSA, trailing bytes refused; SCTs of another version are kept raw (status `UnknownVersion`, as OpenSSL). A certificate carrying both the poison and the SCT extension cannot be verified (`Unverified`).
+- **Logs**: `CtLog` (identifier = SHA-256 of the DER `SubjectPublicKeyInfo`; keys ECDSA P-256 or RSA ≥ 2048 bits only, `Error::InvalidCtLog` otherwise; optional validity interval). `parse_log_list_file` reads OpenSSL's `ct_log_list.cnf` format (strict subset: comments, sections, `name = value`; no variables, quotes or escapes; `enabled_logs`, `description`, `key`, default-section fallback; ≤ 1 MiB, ≤ 4096 logs) and reports invalid entries one by one (`LogEntryProblem`).
+- **Verification** (`SctVerifier`, OpenSSL's `SCT_validate` order): unknown version → `UnknownVersion`; unknown log → `UnknownLog`; precertificate SCT without issuer key → `Unverified`; otherwise the signature (algorithm byte matching the log key type), a timestamp not in the future and inside the log's validity interval → `Valid`, else `Invalid` (also a precertificate SCT on a certificate without the SCT extension, or a certificate SCT on a precertificate).
+- **Policy** (`CtPolicy::evaluate`): "at least N valid SCTs from distinct logs" over the three sources (malformed sources contribute nothing); off unless configured.
+- Validation: `src/ct/tests.rs` (wire round trip and strictness, every status, RSA log, refused log keys, embedded precertificate SCTs, OCSP SCTs and policy, log list files), fuzz target `ct_sct_list`, C ABI differential test `libssl_ct.c`.
+
 ---
 
 ## 5. `display` module & tests
@@ -64,7 +75,7 @@
 ## 6. Advanced requirements (bounded building, RFC 9525, diagnostics & determinism)
 
 - **Bounded chain building & anti-explosion**: frame path resolution with strict limits on depth and explored candidates (notably with multiple intermediate certificates or *cross-signing*), reject any cycle, check consistency of signature cryptographic parameters and require an explicit validation time to guarantee reproducible results.
-- **Strengthened identity and constraint rules**: apply `RFC 9525` (`SAN` mandatory, no `CN` fallback, strict *wildcard* rules and IPv4/IPv6 normalisation), check `EKU` consistency along the chain (including targeted usages such as `RFC 9336`), apply `NameConstraints` (`permittedSubtrees` / `excludedSubtrees`). `SCT`s (*Certificate Transparency*) stay deferred (CLAUDE.md §0.4): only the `X509_V_ERR_NO_VALID_SCTS` error code exists, for the ABI.
+- **Strengthened identity and constraint rules**: apply `RFC 9525` (`SAN` mandatory, no `CN` fallback, strict *wildcard* rules and IPv4/IPv6 normalisation), check `EKU` consistency along the chain (including targeted usages such as `RFC 9336`), apply `NameConstraints` (`permittedSubtrees` / `excludedSubtrees`). `SCT`s (*Certificate Transparency*): see §4 bis (decisions.md §1.32).
 - **Precise error diagnostics & `fail-closed`**: expose typed, unambiguous error reasons (expiry, validity window, `pathLen`, unhandled critical extension, `SAN`/`EKU`/`NameConstraints` violation, invalid signature, CRL/OCSP status), never relaxing the policy in case of ambiguity or missing revocation evidence when the policy requires it.
 
 ## 7. Implemented behaviour & documented deviations from OpenSSL

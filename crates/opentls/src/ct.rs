@@ -75,6 +75,9 @@ impl CtLog {
     /// loaded.
     pub fn from_openssl_log_list(text: &[u8]) -> Result<Vec<Self>> {
         let f = pki_x509::ct::parse_log_list_file(text).map_err(Error::pki)?;
+        if f.missing_enabled_logs {
+            return Err(Error::invalid("log list: no enabled_logs"));
+        }
         if f.invalid_entries > 0 {
             return Err(Error::invalid("log list: an enabled log cannot be loaded"));
         }

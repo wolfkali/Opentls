@@ -176,6 +176,8 @@ pub(crate) struct Settings {
     /// Client: `max_fragment_length` code requested
     /// (`SSL_CTX_set_tlsext_max_fragment_length`; 0: disabled).
     pub(crate) max_fragment_len: u8,
+    /// Certificate Transparency (`SSL_CTX_enable_ct`, serverinfo SCTs).
+    pub(crate) ct: super::conn::CtSettings,
     /// Certificate / key pairs of the other key types (OpenSSL's
     /// per-type slots; `cert` / `key` hold the current one).
     pub(crate) slots: super::cert_slots::Parked,
@@ -286,6 +288,7 @@ impl Settings {
             post_handshake_auth: false,
             rpk: super::conn::RpkSettings::default(),
             max_fragment_len: 0,
+            ct: super::conn::CtSettings::default(),
             slots: super::cert_slots::Parked::default(),
         }
     }
@@ -394,6 +397,7 @@ impl Clone for Settings {
             post_handshake_auth: self.post_handshake_auth,
             rpk: self.rpk.clone(),
             max_fragment_len: self.max_fragment_len,
+            ct: self.ct.clone(),
             slots: self.slots.clone(),
         }
     }
@@ -461,6 +465,9 @@ pub struct SslCtx {
     pub(crate) client_ca: *mut Stack,
     /// v1 target programs state: session cache, callbacks (`v1.rs`).
     pub(crate) v1: super::v1::CtxV1,
+    /// Certificate Transparency log store (owned, never null after
+    /// `SSL_CTX_new` unless allocation failed).
+    pub(crate) ctlog_store: *mut crate::ct::CtLogStore,
 }
 
 impl Drop for SslCtx {
@@ -472,6 +479,8 @@ impl Drop for SslCtx {
         self.ex.release(me.cast());
         // SAFETY: reference held by the context.
         unsafe { X509_STORE_free(self.store) };
+        // SAFETY: store owned by the context (null accepted).
+        unsafe { crate::ct::CTLOG_STORE_free(self.ctlog_store) };
         // SAFETY: stack and names owned by the context, not used afterwards.
         unsafe { free_name_stack(self.client_ca) };
     }
@@ -586,6 +595,7 @@ pub unsafe extern "C" fn SSL_CTX_new(meth: *const SslMethod) -> *mut SslCtx {
                 // Empty list, as OpenSSL (never null before a `set`).
                 client_ca: crate::stack::new_stack(),
                 v1: super::v1::CtxV1::new(),
+                ctlog_store: crate::ct::CTLOG_STORE_new(),
             });
             // SAFETY: fresh context; application `new_func` callbacks.
             if let Some(c) = unsafe { ctx_mut(p) } {

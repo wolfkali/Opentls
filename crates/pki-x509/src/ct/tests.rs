@@ -370,9 +370,19 @@ fn log_list_file() {
     let f = parse_log_list_file(text.as_bytes()).unwrap();
     assert_eq!((f.logs.len(), f.invalid_entries), (1, 1));
     assert_eq!(f.logs[0].name(), "shared");
+    let f = parse_log_list_file(b"[a]\nkey = x\n").unwrap();
+    assert!(f.missing_enabled_logs && f.logs.is_empty());
+    let f = parse_log_list_file(b"enabled_logs = a,b,c\n[a]\nkey = x\n[b]\ndescription = b\n[c]\ndescription = c\nkey = !!\n").unwrap();
+    assert_eq!(
+        f.problems,
+        [
+            LogEntryProblem::MissingDescription,
+            LogEntryProblem::MissingKey,
+            LogEntryProblem::InvalidBase64
+        ]
+    );
     // Syntax refused.
     for bad in [
-        "[a]\nkey = x\n",
         "enabled_logs = a\nnonsense\n",
         "enabled_logs = $x\n",
         "enabled_logs = a\n[a\n",
