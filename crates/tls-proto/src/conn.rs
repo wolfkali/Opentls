@@ -897,6 +897,19 @@ impl Core {
         core::mem::take(&mut self.outgoing)
     }
 
+    /// Moves the bytes to emit to the end of `out`. An empty `out` is
+    /// swapped with the internal buffer (no copy), and the capacity it
+    /// brings back is reused by the next records.
+    pub(crate) fn append_tls(&mut self, out: &mut Vec<u8>) {
+        if out.is_empty() {
+            out.clear();
+            core::mem::swap(out, &mut self.outgoing);
+        } else {
+            out.extend_from_slice(&self.outgoing);
+            self.outgoing.clear();
+        }
+    }
+
     /// Copies at most `buf.len()` bytes to emit into `buf`.
     pub(crate) fn write_tls(&mut self, buf: &mut [u8]) -> usize {
         let n = buf.len().min(self.outgoing.len());
@@ -1184,6 +1197,14 @@ macro_rules! connection_api {
             /// Removes the bytes to emit.
             pub fn take_tls(&mut self) -> Vec<u8> {
                 self.core.take_tls()
+            }
+
+            /// Moves the bytes to emit to the end of `out`, without copying
+            /// when `out` is empty (buffers swapped: the capacity of `out`
+            /// serves the next records). Same bytes as
+            /// [`take_tls`](Self::take_tls).
+            pub fn append_tls(&mut self, out: &mut Vec<u8>) {
+                self.core.append_tls(out);
             }
 
             /// Copies bytes to emit into `buf`; returns their number.
@@ -1554,6 +1575,29 @@ mod tests {
             wire = &wire[HEADER_LEN + n..];
         }
         out
+    }
+
+    /// `append_tls` gives the same bytes as `take_tls`, swaps into an empty
+    /// buffer (whose capacity comes back for the next records) and appends
+    /// to a non-empty one.
+    #[test]
+    fn append_tls_moves_or_appends() {
+        let (mut a, _) = pair();
+        let (mut b, _) = pair();
+        a.send_app(&[1; 3000]).unwrap();
+        b.send_app(&[1; 3000]).unwrap();
+        let expected = a.take_tls();
+        let mut out = Vec::with_capacity(40_000);
+        b.append_tls(&mut out);
+        assert_eq!(out, expected);
+        assert!(b.outgoing.is_empty());
+        assert!(b.outgoing.capacity() >= 40_000);
+        a.send_app(&[2; 100]).unwrap();
+        b.send_app(&[2; 100]).unwrap();
+        let more = a.take_tls();
+        b.append_tls(&mut out);
+        assert_eq!(out, [expected, more].concat());
+        assert!(b.outgoing.is_empty());
     }
 
     /// RFC 8449: the peer's limit is honoured when sending (inner type

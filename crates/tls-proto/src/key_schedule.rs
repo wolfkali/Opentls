@@ -22,9 +22,9 @@ use crate::suites::AeadAlgorithm;
 use crate::transcript::HashValue;
 use crypto_core::digest::{DigestAlgorithm, MAX_OUTPUT_LEN};
 use crypto_core::kdf::{HkdfPrk, hkdf_extract, tls13_expand_label_with};
-use std::sync::OnceLock;
 use crypto_core::mac::HmacAny;
 use crypto_core::secret::{SecretArray, SecretBytes};
+use std::sync::OnceLock;
 
 /// Prefix of TLS 1.3 labels.
 const PREFIX: &[u8] = b"tls13 ";

@@ -583,8 +583,12 @@ pub(crate) struct Inner {
     wio: Io,
     /// Bytes read from the transport not yet taken by the connection.
     inbuf: Vec<u8>,
-    /// Bytes to write to the transport.
+    /// Bytes to write to the transport (records, already protected); the
+    /// first `out_pos` were written. Swapped with the connection's own
+    /// buffer when empty (`append_tls`), so neither side reallocates.
     out: Vec<u8>,
+    /// Bytes of `out` already written (partial writes).
+    out_pos: usize,
     /// Application data read by `SSL_peek`.
     peeked: Vec<u8>,
     /// `SSL_ERROR_*` of the last call.
@@ -1510,20 +1514,26 @@ impl Inner {
     /// OpenSSL; application data records are not flushed).
     fn send(&mut self, bio_flush: bool) -> Result<(), Stop> {
         if let Some(c) = &mut self.conn {
-            let more = on_conn!(c, |x| x.take_tls());
-            self.out.extend_from_slice(&more);
+            let out = &mut self.out;
+            on_conn!(c, |x| x.append_tls(out));
         }
-        let wrote = !self.out.is_empty();
-        while !self.out.is_empty() {
-            match self.wio.write(&self.out) {
+        let wrote = self.out_pos < self.out.len();
+        loop {
+            let pending = self.out.get(self.out_pos..).unwrap_or_default();
+            if pending.is_empty() {
+                break;
+            }
+            match self.wio.write(pending) {
                 IoOutcome::Done(0) => return Err(Stop::Syscall(0)),
                 IoOutcome::Failed(e) => return Err(Stop::Syscall(e)),
-                IoOutcome::Done(n) => {
-                    self.out.drain(..n.min(self.out.len()));
-                }
+                IoOutcome::Done(n) => self.out_pos += n.min(pending.len()),
                 IoOutcome::WouldBlock => return Err(Stop::WantWrite),
             }
         }
+        // All written: empty again (capacity kept, handed to the connection
+        // by the next `append_tls`).
+        self.out.clear();
+        self.out_pos = 0;
         if bio_flush
             && wrote
             && let Io::Bio(b) = self.wio
@@ -2237,6 +2247,7 @@ pub unsafe extern "C" fn SSL_new(ctx: *mut SslCtx) -> *mut Ssl {
                 wio: Io::None,
                 inbuf: Vec::new(),
                 out: Vec::new(),
+                out_pos: 0,
                 peeked: Vec::new(),
                 last_error: ERROR_NONE,
                 verify_result: 0,
