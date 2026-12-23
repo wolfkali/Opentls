@@ -1,14 +1,24 @@
-//! Protected memory for long-lived secrets (S5, decisions.md §1.1).
+//! Protected memory for secrets (S5, decisions.md §1.1, §1.33).
 //!
-//! On Linux/Android, each [`LockedBuf`] is a private anonymous mapping
-//! surrounded by two inaccessible **guard pages** (`PROT_NONE`);
-//! the usable area is:
+//! On Linux/Android, secrets live in private anonymous mappings
+//! surrounded by two inaccessible **guard pages** (`PROT_NONE`); the
+//! usable area is:
 //!
 //! - **locked in memory** (`mlock`): never written to swap;
 //! - **excluded from core dumps** (`madvise(MADV_DONTDUMP)`): absent from
 //!   `core` files;
-//! - **wiped** (volatile writes), then unlocked and returned to the
-//!   system on release.
+//! - **wiped** (volatile writes) on release.
+//!
+//! Since decisions.md §1.33, small secrets (up to [`imp::MAX_CLASS`]
+//! bytes) come from a **per-thread pool**: each thread keeps, per size
+//! class, a few *slabs* (one mapping with its guard pages, locked and
+//! excluded from dumps once) cut into fixed slots. Taking a slot costs no
+//! system call; a slot is wiped before it is handed back, and a buffer may
+//! be released from any thread (atomic bitmap, no lock). A slab is
+//! unmapped once its last slot is released and its owning thread no
+//! longer keeps it (at most one empty slab kept per class and thread).
+//! The guard pages surround the slab, not each secret. Larger buffers
+//! keep a dedicated mapping each.
 //!
 //! Like OpenSSL's secure heap (`CRYPTO_secure_malloc`), locking is
 //! "best effort": if `RLIMIT_MEMLOCK` is reached, the area remains
@@ -17,10 +27,9 @@
 //! mapping fails, storage falls back to the ordinary heap (still
 //! wiped on `Drop`).
 //!
-//! Reserved for **long-lived** secrets (keys): each allocation costs
-//! a few system calls and at least three pages.
-//!
-//! Validation: test `locked_buffers_work_and_are_zeroed`.
+//! Validation: tests `locked_buffers_work_and_are_zeroed`,
+//! `wipe_covers_every_exposed_byte`, `pool_reuses_slots_zeroed`,
+//! `pool_release_from_another_thread`, `pool_releases_empty_slabs`.
 
 use core::marker::PhantomData;
 
@@ -41,6 +50,9 @@ pub(crate) struct LockedBuf<T: Copy + Default> {
 
 /// Mapped and locked area (Linux) or ordinary heap (fallback).
 enum Storage {
+    /// Slot of a per-thread pool slab (small secrets).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    Pooled(imp::Slot),
     /// Locked `mmap` area, surrounded by guard pages.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     Mapped(imp::Region),
@@ -63,6 +75,18 @@ impl<T: Copy + Default> LockedBuf<T> {
     /// Zeroed buffer of `len` elements.
     pub(crate) fn zeroed(len: usize) -> Self {
         let bytes = len.saturating_mul(Self::ELEM).max(1);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if core::mem::align_of::<T>() <= 8
+            && let Some(slot) = imp::Slot::take(bytes)
+        {
+            let locked = slot.is_locked();
+            return Self {
+                storage: Storage::Pooled(slot),
+                len,
+                locked,
+                _marker: PhantomData,
+            };
+        }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if core::mem::align_of::<T>() <= 8
             && let Some((region, locked)) = imp::Region::new(bytes)
@@ -92,6 +116,8 @@ impl<T: Copy + Default> LockedBuf<T> {
         match &self.storage {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             Storage::Mapped(r) => r.ptr(),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Storage::Pooled(s) => s.ptr(),
             Storage::Heap(b) => b.as_ptr().cast(),
         }
     }
@@ -101,6 +127,8 @@ impl<T: Copy + Default> LockedBuf<T> {
         match &mut self.storage {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             Storage::Mapped(r) => r.ptr(),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Storage::Pooled(s) => s.ptr(),
             Storage::Heap(b) => b.as_mut_ptr().cast(),
         }
     }
@@ -132,10 +160,14 @@ impl<T: Copy + Default> Drop for LockedBuf<T> {
         // Wipe the bytes ever exposed (`as_slice` / `as_mut_slice` only
         // reach the first `len` elements; the rest of the mapping is
         // still the kernel's zero fill), then the mapping is unlocked and
-        // released by `Region`. The heap fallback is wiped whole.
+        // released by `Region`, or the pool slot is handed back (still
+        // zero beyond the exposed bytes). The heap fallback is wiped whole.
+        let exposed = self.len.saturating_mul(Self::ELEM);
         match &mut self.storage {
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            Storage::Mapped(r) => r.wipe(self.len.saturating_mul(Self::ELEM)),
+            Storage::Mapped(r) => r.wipe(exposed),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Storage::Pooled(s) => s.wipe(exposed),
             Storage::Heap(b) => zeroize(b),
         }
     }
@@ -144,8 +176,11 @@ impl<T: Copy + Default> Drop for LockedBuf<T> {
 /// `mmap` mapping with guard pages, `mlock` and `MADV_DONTDUMP`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod imp {
+    use core::cell::RefCell;
     use core::ffi::{c_int, c_long, c_void};
     use core::ptr::NonNull;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
 
     use super::super::zeroize;
 
@@ -281,6 +316,197 @@ mod imp {
         }
     }
 
+    /// Smallest pool slot, in bytes (also the slot alignment).
+    const MIN_CLASS: usize = 32;
+    /// Number of size classes: `32 << i` bytes for `i < CLASSES`.
+    const CLASSES: usize = 11;
+    /// Largest pooled request, in bytes; larger buffers get their own
+    /// mapping.
+    pub(super) const MAX_CLASS: usize = MIN_CLASS << (CLASSES - 1);
+    /// Usable bytes of a slab, at most (before rounding to the page).
+    const SLAB_BYTES: usize = 64 * 1024;
+    /// Words of the slot bitmap (at most `64 · WORDS` slots per slab).
+    const WORDS: usize = 32;
+
+    /// One mapping (guard pages, `mlock`, `MADV_DONTDUMP`) cut into
+    /// `slots` slots of `class` bytes. Bit `i` of `used` is set while slot
+    /// `i` belongs to a buffer; bits beyond `slots` are always set.
+    pub(super) struct Slab {
+        /// The mapping.
+        region: Region,
+        /// Slot size in bytes (power of two, ≥ `MIN_CLASS`).
+        class: usize,
+        /// Slot bitmap.
+        used: [AtomicU64; WORDS],
+    }
+
+    // SAFETY: a `Slab` owns its mapping like a `Box`; its slots are
+    // disjoint and each one is reached only through the single `Slot`
+    // that claimed it (atomic bitmap), so sharing the slab between
+    // threads never aliases a slot.
+    unsafe impl Send for Slab {}
+    // SAFETY: see above; shared access only touches the atomic bitmap.
+    unsafe impl Sync for Slab {}
+
+    impl Slab {
+        /// New slab of `class`-byte slots, or `None` if the mapping fails.
+        fn new(class: usize) -> Option<Self> {
+            let page = page_size();
+            let want = class.checked_mul(64)?.clamp(page, SLAB_BYTES.max(page));
+            let (region, _) = Region::new(want)?;
+            let slots = (region.usable / class).min(64 * WORDS);
+            if slots == 0 {
+                return None;
+            }
+            let used = core::array::from_fn(|w| {
+                let first = w * 64;
+                let mask = if first >= slots {
+                    u64::MAX
+                } else if slots - first >= 64 {
+                    0
+                } else {
+                    u64::MAX << (slots - first)
+                };
+                AtomicU64::new(mask)
+            });
+            Some(Self {
+                region,
+                class,
+                used,
+            })
+        }
+
+        /// Claims a free slot. Only the owning thread claims (through its
+        /// pool), any thread may release.
+        fn claim(&self) -> Option<usize> {
+            for (w, word) in self.used.iter().enumerate() {
+                let mut cur = word.load(Ordering::Relaxed);
+                while cur != u64::MAX {
+                    let bit = (!cur).trailing_zeros();
+                    // `Acquire` pairs with the `Release` of `release`: the
+                    // previous owner's wipe happens before our use.
+                    match word.compare_exchange_weak(
+                        cur,
+                        cur | (1u64 << bit),
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => return Some(w * 64 + bit as usize),
+                        Err(now) => cur = now,
+                    }
+                }
+            }
+            None
+        }
+
+        /// Start of slot `i`.
+        fn slot_ptr(&self, i: usize) -> *mut u8 {
+            // `i < slots` and `slots · class ≤ usable`: within the area.
+            self.region.mid().wrapping_add(i.wrapping_mul(self.class))
+        }
+
+        /// Hands slot `i` back (already wiped by its owner).
+        fn release(&self, i: usize) {
+            if let Some(word) = self.used.get(i / 64) {
+                word.fetch_and(!(1u64 << (i % 64)), Ordering::Release);
+            }
+        }
+    }
+
+    thread_local! {
+        /// Per-thread pool: slabs of each size class.
+        static POOL: RefCell<[Vec<Arc<Slab>>; CLASSES]> =
+            const { RefCell::new([const { Vec::new() }; CLASSES]) };
+    }
+
+    /// A claimed slot: keeps its slab mapped until released.
+    pub(super) struct Slot {
+        /// Owning slab.
+        slab: Arc<Slab>,
+        /// Slot index.
+        index: usize,
+    }
+
+    impl Slot {
+        /// Slot of at least `bytes` bytes from the current thread's pool,
+        /// or `None` (too large, pool unavailable, mapping failure).
+        pub(super) fn take(bytes: usize) -> Option<Self> {
+            if bytes > MAX_CLASS {
+                return None;
+            }
+            let class_idx = (0..CLASSES).find(|&i| MIN_CLASS << i >= bytes)?;
+            POOL.try_with(|pool| {
+                let mut pool = pool.try_borrow_mut().ok()?;
+                let list = pool.get_mut(class_idx)?;
+                // Keep at most one slab that no buffer uses (a slab whose
+                // only reference is the list cannot gain one elsewhere).
+                let mut kept_idle = false;
+                list.retain(|s| {
+                    if Arc::strong_count(s) > 1 {
+                        return true;
+                    }
+                    let keep = !kept_idle;
+                    kept_idle = true;
+                    keep
+                });
+                for slab in list.iter() {
+                    if let Some(index) = slab.claim() {
+                        return Some(Self {
+                            slab: Arc::clone(slab),
+                            index,
+                        });
+                    }
+                }
+                let slab = Arc::new(Slab::new(MIN_CLASS << class_idx)?);
+                let index = slab.claim()?;
+                list.push(Arc::clone(&slab));
+                Some(Self { slab, index })
+            })
+            .ok()
+            .flatten()
+        }
+
+        /// True if the slab is locked in memory.
+        pub(super) fn is_locked(&self) -> bool {
+            self.slab.region.locked
+        }
+
+        /// Start of the slot (aligned on `MIN_CLASS` bytes).
+        pub(super) fn ptr(&self) -> *mut u8 {
+            self.slab.slot_ptr(self.index)
+        }
+
+        /// Wipes the first `bytes` bytes of the slot (all of it if
+        /// `bytes` exceeds it).
+        pub(super) fn wipe(&mut self, bytes: usize) {
+            let len = bytes.min(self.slab.class);
+            // SAFETY: `ptr .. ptr + len` lies within this slot (`len ≤
+            // class`, slot inside the readable and writable area), which
+            // the claimed bitmap bit reserves to `self` alone; `&mut self`
+            // excludes any other borrow of it.
+            let s = unsafe { core::slice::from_raw_parts_mut(self.ptr(), len) };
+            zeroize(s);
+        }
+    }
+
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            // The owner (`LockedBuf::drop`) wiped every exposed byte; the
+            // rest of the slot was never written, so it is zero for the
+            // next owner.
+            self.slab.release(self.index);
+        }
+    }
+
+    #[cfg(test)]
+    /// Slabs the current thread keeps for the class serving `bytes`.
+    pub(super) fn pool_slabs(bytes: usize) -> usize {
+        let Some(i) = (0..CLASSES).find(|&i| MIN_CLASS << i >= bytes) else {
+            return 0;
+        };
+        POOL.with(|p| p.borrow().get(i).map_or(0, Vec::len))
+    }
+
     impl Drop for Region {
         fn drop(&mut self) {
             let mid = self.mid().cast::<c_void>();
@@ -327,18 +553,91 @@ mod tests {
     fn wipe_covers_every_exposed_byte() {
         // `Drop` wipes `len · size_of::<T>()` bytes: all that `as_slice` /
         // `as_mut_slice` can ever reach.
-        let mut b = LockedBuf::<u64>::zeroed(3);
-        b.as_mut_slice().fill(u64::MAX);
-        let exposed = core::mem::size_of_val(b.as_slice());
-        if let super::Storage::Mapped(r) = &mut b.storage {
-            r.wipe(exposed);
+        fn wipe(b: &mut LockedBuf<u64>, bytes: usize) {
+            match &mut b.storage {
+                super::Storage::Mapped(r) => r.wipe(bytes),
+                super::Storage::Pooled(s) => s.wipe(bytes),
+                super::Storage::Heap(_) => {}
+            }
         }
-        assert!(b.as_slice().iter().all(|&x| x == 0));
-        // A length beyond the usable area is clamped.
-        b.as_mut_slice().fill(1);
-        if let super::Storage::Mapped(r) = &mut b.storage {
-            r.wipe(usize::MAX);
+        // Pooled (3 words) and dedicated mapping (beyond the largest class).
+        for len in [3, super::imp::MAX_CLASS / 8 + 1] {
+            let mut b = LockedBuf::<u64>::zeroed(len);
+            b.as_mut_slice().fill(u64::MAX);
+            let exposed = core::mem::size_of_val(b.as_slice());
+            wipe(&mut b, exposed);
+            assert!(b.as_slice().iter().all(|&x| x == 0));
+            // A length beyond the usable area is clamped.
+            b.as_mut_slice().fill(1);
+            wipe(&mut b, usize::MAX);
+            assert!(b.as_slice().iter().all(|&x| x == 0));
         }
-        assert!(b.as_slice().iter().all(|&x| x == 0));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg_attr(miri, ignore = "Miri does not emulate mmap/mprotect")]
+    fn pool_reuses_slots_zeroed() {
+        let mut held = Vec::new();
+        for round in 0..3u8 {
+            for _ in 0..300 {
+                let mut b = LockedBuf::<u8>::zeroed(48);
+                assert!(matches!(b.storage, super::Storage::Pooled(_)));
+                assert!(b.as_slice().iter().all(|&x| x == 0));
+                b.as_mut_slice().fill(0xA5 ^ round);
+                held.push(b);
+            }
+            // Distinct, non-overlapping slots.
+            let mut ptrs: Vec<usize> = held
+                .iter()
+                .map(|b| b.as_slice().as_ptr() as usize)
+                .collect();
+            ptrs.sort_unstable();
+            assert!(ptrs.windows(2).all(|w| w[1] - w[0] >= 64));
+            held.clear();
+        }
+        // Large buffers still get their own mapping.
+        let big = LockedBuf::<u8>::zeroed(super::imp::MAX_CLASS + 1);
+        assert!(matches!(big.storage, super::Storage::Mapped(_)));
+        let pooled = LockedBuf::<u32>::zeroed(17 * 256);
+        assert!(matches!(pooled.storage, super::Storage::Pooled(_)));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg_attr(miri, ignore = "Miri does not emulate mmap/mprotect")]
+    fn pool_release_from_another_thread() {
+        let bufs: Vec<LockedBuf<u64>> = (0..100)
+            .map(|i| {
+                let mut b = LockedBuf::<u64>::zeroed(4);
+                b.as_mut_slice().fill(i);
+                b
+            })
+            .collect();
+        let r = std::thread::spawn(move || {
+            for (i, b) in bufs.iter().enumerate() {
+                assert!(b.as_slice().iter().all(|&x| x == i as u64));
+            }
+            drop(bufs);
+        })
+        .join();
+        assert!(r.is_ok());
+        // The slots released by the other thread come back zeroed.
+        for _ in 0..200 {
+            let b = LockedBuf::<u64>::zeroed(4);
+            assert!(b.as_slice().iter().all(|&x| x == 0));
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg_attr(miri, ignore = "Miri does not emulate mmap/mprotect")]
+    fn pool_releases_empty_slabs() {
+        // 2 KiB slots: a slab holds at most 32 of them.
+        let held: Vec<_> = (0..200).map(|_| LockedBuf::<u8>::zeroed(2000)).collect();
+        assert!(super::imp::pool_slabs(2000) >= 4);
+        drop(held);
+        let _one = LockedBuf::<u8>::zeroed(2000);
+        assert!(super::imp::pool_slabs(2000) <= 2);
     }
 }

@@ -220,7 +220,6 @@ Each line points to tests that exist in the repository. RFC numbers ≥ 9500 wer
 | Certificate compression (RFC 8879), Delegated Credentials (RFC 9345), Exported Authenticators (RFC 9261), external PSK importer (RFC 9258), DTLS Connection ID (RFC 9146), LMS / XMSS | Missing / deferred: each needs a new API (decisions.md §1.30) |
 | Certificate Transparency log list download and inclusion proofs (RFC 6962 / 9162), AIA network fetching, complex delta-CRL processing, RFC 3779 resources | Deferred |
 | NIST SP 800-90B entropy health tests | Missing (the OS `getrandom` is trusted) |
-| NIST ACVP / Wycheproof vector suites | Not vendored |
 | FIPS 140-3 validation | Not validated |
 | BLS12-381, VRF, SPAKE2, OPAQUE, HQC, Classic McEliece, XChaCha20-Poly1305 (code frozen), aarch64 acceleration, BoringSSL ABI | Deferred to v2 / v3 (§1.27) |
 | `ENGINE`, dynamic providers, `openssl.cnf`, `openssl enc` | Out of scope / refused |
@@ -318,6 +317,7 @@ One reproducible `.rpm` and one `.deb` (`scripts/build-packages.sh`, output in `
 - `docs/specs/*.md`: per-crate specifications (`crypto-core`, `formats-store`, `pki-x509`, `tls-proto`, `cli`, `compat-openssl`) and the native Rust API (`opentls-api.md`).
 - `docs/compat-openssl-abi.md`: exported symbols, behaviour and every deviation from OpenSSL 4.0.4.
 - `docs/performance-x86_64.md`: hardware acceleration report, full benchmark tables and how to reproduce them.
+- `docs/status.md`: what is implemented and what is not (optimisations, standards, targets, native API, assurance, secrets).
 - `docs/packaging.md`: packages, coexistence and installation layout.
 
 ---

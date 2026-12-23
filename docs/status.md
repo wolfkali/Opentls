@@ -1,0 +1,103 @@
+# Implementation status (2026-12-23)
+
+What is implemented and what is not, against a review of possible next
+steps (performance, standards, targets, API, assurance, secret storage).
+Figures are OpenTLS / OpenSSL 4.0.4 ratios on the reference machine
+(`docs/performance-x86_64.md`); above 1 means OpenTLS is faster.
+
+Legend: ✅ done · 🟡 partial · ❌ not done · ⛔ refused by design
+
+## 1. Instruction-level optimisations
+
+| Item | Status | Detail |
+|---|---|---|
+| Stitched AES-GCM (VAES + VPCLMULQDQ) | ✅ | about parity with OpenSSL |
+| AVX-512 IFMA: X25519 4-way ladder, Ed25519, RSA, Poly1305 | ✅ | |
+| MULX/ADX field arithmetic | ✅ | P-384 |
+| AVX2/AVX-512 NTT and multi-lane Keccak (ML-KEM, ML-DSA) | ✅ | |
+| SHA-NI | ✅ | |
+| No global lock, no blocking I/O in the libraries | ✅ | CLAUDE.md §0.1 |
+
+## 2. Architectural optimisations
+
+| Item | Status | Detail |
+|---|---|---|
+| Per-thread pool of locked memory for secrets | ✅ | decisions.md §1.33 |
+| Dedicated P-256 | 🟡 | sign 1.07, verify 1.23, ECDH 0.73 (complete formulas kept, §1.7) |
+| PBKDF2 | ✅ | 1.56 |
+| SLH-DSA-SHA2 | 🟡 | 0.86 – 0.91 single thread |
+| Certificate and key cached per `SSL_CTX` | ✅ | wave 2 |
+| HKDF with precomputed HMAC, fewer copies, reused read buffer | ✅ | wave 2 |
+| Full zero copy (in-place decryption on the TLS path) | 🟡 | the `opentls` façade still copies |
+| Hot / cold split of connection state (SoA) | ❌ | |
+| Multi-buffer SIMD (8 – 16 sessions per register) | ❌ | needs a batch API (§1.31) |
+| Batch signature verification (Ed25519 / ML-DSA) | ❌ | needs a batch API (§1.31) |
+| Parallelism inside one handshake (X.509 chain, X25519 ∥ ML-KEM) | ❌ | only SLH-DSA is multi-threaded |
+| Linux kTLS | ❌ | `SSL_OP_ENABLE_KTLS` accepted with no effect |
+| aarch64 (NEON / SVE2 / Crypto Extensions) | ❌ | deferred to v2 / v3 (§1.27) |
+| PGO / BOLT | ❌ | |
+
+## 3. Standards
+
+| Item | Status |
+|---|---|
+| Raw Public Keys (RFC 7250) | ✅ TLS 1.3 (not TLS 1.2) |
+| DANE / TLSA (RFC 6698, RFC 7671) | ✅ |
+| Certificate Transparency (RFC 6962) | ✅ without network I/O (§1.32) |
+| `max_fragment_length` (RFC 6066) | ✅ not in DTLS |
+| Composite ML-DSA signatures (RFC 10073) | 🟡 `crypto-core` only; X.509, PKCS#8, TLS, CLI and C ABI not done (§1.15) |
+| Certificate compression (RFC 8879) | ❌ excluded for now |
+| TLS 1.3 revision (RFC 9846) | ❌ not yet reviewed |
+| Exported Authenticators (RFC 9261), PSK Importer (RFC 9258), DTLS Connection ID (RFC 9146), Delegated Credentials (RFC 9345) | ❌ need a new API |
+| LMS / XMSS | ❌ deferred (§1.30) |
+| HQC, Classic McEliece | ❌ deferred (§1.27) |
+| FN-DSA / Falcon (FIPS 206) | ❌ |
+| Merkle Tree Certificates, chameleon certificates | ❌ still drafts |
+
+## 4. Target applications
+
+| Scope | Status |
+|---|---|
+| nginx, Apache httpd, lighttpd, curl, Python, wget, git, rsync | ✅ system integration: 103 passed, 0 failed |
+| PostgreSQL, HAProxy, Redis / Valkey | ❌ v2 |
+| OpenSSH, modern profile | ❌ |
+| Node.js, OpenVPN, `openssl` CLI, old rpm | ⛔ would need CMS, CBC, SHA-1, … |
+
+## 5. Native Rust API (`opentls` crate)
+
+| Item | Status |
+|---|---|
+| `ClientConfig` / `ServerConfig`, I/O-free connections, `TlsStream`, `AsyncTlsStream` | ✅ |
+| `Identity`, `TrustAnchors` (hot reload), chain verification | ✅ |
+| Connection information: version, suite, group, `is_post_quantum`, peer, ALPN | ✅ |
+| One typed error | ✅ |
+| High-level `Signer` / `Verifier` / `Sealer` / `PasswordKdf` | ❌ exist in `crypto-core`, not in the façade |
+| Key generation by security profile, "post-quantum required" policy | ❌ |
+| `CsrBuilder`, revocation status in the façade | ❌ exist in `pki-x509` |
+
+## 6. Assurance
+
+| Item | Status |
+|---|---|
+| Wycheproof and ACVP vectors | ✅ found one Ed448 bug, fixed |
+| Independent pure-Python reference (`tools/mathref`) | ✅ 14,302 checks, 0 mismatches |
+| Constant-time audit (dudect, `scripts/ct-audit.sh`) | ✅ |
+| Local fuzzing (`fuzz/`) | ✅ |
+| Z3 solver proofs of bounds | ❌ waiting for Z3 on the build machine |
+| Kani | ❌ |
+| GitHub Actions CI and badges | ❌ |
+| Package signing (Sigstore / Cosign) | ❌ |
+| Reproducible builds | 🟡 required by the packaging spec, not checked |
+| OSS-Fuzz, funded audits (NLnet, OSTIF, Sovereign Tech Fund), academic review, IETF interop | ❌ external steps |
+
+## 7. Secrets and vault
+
+| Item | Status |
+|---|---|
+| Secrets locked in memory, excluded from core dumps, wiped | ✅ |
+| Vault with typed handles, export refused by default | ✅ |
+| Ticket key rotation | ✅ (§1.30) |
+| Encrypted PKCS#8 / PKCS#12 keys at rest (PBES2) | ✅ |
+| Ephemeral master seed and HKDF-encrypted RAM | ❌ |
+| `memfd_secret` | ❌ |
+| TPM 2.0 required for persistent storage | ❌ |
