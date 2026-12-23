@@ -1041,6 +1041,10 @@ impl ServerConnection {
             .map(ext::record_size_limit)
             .transpose()?
             .filter(|_| self.core.quic.is_none());
+        // max_fragment_length: always honoured as OpenSSL does, ignored in
+        // QUIC / DTLS and when record_size_limit is present (RFC 8449 §5).
+        let mfl =
+            crate::config::requested_max_fragment_length(e)?.filter(|_| self.core.quic.is_none());
         let staple = match &certified {
             Some((c, _)) if e.contains(typ::STATUS_REQUEST) && !rpk => {
                 c.staple(self.config.ocsp_responder.as_deref())?
@@ -1165,6 +1169,10 @@ impl ServerConnection {
             // The inner content type counts towards the limit.
             self.core.max_fragment = usize::from(l).saturating_sub(1).min(1 << 14);
         }
+        if let Some(l) = mfl {
+            self.core.apply_max_fragment_length(l);
+            self.info.max_fragment_length = Some(l);
+        }
         self.info.suite = Some(suite);
         self.info.group = Some(choice.group);
         self.info.alpn.clone_from(&alpn);
@@ -1204,6 +1212,12 @@ impl ServerConnection {
                     Ok(())
                 })?;
             }
+        }
+        if let Some(l) = mfl {
+            ee.push_with(typ::MAX_FRAGMENT_LENGTH, |w| {
+                w.u8(l.code());
+                Ok(())
+            })?;
         }
         if peer_limit.is_some() {
             let own = self

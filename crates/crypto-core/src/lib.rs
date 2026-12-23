@@ -10,7 +10,8 @@
 //!   SHAKE128/256).
 //! - [`sha1_id`]: SHA-1, for identifiers only (§1.11).
 //! - [`policy`]: prohibited or retired primitives and the refusal message
-//!   (§1.9, §1.12).
+//!   (§1.9, §1.12); registry of the bounded exceptions
+//!   ([`policy::exception`], `docs/specs/exceptions.md`).
 //! - [`mac`]: authentication codes (HMAC over SHA-2 / SHA-3).
 //! - [`kdf`]: key derivation (HKDF, TLS 1.3, PBKDF2, Argon2id / 2d / 2i;
 //!   BLAKE2b internal to Argon2).

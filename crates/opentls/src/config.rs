@@ -28,7 +28,7 @@
 //! Validation: this module's tests; `tests/loopback.rs`.
 
 use crate::error::{Error, Facade, Result};
-use crate::params::{KeyExchangeGroup, ProtocolVersions};
+use crate::params::{KeyExchangeGroup, MaxFragmentLength, ProtocolVersions};
 use crate::pki::{Identity, RawPublicKey, SharedTrustAnchors, TrustAnchors};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -144,6 +144,8 @@ pub struct ClientConfigBuilder {
     ocsp: bool,
     /// Server keys trusted as raw public keys (RFC 7250).
     raw_keys: Vec<RawPublicKey>,
+    /// Requested `max_fragment_length`.
+    max_fragment_length: Option<MaxFragmentLength>,
 }
 
 /// Raw-key verifier over `keys`, delegating X.509 chains to `x509`.
@@ -247,6 +249,17 @@ impl ClientConfigBuilder {
         self
     }
 
+    /// Asks the server to limit records to `len` plaintext bytes in both
+    /// directions (`max_fragment_length`, RFC 6066 §4), for memory
+    /// constrained clients. A server that does not support the extension
+    /// keeps the default (16 KiB) records; the negotiated value is reported
+    /// by [`ClientConnection::max_fragment_length`](crate::ClientConnection::max_fragment_length).
+    /// A server echoing another value fails the handshake.
+    pub const fn max_fragment_length(mut self, len: MaxFragmentLength) -> Self {
+        self.max_fragment_length = Some(len);
+        self
+    }
+
     /// Checks the settings and builds the configuration.
     ///
     /// # Errors
@@ -305,6 +318,9 @@ impl ClientConfigBuilder {
         }
         if self.ocsp {
             c = c.with_ocsp_stapling();
+        }
+        if let Some(l) = self.max_fragment_length {
+            c = c.with_max_fragment_length(l.to_core());
         }
         Ok(ClientConfig { inner: Arc::new(c) })
     }

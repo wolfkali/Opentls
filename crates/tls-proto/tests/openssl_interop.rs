@@ -1673,3 +1673,68 @@ fn raw_public_keys_with_openssl() {
     );
     assert!(out.contains("Verification: OK"), "{out}");
 }
+
+/// `max_fragment_length` (RFC 6066 §4) both ways: OpenTLS client asking
+/// for 512-byte records from `s_server -www` (whose status page spans
+/// several records, each checked against the limit), and `s_client
+/// -maxfraglen 512` against the OpenTLS server, in TLS 1.3 and 1.2.
+#[test]
+fn max_fragment_length_with_openssl() {
+    use tls_proto::config::MaxFragmentLength;
+    if !have_openssl() {
+        eprintln!("openssl 4.x absent: test skipped");
+        return;
+    }
+    let ca = Ca::new("Interop CA");
+    let dir = TempDir::new("mfl");
+    let san = format!("DNS:{HOST}");
+    let (cert, key) = write_identity(&ca, &dir, "p256", Kind::P256, &san, "serverAuth");
+    let ca_pem = dir.path("ca.pem");
+    std::fs::write(&ca_pem, ca.cert.to_pem().unwrap()).unwrap();
+    for (flag, version) in [
+        ("-tls1_3", ProtocolVersion::Tls13),
+        ("-tls1_2", ProtocolVersion::Tls12),
+    ] {
+        let (_p, port) = s_server_v(&cert, &key, 1, flag, &[]);
+        let cfg = client12(&ca, &[version]).with_max_fragment_length(MaxFragmentLength::L512);
+        let (c, page) = get_status(cfg, port);
+        assert!(page.starts_with("HTTP/1.0 200 ok"), "{flag}: {page}");
+        assert!(page.len() > 512, "{flag}: page in a single record");
+        assert_eq!(c.max_fragment_length(), Some(MaxFragmentLength::L512));
+
+        let config = Arc::new(
+            ServerConfig::new(Arc::new(SingleCert(ca.certified(
+                Kind::P256,
+                &san,
+                "serverAuth",
+            ))))
+            .with_protocol_versions(&[version])
+            .unwrap(),
+        );
+        let (port, h) = serve12(config, 1);
+        let mut child = Proc(
+            Command::new("openssl")
+                .args(["s_client", "-quiet", flag, "-verify_return_error"])
+                .args(["-servername", HOST, "-verify_hostname", HOST])
+                .args(["-maxfraglen", "512"])
+                .arg("-connect")
+                .arg(format!("127.0.0.1:{port}"))
+                .arg("-CAfile")
+                .arg(&ca_pem)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        // A line longer than 512 bytes: several client records.
+        let mut line = vec![b'x'; 1500];
+        line.push(b'\n');
+        let _ = child.0.stdin.as_mut().unwrap().write_all(&line);
+        let mut out = String::new();
+        let _ = child.0.stdout.take().unwrap().read_to_string(&mut out);
+        assert_eq!(out, "pong\n", "{flag}");
+        let served = h.join().unwrap();
+        assert!(matches!(served.as_slice(), [Ok(_)]), "{flag}: {served:?}");
+    }
+}

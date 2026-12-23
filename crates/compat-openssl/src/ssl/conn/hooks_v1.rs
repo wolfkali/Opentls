@@ -966,47 +966,26 @@ pub unsafe extern "C" fn SSL_use_cert_and_key(
             );
             return 0;
         }
-        // Like OpenSSL: only `SSL_R_PRIVATE_KEY_MISMATCH` is reported.
-        crate::err::ERR_set_mark();
-        // SAFETY: (a)–(c) valid certificate and key (contract), read only.
-        let matching = unsafe { crate::x509::X509_check_private_key(x, k) } == 1;
-        crate::err::ERR_pop_to_mark();
-        if !matching {
-            super::raise_ssl(
-                super::reason::PRIVATE_KEY_MISMATCH,
-                c"ssl_set_cert_and_key",
-                None,
-            );
-            return 0;
-        }
         // SAFETY: (a)–(c) null or a valid stack (contract), read only.
         let list: Option<Vec<*mut X509>> = unsafe { crate::stack::stack(chain) }
             .map(|st| st.items().iter().map(|p| p.cast::<X509>()).collect());
         // SAFETY: (a)–(c) null or a valid connection, exclusive (contract).
         if let Some(mut st) = unsafe { ssl_settings(s) } {
-            if override_ == 0 && !st.cert.is_null() {
-                super::raise_ssl(
-                    super::reason::NOT_REPLACING_CERTIFICATE,
-                    c"ssl_set_cert_and_key",
-                    None,
-                );
-                return 0;
-            }
-            // SAFETY: (a)–(c) valid objects (checked above).
-            unsafe { st.set_cert(x) };
-            // SAFETY: (a)–(c) valid key (checked above).
-            unsafe { st.set_key(k) };
-            if let Some(l) = list {
-                for &c in &l {
-                    // SAFETY: (a)–(c) valid certificates of the stack.
-                    unsafe { X509_up_ref(c) };
-                }
-                for old in core::mem::replace(&mut st.chain, l) {
-                    // SAFETY: (a)–(c) reference held by the settings.
-                    unsafe { X509_free(old) };
-                }
-            }
-            return 1;
+            // SAFETY: (a)–(c) valid objects (checked above and contract).
+            return unsafe {
+                crate::ssl::cert_slots::use_cert_and_key(
+                    &mut st,
+                    x,
+                    k,
+                    list.as_deref(),
+                    override_ != 0,
+                )
+            };
+        }
+        // SAFETY: (a)–(c) valid objects (contract), read only.
+        if let Err(r) = unsafe { crate::ssl::cert_slots::check_pair(x, k) } {
+            super::raise_ssl(r, c"ssl_set_cert_and_key", None);
+            return 0;
         }
         // During a callback (operations state borrowed).
         // SAFETY: (a)–(c) contract forwarded.

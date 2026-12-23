@@ -173,6 +173,12 @@ pub(crate) struct Settings {
     pub(crate) post_handshake_auth: bool,
     /// Certificate type lists (RFC 7250, `SSL_CTX_set1_*_cert_type`).
     pub(crate) rpk: super::conn::RpkSettings,
+    /// Client: `max_fragment_length` code requested
+    /// (`SSL_CTX_set_tlsext_max_fragment_length`; 0: disabled).
+    pub(crate) max_fragment_len: u8,
+    /// Certificate / key pairs of the other key types (OpenSSL's
+    /// per-type slots; `cert` / `key` hold the current one).
+    pub(crate) slots: super::cert_slots::Parked,
 }
 
 /// `client_cert_cb` of `SSL_CTX_set_client_cert_cb`.
@@ -279,6 +285,8 @@ impl Settings {
             v1: super::v1::SettingsV1::default(),
             post_handshake_auth: false,
             rpk: super::conn::RpkSettings::default(),
+            max_fragment_len: 0,
+            slots: super::cert_slots::Parked::default(),
         }
     }
 
@@ -385,6 +393,8 @@ impl Clone for Settings {
             v1: self.v1.clone(),
             post_handshake_auth: self.post_handshake_auth,
             rpk: self.rpk.clone(),
+            max_fragment_len: self.max_fragment_len,
+            slots: self.slots.clone(),
         }
     }
 }
@@ -1470,8 +1480,7 @@ pub unsafe extern "C" fn SSL_CTX_use_certificate(c: *mut SslCtx, x: *mut X509) -
             return 0;
         }
         // SAFETY: valid certificate (contract).
-        unsafe { s.set_cert(x) };
-        1
+        unsafe { super::cert_slots::use_certificate(s, x, c"SSL_CTX_use_certificate") }
     })
 }
 
@@ -1499,8 +1508,7 @@ pub unsafe extern "C" fn SSL_CTX_use_PrivateKey(c: *mut SslCtx, k: *mut EvpPkey)
             return 0;
         }
         // SAFETY: valid key (contract).
-        unsafe { s.set_key(k) };
-        1
+        unsafe { super::cert_slots::use_private_key(s, k) }
     })
 }
 
@@ -1619,9 +1627,14 @@ pub(crate) unsafe fn load_chain_file(s: &mut Settings, file: *const c_char) -> c
         return 0;
     };
     // SAFETY: certificate read.
-    unsafe { s.set_cert(leaf) };
+    let set = unsafe { super::cert_slots::use_certificate(s, leaf, c"use_certificate_chain_file") };
     // SAFETY: local reference released.
     unsafe { X509_free(leaf) };
+    if set == 0 {
+        // SAFETY: owned BIO.
+        unsafe { crate::bio::BIO_free(bio) };
+        return 0;
+    }
     for &x in &s.chain {
         // SAFETY: references held by the settings.
         unsafe { X509_free(x) };
@@ -1716,10 +1729,10 @@ pub(crate) unsafe fn load_key_file(s: &mut Settings, file: *const c_char, typ: c
             return 0;
         }
         // SAFETY: key read.
-        unsafe { s.set_key(k) };
+        let set = unsafe { super::cert_slots::use_private_key(s, k) };
         // SAFETY: local reference released.
         unsafe { EVP_PKEY_free(k) };
-        1
+        set
     }
 }
 

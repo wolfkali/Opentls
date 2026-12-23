@@ -23,10 +23,12 @@
 use super::Aes;
 use super::modes;
 use crate::Error;
+use crate::policy::exception::{self, Exception};
 
 /// Encrypts a batch of blocks in place with AES-CBC; `iv` becomes the last
 /// ciphertext block. The caller adds PKCS#7 padding with [`pkcs7_pad`].
 pub fn encrypt(aes: &Aes, iv: &mut [u8; 16], blocks: &mut [[u8; 16]]) {
+    exception::grant(Exception::AesCbcInPbes2);
     modes::cbc_encrypt(aes, iv, blocks);
 }
 
@@ -34,6 +36,7 @@ pub fn encrypt(aes: &Aes, iv: &mut [u8; 16], blocks: &mut [[u8; 16]]) {
 /// ciphertext block received. Padding is then checked with
 /// [`pkcs7_unpad_len`].
 pub fn decrypt(aes: &Aes, iv: &mut [u8; 16], blocks: &mut [[u8; 16]]) {
+    exception::grant(Exception::AesCbcInPbes2);
     modes::cbc_decrypt(aes, iv, blocks);
 }
 

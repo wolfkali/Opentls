@@ -36,6 +36,12 @@
 //!
 //! Deliberate deviation from OpenSSL (§1.7, item 5): documented, tested by
 //! `policy::tests` and by the integration tests that check refusals.
+//!
+//! The **bounded exceptions** to these refusals (SHA-1 identifiers, AES-CBC
+//! in PBES2, hardened TLS 1.2, …) are named and traced in [`exception`]
+//! (`docs/specs/exceptions.md`).
+
+pub mod exception;
 
 use crate::Error;
 

@@ -17,6 +17,7 @@
 //! `-fingerprint -sha1`, OCSP `CertID` and `ResponderID`).
 
 use crate::digest::sha1::Sha1;
+use crate::policy::exception::{self, Exception};
 
 /// SHA-1 identifier size, in bytes.
 pub const SHA1_LEN: usize = 20;
@@ -59,6 +60,19 @@ impl Sha1Use {
             Self::CAbiDigest => 5,
         }
     }
+
+    /// Matching entry of the exception registry
+    /// ([`crate::policy::exception`]).
+    #[must_use]
+    pub const fn exception(self) -> Exception {
+        match self {
+            Self::CapathIndex => Exception::Sha1CapathIndex,
+            Self::SubjectKeyId => Exception::Sha1SubjectKeyId,
+            Self::Ocsp => Exception::Sha1OcspId,
+            Self::Fingerprint => Exception::Sha1Fingerprint,
+            Self::CAbiDigest => Exception::Sha1CAbiDigest,
+        }
+    }
 }
 
 /// Incremental SHA-1 for an allowed use case (§1.11), needed when the input
@@ -75,8 +89,8 @@ impl Sha1IdHasher {
     /// Empty state for use case `usage`.
     #[must_use]
     pub fn new(usage: Sha1Use) -> Self {
-        // As in `sha1_identifier`: the use case documents the call.
-        let _ = usage.case();
+        // As in `sha1_identifier`: the use case documents and traces the call.
+        exception::grant(usage.exception());
         Self { inner: Sha1::new() }
     }
 
@@ -101,9 +115,9 @@ impl core::fmt::Debug for Sha1IdHasher {
 /// SHA-1 of the concatenation of `parts`, for use case `usage`.
 #[must_use]
 pub fn sha1_identifier(usage: Sha1Use, parts: &[&[u8]]) -> [u8; SHA1_LEN] {
-    // The use case does not change the computation: it documents and restricts
-    // the call to the closed §1.11 list.
-    let _ = usage.case();
+    // The use case does not change the computation: it documents, restricts
+    // the call to the closed §1.11 list and traces it.
+    exception::grant(usage.exception());
     let mut h = Sha1::new();
     for p in parts {
         h.update(p);

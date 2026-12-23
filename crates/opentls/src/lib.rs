@@ -97,7 +97,8 @@ pub use conn::{
 };
 pub use error::{CertificateError, Error, ErrorKind, Result};
 pub use params::{
-    CertificateType, CipherSuite, KeyExchangeGroup, ProtocolVersion, ProtocolVersions,
+    CertificateType, CipherSuite, KeyExchangeGroup, MaxFragmentLength, ProtocolVersion,
+    ProtocolVersions,
 };
 pub use pki::{Certificate, Identity, RawPublicKey, SharedTrustAnchors, TrustAnchors};
 pub use stream::{AsyncTlsStream, AsyncTransport, TlsStream};

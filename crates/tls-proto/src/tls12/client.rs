@@ -47,6 +47,7 @@ use crate::ticket::{DEFAULT_LIFETIME, StoredSession};
 use crate::tls12::{
     Transcript12, check_verify_data, ems_required, master_secret, record_ciphers, verify_data,
 };
+use crypto_core::policy::exception::{self, Exception};
 use crypto_core::secret::SecretBytes;
 use std::sync::Arc;
 
@@ -189,6 +190,8 @@ impl ClientConnection {
         if sh.legacy_version != wire {
             return Err(version_refused("SSL, TLS 1.0 and TLS 1.1"));
         }
+        // Hardened TLS 1.2 / DTLS 1.2, explicitly allowed (decisions.md §1.18).
+        exception::grant(Exception::Tls12Hardened);
         if w.retry_suite.is_some() {
             return Err(Error::illegal("TLS 1.2 after a HelloRetryRequest"));
         }
@@ -220,7 +223,20 @@ impl ClientConnection {
         if own_limit.is_some() {
             allowed.push(typ::RECORD_SIZE_LIMIT);
         }
+        let own_mfl = cfg.max_fragment_length.filter(|_| self.core.quic.is_none());
+        if own_mfl.is_some() {
+            allowed.push(typ::MAX_FRAGMENT_LENGTH);
+        }
         e.check_only(&allowed)?;
+        if let (Some(d), Some(own)) = (e.get(typ::MAX_FRAGMENT_LENGTH), own_mfl) {
+            let got = crate::config::check_echoed_max_fragment_length(
+                d,
+                own,
+                e.contains(typ::RECORD_SIZE_LIMIT),
+            )?;
+            self.core.apply_max_fragment_length(got);
+            self.info.max_fragment_length = Some(got);
+        }
         if let (Some(d), Some(own)) = (e.get(typ::RECORD_SIZE_LIMIT), own_limit) {
             // RFC 8449 §4: TLS 1.2 limits count the plaintext only.
             let peer = ext::record_size_limit(d)?;

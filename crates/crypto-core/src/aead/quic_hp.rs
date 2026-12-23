@@ -17,6 +17,7 @@
 use crate::Error;
 use crate::cipher::chacha20::{block, initial_state};
 use crate::cipher::{Aes, BlockCipher};
+use crate::policy::exception::{self, Exception};
 use crate::secret::SecretArray;
 
 /// Header protection key for one direction (`quic hp`).
@@ -46,12 +47,15 @@ impl QuicHeaderProtection {
         if key.len() != 16 && key.len() != 32 {
             return Err(Error::InvalidLength);
         }
+        // Bounded one-block ECB exception (decisions.md §1.19, §1.20).
+        exception::grant(Exception::HeaderProtectionMask);
         Ok(Self::Aes(Box::new(Aes::new(key)?)))
     }
 
     /// ChaCha20 key (32 bytes).
     #[must_use]
     pub fn chacha20(key: &[u8; 32]) -> Self {
+        exception::grant(Exception::HeaderProtectionMask);
         Self::ChaCha20(SecretArray::new(*key))
     }
 

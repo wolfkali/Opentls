@@ -930,6 +930,12 @@ impl ClientConnection {
                 Ok(())
             })?;
         }
+        if let Some(l) = cfg.max_fragment_length.filter(|_| self.core.quic.is_none()) {
+            e.push_with(typ::MAX_FRAGMENT_LENGTH, |w| {
+                w.u8(l.code());
+                Ok(())
+            })?;
+        }
         if let Some(c) = cookie {
             e.push_with(typ::COOKIE, |w| w.vec(LenPrefix::U16, c))?;
         }
@@ -1457,6 +1463,13 @@ impl ClientConnection {
         if self.config.server_cert_types.is_some() {
             allowed.push(typ::SERVER_CERTIFICATE_TYPE);
         }
+        let own_mfl = self
+            .config
+            .max_fragment_length
+            .filter(|_| self.core.quic.is_none());
+        if own_mfl.is_some() {
+            allowed.push(typ::MAX_FRAGMENT_LENGTH);
+        }
         ee.extensions.check_only(&allowed)?;
         if let (Some(d), Some(offered)) = (
             ee.extensions.get(typ::SERVER_CERTIFICATE_TYPE),
@@ -1469,6 +1482,15 @@ impl ClientConnection {
             &self.config.client_cert_types,
         ) {
             self.info.client_cert_type = crate::rpk::check_answer(d, offered)?;
+        }
+        if let (Some(d), Some(own)) = (ee.extensions.get(typ::MAX_FRAGMENT_LENGTH), own_mfl) {
+            let got = crate::config::check_echoed_max_fragment_length(
+                d,
+                own,
+                ee.extensions.contains(typ::RECORD_SIZE_LIMIT),
+            )?;
+            self.core.apply_max_fragment_length(got);
+            self.info.max_fragment_length = Some(got);
         }
         if let (Some(d), Some(own)) = (ee.extensions.get(typ::RECORD_SIZE_LIMIT), own_limit) {
             // RFC 8449 §4: the inner content type counts towards both
