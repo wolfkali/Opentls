@@ -269,6 +269,20 @@ fn crl_crldp_check(
     (no_dp && score & SCORE_ISSUER_NAME != 0).then_some(reasons)
 }
 
+/// Reasons for which `crl`, issued by `x`'s issuer, covers `x`
+/// (distribution points, `issuingDistributionPoint`, reasons), or `None`
+/// if it is outside the certificate's scope or the IDP is invalid. Used by
+/// the direct status check of [`crate::revocation_status`], which has
+/// already matched the CRL issuer with the certificate issuer.
+pub(crate) fn crl_scope(x: &X509, crl: &CertificateList<'_>) -> Option<u16> {
+    if idp_invalid(crl) {
+        return None;
+    }
+    let info = CertInfo::new(x)?;
+    let cert = x.cert().ok()?;
+    crl_crldp_check(&cert, &info, crl, SCORE_ISSUER_NAME)
+}
+
 /// Compares two positive INTEGERs (minimal DER contents).
 fn uint_cmp(a: &[u8], b: &[u8]) -> Ordering {
     let strip = |v: &[u8]| -> Vec<u8> { v.iter().skip_while(|&&x| x == 0).copied().collect() };

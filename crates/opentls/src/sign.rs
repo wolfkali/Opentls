@@ -180,11 +180,7 @@ impl Verifier for PublicKey {
 
 impl Verifier for Certificate {
     fn verify(&self, data: &[u8], signature: &Signature) -> Result<()> {
-        let key = pki_x509::Certificate::parse(self.der())
-            .facade()?
-            .public_key()
-            .facade()?;
-        verify_with(&key, data, signature)
+        verify_with(self.public_key()?.core(), data, signature)
     }
 }
 

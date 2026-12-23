@@ -341,13 +341,13 @@ Each item is also exposed through `opentls-ffi` (§7).
 
 | # | Item | Contract | Core mapping |
 | :- | :--- | :--- | :--- |
-| 27 | `Certificate` | existing (§3), plus `public_key()`, `subject_alt_names()` | `pki_x509` |
-| 28 | `CertificateChain` | `from_pem`, `certificates()` | — |
-| 29 | `CertificateChain::verify(&TrustStore, Purpose, time: Option<SystemTime>) -> VerifiedChain` | `Purpose::Server(name)`, `Purpose::Client`, `Purpose::Any`; replaces `verify::verify_server_chain` / `verify_client_chain` (kept as deprecated aliases) | `pki_x509::verify`, `hostname` |
-| 30 | `CsrBuilder::new()` | `subject_common_name`, `organization`, `country`, `dns_name`, `ip_address`, `email`; `build(&KeyPair) -> CertificateRequest` | `pki_x509::csr`, `issue` |
-| 31 | `CertificateRequest` | `from_pem`, `to_pem`, `to_der`, `verify_signature()` | `pki_x509::csr` |
-| 32 | `Crl`, `OcspResponse` | `from_der`, `from_pem` (CRL) | `pki_x509::crl`, `ocsp` |
-| 33 | `RevocationStatus::check(&cert, &issuer, RevocationSource, time)` | `RevocationSource::{Crl(&Crl), Ocsp(&OcspResponse)}`; result `Good`, `Revoked { reason, time }`, `Unknown`; a bad signature or stale data is an error, never `Good` | `pki_x509::crl`, `ocsp` |
+| 27 | `Certificate` | existing (§3), plus `public_key()`, `subject_alt_names()` → `Vec<SubjectAltName>` (`Dns`, `Ip`, `Email`, `Uri`; other kinds skipped). **Implemented**: `subject_alt_names()`; `public_key()` pending `PublicKey` (item 5) | `pki_x509` |
+| 28 | `CertificateChain` | `new(Vec<Certificate>)` (never empty), `from_pem`, `certificates()`, `end_entity()`, `to_pem()`. **Implemented** | — |
+| 29 | `CertificateChain::verify(&TrustStore, &Purpose, time: Option<SystemTime>) -> VerifiedChain` | `Purpose::Server(name)` (`Purpose::server(name)`; empty name refused), `Purpose::Client`, `Purpose::Any`; replaces `verify::verify_server_chain` / `verify_client_chain` (kept as deprecated aliases). **Implemented** (anchors type: `TrustAnchors` until the `TrustStore` rename of item 8) | `pki_x509::verify`, `hostname` |
+| 30 | `CsrBuilder::new()` | `subject_common_name`, `organization`, `country`, `dns_name`, `ip_address`, `email`; `build(&KeyPair) -> CertificateRequest`; requested names written as an `extensionRequest` `subjectAltName` (critical when the subject is empty). **Implemented** except `build(&KeyPair)`, pending `KeyPair` (item 2) | `pki_x509::csr` (`RequestBuilder::sign_with_extensions`, `subject_alt_name`) |
+| 31 | `CertificateRequest` | `from_pem`, `from_der`, `to_pem`, `to_der`, `verify_signature()`, `subject()`, `subject_alt_names()`. **Implemented** | `pki_x509::csr` |
+| 32 | `Crl`, `OcspResponse` | `from_der`, `from_pem` / `to_pem` / `issuer` / `this_update` / `next_update` (CRL), `der`. **Implemented** | `pki_x509::crl`, `ocsp` |
+| 33 | `RevocationStatus::check(&cert, &issuer, RevocationSource, time: Option<SystemTime>)` | `RevocationSource::{Crl(&Crl), Ocsp(&OcspResponse)}`; result `Good`, `Revoked { reason: Option<RevocationReason>, time }`, `Unknown`; a bad signature, data not issued by the issuer, an unauthorized OCSP signer, stale data (`nextUpdate` past or absent), a wrong `CertID`, an out-of-scope or delta CRL is an error (`ErrorKind::Certificate(BadStatusResponse)`), never `Good`. **Implemented** | `pki_x509::revocation_status` (`crl_status`, `ocsp_status`) |
 
 ### 6.5 Diagnostics and errors
 

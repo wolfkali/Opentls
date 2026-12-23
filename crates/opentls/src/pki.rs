@@ -165,6 +165,21 @@ impl Certificate {
             .unwrap_or_default()
     }
 
+    /// The subject public key, for example to verify a
+    /// [`Signature`](crate::Signature) made by the certificate's holder
+    /// (the certificate itself is not validated here: see
+    /// [`CertificateChain::verify`](crate::CertificateChain::verify)).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for an
+    /// unsupported key; [`ErrorKind::Prohibited`](crate::ErrorKind::Prohibited)
+    /// for a refused algorithm.
+    pub fn public_key(&self) -> Result<crate::PublicKey> {
+        let cert = pki_x509::Certificate::parse(&self.der).facade()?;
+        crate::PublicKey::from_der(cert.spki)
+    }
+
     /// Start of the validity period.
     #[must_use]
     pub fn not_before(&self) -> SystemTime {

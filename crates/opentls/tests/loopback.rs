@@ -727,6 +727,7 @@ fn files_certificates_and_anchors() {
 }
 
 #[test]
+#[allow(deprecated)] // the deprecated aliases stay covered
 fn chain_verification_outside_tls() {
     let ca = Ca::new("Test CA");
     let p = ca.issue(&format!("DNS:{HOST},IP:127.0.0.1"), "serverAuth");

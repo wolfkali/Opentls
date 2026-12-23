@@ -9,7 +9,9 @@
 //! stay uninterpreted. Requested extensions are **exposed for inspection,
 //! never copied by default**: copying goes through the explicit policy of
 //! [`crate::issue::CertBuilder::apply_requested_extensions`]. A CSR built
-//! here has no attribute.
+//! here has no attribute, except the extension request when the caller
+//! asks for one ([`RequestBuilder::sign_with_extensions`], `decisions.md`
+//! §1.34: the high-level `CsrBuilder` requests its `subjectAltName`).
 //!
 //! ```text
 //! CertificationRequest ::= SEQUENCE {
@@ -54,7 +56,9 @@ use formats_store::spki::AlgorithmIdentifier;
 use crate::Error;
 use crate::certificate::verify_signed;
 use crate::extension::Extension;
+use crate::general_name::GeneralName;
 use crate::name::Name;
+use crate::ocsp::OwnedExtension;
 
 /// PKCS#9 attribute `extensionRequest` (RFC 2985 §5.4.2).
 pub const EXTENSION_REQUEST: Oid = Oid::from_dotted("1.2.840.113549.1.9.14");
@@ -317,8 +321,9 @@ pub fn encode_extensions(exts: &[Extension<'_>]) -> Result<Vec<u8>, Error> {
     crate::encode_tlv(Tag::SEQUENCE, &body)
 }
 
-/// CSR builder (`X509_REQ_new` … `X509_REQ_sign`), without attributes
-/// (PKCS#9 retired, §1.12).
+/// CSR builder (`X509_REQ_new` … `X509_REQ_sign`). Its only possible
+/// attribute is the extension request ([`RequestBuilder::sign_with_extensions`]):
+/// other PKCS#9 attributes stay retired (§1.12).
 #[derive(Clone, Debug, Default)]
 pub struct RequestBuilder {
     /// Subject (DER of a `Name`, e.g. [`crate::name::NameBuilder::to_der`]).
@@ -334,6 +339,24 @@ impl RequestBuilder {
     /// [`Error::InvalidName`] if the subject is not a `Name`; key cannot sign;
     /// `Prohibited` (SHA-1); `crypto-core` errors.
     pub fn sign(&self, key: &PrivateKey, alg: Option<&SignatureAlgorithm>) -> Result<Csr, Error> {
+        self.sign_with_extensions(key, alg, &[])
+    }
+
+    /// Like [`Self::sign`], also requesting `extensions` in an
+    /// `extensionRequest` attribute (as `X509_REQ_add_extensions`); with no
+    /// extension the request is identical to [`Self::sign`]'s. The requested
+    /// extensions are only a request: the CA copies them under its own
+    /// policy (§1.13).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::sign`]; [`Error::DuplicateExtension`]; invalid OID.
+    pub fn sign_with_extensions(
+        &self,
+        key: &PrivateKey,
+        alg: Option<&SignatureAlgorithm>,
+        extensions: &[OwnedExtension],
+    ) -> Result<Csr, Error> {
         Name::parse(&self.subject)?;
         let public = key.public_key();
         let alg = match alg {
@@ -341,9 +364,29 @@ impl RequestBuilder {
             None => SignatureAlgorithm::default_for(&public)?,
         };
         let spki = public.to_der()?;
-        // `attributes [0]` always written, empty (like OpenSSL without
-        // attributes).
-        let attrs_der = [0xA0u8, 0x00];
+        // `attributes [0]` always written, empty without extensions (like
+        // OpenSSL without attributes).
+        let attrs_der = if extensions.is_empty() {
+            vec![0xA0u8, 0x00]
+        } else {
+            let borrowed: Vec<Extension<'_>> = extensions
+                .iter()
+                .map(|e| {
+                    Ok(Extension {
+                        oid: ObjectIdentifier::from_content(&e.oid)
+                            .map_err(|_| Error::InvalidExtension)?,
+                        critical: e.critical,
+                        explicit_false: false,
+                        value: &e.value,
+                    })
+                })
+                .collect::<Result<_, Error>>()?;
+            let list = encode_extensions(&borrowed)?;
+            let mut attr = crate::encode_tlv(Tag::OID, EXTENSION_REQUEST.as_bytes())?;
+            attr.extend_from_slice(&crate::encode_tlv(Tag::SET, &list)?);
+            let attr = crate::encode_tlv(Tag::SEQUENCE, &attr)?;
+            crate::encode_tlv(Tag::context(0, true), &attr)?
+        };
         let info = der::to_vec(&Constructed {
             tag: Tag::SEQUENCE,
             items: &[
@@ -361,6 +404,47 @@ impl RequestBuilder {
         })?;
         Csr::from_der(csr)
     }
+}
+
+/// `subjectAltName` extension (RFC 5280 §4.2.1.6) carrying `names`, in
+/// order; `critical` must be set when the subject name is empty. DNS names
+/// and email addresses must be non-empty printable ASCII without spaces
+/// (emails with one `@`), IP addresses 4 or 16 bytes, URIs non-empty
+/// printable ASCII.
+///
+/// # Errors
+///
+/// [`Error::InvalidName`] for an empty list or an invalid name; encoding
+/// error.
+pub fn subject_alt_name(
+    names: &[GeneralName<'_>],
+    critical: bool,
+) -> Result<OwnedExtension, Error> {
+    if names.is_empty() {
+        return Err(Error::InvalidName);
+    }
+    let printable = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic());
+    let mut body = Vec::new();
+    for n in names {
+        let ok = match n {
+            GeneralName::Dns(s) | GeneralName::Uri(s) => printable(s),
+            GeneralName::Rfc822(s) => printable(s) && s.bytes().filter(|b| *b == b'@').count() == 1,
+            GeneralName::Ip(ip) => matches!(ip.len(), 4 | 16),
+            _ => true,
+        };
+        if !ok {
+            return Err(Error::InvalidName);
+        }
+        body.extend_from_slice(&n.to_der()?);
+    }
+    let value = crate::encode_tlv(Tag::SEQUENCE, &body)?;
+    // Re-read: the encoding is a valid `GeneralNames`.
+    crate::general_name::parse_general_names(&value)?;
+    Ok(OwnedExtension {
+        oid: crate::extension::oids::SUBJECT_ALT_NAME.as_bytes().to_vec(),
+        critical,
+        value,
+    })
 }
 
 #[cfg(test)]
@@ -403,6 +487,57 @@ mod tests {
                 .verify_signature()
                 .is_err()
         );
+    }
+
+    /// Requested `subjectAltName`: written, read back, still verified.
+    #[test]
+    fn extension_request_is_written() {
+        let key = PrivateKey::generate(formats_store::key::KeySpec::Ed25519).unwrap();
+        let mut n = NameBuilder::new(StringMask::UTF8ONLY);
+        n.push(Oid::from_dotted("2.5.4.3").as_oid(), "csr.example", false)
+            .unwrap();
+        let b = RequestBuilder {
+            subject: n.to_der().unwrap(),
+        };
+        let san = subject_alt_name(
+            &[
+                GeneralName::Dns("csr.example"),
+                GeneralName::Ip(&[192, 0, 2, 1]),
+                GeneralName::Rfc822("a@csr.example"),
+            ],
+            false,
+        )
+        .unwrap();
+        let csr = b
+            .sign_with_extensions(&key, None, std::slice::from_ref(&san))
+            .unwrap();
+        let r = csr.request().unwrap();
+        r.verify_signature().unwrap();
+        assert_eq!(r.extensions.len(), 1);
+        assert_eq!(r.extensions[0].value, san.value.as_slice());
+        // Without extensions: same bytes as `sign` (deterministic Ed25519).
+        assert_eq!(
+            b.sign_with_extensions(&key, None, &[]).unwrap().der(),
+            b.sign(&key, None).unwrap().der()
+        );
+        // Duplicate extension; invalid names.
+        assert_eq!(
+            b.sign_with_extensions(&key, None, &[san.clone(), san])
+                .err(),
+            Some(Error::DuplicateExtension)
+        );
+        for bad in [
+            GeneralName::Dns(""),
+            GeneralName::Dns("a b"),
+            GeneralName::Rfc822("no-at"),
+            GeneralName::Ip(&[1, 2, 3]),
+        ] {
+            assert_eq!(
+                subject_alt_name(&[bad], false).err(),
+                Some(Error::InvalidName)
+            );
+        }
+        assert_eq!(subject_alt_name(&[], false).err(), Some(Error::InvalidName));
     }
 
     /// `extensionRequest`: read; duplicates and multiple values rejected.
