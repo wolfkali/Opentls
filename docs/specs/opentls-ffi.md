@@ -190,16 +190,29 @@ with `OTLS_ERR_POLICY`. There is no setting that relaxes verification.
 
 ### 7.1 Audit hook
 
-`otls_client_config_builder_set_audit_hook(b, callback, user)` (and the
-server equivalent) registers `void callback(void *user, const
+`otls_client_config_builder_set_audit_hook(b, callback, user, user_free)`
+(and the server equivalent) registers `void callback(void *user, const
 otls_connection_info *info)`, called once per completed handshake of every
 connection (TLS, DTLS, QUIC) built from the configuration, on the thread
 that drives that connection. `info` is valid during the call only (read it
 with the `otls_connection_info_*` getters, never free it); `user` is passed
-back untouched and must stay usable from any thread while the configuration
-exists. The call runs under the panic guard; the callback must not unwind
-into the library (C++ exception, `longjmp`) and must not use the connection
-that triggered it. A NULL callback is refused (`OTLS_ERR_NULL_POINTER`).
+back untouched. The call runs under the panic guard; the callback must not
+unwind into the library (C++ exception, `longjmp`) and must not use the
+connection that triggered it. A NULL callback is refused
+(`OTLS_ERR_NULL_POINTER`).
+
+Lifetime: the hook is shared by the builder, every configuration built from
+it and every connection made from those configurations, and a connection
+may outlive its configuration (§8). `callback` and `user` must therefore
+stay valid, and usable from any thread, until the optional
+`void user_free(void *user)` is called: exactly once, on the thread that
+frees the last of them (or replaces the builder's hook while nothing else
+uses it). With `user_free` NULL, `user` must outlive the builder, every
+configuration and every connection built with the hook. When the call
+fails, `user_free` is not called and `user` stays the caller's. (Before
+this rule the contract said "while the configuration exists", which let a
+connection call a released callback: a use after free found in the
+Python binding.)
 
 ## 8. I/O-free connections
 
@@ -323,8 +336,32 @@ exposed.
   revoking the client certificate and an OCSP response for the server.
 - Python tests (`bindings/python/tests/test_opentls.py`, `python3 -I`):
   the same scenarios through the `ctypes` binding.
+- Thread safety (`test_threads.c`): 8 threads run handshakes on shared
+  configurations (audit hook called concurrently), signatures and sealing,
+  while one replaces the shared trust store; each checks that its last
+  error (message, alert, certificate reason) is its own across barriers.
+- C++ (`tests/cxx/test_header.cpp`): RAII owners over the handles, audit
+  callback types, constants in `static_assert`.
 - Both run from `scripts/opentls-ffi-tests.sh` (ephemeral PKI from
   `examples/gen_test_pki.rs`), part of the default `scripts/check.sh`.
+
+### 14.1 Memory safety and portability (`--sanitize`)
+
+`scripts/opentls-ffi-tests.sh --sanitize` (also `scripts/check.sh
+--ffi-sanitize`, and `--all`) runs, skipping a step with a message when its
+tool is missing:
+
+| Step | How | Fails on |
+| :--- | :--- | :--- |
+| Header | `opentls.h` with gcc and clang as C99, C11, C17 (`-pedantic -Wall -Wextra -Werror -Wstrict-prototypes -Wmissing-prototypes`); `test_header.cpp` with g++ and clang++ as C++17 (`-pedantic -Wall -Wextra -Werror`), linked and run | any warning, missing C linkage |
+| ASan + UBSan + LSan | library built by `scripts/build-opentls-ffi.sh --sanitize=address`: nightly `-Zsanitizer=address -Zbuild-std` (the Rust standard library is instrumented too), optimised with debug assertions and overflow checks, linked with clang into `target/opentls-address/`; every C test built with clang `-fsanitize=address,undefined -fno-sanitize-recover=all`, `ASAN_OPTIONS=detect_leaks=1`. Without nightly + rust-src only the C side is instrumented | any report, any leak (tests free every handle) |
+| TSan | same with `--sanitize=thread` (`target/opentls-thread/`); `test_threads.c` and `test_stream.c` built with clang `-fsanitize=thread`. Skipped without nightly: an uninstrumented std reports false positives | any report |
+| valgrind | memcheck (`--leak-check=full --errors-for-leak-kinds=definite --error-exitcode=1`) on every C test and on the Python tests (`PYTHONMALLOC=malloc`, `python3 -s -P` because `-I` ignores it), release library | any error, definite leak |
+
+No suppression is used: the Python suite is clean under memcheck with the
+system allocator. Results of the first run (2026-12-23): no ASan, UBSan,
+LSan, TSan or memcheck report in the library; the findings fixed with it
+are in §16.
 - Fuzzing: `fuzz/fuzz_targets/ffi_parse.rs` (PEM / DER certificate and its
   accessors, trust store bundle, identity with and without password, public
   keys, PKCS#8 key pairs, envelope kind, chains, certificate requests, CRLs,
@@ -348,9 +385,32 @@ handles are freed when the Python object is collected or by `close()` /
 `password_hash`, `password_verify`, `revocation_check`,
 `protocol_version_name`, `cipher_suite_name`, `key_exchange_group_name`.
 `audit_hook=` on `ClientConfig` / `ServerConfig` takes a Python callable
-receiving a `ConnectionInfo` (its exceptions are printed and ignored).
+receiving a `ConnectionInfo` (its exceptions are printed and ignored). Its
+C thunk is kept in a module registry until the library calls the hook's
+`user_free` (§7.1), so it survives the configuration object; connections,
+streams, DTLS and QUIC objects also keep a reference to their configuration.
+Handles are typed: each opaque C type has its own `ctypes` pointer class
+used in the declared argument types, so passing a handle of another kind
+(for example a `SharedTrustStore` where a `TrustStore` is expected) raises
+`ctypes.ArgumentError` instead of reaching the library as the wrong object.
+A `str` argument passed as a C string (host names, CSR fields, paths) that
+contains a NUL character raises `ValueError` (it would be truncated).
 Secrets returned to Python (opened plaintext, QUIC secrets) are `bytes`
 copies: the library wipes its own buffer, Python cannot wipe `bytes`. The library is found through
 `$OPENTLS_LIBRARY`, then the packaged layout
 (`<privlib>/python/opentls` → `<privlib>/libopentls.so.0`), then the
 loader.
+
+## 16. Hardening findings (2026-12-23)
+
+Found by the review of the C ABI and the §14.1 validation; each fix has a
+regression test.
+
+| Finding | Fix | Test |
+| :--- | :--- | :--- |
+| Audit hook use after free: connections keep the hook after their configuration is freed (§8), but the contract only required `user` to live as long as the configuration; the Python binding kept the C thunk on the configuration object only (crash in `otls_connection_process`) | `user_free` argument and lifetime rule (§7.1); Python registry released by `user_free`, connections keep their configuration | `audit_hook_outlives_config` (`test_dtls_quic.c`, state freed by `user_free`, checked by ASan / valgrind); `BindingSafety.test_audit_hook_*` |
+| Python handles untyped (`c_void_p`): a handle of another type reached the library as the wrong object (crash) | one `ctypes` pointer class per C type (§15) | `BindingSafety.test_wrong_handle_type` |
+| Python `str` with a NUL silently truncated (host name `a\0b` checked as `a`) | `ValueError` | `BindingSafety.test_nul_in_strings` |
+| `otls_buffer` `Debug` printed its bytes (may be plaintext or QUIC secrets) | `Debug` shows the length only | `buffer::tests::debug_shows_only_the_length` |
+| `OtlsBuffer::from_vec` appended the NUL with `push`, which may reallocate and free the old copy of a secret unwiped | in place when capacity allows, otherwise copy and wipe the source | `buffer::tests::from_vec_appends_nul_without_losing_content` |
+| `otls_sealing_key_open` checked `out` for NULL only after decrypting (§3) | `out` checked first | `test_keys.c` (NULL `out` with a valid and an invalid envelope) |

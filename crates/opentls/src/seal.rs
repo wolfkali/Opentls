@@ -215,6 +215,11 @@ impl SealingKey {
 
     /// Key from [`Self::to_protected`]'s output and its password.
     ///
+    /// The Argon2id cost is read from the envelope: an untrusted envelope
+    /// may demand up to the `envelope.md` §2 maximum (1 GiB of memory and
+    /// 16 passes) per call. Only use envelopes you stored yourself (or
+    /// whose origin you trust) with this function.
+    ///
     /// # Errors
     ///
     /// [`ErrorKind::Decryption`] for a wrong password or a changed
@@ -386,6 +391,11 @@ impl PasswordHash {
 
     /// Checks `password` against the hash (constant-time comparison).
     ///
+    /// The Argon2id cost is read from the envelope: an untrusted envelope
+    /// may demand up to the `envelope.md` §2 maximum (1 GiB of memory and
+    /// 16 passes) per call. Only use envelopes you stored yourself (or
+    /// whose origin you trust) with this function.
+    ///
     /// # Errors
     ///
     /// [`ErrorKind::Decryption`] for a wrong password.
@@ -411,7 +421,9 @@ impl PasswordHash {
         self.envelope.to_bytes()
     }
 
-    /// Reads a stored hash.
+    /// Reads a stored hash. Parsing is cheap; [`Self::verify`] then costs
+    /// what the envelope's Argon2id parameters demand (up to 1 GiB of
+    /// memory and 16 passes): read only hashes you stored yourself.
     ///
     /// # Errors
     ///

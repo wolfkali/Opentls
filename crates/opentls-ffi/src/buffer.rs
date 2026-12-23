@@ -7,10 +7,30 @@ use core::sync::atomic::{Ordering, compiler_fence};
 
 /// Opaque `otls_buffer`: bytes followed by one NUL byte that is not counted
 /// in the length, so that a text result can be read as a C string.
-#[derive(Debug)]
 pub struct OtlsBuffer {
     /// Content plus the trailing NUL.
     bytes: Vec<u8>,
+}
+
+/// Only the length: a buffer may hold secrets (opened plaintext, QUIC
+/// traffic secrets).
+impl core::fmt::Debug for OtlsBuffer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OtlsBuffer")
+            .field("len", &self.len())
+            .finish()
+    }
+}
+
+/// Overwrites `bytes` with zeros in a way the compiler keeps.
+fn wipe(bytes: &mut [u8]) {
+    for b in bytes {
+        // SAFETY: (a) `b` is a valid, aligned `&mut u8`; (b) one byte;
+        // (c) exclusive access through `&mut`. Volatile so that the
+        // compiler does not remove the write to memory about to be freed.
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
 }
 
 impl OtlsBuffer {
@@ -22,10 +42,18 @@ impl OtlsBuffer {
         Self { bytes }
     }
 
-    /// Buffer taking `data` (one reallocation at most for the NUL).
+    /// Buffer taking `data`. The NUL is appended in place when `data` has
+    /// spare capacity; otherwise the content is copied into an exact-size
+    /// allocation and `data` is wiped before being freed, so that no copy
+    /// of a secret is left behind by a reallocation.
     pub(crate) fn from_vec(mut data: Vec<u8>) -> Self {
-        data.push(0);
-        Self { bytes: data }
+        if data.len() < data.capacity() {
+            data.push(0);
+            return Self { bytes: data };
+        }
+        let buf = Self::new(&data);
+        wipe(&mut data);
+        buf
     }
 
     /// Length without the trailing NUL.
@@ -38,14 +66,7 @@ impl Drop for OtlsBuffer {
     /// Wipes the content: a buffer may hold secret material (decrypted
     /// data, keys exported under a password).
     fn drop(&mut self) {
-        for b in &mut self.bytes {
-            // SAFETY: (a) `b` is a valid, aligned `&mut u8`; (b) one byte;
-            // (c) exclusive access through `&mut self`. Volatile so that the
-            // compiler does not remove the write to memory about to be
-            // freed.
-            unsafe { core::ptr::write_volatile(b, 0) };
-        }
-        compiler_fence(Ordering::SeqCst);
+        wipe(&mut self.bytes);
     }
 }
 
@@ -119,5 +140,28 @@ mod tests {
         }
         let e = OtlsBuffer::from_vec(Vec::new());
         assert_eq!(e.len(), 0);
+    }
+
+    #[test]
+    fn from_vec_appends_nul_without_losing_content() {
+        // Full vector: copied into a new allocation.
+        let full = vec![7u8; 5];
+        assert_eq!(full.len(), full.capacity());
+        let b = OtlsBuffer::from_vec(full);
+        assert_eq!(b.bytes, [7, 7, 7, 7, 7, 0]);
+        // Spare capacity: the NUL is appended in place.
+        let mut spare = Vec::with_capacity(8);
+        spare.extend_from_slice(b"xyz");
+        let p = spare.as_ptr();
+        let b = OtlsBuffer::from_vec(spare);
+        assert_eq!(b.bytes, b"xyz\0");
+        assert_eq!(b.bytes.as_ptr(), p);
+    }
+
+    #[test]
+    fn debug_shows_only_the_length() {
+        let b = OtlsBuffer::new(b"top secret");
+        let s = format!("{b:?}");
+        assert_eq!(s, "OtlsBuffer { len: 10 }");
     }
 }

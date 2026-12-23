@@ -103,8 +103,9 @@ the same bytes.
   change is `ErrorKind::Decryption`. Plaintext at most 2³⁰ bytes.
 - **Signature**: the signed message is the application's data as is (no
   envelope prefix). The verifier takes the algorithm from its key; an
-  envelope naming another algorithm is refused (`ErrorKind::InvalidInput`)
-  without verification. A wrong signature is `ErrorKind::InvalidInput`.
+  envelope naming another algorithm is refused (`ErrorKind::BadSignature`,
+  code 12) without verification. A wrong signature is also
+  `ErrorKind::BadSignature`.
 - **Password hash**: Argon2id of the password with a random 16-byte salt;
   verification recomputes it and compares in constant time. A wrong
   password is `ErrorKind::Decryption`.
@@ -113,6 +114,12 @@ the same bytes.
   with AES-256-GCM-SIV (random nonce). The associated data is everything
   before the wrapped-key field. After decryption the key id is recomputed
   and must match the envelope's (`ErrorKind::Decryption` otherwise).
+- **Cost of untrusted envelopes**: password-hash and protected-key
+  envelopes carry their own Argon2id parameters, so verifying one costs
+  what it demands, up to the §2 maximum (1 GiB of memory, 16 passes, before
+  the password is even checked). Applications should verify only hashes and
+  protected keys they stored themselves, or check the size and origin of an
+  envelope before verifying it.
 
 ## 6. Argon2id parameters per use
 

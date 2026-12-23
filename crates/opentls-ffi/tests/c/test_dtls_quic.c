@@ -9,12 +9,26 @@
 struct audit {
     int calls;
     uint16_t version;
+    int freed;
 };
 
 static void on_handshake(void *user, const otls_connection_info *info) {
     struct audit *a = user;
     a->calls++;
     CHECK_OK(otls_connection_info_protocol_version(info, &a->version));
+}
+
+/* user_free of the stack-allocated hooks: counts the releases. */
+static void on_release(void *user) {
+    struct audit *a = user;
+    a->freed++;
+}
+
+/* Heap-allocated hook state: freed by the library through user_free. */
+static int heap_hooks_released;
+static void on_heap_release(void *user) {
+    heap_hooks_released++;
+    free(user);
 }
 
 static otls_client_config *client_cfg(const char *dir,
@@ -33,10 +47,17 @@ static otls_client_config *client_cfg(const char *dir,
                                                  strlen(alpn)));
     if (audit) {
         CHECK_OK(otls_client_config_builder_set_audit_hook(b, on_handshake,
-                                                           audit));
+                                                           audit, on_release));
     }
-    CHECK_ST(otls_client_config_builder_set_audit_hook(b, NULL, NULL),
+    /* Refused: user_free is not called for a hook that was not set. */
+    struct audit unused = {0, 0, 0};
+    CHECK_ST(otls_client_config_builder_set_audit_hook(b, NULL, &unused,
+                                                       on_release),
              OTLS_ERR_NULL_POINTER);
+    CHECK_ST(otls_client_config_builder_set_audit_hook(NULL, on_handshake,
+                                                       &unused, on_release),
+             OTLS_ERR_NULL_POINTER);
+    CHECK(unused.freed == 0);
     otls_client_config *c = NULL;
     CHECK_OK(otls_client_config_builder_build(b, &c));
     otls_client_config_builder_free(b);
@@ -53,7 +74,7 @@ static otls_server_config *server_cfg(const char *dir, struct audit *audit,
                                                  strlen(alpn)));
     if (audit) {
         CHECK_OK(otls_server_config_builder_set_audit_hook(b, on_handshake,
-                                                           audit));
+                                                           audit, on_release));
     }
     otls_server_config *c = NULL;
     CHECK_OK(otls_server_config_builder_build(b, &c));
@@ -93,7 +114,7 @@ static void dtls_run(otls_dtls_connection *c, otls_dtls_connection *s,
 }
 
 static void dtls(const char *dir) {
-    struct audit ca = {0, 0}, sa = {0, 0};
+    struct audit ca = {0, 0, 0}, sa = {0, 0, 0};
     otls_client_config *cc = client_cfg(dir, NULL, &ca, "coap");
     otls_server_config *sc = server_cfg(dir, &sa, "coap");
     otls_dtls_connection *c = NULL, *s = NULL;
@@ -177,8 +198,69 @@ static void dtls(const char *dir) {
     CHECK_ST(otls_dtls_client_connection_new_hardened_dtls12(
                  cc, "server.example", &c),
              OTLS_ERR_CONFIG);
+    /* The hooks are released with their last user, exactly once. */
+    CHECK(ca.freed == 0 && sa.freed == 0);
     otls_client_config_free(cc);
     otls_server_config_free(sc);
+    CHECK(ca.freed == 1 && sa.freed == 1);
+}
+
+/*
+ * Regression (use after free): connections keep the audit hook alive after
+ * their configuration is freed, so the application state must live until
+ * user_free. The state is on the heap and freed by user_free: a call after
+ * the release is a use after free that ASan / valgrind report.
+ */
+static void audit_hook_outlives_config(const char *dir) {
+    struct audit *ca = calloc(1, sizeof *ca);
+    struct audit *sa = calloc(1, sizeof *sa);
+    CHECK(ca && sa);
+    otls_client_config_builder *cb = NULL;
+    CHECK_OK(otls_client_config_builder_new(&cb));
+    otls_trust_store *st = load_store(dir, "ca.pem");
+    CHECK_OK(otls_client_config_builder_set_trust_store(cb, st));
+    otls_trust_store_free(st);
+    CHECK_OK(otls_client_config_builder_add_alpn(cb, (const uint8_t *)"coap",
+                                                 4));
+    /* Replacing a hook releases the previous one once nothing uses it. */
+    struct audit first = {0, 0, 0};
+    CHECK_OK(otls_client_config_builder_set_audit_hook(cb, on_handshake,
+                                                       &first, on_release));
+    CHECK_OK(otls_client_config_builder_set_audit_hook(cb, on_handshake, ca,
+                                                       on_heap_release));
+    CHECK(first.freed == 1);
+    otls_client_config *cc = NULL;
+    CHECK_OK(otls_client_config_builder_build(cb, &cc));
+    otls_client_config_builder_free(cb);
+    otls_server_config *sc = NULL;
+    otls_server_config_builder *sb = NULL;
+    otls_identity *id = load_identity(dir, "server.pem", "server.key");
+    CHECK_OK(otls_server_config_builder_new(id, &sb));
+    otls_identity_free(id);
+    CHECK_OK(otls_server_config_builder_add_alpn(sb, (const uint8_t *)"coap",
+                                                 4));
+    CHECK_OK(otls_server_config_builder_set_audit_hook(sb, on_handshake, sa,
+                                                       on_heap_release));
+    CHECK_OK(otls_server_config_builder_build(sb, &sc));
+    otls_server_config_builder_free(sb);
+
+    otls_dtls_connection *c = NULL, *s = NULL;
+    CHECK_OK(otls_dtls_client_connection_new(cc, "server.example", &c));
+    CHECK_OK(otls_dtls_server_connection_new(sc, &s));
+    otls_client_config_free(cc);
+    otls_server_config_free(sc);
+    CHECK(heap_hooks_released == 0);
+
+    otls_status ec, es;
+    dtls_run(c, s, &ec, &es);
+    CHECK_OK(ec);
+    CHECK_OK(es);
+    CHECK(ca->calls == 1 && ca->version == 0xFEFC);
+    CHECK(sa->calls == 1 && sa->version == 0xFEFC);
+    otls_dtls_connection_free(c);
+    CHECK(heap_hooks_released == 1);
+    otls_dtls_connection_free(s);
+    CHECK(heap_hooks_released == 2);
 }
 
 static void shared_store(const char *dir) {
@@ -401,6 +483,7 @@ int main(int argc, char **argv) {
     if (argc < 2)
         return 2;
     dtls(argv[1]);
+    audit_hook_outlives_config(argv[1]);
     shared_store(argv[1]);
     quic(argv[1]);
     return finish("test_dtls_quic");

@@ -12,19 +12,51 @@
 #
 # Honours CARGO_TARGET_DIR like scripts/build-libcrypto.sh.
 #
-# Usage: scripts/build-opentls-ffi.sh [--debug]
+# `--sanitize=address` / `--sanitize=thread` (scripts/opentls-ffi-tests.sh
+# --sanitize) builds an instrumented library instead, in
+# `target/opentls-<kind>/`: the Rust code and the standard library itself
+# (`-Zbuild-std`, nightly toolchain with the rust-src component, offline)
+# are compiled with `-Zsanitizer=<kind>`, optimised with debug assertions
+# and overflow checks on, and linked with clang. Programs using it must be
+# built with clang `-fsanitize=<kind>` (the runtime comes from them).
+#
+# Usage: scripts/build-opentls-ffi.sh [--debug | --sanitize=address|thread]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
 tgt=${CARGO_TARGET_DIR:-target}
 profile=release
 cargo_flags=(--release)
-if [[ "${1:-}" == "--debug" ]]; then
-    profile=debug
-    cargo_flags=()
-fi
-cargo build -q -p opentls-ffi --lib "${cargo_flags[@]}"
 out="$tgt/opentls"
+linker=(cc -O2)
+case "${1:-}" in
+    --debug)
+        profile=debug
+        cargo_flags=()
+        ;;
+    --sanitize=address | --sanitize=thread)
+        kind=${1#--sanitize=}
+        triple=x86_64-unknown-linux-gnu
+        CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true \
+            CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true \
+            CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+            RUSTFLAGS="-Zsanitizer=$kind" \
+            cargo +nightly build -q --offline -Zbuild-std --target "$triple" \
+            --target-dir "$tgt/sanitize-$kind" -p opentls-ffi --lib --release
+        profile="sanitize-$kind/$triple/release"
+        cargo_flags=(skip)
+        out="$tgt/opentls-$kind"
+        linker=(clang -O1 -fsanitize="$kind")
+        ;;
+    "") ;;
+    *)
+        echo "usage: $0 [--debug | --sanitize=address|thread]" >&2
+        exit 2
+        ;;
+esac
+if [[ "${cargo_flags[0]:-}" != skip ]]; then
+    cargo build -q -p opentls-ffi --lib "${cargo_flags[@]}"
+fi
 mkdir -p "$out/include"
 archive="$tgt/$profile/libopentls_ffi.a"
 
@@ -45,7 +77,7 @@ map="$out/libopentls.map"
     echo "};"
 } > "$map"
 
-cc -shared -fPIC -O2 -ffile-prefix-map="$root"=. \
+"${linker[@]}" -shared -fPIC -ffile-prefix-map="$root"=. \
     -o "$out/libopentls.so.0" \
     -Wl,--whole-archive "$archive" -Wl,--no-whole-archive \
     -Wl,--version-script="$map" \

@@ -81,18 +81,51 @@ pub(crate) const fn opt_profile_code(p: Option<SecurityProfile>) -> c_int {
 pub type OtlsAuditCallback =
     Option<unsafe extern "C" fn(user: *mut c_void, info: *const OtlsConnectionInfo)>;
 
+/// C release callback of the audit hook's `user` pointer:
+/// `void (*)(void *user)`, optional.
+pub type OtlsAuditUserFree = Option<unsafe extern "C" fn(user: *mut c_void)>;
+
 /// An audit hook calling a C function with the application's pointer.
+///
+/// The native API shares the hook (`Arc`) between the builder, every
+/// configuration built from it and every connection made from those
+/// configurations, and a connection may outlive its configuration
+/// (`docs/specs/opentls-ffi.md` §8). The hook therefore lives until the
+/// last of them is freed; `user_free(user)`, if given, is called exactly
+/// once at that moment, so that the application knows when `callback` and
+/// `user` may be released.
 struct CAuditHook {
     /// The C function (non-null).
     callback: unsafe extern "C" fn(*mut c_void, *const OtlsConnectionInfo),
     /// Application pointer, passed back unchanged.
     user: *mut c_void,
+    /// Called with `user` when the hook is dropped (last reference gone).
+    user_free: OtlsAuditUserFree,
 }
 
-// SAFETY: the C contract of `*_set_audit_hook` requires the callback and
-// its `user` pointer to be callable from any thread, at any time while a
-// configuration built with it exists: the library never dereferences
-// `user`, it only passes it back.
+impl Drop for CAuditHook {
+    fn drop(&mut self) {
+        if let Some(user_free) = self.user_free {
+            let user = self.user;
+            // Nothing unwinds out of a destructor called from a `*_free`
+            // entry point (that entry point also runs under the guard).
+            let _ = std::panic::catch_unwind(|| {
+                // SAFETY: (a) `user_free` is a non-null C function given by
+                // the application (contract); (b) `user` is the pointer
+                // registered with it, passed back untouched; (c) called
+                // once: `drop` runs once, when the last `Arc` reference to
+                // the hook goes away.
+                unsafe { user_free(user) }
+            });
+        }
+    }
+}
+
+// SAFETY: the C contract of `*_set_audit_hook` requires the callback, its
+// `user` pointer and `user_free` to be callable from any thread until
+// `user_free` has been called (or, without `user_free`, until the builder,
+// every configuration and every connection using the hook are freed): the
+// library never dereferences `user`, it only passes it back.
 unsafe impl Send for CAuditHook {}
 // SAFETY: as above; the hook holds no Rust state that could be mutated
 // concurrently.
@@ -363,25 +396,39 @@ pub unsafe extern "C" fn otls_client_config_builder_set_shared_trust_store(
 /// connection that triggered it. `callback` NULL removes nothing and is
 /// refused.
 ///
+/// The hook is shared by the builder, its configurations and their
+/// connections, which may outlive the configuration: it lives until the
+/// last of them is freed (or until the builder's hook is replaced and no
+/// configuration or connection uses it any more). `user_free(user)`, if
+/// non-NULL, is then called once, on the thread freeing the last
+/// reference. On failure `user_free` is not called.
+///
 /// # Safety
 ///
-/// `b` NULL or live, not used concurrently; `callback` a valid function;
-/// `user` usable from any thread while the configuration exists.
+/// `b` NULL or live, not used concurrently; `callback` (and `user_free`
+/// if non-NULL) valid functions; `user` usable from any thread until
+/// `user_free` is called (without `user_free`: until the builder, every
+/// configuration and every connection built with the hook are freed).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn otls_client_config_builder_set_audit_hook(
     b: *mut OtlsClientConfigBuilder,
     callback: OtlsAuditCallback,
     user: *mut c_void,
+    user_free: OtlsAuditUserFree,
 ) -> c_int {
     ffi::call(|| {
+        // Every check comes before the hook exists: on failure `user_free`
+        // is not called and `user` stays owned by the caller.
         let callback = callback.ok_or_else(|| Failure::null("callback"))?;
-        // SAFETY: `b` contract passed on.
-        unsafe {
-            client_update(b, |b| {
-                b.inner = b.inner.clone().audit_hook(CAuditHook { callback, user });
-                Ok(())
-            })
-        }
+        // SAFETY: `b` NULL (refused) or live, exclusive (contract).
+        let b = unsafe { ffi::handle_mut(b, "builder") }?;
+        let hook = CAuditHook {
+            callback,
+            user,
+            user_free,
+        };
+        b.inner = b.inner.clone().audit_hook(hook);
+        Ok(())
     })
 }
 
@@ -630,23 +677,29 @@ pub unsafe extern "C" fn otls_server_config_builder_set_client_auth_shared(
 ///
 /// # Safety
 ///
-/// `b` NULL or live, not used concurrently; `callback` a valid function;
-/// `user` usable from any thread while the configuration exists.
+/// `b` NULL or live, not used concurrently; `callback` (and `user_free`
+/// if non-NULL) valid functions; `user` usable from any thread until
+/// `user_free` is called (see the client function).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn otls_server_config_builder_set_audit_hook(
     b: *mut OtlsServerConfigBuilder,
     callback: OtlsAuditCallback,
     user: *mut c_void,
+    user_free: OtlsAuditUserFree,
 ) -> c_int {
     ffi::call(|| {
+        // Every check comes before the hook exists: on failure `user_free`
+        // is not called and `user` stays owned by the caller.
         let callback = callback.ok_or_else(|| Failure::null("callback"))?;
-        // SAFETY: `b` contract passed on.
-        unsafe {
-            server_update(b, |b| {
-                b.inner = b.inner.clone().audit_hook(CAuditHook { callback, user });
-                Ok(())
-            })
-        }
+        // SAFETY: `b` NULL (refused) or live, exclusive (contract).
+        let b = unsafe { ffi::handle_mut(b, "builder") }?;
+        let hook = CAuditHook {
+            callback,
+            user,
+            user_free,
+        };
+        b.inner = b.inner.clone().audit_hook(hook);
+        Ok(())
     })
 }
 

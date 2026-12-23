@@ -203,6 +203,15 @@ static void sealing(void) {
              OTLS_ERR_DECRYPTION);
     CHECK(out == NULL);
     free(t);
+    /* A NULL output is refused before any work: even a valid envelope
+     * (which would decrypt) or an invalid one gives NULL_POINTER. */
+    CHECK_ST(otls_sealing_key_open(k, otls_buffer_data(env),
+                                   otls_buffer_len(env),
+                                   (const uint8_t *)"ctx", 3, NULL),
+             OTLS_ERR_NULL_POINTER);
+    CHECK_ST(otls_sealing_key_open(k, (const uint8_t *)"junk", 4, NULL, 0,
+                                   NULL),
+             OTLS_ERR_NULL_POINTER);
     CHECK_ST(otls_envelope_kind((const uint8_t *)"junk", 4, &kind),
              OTLS_ERR_INVALID_INPUT);
 

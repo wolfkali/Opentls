@@ -24,6 +24,7 @@ Example::
 """
 
 import ctypes
+import itertools
 import os
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Sequence, Tuple
@@ -154,6 +155,34 @@ _U64P = ctypes.POINTER(_U64)
 
 # void (*)(void *user, const otls_connection_info *info)
 _AUDIT_CB = ctypes.CFUNCTYPE(None, _P, _P)
+# void (*)(void *user): release of the audit hook's user pointer
+_AUDIT_FREE = ctypes.CFUNCTYPE(None, _P)
+
+
+class _HandlePointer(ctypes.c_void_p):
+    """Pointer to one kind of opaque C handle. As an argument type it only
+    accepts pointers of its own kind (or None, passed as NULL), so that a
+    handle of another type raises TypeError instead of reaching the library
+    as the wrong object (the C side cannot tell types apart)."""
+
+    @classmethod
+    def from_param(cls, obj):
+        if obj is None or isinstance(obj, cls):
+            return obj
+        raise TypeError(f"expected {cls.__name__}, got {type(obj).__name__}")
+
+
+class _H:
+    """One `_HandlePointer` subclass per opaque C type (`otls_<name>`)."""
+
+
+for _t in ("certificate", "certificate_chain", "certificate_request",
+           "client_config", "client_config_builder", "connection",
+           "connection_info", "crl", "csr_builder", "dtls_connection",
+           "identity", "key_pair", "ocsp_response", "public_key", "quic_keys",
+           "quic_tls", "sealing_key", "server_config", "server_config_builder",
+           "shared_trust_store", "stream", "trust_store", "verified_chain"):
+    setattr(_H, _t, type("otls_" + _t, (_HandlePointer,), {}))
 
 _SIGS = {
     # errors and version
@@ -168,211 +197,211 @@ _SIGS = {
     # certificates
     "otls_certificate_from_pem": (_I, [_B, _S, _PP]),
     "otls_certificate_from_der": (_I, [_B, _S, _PP]),
-    "otls_certificate_to_pem": (_I, [_P, _PP]),
-    "otls_certificate_to_der": (_I, [_P, _PP]),
-    "otls_certificate_subject": (_I, [_P, _PP]),
-    "otls_certificate_issuer": (_I, [_P, _PP]),
-    "otls_certificate_serial_hex": (_I, [_P, _PP]),
-    "otls_certificate_not_before": (_I, [_P, ctypes.POINTER(ctypes.c_int64)]),
-    "otls_certificate_not_after": (_I, [_P, ctypes.POINTER(ctypes.c_int64)]),
-    "otls_certificate_free": (None, [_P]),
+    "otls_certificate_to_pem": (_I, [_H.certificate, _PP]),
+    "otls_certificate_to_der": (_I, [_H.certificate, _PP]),
+    "otls_certificate_subject": (_I, [_H.certificate, _PP]),
+    "otls_certificate_issuer": (_I, [_H.certificate, _PP]),
+    "otls_certificate_serial_hex": (_I, [_H.certificate, _PP]),
+    "otls_certificate_not_before": (_I, [_H.certificate, ctypes.POINTER(ctypes.c_int64)]),
+    "otls_certificate_not_after": (_I, [_H.certificate, ctypes.POINTER(ctypes.c_int64)]),
+    "otls_certificate_free": (None, [_H.certificate]),
     # trust stores
     "otls_trust_store_new": (_I, [_PP]),
     "otls_trust_store_from_pem_file": (_I, [_B, _PP]),
-    "otls_trust_store_add_pem": (_I, [_P, _B, _S, ctypes.POINTER(_S)]),
-    "otls_trust_store_add_certificate": (_I, [_P, _P]),
-    "otls_trust_store_len": (_I, [_P, ctypes.POINTER(_S)]),
-    "otls_trust_store_free": (None, [_P]),
+    "otls_trust_store_add_pem": (_I, [_H.trust_store, _B, _S, ctypes.POINTER(_S)]),
+    "otls_trust_store_add_certificate": (_I, [_H.trust_store, _H.certificate]),
+    "otls_trust_store_len": (_I, [_H.trust_store, ctypes.POINTER(_S)]),
+    "otls_trust_store_free": (None, [_H.trust_store]),
     # identities
     "otls_identity_from_pem": (_I, [_B, _S, _B, _S, _PP]),
     "otls_identity_from_pem_with_password": (_I, [_B, _S, _B, _S, _B, _S, _PP]),
-    "otls_identity_free": (None, [_P]),
+    "otls_identity_free": (None, [_H.identity]),
     # configurations
     "otls_client_config_builder_new": (_I, [_PP]),
-    "otls_client_config_builder_set_trust_store": (_I, [_P, _P]),
-    "otls_client_config_builder_add_alpn": (_I, [_P, _B, _S]),
-    "otls_client_config_builder_set_versions": (_I, [_P, _I]),
-    "otls_client_config_builder_set_identity": (_I, [_P, _P]),
-    "otls_client_config_builder_request_ocsp_stapling": (_I, [_P]),
-    "otls_client_config_builder_set_security_profile": (_I, [_P, _I]),
-    "otls_client_config_builder_build": (_I, [_P, _PP]),
-    "otls_client_config_builder_free": (None, [_P]),
-    "otls_client_config_free": (None, [_P]),
-    "otls_server_config_builder_new": (_I, [_P, _PP]),
-    "otls_server_config_builder_add_alpn": (_I, [_P, _B, _S]),
-    "otls_server_config_builder_set_versions": (_I, [_P, _I]),
-    "otls_server_config_builder_set_client_auth": (_I, [_P, _I, _P]),
-    "otls_server_config_builder_set_session_tickets": (_I, [_P, _I]),
-    "otls_server_config_builder_set_security_profile": (_I, [_P, _I]),
-    "otls_server_config_builder_build": (_I, [_P, _PP]),
-    "otls_server_config_builder_free": (None, [_P]),
-    "otls_server_config_free": (None, [_P]),
+    "otls_client_config_builder_set_trust_store": (_I, [_H.client_config_builder, _H.trust_store]),
+    "otls_client_config_builder_add_alpn": (_I, [_H.client_config_builder, _B, _S]),
+    "otls_client_config_builder_set_versions": (_I, [_H.client_config_builder, _I]),
+    "otls_client_config_builder_set_identity": (_I, [_H.client_config_builder, _H.identity]),
+    "otls_client_config_builder_request_ocsp_stapling": (_I, [_H.client_config_builder]),
+    "otls_client_config_builder_set_security_profile": (_I, [_H.client_config_builder, _I]),
+    "otls_client_config_builder_build": (_I, [_H.client_config_builder, _PP]),
+    "otls_client_config_builder_free": (None, [_H.client_config_builder]),
+    "otls_client_config_free": (None, [_H.client_config]),
+    "otls_server_config_builder_new": (_I, [_H.identity, _PP]),
+    "otls_server_config_builder_add_alpn": (_I, [_H.server_config_builder, _B, _S]),
+    "otls_server_config_builder_set_versions": (_I, [_H.server_config_builder, _I]),
+    "otls_server_config_builder_set_client_auth": (_I, [_H.server_config_builder, _I, _H.trust_store]),
+    "otls_server_config_builder_set_session_tickets": (_I, [_H.server_config_builder, _I]),
+    "otls_server_config_builder_set_security_profile": (_I, [_H.server_config_builder, _I]),
+    "otls_server_config_builder_build": (_I, [_H.server_config_builder, _PP]),
+    "otls_server_config_builder_free": (None, [_H.server_config_builder]),
+    "otls_server_config_free": (None, [_H.server_config]),
     # connections
-    "otls_client_connection_new": (_I, [_P, _B, _PP]),
-    "otls_server_connection_new": (_I, [_P, _PP]),
-    "otls_connection_read_tls": (_I, [_P, _B, _S, ctypes.POINTER(_S)]),
-    "otls_connection_process": (_I, [_P]),
-    "otls_connection_take_tls": (_I, [_P, _PP]),
-    "otls_connection_send": (_I, [_P, _B, _S]),
-    "otls_connection_recv": (_I, [_P, ctypes.c_void_p, _S, ctypes.POINTER(_S)]),
-    "otls_connection_close": (_I, [_P]),
-    "otls_connection_is_handshaking": (_I, [_P, ctypes.POINTER(_I)]),
-    "otls_connection_wants_write": (_I, [_P, ctypes.POINTER(_I)]),
-    "otls_connection_pending_plaintext": (_I, [_P, ctypes.POINTER(_S)]),
-    "otls_connection_peer_has_closed": (_I, [_P, ctypes.POINTER(_I)]),
-    "otls_connection_server_name": (_I, [_P, _PP]),
-    "otls_connection_get_info": (_I, [_P, _PP]),
-    "otls_connection_free": (None, [_P]),
+    "otls_client_connection_new": (_I, [_H.client_config, _B, _PP]),
+    "otls_server_connection_new": (_I, [_H.server_config, _PP]),
+    "otls_connection_read_tls": (_I, [_H.connection, _B, _S, ctypes.POINTER(_S)]),
+    "otls_connection_process": (_I, [_H.connection]),
+    "otls_connection_take_tls": (_I, [_H.connection, _PP]),
+    "otls_connection_send": (_I, [_H.connection, _B, _S]),
+    "otls_connection_recv": (_I, [_H.connection, ctypes.c_void_p, _S, ctypes.POINTER(_S)]),
+    "otls_connection_close": (_I, [_H.connection]),
+    "otls_connection_is_handshaking": (_I, [_H.connection, ctypes.POINTER(_I)]),
+    "otls_connection_wants_write": (_I, [_H.connection, ctypes.POINTER(_I)]),
+    "otls_connection_pending_plaintext": (_I, [_H.connection, ctypes.POINTER(_S)]),
+    "otls_connection_peer_has_closed": (_I, [_H.connection, ctypes.POINTER(_I)]),
+    "otls_connection_server_name": (_I, [_H.connection, _PP]),
+    "otls_connection_get_info": (_I, [_H.connection, _PP]),
+    "otls_connection_free": (None, [_H.connection]),
     # streams
-    "otls_stream_connect_fd": (_I, [_P, _B, _I, _PP]),
-    "otls_stream_accept_fd": (_I, [_P, _I, _PP]),
-    "otls_stream_read": (_I, [_P, ctypes.c_void_p, _S, ctypes.POINTER(_S)]),
-    "otls_stream_write": (_I, [_P, _B, _S]),
-    "otls_stream_shutdown": (_I, [_P]),
-    "otls_stream_get_info": (_I, [_P, _PP]),
-    "otls_stream_free": (None, [_P]),
+    "otls_stream_connect_fd": (_I, [_H.client_config, _B, _I, _PP]),
+    "otls_stream_accept_fd": (_I, [_H.server_config, _I, _PP]),
+    "otls_stream_read": (_I, [_H.stream, ctypes.c_void_p, _S, ctypes.POINTER(_S)]),
+    "otls_stream_write": (_I, [_H.stream, _B, _S]),
+    "otls_stream_shutdown": (_I, [_H.stream]),
+    "otls_stream_get_info": (_I, [_H.stream, _PP]),
+    "otls_stream_free": (None, [_H.stream]),
     # diagnostics
-    "otls_connection_info_is_handshake_complete": (_I, [_P, ctypes.POINTER(_I)]),
-    "otls_connection_info_protocol_version": (_I, [_P, ctypes.POINTER(ctypes.c_uint16)]),
-    "otls_connection_info_cipher_suite": (_I, [_P, ctypes.POINTER(ctypes.c_uint16)]),
-    "otls_connection_info_key_exchange_group": (_I, [_P, ctypes.POINTER(ctypes.c_uint16)]),
-    "otls_connection_info_is_post_quantum": (_I, [_P, ctypes.POINTER(_I)]),
-    "otls_connection_info_peer_signature_is_post_quantum": (_I, [_P, ctypes.POINTER(_I)]),
-    "otls_connection_info_is_resumed": (_I, [_P, ctypes.POINTER(_I)]),
-    "otls_connection_info_early_data_status": (_I, [_P, ctypes.POINTER(_I)]),
-    "otls_connection_info_ech_status": (_I, [_P, ctypes.POINTER(_I)]),
-    "otls_connection_info_security_profile": (_I, [_P, ctypes.POINTER(_I)]),
-    "otls_connection_info_peer_identity": (_I, [_P, ctypes.POINTER(_I)]),
-    "otls_connection_info_alpn_protocol": (_I, [_P, _PP]),
-    "otls_connection_info_peer_certificate_count": (_I, [_P, ctypes.POINTER(_S)]),
-    "otls_connection_info_peer_certificate": (_I, [_P, _S, _PP]),
-    "otls_connection_info_peer_raw_public_key": (_I, [_P, _PP]),
-    "otls_connection_info_free": (None, [_P]),
+    "otls_connection_info_is_handshake_complete": (_I, [_H.connection_info, ctypes.POINTER(_I)]),
+    "otls_connection_info_protocol_version": (_I, [_H.connection_info, ctypes.POINTER(ctypes.c_uint16)]),
+    "otls_connection_info_cipher_suite": (_I, [_H.connection_info, ctypes.POINTER(ctypes.c_uint16)]),
+    "otls_connection_info_key_exchange_group": (_I, [_H.connection_info, ctypes.POINTER(ctypes.c_uint16)]),
+    "otls_connection_info_is_post_quantum": (_I, [_H.connection_info, ctypes.POINTER(_I)]),
+    "otls_connection_info_peer_signature_is_post_quantum": (_I, [_H.connection_info, ctypes.POINTER(_I)]),
+    "otls_connection_info_is_resumed": (_I, [_H.connection_info, ctypes.POINTER(_I)]),
+    "otls_connection_info_early_data_status": (_I, [_H.connection_info, ctypes.POINTER(_I)]),
+    "otls_connection_info_ech_status": (_I, [_H.connection_info, ctypes.POINTER(_I)]),
+    "otls_connection_info_security_profile": (_I, [_H.connection_info, ctypes.POINTER(_I)]),
+    "otls_connection_info_peer_identity": (_I, [_H.connection_info, ctypes.POINTER(_I)]),
+    "otls_connection_info_alpn_protocol": (_I, [_H.connection_info, _PP]),
+    "otls_connection_info_peer_certificate_count": (_I, [_H.connection_info, ctypes.POINTER(_S)]),
+    "otls_connection_info_peer_certificate": (_I, [_H.connection_info, _S, _PP]),
+    "otls_connection_info_peer_raw_public_key": (_I, [_H.connection_info, _PP]),
+    "otls_connection_info_free": (None, [_H.connection_info]),
     "otls_protocol_version_name": (_I, [_U16, _PP]),
     "otls_cipher_suite_name": (_I, [_U16, _PP]),
     "otls_key_exchange_group_name": (_I, [_U16, _PP]),
     # shared trust stores, audit hooks
     "otls_trust_store_system": (_I, [_PP]),
-    "otls_shared_trust_store_new": (_I, [_P, _PP]),
-    "otls_shared_trust_store_replace": (_I, [_P, _P]),
-    "otls_shared_trust_store_free": (None, [_P]),
-    "otls_client_config_builder_set_shared_trust_store": (_I, [_P, _P]),
-    "otls_client_config_builder_set_audit_hook": (_I, [_P, _AUDIT_CB, _P]),
-    "otls_server_config_builder_set_client_auth_shared": (_I, [_P, _I, _P]),
-    "otls_server_config_builder_set_audit_hook": (_I, [_P, _AUDIT_CB, _P]),
+    "otls_shared_trust_store_new": (_I, [_H.trust_store, _PP]),
+    "otls_shared_trust_store_replace": (_I, [_H.shared_trust_store, _H.trust_store]),
+    "otls_shared_trust_store_free": (None, [_H.shared_trust_store]),
+    "otls_client_config_builder_set_shared_trust_store": (_I, [_H.client_config_builder, _H.shared_trust_store]),
+    "otls_client_config_builder_set_audit_hook": (_I, [_H.client_config_builder, _AUDIT_CB, _P, _AUDIT_FREE]),
+    "otls_server_config_builder_set_client_auth_shared": (_I, [_H.server_config_builder, _I, _H.shared_trust_store]),
+    "otls_server_config_builder_set_audit_hook": (_I, [_H.server_config_builder, _AUDIT_CB, _P, _AUDIT_FREE]),
     # keys and signatures
     "otls_key_pair_generate": (_I, [_I, _PP]),
     "otls_key_pair_from_pem": (_I, [_B, _S, _B, _S, _PP]),
     "otls_key_pair_from_pkcs8_der": (_I, [_B, _S, _PP]),
     "otls_key_pair_from_encrypted_pkcs8_der": (_I, [_B, _S, _B, _S, _PP]),
-    "otls_key_pair_to_encrypted_pkcs8_pem": (_I, [_P, _B, _S, _PP]),
-    "otls_key_pair_to_encrypted_pkcs8_der": (_I, [_P, _B, _S, _PP]),
-    "otls_key_pair_public_key": (_I, [_P, _PP]),
-    "otls_key_pair_profile": (_I, [_P, _IP]),
-    "otls_key_pair_sign": (_I, [_P, _B, _S, _PP]),
-    "otls_key_pair_free": (None, [_P]),
+    "otls_key_pair_to_encrypted_pkcs8_pem": (_I, [_H.key_pair, _B, _S, _PP]),
+    "otls_key_pair_to_encrypted_pkcs8_der": (_I, [_H.key_pair, _B, _S, _PP]),
+    "otls_key_pair_public_key": (_I, [_H.key_pair, _PP]),
+    "otls_key_pair_profile": (_I, [_H.key_pair, _IP]),
+    "otls_key_pair_sign": (_I, [_H.key_pair, _B, _S, _PP]),
+    "otls_key_pair_free": (None, [_H.key_pair]),
     "otls_public_key_from_pem": (_I, [_B, _S, _PP]),
     "otls_public_key_from_der": (_I, [_B, _S, _PP]),
-    "otls_public_key_to_pem": (_I, [_P, _PP]),
-    "otls_public_key_to_der": (_I, [_P, _PP]),
-    "otls_public_key_profile": (_I, [_P, _IP]),
-    "otls_public_key_verify": (_I, [_P, _B, _S, _B, _S]),
-    "otls_public_key_free": (None, [_P]),
-    "otls_certificate_public_key": (_I, [_P, _PP]),
-    "otls_certificate_verify": (_I, [_P, _B, _S, _B, _S]),
-    "otls_certificate_subject_alt_name_count": (_I, [_P, _SP]),
-    "otls_certificate_subject_alt_name": (_I, [_P, _S, _IP, _PP]),
+    "otls_public_key_to_pem": (_I, [_H.public_key, _PP]),
+    "otls_public_key_to_der": (_I, [_H.public_key, _PP]),
+    "otls_public_key_profile": (_I, [_H.public_key, _IP]),
+    "otls_public_key_verify": (_I, [_H.public_key, _B, _S, _B, _S]),
+    "otls_public_key_free": (None, [_H.public_key]),
+    "otls_certificate_public_key": (_I, [_H.certificate, _PP]),
+    "otls_certificate_verify": (_I, [_H.certificate, _B, _S, _B, _S]),
+    "otls_certificate_subject_alt_name_count": (_I, [_H.certificate, _SP]),
+    "otls_certificate_subject_alt_name": (_I, [_H.certificate, _S, _IP, _PP]),
     "otls_identity_from_pkcs12": (_I, [_B, _S, _B, _S, _PP]),
-    "otls_identity_from_key_pair": (_I, [_P, _P, _PP]),
-    "otls_identity_to_encrypted_pkcs8_pem": (_I, [_P, _B, _S, _PP]),
-    "otls_identity_to_pkcs12": (_I, [_P, _B, _S, _PP]),
-    "otls_identity_sign": (_I, [_P, _B, _S, _PP]),
+    "otls_identity_from_key_pair": (_I, [_H.certificate_chain, _H.key_pair, _PP]),
+    "otls_identity_to_encrypted_pkcs8_pem": (_I, [_H.identity, _B, _S, _PP]),
+    "otls_identity_to_pkcs12": (_I, [_H.identity, _B, _S, _PP]),
+    "otls_identity_sign": (_I, [_H.identity, _B, _S, _PP]),
     # encryption at rest
     "otls_sealing_key_generate": (_I, [_PP]),
-    "otls_sealing_key_id": (_I, [_P, _PP]),
-    "otls_sealing_key_seal": (_I, [_P, _B, _S, _B, _S, _PP]),
-    "otls_sealing_key_open": (_I, [_P, _B, _S, _B, _S, _PP]),
-    "otls_sealing_key_to_protected": (_I, [_P, _B, _S, _PP]),
+    "otls_sealing_key_id": (_I, [_H.sealing_key, _PP]),
+    "otls_sealing_key_seal": (_I, [_H.sealing_key, _B, _S, _B, _S, _PP]),
+    "otls_sealing_key_open": (_I, [_H.sealing_key, _B, _S, _B, _S, _PP]),
+    "otls_sealing_key_to_protected": (_I, [_H.sealing_key, _B, _S, _PP]),
     "otls_sealing_key_from_protected": (_I, [_B, _S, _B, _S, _PP]),
     "otls_password_kdf_derive": (_I, [_I, _B, _S, _B, _S, _PP]),
-    "otls_sealing_key_free": (None, [_P]),
+    "otls_sealing_key_free": (None, [_H.sealing_key]),
     "otls_envelope_kind": (_I, [_B, _S, _IP]),
     "otls_password_hash": (_I, [_B, _S, _PP]),
     "otls_password_verify": (_I, [_B, _S, _B, _S]),
     # PKI and validation
     "otls_certificate_chain_from_pem": (_I, [_B, _S, _PP]),
-    "otls_certificate_chain_len": (_I, [_P, _SP]),
-    "otls_certificate_chain_get": (_I, [_P, _S, _PP]),
-    "otls_certificate_chain_to_pem": (_I, [_P, _PP]),
-    "otls_certificate_chain_verify": (_I, [_P, _P, _I, _B, _I64P, _PP]),
-    "otls_certificate_chain_free": (None, [_P]),
-    "otls_verified_chain_len": (_I, [_P, _SP]),
-    "otls_verified_chain_get": (_I, [_P, _S, _PP]),
-    "otls_verified_chain_free": (None, [_P]),
+    "otls_certificate_chain_len": (_I, [_H.certificate_chain, _SP]),
+    "otls_certificate_chain_get": (_I, [_H.certificate_chain, _S, _PP]),
+    "otls_certificate_chain_to_pem": (_I, [_H.certificate_chain, _PP]),
+    "otls_certificate_chain_verify": (_I, [_H.certificate_chain, _H.trust_store, _I, _B, _I64P, _PP]),
+    "otls_certificate_chain_free": (None, [_H.certificate_chain]),
+    "otls_verified_chain_len": (_I, [_H.verified_chain, _SP]),
+    "otls_verified_chain_get": (_I, [_H.verified_chain, _S, _PP]),
+    "otls_verified_chain_free": (None, [_H.verified_chain]),
     "otls_csr_builder_new": (_I, [_PP]),
-    "otls_csr_builder_set_common_name": (_I, [_P, _B]),
-    "otls_csr_builder_set_organization": (_I, [_P, _B]),
-    "otls_csr_builder_set_country": (_I, [_P, _B]),
-    "otls_csr_builder_add_dns_name": (_I, [_P, _B]),
-    "otls_csr_builder_add_ip_address": (_I, [_P, _B]),
-    "otls_csr_builder_add_email": (_I, [_P, _B]),
-    "otls_csr_builder_build": (_I, [_P, _P, _PP]),
-    "otls_csr_builder_free": (None, [_P]),
+    "otls_csr_builder_set_common_name": (_I, [_H.csr_builder, _B]),
+    "otls_csr_builder_set_organization": (_I, [_H.csr_builder, _B]),
+    "otls_csr_builder_set_country": (_I, [_H.csr_builder, _B]),
+    "otls_csr_builder_add_dns_name": (_I, [_H.csr_builder, _B]),
+    "otls_csr_builder_add_ip_address": (_I, [_H.csr_builder, _B]),
+    "otls_csr_builder_add_email": (_I, [_H.csr_builder, _B]),
+    "otls_csr_builder_build": (_I, [_H.csr_builder, _H.key_pair, _PP]),
+    "otls_csr_builder_free": (None, [_H.csr_builder]),
     "otls_certificate_request_from_pem": (_I, [_B, _S, _PP]),
     "otls_certificate_request_from_der": (_I, [_B, _S, _PP]),
-    "otls_certificate_request_to_pem": (_I, [_P, _PP]),
-    "otls_certificate_request_to_der": (_I, [_P, _PP]),
-    "otls_certificate_request_subject": (_I, [_P, _PP]),
-    "otls_certificate_request_subject_alt_name_count": (_I, [_P, _SP]),
-    "otls_certificate_request_subject_alt_name": (_I, [_P, _S, _IP, _PP]),
-    "otls_certificate_request_verify_signature": (_I, [_P]),
-    "otls_certificate_request_free": (None, [_P]),
+    "otls_certificate_request_to_pem": (_I, [_H.certificate_request, _PP]),
+    "otls_certificate_request_to_der": (_I, [_H.certificate_request, _PP]),
+    "otls_certificate_request_subject": (_I, [_H.certificate_request, _PP]),
+    "otls_certificate_request_subject_alt_name_count": (_I, [_H.certificate_request, _SP]),
+    "otls_certificate_request_subject_alt_name": (_I, [_H.certificate_request, _S, _IP, _PP]),
+    "otls_certificate_request_verify_signature": (_I, [_H.certificate_request]),
+    "otls_certificate_request_free": (None, [_H.certificate_request]),
     "otls_crl_from_der": (_I, [_B, _S, _PP]),
     "otls_crl_from_pem": (_I, [_B, _S, _PP]),
-    "otls_crl_issuer": (_I, [_P, _PP]),
-    "otls_crl_this_update": (_I, [_P, _I64P]),
-    "otls_crl_next_update": (_I, [_P, _I64P, _IP]),
-    "otls_crl_to_der": (_I, [_P, _PP]),
-    "otls_crl_free": (None, [_P]),
+    "otls_crl_issuer": (_I, [_H.crl, _PP]),
+    "otls_crl_this_update": (_I, [_H.crl, _I64P]),
+    "otls_crl_next_update": (_I, [_H.crl, _I64P, _IP]),
+    "otls_crl_to_der": (_I, [_H.crl, _PP]),
+    "otls_crl_free": (None, [_H.crl]),
     "otls_ocsp_response_from_der": (_I, [_B, _S, _PP]),
-    "otls_ocsp_response_free": (None, [_P]),
-    "otls_revocation_check": (_I, [_P, _P, _P, _P, _I64P, _IP, _IP, _I64P]),
+    "otls_ocsp_response_free": (None, [_H.ocsp_response]),
+    "otls_revocation_check": (_I, [_H.certificate, _H.certificate, _H.crl, _H.ocsp_response, _I64P, _IP, _IP, _I64P]),
     # DTLS
-    "otls_dtls_client_connection_new": (_I, [_P, _B, _PP]),
-    "otls_dtls_client_connection_new_hardened_dtls12": (_I, [_P, _B, _PP]),
-    "otls_dtls_server_connection_new": (_I, [_P, _PP]),
-    "otls_dtls_connection_read_datagram": (_I, [_P, _U64, _B, _S]),
-    "otls_dtls_connection_take_datagram": (_I, [_P, _U64, _PP]),
-    "otls_dtls_connection_handle_timeout": (_I, [_P, _U64]),
-    "otls_dtls_connection_next_timeout": (_I, [_P, _U64P, _IP]),
-    "otls_dtls_connection_send": (_I, [_P, _B, _S]),
-    "otls_dtls_connection_recv": (_I, [_P, _PP]),
-    "otls_dtls_connection_close": (_I, [_P]),
-    "otls_dtls_connection_is_handshaking": (_I, [_P, _IP]),
-    "otls_dtls_connection_is_established": (_I, [_P, _IP]),
-    "otls_dtls_connection_is_closed": (_I, [_P, _IP]),
-    "otls_dtls_connection_peer_has_closed": (_I, [_P, _IP]),
-    "otls_dtls_connection_server_name": (_I, [_P, _PP]),
-    "otls_dtls_connection_get_info": (_I, [_P, _PP]),
-    "otls_dtls_connection_free": (None, [_P]),
+    "otls_dtls_client_connection_new": (_I, [_H.client_config, _B, _PP]),
+    "otls_dtls_client_connection_new_hardened_dtls12": (_I, [_H.client_config, _B, _PP]),
+    "otls_dtls_server_connection_new": (_I, [_H.server_config, _PP]),
+    "otls_dtls_connection_read_datagram": (_I, [_H.dtls_connection, _U64, _B, _S]),
+    "otls_dtls_connection_take_datagram": (_I, [_H.dtls_connection, _U64, _PP]),
+    "otls_dtls_connection_handle_timeout": (_I, [_H.dtls_connection, _U64]),
+    "otls_dtls_connection_next_timeout": (_I, [_H.dtls_connection, _U64P, _IP]),
+    "otls_dtls_connection_send": (_I, [_H.dtls_connection, _B, _S]),
+    "otls_dtls_connection_recv": (_I, [_H.dtls_connection, _PP]),
+    "otls_dtls_connection_close": (_I, [_H.dtls_connection]),
+    "otls_dtls_connection_is_handshaking": (_I, [_H.dtls_connection, _IP]),
+    "otls_dtls_connection_is_established": (_I, [_H.dtls_connection, _IP]),
+    "otls_dtls_connection_is_closed": (_I, [_H.dtls_connection, _IP]),
+    "otls_dtls_connection_peer_has_closed": (_I, [_H.dtls_connection, _IP]),
+    "otls_dtls_connection_server_name": (_I, [_H.dtls_connection, _PP]),
+    "otls_dtls_connection_get_info": (_I, [_H.dtls_connection, _PP]),
+    "otls_dtls_connection_free": (None, [_H.dtls_connection]),
     # QUIC
-    "otls_quic_tls_client_new": (_I, [_P, _B, _B, _S, _PP]),
-    "otls_quic_tls_server_new": (_I, [_P, _B, _S, _PP]),
-    "otls_quic_tls_read_handshake": (_I, [_P, _I, _B, _S]),
-    "otls_quic_tls_write_handshake": (_I, [_P, _IP, _PP]),
-    "otls_quic_tls_keys": (_I, [_P, _I, _PP]),
-    "otls_quic_tls_local_transport_parameters": (_I, [_P, _PP]),
-    "otls_quic_tls_peer_transport_parameters": (_I, [_P, _PP]),
-    "otls_quic_tls_crypto_error_code": (_I, [_P, _U64P, _IP]),
-    "otls_quic_tls_is_handshaking": (_I, [_P, _IP]),
-    "otls_quic_tls_server_name": (_I, [_P, _PP]),
-    "otls_quic_tls_get_info": (_I, [_P, _PP]),
-    "otls_quic_tls_free": (None, [_P]),
-    "otls_quic_keys_level": (_I, [_P, _IP]),
-    "otls_quic_keys_cipher_suite": (_I, [_P, ctypes.POINTER(_U16)]),
-    "otls_quic_keys_write_secret": (_I, [_P, _PP]),
-    "otls_quic_keys_read_secret": (_I, [_P, _PP]),
-    "otls_quic_keys_free": (None, [_P]),
+    "otls_quic_tls_client_new": (_I, [_H.client_config, _B, _B, _S, _PP]),
+    "otls_quic_tls_server_new": (_I, [_H.server_config, _B, _S, _PP]),
+    "otls_quic_tls_read_handshake": (_I, [_H.quic_tls, _I, _B, _S]),
+    "otls_quic_tls_write_handshake": (_I, [_H.quic_tls, _IP, _PP]),
+    "otls_quic_tls_keys": (_I, [_H.quic_tls, _I, _PP]),
+    "otls_quic_tls_local_transport_parameters": (_I, [_H.quic_tls, _PP]),
+    "otls_quic_tls_peer_transport_parameters": (_I, [_H.quic_tls, _PP]),
+    "otls_quic_tls_crypto_error_code": (_I, [_H.quic_tls, _U64P, _IP]),
+    "otls_quic_tls_is_handshaking": (_I, [_H.quic_tls, _IP]),
+    "otls_quic_tls_server_name": (_I, [_H.quic_tls, _PP]),
+    "otls_quic_tls_get_info": (_I, [_H.quic_tls, _PP]),
+    "otls_quic_tls_free": (None, [_H.quic_tls]),
+    "otls_quic_keys_level": (_I, [_H.quic_keys, _IP]),
+    "otls_quic_keys_cipher_suite": (_I, [_H.quic_keys, ctypes.POINTER(_U16)]),
+    "otls_quic_keys_write_secret": (_I, [_H.quic_keys, _PP]),
+    "otls_quic_keys_read_secret": (_I, [_H.quic_keys, _PP]),
+    "otls_quic_keys_free": (None, [_H.quic_keys]),
 }
 
 for _name, (_res, _args) in _SIGS.items():
@@ -410,6 +439,16 @@ def _bytes(data):
     """Input buffer: (pointer argument, length); text is UTF-8 encoded."""
     data = data.encode() if isinstance(data, str) else bytes(data)
     return data, len(data)
+
+
+def _cstr(text):
+    """C string argument: UTF-8 (or the file system encoding for a path)
+    without NUL byte. A NUL would silently truncate the value on the C side
+    (for example a host name), so it is refused."""
+    raw = text.encode() if isinstance(text, str) else os.fsencode(text)
+    if b"\0" in raw:
+        raise ValueError("embedded NUL character in C string argument")
+    return raw
 
 
 def _take_buffer(ptr):
@@ -452,7 +491,13 @@ class _Handle:
     _free = None
 
     def __init__(self, ptr):
-        self._ptr = ptr
+        # The pointer type of the handle is the argument type of its `_free`
+        # function (`_H.<name>`): passing the handle to a function expecting
+        # another type raises TypeError (see _HandlePointer).
+        ptype = type(self)._free.argtypes[0]
+        if ptr and not isinstance(ptr, ptype):
+            ptr = ptype(ptr)
+        self._ptr = ptr or None
 
     def close(self):
         """Frees the handle now (the object becomes unusable)."""
@@ -557,7 +602,7 @@ class TrustStore(_Handle):
 
     @classmethod
     def from_pem_file(cls, path):
-        return cls(_new(_lib.otls_trust_store_from_pem_file, os.fsencode(path)))
+        return cls(_new(_lib.otls_trust_store_from_pem_file, _cstr(os.fspath(path))))
 
     @classmethod
     def system(cls):
@@ -591,15 +636,38 @@ class SharedTrustStore(_Handle):
         _check(_lib.otls_shared_trust_store_replace(self._h, store._h))
 
 
-def _audit_callback(hook):
-    """C callback calling `hook(ConnectionInfo)` (kept alive by the
-    configuration object that holds it), or None."""
+# C thunks of the registered audit hooks, by token (the hook's `user`
+# pointer). The library shares a hook with every configuration and
+# connection built with it, which may outlive the Python ClientConfig /
+# ServerConfig object: a thunk stays here until the library calls
+# `_AUDIT_RELEASE` with its token, once nothing uses the hook any more.
+_AUDIT_HOOKS = {}
+_AUDIT_TOKENS = itertools.count(1)
+
+
+def _release_audit_hook(user, _hooks=_AUDIT_HOOKS):
+    _hooks.pop(user or 0, None)
+
+
+_AUDIT_RELEASE = _AUDIT_FREE(_release_audit_hook)
+
+
+def _set_audit_hook(setter, builder, hook):
+    """Registers `hook(ConnectionInfo)` on `builder` (nothing for None)."""
     if hook is None:
-        return None
+        return
 
     def call(_user, info):
-        hook(ConnectionInfo._read(info))
-    return _AUDIT_CB(call)
+        hook(ConnectionInfo._read(_H.connection_info(info)))
+    thunk = _AUDIT_CB(call)
+    token = next(_AUDIT_TOKENS)
+    _AUDIT_HOOKS[token] = thunk
+    try:
+        _check(setter(builder, thunk, token, _AUDIT_RELEASE))
+    except BaseException:
+        # Refused: the library does not call the release function.
+        _AUDIT_HOOKS.pop(token, None)
+        raise
 
 
 class Identity(_Handle):
@@ -650,16 +718,14 @@ class ClientConfig(_Handle):
         (hot-reloadable). `audit_hook(info)` is called once per completed
         handshake, possibly from another thread; its exceptions are
         printed and ignored."""
-        b = _new(_lib.otls_client_config_builder_new)
+        b = _H.client_config_builder(_new(_lib.otls_client_config_builder_new))
         try:
             if isinstance(trust_store, SharedTrustStore):
                 _check(_lib.otls_client_config_builder_set_shared_trust_store(
                     b, trust_store._h))
             else:
                 _check(_lib.otls_client_config_builder_set_trust_store(b, trust_store._h))
-            self._audit = _audit_callback(audit_hook)
-            if self._audit is not None:
-                _check(_lib.otls_client_config_builder_set_audit_hook(b, self._audit, None))
+            _set_audit_hook(_lib.otls_client_config_builder_set_audit_hook, b, audit_hook)
             for p in alpn:
                 _check(_lib.otls_client_config_builder_add_alpn(b, *_bytes(p)))
             _check(_lib.otls_client_config_builder_set_versions(b, versions))
@@ -686,11 +752,9 @@ class ServerConfig(_Handle):
                  audit_hook: Optional[Callable[["ConnectionInfo"], None]] = None):
         """`client_auth`: (CLIENT_AUTH_*, TrustStore or SharedTrustStore).
         `audit_hook`: as for ClientConfig."""
-        b = _new(_lib.otls_server_config_builder_new, identity._h)
+        b = _H.server_config_builder(_new(_lib.otls_server_config_builder_new, identity._h))
         try:
-            self._audit = _audit_callback(audit_hook)
-            if self._audit is not None:
-                _check(_lib.otls_server_config_builder_set_audit_hook(b, self._audit, None))
+            _set_audit_hook(_lib.otls_server_config_builder_set_audit_hook, b, audit_hook)
             for p in alpn:
                 _check(_lib.otls_server_config_builder_add_alpn(b, *_bytes(p)))
             _check(_lib.otls_server_config_builder_set_versions(b, versions))
@@ -730,10 +794,11 @@ class ConnectionInfo:
     def _from(cls, getter, handle):
         out = ctypes.c_void_p()
         _check(getter(handle, ctypes.byref(out)))
+        info = _H.connection_info(out.value)
         try:
-            return cls._read(out.value)
+            return cls._read(info)
         finally:
-            _lib.otls_connection_info_free(out.value)
+            _lib.otls_connection_info_free(info)
 
     @classmethod
     def _read(cls, info):
@@ -826,12 +891,14 @@ class _Connection(_Handle):
 class ClientConnection(_Connection):
     def __init__(self, config: ClientConfig, server_name: str):
         super().__init__(_new(_lib.otls_client_connection_new, config._h,
-                              server_name.encode()))
+                              _cstr(server_name)))
+        self._config = config
 
 
 class ServerConnection(_Connection):
     def __init__(self, config: ServerConfig):
         super().__init__(_new(_lib.otls_server_connection_new, config._h))
+        self._config = config
 
     @property
     def server_name(self):
@@ -848,11 +915,15 @@ class TlsStream(_Handle):
 
     @classmethod
     def connect(cls, config: ClientConfig, server_name: str, fd: int):
-        return cls(_new(_lib.otls_stream_connect_fd, config._h, server_name.encode(), fd))
+        s = cls(_new(_lib.otls_stream_connect_fd, config._h, _cstr(server_name), fd))
+        s._config = config
+        return s
 
     @classmethod
     def accept(cls, config: ServerConfig, fd: int):
-        return cls(_new(_lib.otls_stream_accept_fd, config._h, fd))
+        s = cls(_new(_lib.otls_stream_accept_fd, config._h, fd))
+        s._config = config
+        return s
 
     def read(self, size=16384):
         """Blocking read; b'' on a clean close (close_notify)."""
@@ -1053,7 +1124,7 @@ class CertificateChain(_Handle):
         """Verifies for PURPOSE_* (PURPOSE_SERVER needs `server_name`) at
         `at` (seconds since the epoch) or now."""
         t = ctypes.byref(ctypes.c_int64(at)) if at is not None else None
-        name = server_name.encode() if server_name is not None else None
+        name = _cstr(server_name) if server_name is not None else None
         return VerifiedChain(_new(_lib.otls_certificate_chain_verify, self._h, store._h,
                                   purpose, name, t))
 
@@ -1096,7 +1167,7 @@ class CsrBuilder(_Handle):
         super().__init__(_new(_lib.otls_csr_builder_new))
 
     def _set(self, fn, value):
-        _check(fn(self._h, value.encode()))
+        _check(fn(self._h, _cstr(value)))
         return self
 
     def common_name(self, v):
@@ -1250,12 +1321,14 @@ class DtlsClientConnection(_Dtls):
     def __init__(self, config: ClientConfig, server_name: str, hardened_dtls12=False):
         fn = (_lib.otls_dtls_client_connection_new_hardened_dtls12 if hardened_dtls12
               else _lib.otls_dtls_client_connection_new)
-        super().__init__(_new(fn, config._h, server_name.encode()))
+        super().__init__(_new(fn, config._h, _cstr(server_name)))
+        self._config = config
 
 
 class DtlsServerConnection(_Dtls):
     def __init__(self, config: ServerConfig):
         super().__init__(_new(_lib.otls_dtls_server_connection_new, config._h))
+        self._config = config
 
     @property
     def server_name(self):
@@ -1332,13 +1405,15 @@ class _Quic(_Handle):
 class QuicTlsClient(_Quic):
     def __init__(self, config: ClientConfig, server_name: str, transport_parameters):
         super().__init__(_new(_lib.otls_quic_tls_client_new, config._h,
-                              server_name.encode(), *_bytes(transport_parameters)))
+                              _cstr(server_name), *_bytes(transport_parameters)))
+        self._config = config
 
 
 class QuicTlsServer(_Quic):
     def __init__(self, config: ServerConfig, transport_parameters):
         super().__init__(_new(_lib.otls_quic_tls_server_new, config._h,
                               *_bytes(transport_parameters)))
+        self._config = config
 
     @property
     def server_name(self):

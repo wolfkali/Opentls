@@ -10,20 +10,25 @@
 #   --math         full-domain mathematical proofs (scripts/verify-math.sh);
 #   --mathref      independent Python reference: parameters and cross-checks
 #                  (scripts/verify-mathref.sh, about 1.5 min + build);
+#   --ffi-sanitize C ABI of the native API under ASan / UBSan / LSan, TSan,
+#                  valgrind, and the header as C99-C17 / C++17
+#                  (scripts/opentls-ffi-tests.sh --sanitize, about 10 min);
 #   --all          all of the above.
-# Usage: scripts/check.sh [--fuzz-smoke] [--ct-audit] [--math] [--mathref] [--all]
+# Usage: scripts/check.sh [--fuzz-smoke] [--ct-audit] [--math] [--mathref]
+#                         [--ffi-sanitize] [--all]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-fuzz_smoke=0 ct_audit=0 math=0 mathref=0
+fuzz_smoke=0 ct_audit=0 math=0 mathref=0 ffi_sanitize=0
 for arg in "$@"; do
     case $arg in
         --fuzz-smoke) fuzz_smoke=1 ;;
         --ct-audit) ct_audit=1 ;;
         --math) math=1 ;;
         --mathref) mathref=1 ;;
-        --all) fuzz_smoke=1 ct_audit=1 math=1 mathref=1 ;;
-        -h | --help) sed -n '2,14p' "$0"; exit 0 ;;
+        --ffi-sanitize) ffi_sanitize=1 ;;
+        --all) fuzz_smoke=1 ct_audit=1 math=1 mathref=1 ffi_sanitize=1 ;;
+        -h | --help) sed -n '2,18p' "$0"; exit 0 ;;
         *) echo "check.sh: unknown option '$arg'" >&2; exit 2 ;;
     esac
 done
@@ -90,6 +95,15 @@ if ((mathref)); then
 fi
 if ((ct_audit)); then
     scripts/ct-audit.sh
+fi
+if ((ffi_sanitize)); then
+    # Each missing tool (clang, nightly + rust-src, valgrind, g++...) is
+    # reported and its step skipped.
+    if command -v cc > /dev/null; then
+        scripts/opentls-ffi-tests.sh --sanitize
+    else
+        echo "opentls-ffi: sanitizer checks skipped (cc missing)"
+    fi
 fi
 if ((fuzz_smoke)); then
     if has_nightly && command -v cargo-fuzz > /dev/null; then

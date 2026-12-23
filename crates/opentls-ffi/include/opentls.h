@@ -227,6 +227,8 @@ void otls_identity_free(otls_identity *identity);
 typedef struct otls_connection_info otls_connection_info;
 typedef void (*otls_audit_callback)(void *user,
                                     const otls_connection_info *info);
+/** Releases the `user` pointer of an audit hook (see set_audit_hook). */
+typedef void (*otls_audit_user_free)(void *user);
 typedef struct otls_client_config_builder otls_client_config_builder;
 typedef struct otls_client_config otls_client_config;
 typedef struct otls_server_config_builder otls_server_config_builder;
@@ -259,9 +261,19 @@ otls_status otls_client_config_builder_set_shared_trust_store(
  * possibly on any thread using the configuration; `info` is valid during
  * the call only (copy what you need). The callback must not unwind
  * (C++ exception, longjmp) nor call back into the triggering connection.
+ *
+ * Lifetime: the hook is shared by the builder, the configurations built
+ * from it and their connections, which may outlive their configuration.
+ * `callback` and `user` must stay valid until `user_free(user)` is called:
+ * once, when the last of them is freed (or the builder's hook replaced and
+ * no configuration or connection still uses it), on the freeing thread.
+ * `user_free` may be NULL: `user` must then outlive the builder, every
+ * configuration and every connection built with the hook. On failure
+ * `user_free` is not called.
  */
 otls_status otls_client_config_builder_set_audit_hook(
-    otls_client_config_builder *b, otls_audit_callback callback, void *user);
+    otls_client_config_builder *b, otls_audit_callback callback, void *user,
+    otls_audit_user_free user_free);
 /** Builds a configuration; the builder stays usable. */
 otls_status otls_client_config_builder_build(
     const otls_client_config_builder *b, otls_client_config **out);
@@ -291,7 +303,8 @@ otls_status otls_server_config_builder_set_client_auth_shared(
     const otls_shared_trust_store *shared);
 /** Same contract as otls_client_config_builder_set_audit_hook. */
 otls_status otls_server_config_builder_set_audit_hook(
-    otls_server_config_builder *b, otls_audit_callback callback, void *user);
+    otls_server_config_builder *b, otls_audit_callback callback, void *user,
+    otls_audit_user_free user_free);
 otls_status otls_server_config_builder_build(
     const otls_server_config_builder *b, otls_server_config **out);
 void otls_server_config_builder_free(otls_server_config_builder *b);
@@ -573,6 +586,11 @@ otls_status otls_sealing_key_to_protected(const otls_sealing_key *key,
                                           const uint8_t *password,
                                           size_t password_len,
                                           otls_buffer **out);
+/**
+ * Key from otls_sealing_key_to_protected's output and its password. The
+ * Argon2id cost is read from the envelope: an untrusted one may demand up
+ * to 1 GiB of memory and 16 passes; only open envelopes you stored.
+ */
 otls_status otls_sealing_key_from_protected(const uint8_t *bytes, size_t len,
                                             const uint8_t *password,
                                             size_t password_len,
@@ -589,7 +607,11 @@ otls_status otls_envelope_kind(const uint8_t *bytes, size_t len, int *out);
 /** Argon2id hash with a random salt; store the bytes of `*out`. */
 otls_status otls_password_hash(const uint8_t *password, size_t password_len,
                                otls_buffer **out);
-/** OTLS_OK if `password` matches, OTLS_ERR_DECRYPTION if not. */
+/**
+ * OTLS_OK if `password` matches, OTLS_ERR_DECRYPTION if not. The Argon2id
+ * cost is read from `hash`: an untrusted hash may demand up to 1 GiB of
+ * memory and 16 passes; only verify hashes you stored yourself.
+ */
 otls_status otls_password_verify(const uint8_t *hash, size_t hash_len,
                                  const uint8_t *password,
                                  size_t password_len);

@@ -3,6 +3,8 @@
 OPENTLS_TEST_PKI to the test PKI directory and PYTHONPATH to
 bindings/python."""
 
+import ctypes
+import gc
 import os
 import socket
 import sys
@@ -361,6 +363,82 @@ class DatagramsAndQuic(unittest.TestCase):
         self.assertEqual(secret("c", True), secret("s", False))
         self.assertEqual(secret("s", True), secret("c", False))
         self.assertIsNone(c.crypto_error_code)
+
+
+class BindingSafety(unittest.TestCase):
+    """Regressions of the binding's memory safety (each case used to crash
+    the interpreter or silently change the request)."""
+
+    def test_audit_hook_outlives_config(self):
+        # The configurations (and their Python objects) are dropped before
+        # the handshake: the C thunk must stay alive with the connections.
+        seen = []
+        ident = server_identity()
+
+        def make():
+            sc = opentls.ServerConfig(ident, audit_hook=lambda i: seen.append("s"))
+            cc = opentls.ClientConfig(store(), audit_hook=lambda i: seen.append("c"))
+            return (opentls.ClientConnection(cc, "server.example"),
+                    opentls.ServerConnection(sc))
+        c, s = make()
+        gc.collect()
+        junk = [bytearray(b"\xcc" * 64) for _ in range(20000)]
+        pump(c, s)
+        del junk
+        self.assertFalse(c.is_handshaking or s.is_handshaking)
+        self.assertEqual(sorted(seen), ["c", "s"])
+        # The library releases each thunk once nothing uses its hook.
+        held = len(opentls._AUDIT_HOOKS)
+        del c, s
+        gc.collect()
+        self.assertEqual(len(opentls._AUDIT_HOOKS), held - 2)
+
+    def test_audit_hook_released_with_config(self):
+        before = len(opentls._AUDIT_HOOKS)
+        cfg = opentls.ClientConfig(store(), audit_hook=lambda i: None)
+        self.assertEqual(len(opentls._AUDIT_HOOKS), before + 1)
+        cfg.close()
+        self.assertEqual(len(opentls._AUDIT_HOOKS), before)
+
+    def test_wrong_handle_type(self):
+        chain = opentls.CertificateChain.from_pem(read("server.pem"))
+        shared = opentls.SharedTrustStore(store())
+        with self.assertRaises(ctypes.ArgumentError):
+            chain.verify(shared, opentls.PURPOSE_SERVER, "server.example")
+        key = opentls.KeyPair.generate()
+        with self.assertRaises(ctypes.ArgumentError):
+            opentls.Identity.from_key_pair(key, chain)
+        with self.assertRaises(ctypes.ArgumentError):
+            opentls.ClientConnection(opentls.ServerConfig(server_identity()),
+                                     "server.example")
+        cert = opentls.Certificate.from_pem(read("server.pem"))
+        with self.assertRaises(ctypes.ArgumentError):
+            opentls.revocation_check(chain, cert, opentls.Crl.from_der(read("crl.der")))
+        with self.assertRaises(ctypes.ArgumentError):
+            opentls.TrustStore().add_certificate(chain)
+        with self.assertRaises(ctypes.ArgumentError):
+            opentls.CsrBuilder().common_name("x").build(cert)
+        # Raw integers are not handles either.
+        with self.assertRaises(ctypes.ArgumentError):
+            opentls._lib.otls_certificate_subject(12345, None)
+
+    def test_nul_in_strings(self):
+        cc = opentls.ClientConfig(store())
+        sc = opentls.ServerConfig(server_identity())
+        with self.assertRaises(ValueError):
+            opentls.ClientConnection(cc, "server.example\0.evil")
+        with self.assertRaises(ValueError):
+            opentls.DtlsClientConnection(cc, "a\0b")
+        with self.assertRaises(ValueError):
+            opentls.QuicTlsClient(cc, "a\0b", b"\x01")
+        with self.assertRaises(ValueError):
+            opentls.TrustStore.from_pem_file("/etc/\0passwd")
+        with self.assertRaises(ValueError):
+            opentls.CsrBuilder().common_name("a\0b")
+        chain = opentls.CertificateChain.from_pem(read("server.pem"))
+        with self.assertRaises(ValueError):
+            chain.verify(store(), opentls.PURPOSE_SERVER, "server.example\0x")
+        del sc
 
 
 if __name__ == "__main__":

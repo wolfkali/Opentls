@@ -122,10 +122,16 @@ pub unsafe extern "C" fn otls_sealing_key_open(
         let env = unsafe { ffi::bytes(envelope, len, "envelope") }?;
         // SAFETY: `aad` readable over `aad_len` bytes (contract).
         let aad = unsafe { ffi::bytes(aad, aad_len, "aad") }?;
-        let env = Envelope::from_bytes(env)?;
-        let secret = key.inner.open(&env, aad)?;
-        // SAFETY: `out` writable for one pointer (contract).
-        unsafe { out_handle(out, || Ok(OtlsBuffer::new(secret.expose_secret()))) }
+        // SAFETY: `out` writable for one pointer (contract): checked
+        // before decrypting, so that a NULL `out` costs no work and no
+        // plaintext is produced for nothing (opentls-ffi.md §3.2).
+        unsafe {
+            out_handle(out, || {
+                let env = Envelope::from_bytes(env)?;
+                let secret = key.inner.open(&env, aad)?;
+                Ok(OtlsBuffer::new(secret.expose_secret()))
+            })
+        }
     })
 }
 
@@ -154,7 +160,9 @@ pub unsafe extern "C" fn otls_sealing_key_to_protected(
 }
 
 /// Imports a key exported by `otls_sealing_key_to_protected`; wrong
-/// password: `OTLS_ERR_DECRYPTION`.
+/// password: `OTLS_ERR_DECRYPTION`. The Argon2id cost comes from the
+/// envelope (up to 1 GiB and 16 passes for an untrusted one): only import
+/// envelopes you stored yourself.
 ///
 /// # Safety
 ///
@@ -273,7 +281,8 @@ pub unsafe extern "C" fn otls_password_hash(
 
 /// Checks `password` against a stored hash (constant-time comparison):
 /// `OTLS_OK` if it matches, `OTLS_ERR_DECRYPTION` if not, other errors for
-/// a malformed hash.
+/// a malformed hash. The Argon2id cost comes from the hash (up to 1 GiB and
+/// 16 passes for an untrusted one): only verify hashes you stored yourself.
 ///
 /// # Safety
 ///
