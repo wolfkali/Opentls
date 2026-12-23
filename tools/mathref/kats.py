@@ -341,6 +341,8 @@ ARGON2_RFC9106 = (
 # Reference implementation (phc-winner-argon2, `src/test.c`): Argon2i of
 # "password" / "somesalt", 2 passes, 256 KiB: version 0x10 (no XOR with the
 # previous pass) and 0x13, 1 and 2 lanes.
+# Provenance: transcribed without the upstream file at hand (not vendored);
+# re-check against phc-winner-argon2 `src/test.c` before relying on them alone.
 ARGON2_PHC = (
     (0x10, 1, "fd4dd83d762c49bdeaf57c47bdcd0c2f1babf863fdeb490df63ede9975fccf06"),
     (0x13, 1, "89e9029f4637b295beb027056a7336c414fadd43f6b208645281cb214a56452f"),
