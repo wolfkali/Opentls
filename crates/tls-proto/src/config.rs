@@ -451,6 +451,13 @@ impl ClientConfig {
         self
     }
 
+    /// Enabled versions, the most recent first (as set by
+    /// `with_protocol_versions`).
+    #[must_use]
+    pub fn protocol_versions(&self) -> &[ProtocolVersion] {
+        &self.versions
+    }
+
     /// Offered versions: `[Tls13]` by default; `[Tls13, Tls12]` enables
     /// the hardened TLS 1.2 profile (decisions.md §1.18), downgrade
     /// protection remaining active.
@@ -890,6 +897,13 @@ impl ServerConfig {
         self
     }
 
+    /// Enabled versions, the most recent first (as set by
+    /// `with_protocol_versions`).
+    #[must_use]
+    pub fn protocol_versions(&self) -> &[ProtocolVersion] {
+        &self.versions
+    }
+
     /// Accepted versions: `[Tls13]` by default; `[Tls13, Tls12]`
     /// also accepts the hardened TLS 1.2 profile (decisions.md §1.18), with
     /// the downgrade sentinels.
@@ -1187,6 +1201,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             both.versions,
+            [ProtocolVersion::Tls13, ProtocolVersion::Tls12]
+        );
+        assert_eq!(c.protocol_versions(), [ProtocolVersion::Tls13]);
+        assert_eq!(
+            both.protocol_versions(),
             [ProtocolVersion::Tls13, ProtocolVersion::Tls12]
         );
         assert!(

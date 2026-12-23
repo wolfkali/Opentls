@@ -1,0 +1,892 @@
+//! DTLS connections and the QUIC-TLS interface through the façade, in
+//! memory with a simulated clock: DTLS 1.3 handshake and data both ways,
+//! cookie exchange, loss, reordering and retransmission timeouts,
+//! resumption, key update, hardened DTLS 1.2 only on opt-in, failures
+//! (wrong name, untrusted root, handshake timeout, data before the
+//! handshake); QUIC-TLS handshake bytes per level with equal secrets on both
+//! sides, transport parameters, resumption, ALPN missing or not shared.
+//! Interoperability with OpenSSL's DTLS 1.2 (`s_server -dtls1_2 -listen`,
+//! `s_client -dtls1_2`) when `openssl` 4 is present (OpenSSL has no DTLS
+//! 1.3).
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    missing_docs
+)]
+
+mod common;
+
+use common::{Ca, HOST};
+use opentls::{
+    CertificateError, ClientConfig, DtlsClientConnection, DtlsServerConnection, EncryptionLevel,
+    ErrorKind, ProtocolVersion, ProtocolVersions, QuicKeys, QuicTlsClient, QuicTlsServer,
+    ServerConfig,
+};
+use std::time::{Duration, Instant};
+
+// ----- DTLS -----
+
+fn client_config(ca: &Ca, versions: ProtocolVersions) -> ClientConfig {
+    ClientConfig::builder()
+        .trust_anchors(ca.anchors())
+        .alpn_protocols(["coap"])
+        .protocol_versions(versions)
+        .build()
+        .unwrap()
+}
+
+fn server_config(ca: &Ca, versions: ProtocolVersions) -> ServerConfig {
+    ServerConfig::builder(ca.server())
+        .alpn_protocols(["coap"])
+        .protocol_versions(versions)
+        .build()
+        .unwrap()
+}
+
+type Filter = Box<dyn FnMut(usize) -> bool>;
+
+/// In-memory datagram network with a simulated clock.
+struct Net {
+    c: DtlsClientConnection,
+    s: DtlsServerConnection,
+    now: Instant,
+    /// Drop the n-th client datagram (1-based count)?
+    drop_c: Filter,
+    /// Drop the n-th server datagram?
+    drop_s: Filter,
+    /// Reverse the datagrams of each burst.
+    reorder: bool,
+    nc: usize,
+    ns: usize,
+    /// First error of each side.
+    ec: Option<opentls::Error>,
+    es: Option<opentls::Error>,
+}
+
+impl Net {
+    fn new(c: DtlsClientConnection, s: DtlsServerConnection, now: Instant) -> Self {
+        Self {
+            c,
+            s,
+            now,
+            drop_c: Box::new(|_| false),
+            drop_s: Box::new(|_| false),
+            reorder: false,
+            nc: 0,
+            ns: 0,
+            ec: None,
+            es: None,
+        }
+    }
+
+    fn pair(cc: &ClientConfig, sc: &ServerConfig) -> Self {
+        let now = Instant::now();
+        let c = DtlsClientConnection::new(cc, HOST, now).unwrap();
+        Self::new(c, DtlsServerConnection::new(sc), now)
+    }
+
+    /// Moves datagrams until nothing moves; returns whether any moved.
+    fn exchange(&mut self) -> bool {
+        let mut any = false;
+        for _ in 0..1000 {
+            let mut batch = Vec::new();
+            for d in self.c.take_datagrams(self.now) {
+                assert!(d.len() <= 1200);
+                self.nc += 1;
+                if !(self.drop_c)(self.nc) {
+                    batch.push(d);
+                }
+            }
+            if self.reorder {
+                batch.reverse();
+            }
+            let moved_c = !batch.is_empty();
+            for d in batch {
+                if let Err(e) = self.s.read_datagram(self.now, &d) {
+                    self.es.get_or_insert(e);
+                }
+            }
+            let mut batch = Vec::new();
+            for d in self.s.take_datagrams(self.now) {
+                assert!(d.len() <= 1200);
+                self.ns += 1;
+                if !(self.drop_s)(self.ns) {
+                    batch.push(d);
+                }
+            }
+            if self.reorder {
+                batch.reverse();
+            }
+            let moved_s = !batch.is_empty();
+            for d in batch {
+                if let Err(e) = self.c.read_datagram(self.now, &d) {
+                    self.ec.get_or_insert(e);
+                }
+            }
+            if !moved_c && !moved_s {
+                break;
+            }
+            any = true;
+        }
+        any
+    }
+
+    /// Advances the clock to the next deadline and fires it.
+    fn tick(&mut self) -> bool {
+        let Some(t) = [self.c.next_timeout(), self.s.next_timeout()]
+            .into_iter()
+            .flatten()
+            .min()
+        else {
+            return false;
+        };
+        self.now = self.now.max(t);
+        if let Err(e) = self.c.handle_timeout(self.now) {
+            self.ec.get_or_insert(e);
+        }
+        if let Err(e) = self.s.handle_timeout(self.now) {
+            self.es.get_or_insert(e);
+        }
+        true
+    }
+
+    /// Exchanges and fires timers until both sides are established (or
+    /// `rounds` timers have fired).
+    fn run(&mut self, rounds: usize) {
+        self.exchange();
+        for _ in 0..rounds {
+            if self.c.is_established() && self.s.is_established() {
+                break;
+            }
+            if self.ec.is_some() || self.es.is_some() || !self.tick() {
+                break;
+            }
+            self.exchange();
+        }
+        // Last acknowledgements.
+        self.exchange();
+    }
+
+    fn established(&self) -> bool {
+        self.c.is_established() && self.s.is_established()
+    }
+}
+
+#[test]
+fn dtls13_loopback() {
+    let ca = Ca::new("DTLS CA");
+    let cc = client_config(&ca, ProtocolVersions::Tls13Only);
+    let sc = server_config(&ca, ProtocolVersions::Tls13Only);
+    let mut net = Net::pair(&cc, &sc);
+    assert!(net.c.is_handshaking() && net.s.is_handshaking());
+    assert!(net.c.send(b"too early").is_err());
+    net.run(10);
+    assert!(net.established(), "{:?} {:?}", net.ec, net.es);
+    for side in [net.c.protocol_version(), net.s.protocol_version()] {
+        assert_eq!(side, Some(ProtocolVersion::Dtls13));
+    }
+    assert_eq!(ProtocolVersion::Dtls13.name(), "DTLSv1.3");
+    assert_eq!(net.c.alpn_protocol(), Some(&b"coap"[..]));
+    assert_eq!(net.s.alpn_protocol(), Some(&b"coap"[..]));
+    assert_eq!(net.c.cipher_suite(), net.s.cipher_suite());
+    assert!(net.c.key_exchange_group().unwrap().is_post_quantum());
+    assert_eq!(net.s.server_name(), Some(HOST));
+    assert!(net.s.hello_accepted());
+    assert_eq!(net.c.peer_certificates().len(), 1);
+    assert!(net.s.peer_certificates().is_empty());
+    assert!(!net.c.is_resumed());
+
+    let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+    net.c
+        .export_keying_material(b"EXPORTER-test", None, &mut a)
+        .unwrap();
+    net.s
+        .export_keying_material(b"EXPORTER-test", None, &mut b)
+        .unwrap();
+    assert_eq!(a, b);
+
+    net.c.send(b"GET /temp").unwrap();
+    net.exchange();
+    assert_eq!(net.s.recv().as_deref(), Some(&b"GET /temp"[..]));
+    assert_eq!(net.s.recv(), None);
+    net.s.send(b"21.5").unwrap();
+    net.exchange();
+    assert_eq!(net.c.recv().as_deref(), Some(&b"21.5"[..]));
+
+    // Too large for one datagram.
+    assert_eq!(
+        net.c.send(&[0u8; 1500]).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+
+    // Key update, acknowledged, then data under the new keys.
+    net.c.key_update(true).unwrap();
+    net.exchange();
+    net.c.send(b"after update").unwrap();
+    net.s.send(b"server after update").unwrap();
+    net.exchange();
+    assert_eq!(net.s.recv().as_deref(), Some(&b"after update"[..]));
+    assert_eq!(net.c.recv().as_deref(), Some(&b"server after update"[..]));
+
+    net.c.close();
+    net.exchange();
+    assert!(net.c.is_closed());
+    assert!(net.s.peer_has_closed());
+    assert!(net.c.send(b"closed").is_err());
+}
+
+#[test]
+fn dtls13_cookie_exchange_before_state() {
+    let ca = Ca::new("DTLS CA");
+    let cc = client_config(&ca, ProtocolVersions::Tls13Only);
+    let sc = server_config(&ca, ProtocolVersions::Tls13Only);
+    let now = Instant::now();
+    let mut c = DtlsClientConnection::new(&cc, HOST, now).unwrap();
+    let mut s = DtlsServerConnection::new(&sc);
+    assert!(!s.hello_accepted() && s.next_timeout().is_none());
+    // First ClientHello: the server answers with a cookie
+    // (HelloRetryRequest) and keeps no handshake state.
+    for d in c.take_datagrams(now) {
+        s.read_datagram(now, &d).unwrap();
+    }
+    assert!(!s.hello_accepted());
+    let hrr = s.take_datagrams(now);
+    assert!(!hrr.is_empty());
+    for d in &hrr {
+        c.read_datagram(now, d).unwrap();
+    }
+    // Second ClientHello with the cookie: accepted.
+    for d in c.take_datagrams(now) {
+        s.read_datagram(now, &d).unwrap();
+    }
+    assert!(s.hello_accepted());
+    let mut net = Net::new(c, s, now);
+    net.run(10);
+    assert!(net.established(), "{:?} {:?}", net.ec, net.es);
+}
+
+#[test]
+fn dtls13_loss_reordering_and_retransmission() {
+    let ca = Ca::new("DTLS CA");
+    let cc = client_config(&ca, ProtocolVersions::Tls13Only);
+    let sc = server_config(&ca, ProtocolVersions::Tls13Only);
+    let mut net = Net::pair(&cc, &sc);
+    // The first ClientHello, the first datagrams of the server's flight
+    // and one later client datagram are lost; every burst is reversed.
+    net.drop_c = Box::new(|n| n == 1 || n == 4);
+    net.drop_s = Box::new(|n| n == 2 || n == 3);
+    net.reorder = true;
+    let start = net.now;
+    net.run(20);
+    assert!(net.established(), "{:?} {:?}", net.ec, net.es);
+    // Retransmission timers fired.
+    assert!(net.now > start);
+    net.reorder = false;
+    net.c.send(b"ping").unwrap();
+    net.exchange();
+    assert_eq!(net.s.recv().as_deref(), Some(&b"ping"[..]));
+}
+
+#[test]
+fn dtls13_handshake_timeout() {
+    let ca = Ca::new("DTLS CA");
+    let cc = client_config(&ca, ProtocolVersions::Tls13Only);
+    let mut now = Instant::now();
+    let mut c = DtlsClientConnection::new(&cc, HOST, now).unwrap();
+    // Nobody answers: retransmissions, then the handshake deadline.
+    let mut sent = 0;
+    let mut err = None;
+    for _ in 0..64 {
+        sent += c.take_datagrams(now).len();
+        let Some(t) = c.next_timeout() else { break };
+        now = t;
+        if let Err(e) = c.handle_timeout(now) {
+            err = Some(e);
+            break;
+        }
+    }
+    assert!(sent > 1, "ClientHello retransmitted");
+    assert_eq!(err.unwrap().kind(), ErrorKind::Io);
+    assert!(c.is_closed() && c.next_timeout().is_none());
+}
+
+#[test]
+fn dtls_certificate_failures() {
+    let ca = Ca::new("DTLS CA");
+    let sc = server_config(&ca, ProtocolVersions::Tls13Only);
+    // Wrong name.
+    let cc = client_config(&ca, ProtocolVersions::Tls13Only);
+    let now = Instant::now();
+    let c = DtlsClientConnection::new(&cc, "other.example", now).unwrap();
+    let mut net = Net::new(c, DtlsServerConnection::new(&sc), now);
+    net.run(10);
+    assert!(!net.c.is_established());
+    assert_eq!(
+        net.ec.unwrap().kind(),
+        ErrorKind::Certificate(CertificateError::NameMismatch)
+    );
+    assert!(net.c.is_closed());
+    // The server received the alert.
+    assert!(net.es.is_some());
+
+    // Untrusted root.
+    let other = Ca::new("Other CA");
+    let cc = client_config(&other, ProtocolVersions::Tls13Only);
+    let mut net = Net::pair(&cc, &sc);
+    net.run(10);
+    assert_eq!(
+        net.ec.unwrap().kind(),
+        ErrorKind::Certificate(CertificateError::UnknownIssuer)
+    );
+}
+
+#[test]
+fn dtls_resumption() {
+    let ca = Ca::new("DTLS CA");
+    let cc = client_config(&ca, ProtocolVersions::Tls13Only);
+    let sc = server_config(&ca, ProtocolVersions::Tls13Only);
+    let mut net = Net::pair(&cc, &sc);
+    net.run(10);
+    assert!(net.established());
+    net.exchange();
+    let mut sessions = net.c.take_sessions();
+    assert!(!sessions.is_empty(), "tickets issued by default");
+    let session = sessions.remove(0);
+    let now = Instant::now();
+    let c = DtlsClientConnection::resume(&cc, HOST, session, now).unwrap();
+    let mut net = Net::new(c, DtlsServerConnection::new(&sc), now);
+    net.run(10);
+    assert!(net.established(), "{:?} {:?}", net.ec, net.es);
+    assert!(net.c.is_resumed() && net.s.is_resumed());
+}
+
+#[test]
+fn hardened_dtls12_only_on_opt_in() {
+    let ca = Ca::new("DTLS CA");
+    let both = ProtocolVersions::Tls13AndHardenedTls12;
+    // Not opted in: refused at creation.
+    let cc13 = client_config(&ca, ProtocolVersions::Tls13Only);
+    assert_eq!(
+        DtlsClientConnection::new_hardened_dtls12(&cc13, HOST, Instant::now())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Config
+    );
+    // Opted in on both sides: DTLS 1.2.
+    let cc = client_config(&ca, both);
+    let sc = server_config(&ca, both);
+    let now = Instant::now();
+    let c = DtlsClientConnection::new_hardened_dtls12(&cc, HOST, now).unwrap();
+    let mut net = Net::new(c, DtlsServerConnection::new(&sc), now);
+    net.run(10);
+    assert!(net.established(), "{:?} {:?}", net.ec, net.es);
+    assert_eq!(net.c.protocol_version(), Some(ProtocolVersion::Dtls12));
+    assert_eq!(net.s.protocol_version(), Some(ProtocolVersion::Dtls12));
+    assert!(net.c.key_update(false).is_err());
+    net.c.send(b"v12").unwrap();
+    net.exchange();
+    assert_eq!(net.s.recv().as_deref(), Some(&b"v12"[..]));
+    // The same opted-in server still speaks DTLS 1.3 to a DTLS 1.3 client.
+    let mut net = Net::pair(&cc, &sc);
+    net.run(10);
+    assert!(net.established());
+    assert_eq!(net.s.protocol_version(), Some(ProtocolVersion::Dtls13));
+    // A DTLS 1.3-only server refuses a DTLS 1.2 client.
+    let sc13 = server_config(&ca, ProtocolVersions::Tls13Only);
+    let now = Instant::now();
+    let c = DtlsClientConnection::new_hardened_dtls12(&cc, HOST, now).unwrap();
+    let mut net = Net::new(c, DtlsServerConnection::new(&sc13), now);
+    net.run(10);
+    assert!(!net.established());
+    assert!(net.c.protocol_version().is_none());
+}
+
+#[test]
+fn dtls_refuses_ech_and_bad_names() {
+    let ca = Ca::new("DTLS CA");
+    let key = opentls::EchKey::generate(1, "public.example").unwrap();
+    let cc = ClientConfig::builder()
+        .trust_anchors(ca.anchors())
+        .ech_config_list(&key.config_list().unwrap())
+        .build()
+        .unwrap();
+    assert!(DtlsClientConnection::new(&cc, HOST, Instant::now()).is_err());
+    let cc = client_config(&ca, ProtocolVersions::Tls13Only);
+    assert_eq!(
+        DtlsClientConnection::new(&cc, "bad name!", Instant::now())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    // A server fed garbage stays without a handshake.
+    let sc = server_config(&ca, ProtocolVersions::Tls13Only);
+    let mut s = DtlsServerConnection::new(&sc);
+    let _ = s.read_datagram(Instant::now(), b"\x16garbage");
+    assert!(!s.hello_accepted() && !s.is_established());
+    assert!(s.send(b"x").is_err());
+}
+
+// ----- QUIC-TLS -----
+
+const CTP: &[u8] = b"\x01\x04\x80\x00\x75\x30";
+const STP: &[u8] = b"\x03\x02\x45\xc0";
+
+fn quic_configs(ca: &Ca, alpn_c: &[&str], alpn_s: &[&str]) -> (ClientConfig, ServerConfig) {
+    let cc = ClientConfig::builder()
+        .trust_anchors(ca.anchors())
+        .alpn_protocols(alpn_c.iter().copied())
+        .build()
+        .unwrap();
+    let sc = ServerConfig::builder(ca.server())
+        .alpn_protocols(alpn_s.iter().copied())
+        .build()
+        .unwrap();
+    (cc, sc)
+}
+
+/// Secrets collected by one side.
+#[derive(Default)]
+struct Collected(Vec<QuicKeys>);
+
+impl Collected {
+    fn grab(&mut self, f: &mut dyn FnMut(EncryptionLevel) -> Option<QuicKeys>) {
+        for l in [
+            EncryptionLevel::Initial,
+            EncryptionLevel::Handshake,
+            EncryptionLevel::OneRtt,
+        ] {
+            if let Some(k) = f(l) {
+                self.0.push(k);
+            }
+        }
+    }
+
+    fn secret(&self, level: EncryptionLevel, write: bool) -> Vec<u8> {
+        let found: Vec<&[u8]> = self
+            .0
+            .iter()
+            .filter(|k| k.level() == level)
+            .filter_map(|k| {
+                if write {
+                    k.write_secret()
+                } else {
+                    k.read_secret()
+                }
+            })
+            .collect();
+        assert_eq!(found.len(), 1, "{level:?} write={write}");
+        found[0].to_vec()
+    }
+}
+
+/// Shuttles handshake bytes per level; returns the first error of each
+/// side.
+fn quic_pump(
+    c: &mut QuicTlsClient,
+    s: &mut QuicTlsServer,
+    ck: &mut Collected,
+    sk: &mut Collected,
+) -> (opentls::Result<()>, opentls::Result<()>) {
+    let (mut rc, mut rs) = (Ok(()), Ok(()));
+    for _ in 0..32 {
+        let mut moved = false;
+        while let Some((l, d)) = c.write_handshake() {
+            moved = true;
+            if rs.is_ok() {
+                rs = s.read_handshake(l, &d);
+            }
+        }
+        sk.grab(&mut |l| s.keys(l));
+        while let Some((l, d)) = s.write_handshake() {
+            moved = true;
+            if rc.is_ok() {
+                rc = c.read_handshake(l, &d);
+            }
+        }
+        ck.grab(&mut |l| c.keys(l));
+        if !moved {
+            break;
+        }
+    }
+    (rc, rs)
+}
+
+#[test]
+fn quic_tls_loopback() {
+    let ca = Ca::new("QUIC CA");
+    let (cc, sc) = quic_configs(&ca, &["h3"], &["h3"]);
+    let mut c = QuicTlsClient::new(&cc, HOST, CTP).unwrap();
+    let mut s = QuicTlsServer::new(&sc, STP).unwrap();
+    // The ClientHello travels at the Initial level.
+    assert!(c.keys(EncryptionLevel::Handshake).is_none());
+    let (mut ck, mut sk) = (Collected::default(), Collected::default());
+    let (rc, rs) = quic_pump(&mut c, &mut s, &mut ck, &mut sk);
+    rc.unwrap();
+    rs.unwrap();
+    assert!(!c.is_handshaking() && !s.is_handshaking());
+    assert_eq!(c.protocol_version(), Some(ProtocolVersion::Tls13));
+    assert_eq!(c.alpn_protocol(), Some(&b"h3"[..]));
+    assert_eq!(s.alpn_protocol(), Some(&b"h3"[..]));
+    assert_eq!(c.cipher_suite(), s.cipher_suite());
+    assert!(c.key_exchange_group().unwrap().is_post_quantum());
+    assert_eq!(s.server_name(), Some(HOST));
+    assert_eq!(c.peer_certificates().len(), 1);
+    // Transport parameters exchanged.
+    assert_eq!(c.local_transport_parameters(), CTP);
+    assert_eq!(s.local_transport_parameters(), STP);
+    assert_eq!(c.peer_transport_parameters(), Some(STP));
+    assert_eq!(s.peer_transport_parameters(), Some(CTP));
+    // Equal secrets per level and direction, none for Initial.
+    for l in [EncryptionLevel::Handshake, EncryptionLevel::OneRtt] {
+        assert_eq!(ck.secret(l, true), sk.secret(l, false));
+        assert_eq!(sk.secret(l, true), ck.secret(l, false));
+        assert_ne!(ck.secret(l, true), ck.secret(l, false));
+    }
+    assert!(ck.0.iter().all(|k| k.level() != EncryptionLevel::Initial));
+    assert!(
+        ck.0.iter()
+            .all(|k| Some(k.cipher_suite()) == c.cipher_suite())
+    );
+    // Secrets are not printed.
+    let text = format!("{:?}", ck.0);
+    assert!(text.contains("redacted"));
+    assert_eq!(c.crypto_error_code(), None);
+    let (mut a, mut b) = ([0u8; 16], [0u8; 16]);
+    c.export_keying_material(b"EXPORTER-quic", None, &mut a)
+        .unwrap();
+    s.export_keying_material(b"EXPORTER-quic", None, &mut b)
+        .unwrap();
+    assert_eq!(a, b);
+
+    // Resumption with a ticket sent at the 1-RTT level.
+    let mut sessions = c.take_sessions();
+    assert!(!sessions.is_empty());
+    let mut c = QuicTlsClient::resume(&cc, HOST, CTP, sessions.remove(0)).unwrap();
+    let mut s = QuicTlsServer::new(&sc, STP).unwrap();
+    let (mut ck, mut sk) = (Collected::default(), Collected::default());
+    let (rc, rs) = quic_pump(&mut c, &mut s, &mut ck, &mut sk);
+    rc.unwrap();
+    rs.unwrap();
+    assert!(c.is_resumed() && s.is_resumed());
+    assert_eq!(
+        ck.secret(EncryptionLevel::OneRtt, true),
+        sk.secret(EncryptionLevel::OneRtt, false)
+    );
+}
+
+#[test]
+fn quic_tls_requires_alpn() {
+    let ca = Ca::new("QUIC CA");
+    let (cc, sc) = quic_configs(&ca, &[], &[]);
+    assert_eq!(
+        QuicTlsClient::new(&cc, HOST, CTP).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        QuicTlsServer::new(&sc, STP).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    // No protocol in common: the handshake fails with
+    // no_application_protocol (120), CRYPTO_ERROR 0x0178.
+    let (cc, sc) = quic_configs(&ca, &["h3"], &["doq"]);
+    let mut c = QuicTlsClient::new(&cc, HOST, CTP).unwrap();
+    let mut s = QuicTlsServer::new(&sc, STP).unwrap();
+    let (mut ck, mut sk) = (Collected::default(), Collected::default());
+    let (_, rs) = quic_pump(&mut c, &mut s, &mut ck, &mut sk);
+    assert!(rs.is_err());
+    assert_eq!(s.crypto_error_code(), Some(0x0100 + 120));
+    assert!(s.keys(EncryptionLevel::OneRtt).is_none());
+    // Transport parameters too long.
+    let (cc, _) = quic_configs(&ca, &["h3"], &["h3"]);
+    assert!(QuicTlsClient::new(&cc, HOST, &[0u8; 5000]).is_err());
+}
+
+#[test]
+fn quic_tls_uses_tls13_of_an_opted_in_configuration() {
+    let ca = Ca::new("QUIC CA");
+    let cc = ClientConfig::builder()
+        .trust_anchors(ca.anchors())
+        .alpn_protocols(["h3"])
+        .protocol_versions(ProtocolVersions::Tls13AndHardenedTls12)
+        .build()
+        .unwrap();
+    let sc = ServerConfig::builder(ca.server())
+        .alpn_protocols(["h3"])
+        .protocol_versions(ProtocolVersions::Tls13AndHardenedTls12)
+        .build()
+        .unwrap();
+    let mut c = QuicTlsClient::new(&cc, HOST, CTP).unwrap();
+    let mut s = QuicTlsServer::new(&sc, STP).unwrap();
+    let (mut ck, mut sk) = (Collected::default(), Collected::default());
+    let (rc, rs) = quic_pump(&mut c, &mut s, &mut ck, &mut sk);
+    rc.unwrap();
+    rs.unwrap();
+    assert_eq!(s.protocol_version(), Some(ProtocolVersion::Tls13));
+}
+
+#[test]
+fn quic_tls_refuses_wrong_level_and_wrong_name() {
+    let ca = Ca::new("QUIC CA");
+    let (cc, sc) = quic_configs(&ca, &["h3"], &["h3"]);
+    let mut c = QuicTlsClient::new(&cc, HOST, CTP).unwrap();
+    let mut s = QuicTlsServer::new(&sc, STP).unwrap();
+    let (_, hello) = c.write_handshake().unwrap();
+    assert!(
+        s.read_handshake(EncryptionLevel::Handshake, &hello)
+            .is_err()
+    );
+    assert!(s.crypto_error_code().is_some());
+
+    let mut c = QuicTlsClient::new(&cc, "other.example", CTP).unwrap();
+    let mut s = QuicTlsServer::new(&sc, STP).unwrap();
+    let (mut ck, mut sk) = (Collected::default(), Collected::default());
+    let (rc, _) = quic_pump(&mut c, &mut s, &mut ck, &mut sk);
+    assert_eq!(
+        rc.unwrap_err().kind(),
+        ErrorKind::Certificate(CertificateError::NameMismatch)
+    );
+    assert_eq!(c.crypto_error_code(), Some(0x0100 + 42));
+    assert!(ck.0.iter().all(|k| k.level() != EncryptionLevel::OneRtt));
+}
+
+// ----- OpenSSL interoperability (DTLS 1.2) -----
+
+mod interop {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, UdpSocket};
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
+
+    fn have_openssl() -> bool {
+        Command::new("openssl")
+            .arg("version")
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).starts_with("OpenSSL 4"))
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "opentls-facade-dtls-{tag}-{}-{:?}",
+                std::process::id(),
+                Instant::now()
+            ));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn write(&self, name: &str, data: &str) -> PathBuf {
+            let p = self.0.join(name);
+            std::fs::write(&p, data).unwrap();
+            p
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct Proc(Child);
+
+    impl Drop for Proc {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Either side, driven over a UDP socket.
+    trait Side {
+        fn take(&mut self, now: Instant) -> Vec<Vec<u8>>;
+        fn feed(&mut self, now: Instant, d: &[u8]) -> opentls::Result<()>;
+        fn timeout(&mut self, now: Instant) -> opentls::Result<()>;
+        fn closed(&self) -> bool;
+    }
+
+    macro_rules! side {
+        ($t:ty) => {
+            impl Side for $t {
+                fn take(&mut self, now: Instant) -> Vec<Vec<u8>> {
+                    self.take_datagrams(now)
+                }
+                fn feed(&mut self, now: Instant, d: &[u8]) -> opentls::Result<()> {
+                    self.read_datagram(now, d)
+                }
+                fn timeout(&mut self, now: Instant) -> opentls::Result<()> {
+                    self.handle_timeout(now)
+                }
+                fn closed(&self) -> bool {
+                    self.is_closed()
+                }
+            }
+        };
+    }
+    side!(DtlsClientConnection);
+    side!(DtlsServerConnection);
+
+    fn pump<S: Side>(
+        c: &mut S,
+        sock: &UdpSocket,
+        peer: Option<SocketAddr>,
+        limit: Duration,
+        mut done: impl FnMut(&mut S) -> bool,
+    ) {
+        let start = Instant::now();
+        let mut rx = [0u8; 2048];
+        while start.elapsed() < limit {
+            c.timeout(Instant::now()).unwrap();
+            for d in c.take(Instant::now()) {
+                match peer {
+                    Some(p) => sock.send_to(&d, p).unwrap(),
+                    None => sock.send(&d).unwrap(),
+                };
+            }
+            if done(c) || c.closed() {
+                return;
+            }
+            sock.set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            if let Ok(n) = sock.recv(&mut rx) {
+                c.feed(Instant::now(), &rx[..n]).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn hardened_dtls12_with_openssl() {
+        if !have_openssl() {
+            eprintln!("openssl 4.x absent: test skipped");
+            return;
+        }
+        let ca = Ca::new("DTLS interop CA");
+        let dir = TempDir::new("dtls12");
+        let pem = ca.issue(&format!("DNS:{HOST}"), "serverAuth");
+        let cert = dir.write("cert.pem", &pem.chain);
+        let key = dir.write("key.pem", &pem.key);
+        let ca_pem = dir.write("ca.pem", &ca.pem());
+        let both = ProtocolVersions::Tls13AndHardenedTls12;
+
+        // Façade client ↔ s_server -dtls1_2 -listen (cookie).
+        let port = UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut srv = Proc(
+            Command::new("openssl")
+                .args(["s_server", "-quiet", "-dtls1_2", "-listen", "-naccept", "1"])
+                .arg("-accept")
+                .arg(format!("127.0.0.1:{port}"))
+                .arg("-cert")
+                .arg(&cert)
+                .arg("-key")
+                .arg(&key)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.connect(("127.0.0.1", port)).unwrap();
+        let cc = ClientConfig::builder()
+            .trust_anchors(ca.anchors())
+            .protocol_versions(both)
+            .build()
+            .unwrap();
+        let mut c = DtlsClientConnection::new_hardened_dtls12(&cc, HOST, Instant::now()).unwrap();
+        pump(&mut c, &sock, None, Duration::from_secs(10), |c| {
+            c.is_established()
+        });
+        assert!(c.is_established());
+        assert_eq!(c.protocol_version(), Some(ProtocolVersion::Dtls12));
+        c.send(b"DTLS-FACADE\n").unwrap();
+        pump(&mut c, &sock, None, Duration::from_millis(500), |_| false);
+        let _ = srv.0.kill();
+        let mut out = String::new();
+        srv.0
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        assert!(out.contains("DTLS-FACADE"), "{out:?}");
+
+        // s_client -dtls1_2 ↔ façade server (cookie).
+        let sc = ServerConfig::builder(ca.server())
+            .protocol_versions(both)
+            .build()
+            .unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = sock.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut rx = [0u8; 2048];
+            sock.set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let (n, peer) = sock.recv_from(&mut rx).unwrap();
+            let mut s = DtlsServerConnection::new(&sc);
+            s.read_datagram(Instant::now(), &rx[..n]).unwrap();
+            let mut got = Vec::new();
+            pump(&mut s, &sock, Some(peer), Duration::from_secs(10), |s| {
+                while let Some(d) = s.recv() {
+                    got.extend_from_slice(&d);
+                }
+                got.ends_with(b"\n")
+            });
+            let version = s.protocol_version();
+            s.send(b"pong\n").unwrap();
+            pump(
+                &mut s,
+                &sock,
+                Some(peer),
+                Duration::from_millis(500),
+                |_| false,
+            );
+            (got, version)
+        });
+        let mut child = Proc(
+            Command::new("openssl")
+                .args(["s_client", "-quiet", "-dtls1_2", "-verify_return_error"])
+                .args(["-servername", HOST, "-verify_hostname", HOST])
+                .arg("-connect")
+                .arg(format!("127.0.0.1:{port}"))
+                .arg("-CAfile")
+                .arg(&ca_pem)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let mut stdin = child.0.stdin.take().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        stdin.write_all(b"ping\n").unwrap();
+        let mut stdout = child.0.stdout.take().unwrap();
+        let mut buf = [0u8; 64];
+        let mut out = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !out.ends_with(b"pong\n") && Instant::now() < deadline {
+            match stdout.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+            }
+        }
+        drop(stdin);
+        assert!(
+            out.ends_with(b"pong\n"),
+            "{:?}",
+            String::from_utf8_lossy(&out)
+        );
+        let (got, version) = server.join().unwrap();
+        assert_eq!(got, b"ping\n");
+        assert_eq!(version, Some(ProtocolVersion::Dtls12));
+    }
+}

@@ -177,7 +177,9 @@ new decision since the core already implements it: CRLs in verification,
 custom certificate verifiers and signing keys
 (HSM, deferred operations), external PSKs, post-handshake client
 authentication, OCSP stapling on the server side, key log, record size
-limit, cipher suite selection, DTLS and the QUIC-TLS interface. A system
+limit, cipher suite selection. DTLS and the QUIC-TLS interface are exposed
+by §6 items 24 and 25, without (yet) the datagram size, the timers, the
+DTLS 1.2 cookie bound to the peer address and QUIC 0-RTT. A system
 trust store loader does not exist in the core; the C ABI's default paths are
 `compat-openssl` behaviour.
 
@@ -326,8 +328,8 @@ Each item is also exposed through `opentls-ffi` (§7).
 | 21 | `SecurityProfile` applied to TLS | `Standard`: defaults; `PostQuantumHybrid`: hybrid groups only (handshake fails with `ErrorKind::Policy` otherwise); `SovereignPqc`: `SecP384r1MLKEM1024`, `MLKEM1024X448`, AES-256 suites | `tls_proto::kx`, `tls_proto::suites` |
 | 22 | `ClientConnection`, `ServerConnection` | existing I/O-free connections | `tls_proto::client`, `server` |
 | 23 | `TlsStream`, `AsyncTlsStream` | existing | `tls_proto::stream` |
-| 24 | `DtlsClientConnection`, `DtlsServerConnection` | I/O-free DTLS 1.3 (hardened DTLS 1.2 on request): `read_datagram`, `take_datagrams`, `send`, `recv`, `handle_timeout`, `next_timeout`, `info()` | `tls_proto::dtls` |
-| 25 | `QuicTlsClient`, `QuicTlsServer` | TLS for an external QUIC stack (RFC 9001 §4): `read_handshake(level, data)`, `write_handshake`, `keys(level)` (secrets in a wiped type), `transport_parameters` | `tls_proto::quic` |
+| 24 | `DtlsClientConnection`, `DtlsServerConnection` | **Implemented** (`src/dtls.rs`). I/O-free DTLS 1.3 from the TLS `ClientConfig` / `ServerConfig`: `read_datagram(now, datagram)`, `take_datagrams(now)`, `send`, `recv` (one datagram), `handle_timeout(now)`, `next_timeout()`, `close`, `key_update`, negotiated getters (`protocol_version` = `ProtocolVersion::Dtls13` / `Dtls12`, suite, group, ALPN, peer certificates or raw key, `is_resumed`, exporter), `info()`. Client: `new`, `resume(session)`, `new_hardened_dtls12` (only with `ProtocolVersions::Tls13AndHardenedTls12`, otherwise `ErrorKind::Config`), `take_sessions`. Server: `new(config)`, version chosen from the first `ClientHello` (DTLS 1.2 only if the configuration enables it), cookie always demanded (`hello_accepted`), `server_name`. Core defaults kept: 1200-byte datagrams, retransmission 1 s doubling to 60 s, 60 s handshake limit (`ErrorKind::Io` when exceeded); no ECH, no 0-RTT | `tls_proto::dtls` |
+| 25 | `QuicTlsClient`, `QuicTlsServer` | **Implemented** (`src/quic.rs`). TLS for an external QUIC stack (RFC 9001 §4): `read_handshake(level, data)`, `write_handshake() -> (level, bytes)`, `keys(level) -> QuicKeys` (write and / or read secret and suite, wiped on drop, redacted `Debug`), `local_transport_parameters`, `peer_transport_parameters`, `crypto_error_code` (`CRYPTO_ERROR`, RFC 9001 §4.8), negotiated getters, `info()`; client `new`, `resume`, `take_sessions`; server `new`, `server_name`. `EncryptionLevel::{Initial, Handshake, OneRtt}` (non-exhaustive). ALPN mandatory (`ErrorKind::InvalidInput` without it); TLS 1.3 only (a configuration that also enables TLS 1.2 is used with TLS 1.3); no 0-RTT yet | `tls_proto::quic` |
 | 26 | ECH, 0-RTT, ALPN, OCSP stapling | existing builder settings (§3) | — |
 
 ### 6.4 PKI and validation

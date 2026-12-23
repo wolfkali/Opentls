@@ -13,6 +13,8 @@ use tls_proto::kx::NamedGroup;
 use tls_proto::suites::{CipherSuite as CoreSuite, ProtocolVersion as CoreVersion};
 
 /// Negotiated protocol version.
+///
+/// The order (`Ord`) is meaningful within one family only (TLS, DTLS).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum ProtocolVersion {
@@ -21,15 +23,22 @@ pub enum ProtocolVersion {
     Tls12,
     /// TLS 1.3 (RFC 8446).
     Tls13,
+    /// DTLS 1.2, hardened profile (RFC 6347 with the TLS 1.2 restrictions
+    /// of decisions.md §1.18), on explicit request only.
+    Dtls12,
+    /// DTLS 1.3 (RFC 9147).
+    Dtls13,
 }
 
 impl ProtocolVersion {
-    /// Conventional name (`TLSv1.3`, `TLSv1.2`).
+    /// Conventional name (`TLSv1.3`, `TLSv1.2`, `DTLSv1.3`, `DTLSv1.2`).
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Tls12 => "TLSv1.2",
             Self::Tls13 => "TLSv1.3",
+            Self::Dtls12 => "DTLSv1.2",
+            Self::Dtls13 => "DTLSv1.3",
         }
     }
 

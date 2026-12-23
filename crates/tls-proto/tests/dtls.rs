@@ -647,3 +647,27 @@ fn dtls12_shared_cookie_key_is_stateless() {
     let mut s = DtlsConnection::server(sc, v12(true), now).unwrap();
     assert!(s.set_cookie_context(&[0; 65]).is_err());
 }
+
+/// Tickets sent as the handshake completes do not replace the explicit ACK
+/// of the client's final flight (RFC 9147 §7.1): no retransmission timer is
+/// left on the client and a `KeyUpdate` can follow at once.
+#[test]
+fn dtls13_final_flight_acked_alongside_tickets() {
+    let ca = Ca::new("DTLS CA");
+    let (cc, sc) = configs(&ca, Kind::P256);
+    let sc = sc
+        .with_session_tickets(Arc::new(AeadTicketer::new(600).unwrap()), 2)
+        .unwrap();
+    let mut n = Net::new(cc, sc, DtlsConfig::default(), None);
+    let start = n.now;
+    n.exchange();
+    assert!(n.c.is_established() && n.s.is_established());
+    assert_eq!(n.now, start, "no timer needed");
+    assert!(n.c.timeout().is_none(), "client final flight acknowledged");
+    assert!(n.s.timeout().is_none(), "tickets acknowledged");
+    n.c.key_update(false).unwrap();
+    n.exchange();
+    assert_eq!(n.c.write_epoch(), 4);
+    assert!(!n.c.take_sessions().is_empty());
+    n.ping(b"after tickets");
+}

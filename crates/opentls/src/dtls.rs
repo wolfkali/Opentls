@@ -1,0 +1,587 @@
+//! I/O-free DTLS connections (RFC 9147; hardened DTLS 1.2 on request).
+//!
+//! A DTLS connection opens no socket, reads no clock and never blocks: the
+//! application passes each received datagram with the current time
+//! ([`DtlsClientConnection::read_datagram`]), sends the datagrams it
+//! produces ([`DtlsClientConnection::take_datagrams`]) and wakes it when
+//! [`DtlsClientConnection::next_timeout`] expires
+//! ([`DtlsClientConnection::handle_timeout`]), which drives the
+//! retransmission of lost handshake flights. Application data travels one
+//! datagram per record, without reliability ([`DtlsClientConnection::send`],
+//! [`DtlsClientConnection::recv`]).
+//!
+//! Configurations are the TLS ones ([`ClientConfig`], [`ServerConfig`]):
+//! the same trust anchors, identities, ALPN, groups and policy. DTLS 1.3 is
+//! used unless the application asks for hardened DTLS 1.2, which needs
+//! [`ProtocolVersions::Tls13AndHardenedTls12`](crate::ProtocolVersions::Tls13AndHardenedTls12)
+//! on both sides: a client asks with
+//! [`DtlsClientConnection::new_hardened_dtls12`], a server so configured
+//! follows the version of the client's first `ClientHello`.
+//!
+//! The protection belongs to the core (`tls_proto::dtls`): a server always
+//! demands a cookie before keeping state for a client (`HelloRetryRequest`
+//! in DTLS 1.3, `HelloVerifyRequest` in DTLS 1.2), datagrams are at most
+//! 1200 bytes, handshake messages and reassembly buffers are bounded, a
+//! handshake that does not finish within 60 seconds fails, replayed and
+//! forged records are dropped. ECH and 0-RTT are not available in DTLS.
+//!
+//! Validation: this module's tests and `tests/dtls_quic.rs` (loopback with
+//! loss, reordering and retransmission, cookie, resumption, failures,
+//! interoperability with OpenSSL's DTLS 1.2).
+
+use crate::config::{ClientConfig, ServerConfig};
+use crate::conn::Session;
+use crate::error::{Error, ErrorKind, Facade, Result};
+use crate::params::{CipherSuite, KeyExchangeGroup, ProtocolVersion};
+use crate::pki::{Certificate, RawPublicKey};
+use std::sync::Arc;
+use std::time::Instant;
+use tls_proto::dtls::{DtlsConfig, DtlsConnection, DtlsState, DtlsVersion};
+use tls_proto::suites::ProtocolVersion as CoreVersion;
+
+/// The client configuration of the core restricted to `version`, or a
+/// configuration error when the façade configuration does not enable it.
+pub(crate) fn client_core_for(
+    config: &ClientConfig,
+    version: CoreVersion,
+) -> Result<Arc<tls_proto::config::ClientConfig>> {
+    let enabled = config.inner.protocol_versions();
+    if enabled == [version] {
+        return Ok(Arc::clone(&config.inner));
+    }
+    if !enabled.contains(&version) {
+        return Err(not_enabled(version));
+    }
+    (*config.inner)
+        .clone()
+        .with_protocol_versions(&[version])
+        .facade()
+        .map(Arc::new)
+}
+
+/// The server configuration of the core restricted to `version` (see
+/// [`client_core_for`]).
+pub(crate) fn server_core_for(
+    config: &ServerConfig,
+    version: CoreVersion,
+) -> Result<Arc<tls_proto::config::ServerConfig>> {
+    let enabled = config.inner.protocol_versions();
+    if enabled == [version] {
+        return Ok(Arc::clone(&config.inner));
+    }
+    if !enabled.contains(&version) {
+        return Err(not_enabled(version));
+    }
+    (*config.inner)
+        .clone()
+        .with_protocol_versions(&[version])
+        .facade()
+        .map(Arc::new)
+}
+
+/// Error for a version the configuration does not enable.
+fn not_enabled(version: CoreVersion) -> Error {
+    match version {
+        CoreVersion::Tls12 => {
+            Error::config("hardened (D)TLS 1.2 requires ProtocolVersions::Tls13AndHardenedTls12")
+        }
+        CoreVersion::Tls13 => Error::config("the configuration does not enable (D)TLS 1.3"),
+    }
+}
+
+/// Parameters negotiated by a connection, as one value (crate-private until
+/// the public `ConnectionInfo` takes it over).
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code, reason = "read by ConnectionInfo once it lands (worker L3)")]
+pub(crate) struct InfoSnapshot {
+    /// Negotiated version.
+    pub(crate) protocol_version: Option<ProtocolVersion>,
+    /// Negotiated suite.
+    pub(crate) cipher_suite: Option<CipherSuite>,
+    /// Negotiated key exchange group.
+    pub(crate) key_exchange_group: Option<KeyExchangeGroup>,
+    /// Negotiated ALPN protocol.
+    pub(crate) alpn_protocol: Option<Vec<u8>>,
+    /// Resumed session?
+    pub(crate) is_resumed: bool,
+    /// Peer certificate chain, end entity first.
+    pub(crate) peer_certificates: Vec<Certificate>,
+    /// Peer raw public key (RFC 7250).
+    pub(crate) peer_raw_public_key: Option<RawPublicKey>,
+}
+
+/// Translates the stored fatal error of a core connection.
+fn failure(conn: &DtlsConnection) -> Result<()> {
+    conn.error().map_or(Ok(()), |e| Err(Error::tls(*e)))
+}
+
+/// Methods shared by [`DtlsClientConnection`] and [`DtlsServerConnection`];
+/// the type has a `conn(&self) -> Option<&DtlsConnection>` and a
+/// `conn_mut(&mut self) -> Option<&mut DtlsConnection>` method.
+macro_rules! dtls_api {
+    ($t:ty) => {
+        impl $t {
+            /// Removes and returns the datagrams to send to the peer, in
+            /// order (handshake flights, retransmissions, acknowledgements,
+            /// application data, alerts). Call it after every other call.
+            pub fn take_datagrams(&mut self, now: Instant) -> Vec<Vec<u8>> {
+                let mut out = Vec::new();
+                if let Some(c) = self.conn_mut() {
+                    let mut buf = Vec::new();
+                    while c.poll_transmit(now, &mut buf).is_some() {
+                        out.push(core::mem::take(&mut buf));
+                    }
+                }
+                out
+            }
+
+            /// Instant at which [`Self::handle_timeout`] must be called
+            /// (retransmission, end of the time allowed for the handshake);
+            /// `None` when no timer runs.
+            #[must_use]
+            pub fn next_timeout(&self) -> Option<Instant> {
+                self.conn().and_then(DtlsConnection::timeout)
+            }
+
+            /// Processes the timers due at `now`: a lost flight is queued for
+            /// retransmission (delay doubled each time, up to 60 s).
+            ///
+            /// # Errors
+            ///
+            /// [`ErrorKind::Io`] when the handshake
+            /// did not finish in time (the connection is closed); the
+            /// connection's earlier fatal error, if any.
+            pub fn handle_timeout(&mut self, now: Instant) -> Result<()> {
+                let Some(c) = self.conn_mut() else {
+                    return Ok(());
+                };
+                let handshaking = c.state() == DtlsState::Handshake;
+                c.handle_timeout(now);
+                if handshaking && c.state() == DtlsState::Closed {
+                    return Err(Error::new(ErrorKind::Io, "DTLS handshake timed out"));
+                }
+                failure(c)
+            }
+
+            /// Encrypts `data` as one record in one datagram (then call
+            /// [`Self::take_datagrams`]). Delivery is not guaranteed (UDP).
+            ///
+            /// # Errors
+            ///
+            /// [`ErrorKind::InvalidInput`]
+            /// before the end of the handshake, after closure, or when
+            /// `data` does not fit in one datagram.
+            pub fn send(&mut self, data: &[u8]) -> Result<()> {
+                match self.conn_mut() {
+                    Some(c) => c.send(data).facade(),
+                    None => Err(Error::invalid("DTLS: connection not established")),
+                }
+            }
+
+            /// Next received application datagram (its plaintext), if any.
+            pub fn recv(&mut self) -> Option<Vec<u8>> {
+                self.conn_mut().and_then(DtlsConnection::recv_datagram)
+            }
+
+            /// Queues `close_notify` (then call [`Self::take_datagrams`]);
+            /// the connection is closed once it is taken.
+            pub fn close(&mut self) {
+                if let Some(c) = self.conn_mut() {
+                    c.close();
+                }
+            }
+
+            /// Updates the sending keys (DTLS 1.3 `KeyUpdate`) and, if
+            /// `request_peer`, asks the peer to update its own; the new keys
+            /// are used once the peer acknowledges the message.
+            ///
+            /// # Errors
+            ///
+            /// [`ErrorKind::InvalidInput`]
+            /// for DTLS 1.2, before the end of the handshake, or while an
+            /// earlier update is not acknowledged.
+            pub fn key_update(&mut self, request_peer: bool) -> Result<()> {
+                match self.conn_mut() {
+                    Some(c) => c.key_update(request_peer).facade(),
+                    None => Err(Error::invalid("DTLS: connection not established")),
+                }
+            }
+
+            /// Is the handshake still in progress?
+            #[must_use]
+            pub fn is_handshaking(&self) -> bool {
+                self.conn()
+                    .is_none_or(|c| c.state() == DtlsState::Handshake)
+            }
+
+            /// Is the connection established (handshake finished, not
+            /// closed)?
+            #[must_use]
+            pub fn is_established(&self) -> bool {
+                self.conn().is_some_and(DtlsConnection::is_established)
+            }
+
+            /// Is the connection closed (locally, by the peer or on error)?
+            #[must_use]
+            pub fn is_closed(&self) -> bool {
+                self.conn().is_some_and(DtlsConnection::is_closed)
+            }
+
+            /// Has the peer closed the connection (`close_notify`)?
+            #[must_use]
+            pub fn peer_has_closed(&self) -> bool {
+                self.conn().is_some_and(DtlsConnection::peer_has_closed)
+            }
+
+            /// Negotiated version ([`ProtocolVersion::Dtls13`] or
+            /// [`ProtocolVersion::Dtls12`]), once the suite is chosen.
+            #[must_use]
+            pub fn protocol_version(&self) -> Option<ProtocolVersion> {
+                let c = self.conn()?;
+                c.cipher_suite()?;
+                Some(match c.version() {
+                    DtlsVersion::Dtls12 => ProtocolVersion::Dtls12,
+                    DtlsVersion::Dtls13 => ProtocolVersion::Dtls13,
+                })
+            }
+
+            /// Negotiated cipher suite.
+            #[must_use]
+            pub fn cipher_suite(&self) -> Option<CipherSuite> {
+                self.conn()?.cipher_suite().map(CipherSuite::from_core)
+            }
+
+            /// Negotiated key exchange group.
+            #[must_use]
+            pub fn key_exchange_group(&self) -> Option<KeyExchangeGroup> {
+                self.conn()?
+                    .key_exchange_group()
+                    .map(KeyExchangeGroup::from_core)
+            }
+
+            /// Negotiated ALPN protocol.
+            #[must_use]
+            pub fn alpn_protocol(&self) -> Option<&[u8]> {
+                self.conn()?.alpn_protocol()
+            }
+
+            /// The peer's certificate chain, end entity first (empty before
+            /// verification, or when the peer sent none).
+            #[must_use]
+            pub fn peer_certificates(&self) -> Vec<Certificate> {
+                self.conn().map_or_else(Vec::new, |c| {
+                    c.peer_certificates()
+                        .iter()
+                        .map(|d| Certificate::from_trusted_der(d))
+                        .collect()
+                })
+            }
+
+            /// The peer's raw public key (RFC 7250), when it authenticated
+            /// with one.
+            #[must_use]
+            pub fn peer_raw_public_key(&self) -> Option<RawPublicKey> {
+                self.conn()?
+                    .peer_raw_public_key()
+                    .and_then(|d| RawPublicKey::from_der(d).ok())
+            }
+
+            /// Was the session resumed from a ticket?
+            #[must_use]
+            pub fn is_resumed(&self) -> bool {
+                self.conn().is_some_and(DtlsConnection::is_resumed)
+            }
+
+            /// Derives keying material bound to this connection (RFC 8446
+            /// §7.5; DTLS 1.2: RFC 5705 with the Extended Master Secret)
+            /// into `out`.
+            ///
+            /// # Errors
+            ///
+            /// Handshake not finished; reserved label; output too long.
+            pub fn export_keying_material(
+                &self,
+                label: &[u8],
+                context: Option<&[u8]>,
+                out: &mut [u8],
+            ) -> Result<()> {
+                match self.conn() {
+                    Some(c) => c.export_keying_material(label, context, out).facade(),
+                    None => Err(Error::invalid("DTLS: connection not established")),
+                }
+            }
+
+            /// Negotiated parameters as one value.
+            #[allow(dead_code, reason = "becomes info() with ConnectionInfo (worker L3)")]
+            pub(crate) fn info_snapshot(&self) -> InfoSnapshot {
+                InfoSnapshot {
+                    protocol_version: self.protocol_version(),
+                    cipher_suite: self.cipher_suite(),
+                    key_exchange_group: self.key_exchange_group(),
+                    alpn_protocol: self.alpn_protocol().map(<[u8]>::to_vec),
+                    is_resumed: self.is_resumed(),
+                    peer_certificates: self.peer_certificates(),
+                    peer_raw_public_key: self.peer_raw_public_key(),
+                }
+            }
+        }
+    };
+}
+
+/// Client side of a DTLS connection, without I/O.
+///
+/// ```no_run
+/// use std::net::UdpSocket;
+/// use std::time::{Duration, Instant};
+///
+/// fn main() -> opentls::Result<()> {
+///     let config = opentls::ClientConfig::builder()
+///         .trust_anchors(opentls::TrustAnchors::from_pem_file("ca.pem")?)
+///         .alpn_protocols(["coap"])
+///         .build()?;
+///     let socket = UdpSocket::bind("0.0.0.0:0")?;
+///     socket.connect("192.0.2.1:5684")?;
+///     let mut dtls = opentls::DtlsClientConnection::new(&config, "device.example", Instant::now())?;
+///     let mut buf = [0u8; 2048];
+///     while !dtls.is_established() {
+///         for d in dtls.take_datagrams(Instant::now()) {
+///             socket.send(&d)?;
+///         }
+///         let wait = dtls
+///             .next_timeout()
+///             .map_or(Duration::from_secs(1), |t| t.saturating_duration_since(Instant::now()));
+///         socket.set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+///         match socket.recv(&mut buf) {
+///             Ok(n) => dtls.read_datagram(Instant::now(), &buf[..n])?,
+///             Err(_) => dtls.handle_timeout(Instant::now())?,
+///         }
+///     }
+///     dtls.send(b"hello")?;
+///     for d in dtls.take_datagrams(Instant::now()) {
+///         socket.send(&d)?;
+///     }
+///     Ok(())
+/// }
+/// ```
+pub struct DtlsClientConnection {
+    /// Connection of the core.
+    inner: DtlsConnection,
+}
+
+impl core::fmt::Debug for DtlsClientConnection {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DtlsClientConnection")
+            .field("handshaking", &self.is_handshaking())
+            .finish_non_exhaustive()
+    }
+}
+
+dtls_api!(DtlsClientConnection);
+
+impl DtlsClientConnection {
+    /// Opens a DTLS 1.3 connection to `server_name` and queues the
+    /// `ClientHello` (take it with [`Self::take_datagrams`]).
+    ///
+    /// `server_name` is a DNS name (sent as SNI and checked against the
+    /// certificate) or an IP address (checked, never sent).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`] for an
+    /// invalid server name or a configuration with ECH; random generator
+    /// failure.
+    pub fn new(config: &ClientConfig, server_name: &str, now: Instant) -> Result<Self> {
+        Self::open(config, server_name, CoreVersion::Tls13, None, now)
+    }
+
+    /// Like [`Self::new`], offering to resume `session` (from
+    /// [`Self::take_sessions`] of an earlier DTLS connection to the same
+    /// server).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`].
+    pub fn resume(
+        config: &ClientConfig,
+        server_name: &str,
+        session: Session,
+        now: Instant,
+    ) -> Result<Self> {
+        Self::open(config, server_name, CoreVersion::Tls13, Some(session), now)
+    }
+
+    /// Opens a hardened DTLS 1.2 connection (RFC 6347 with the TLS 1.2
+    /// restrictions of OpenTLS: ECDHE, AEAD suites, Extended Master
+    /// Secret, no renegotiation), for servers without DTLS 1.3. Only DTLS
+    /// 1.2 is offered.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Config`] unless the
+    /// configuration enables
+    /// [`ProtocolVersions::Tls13AndHardenedTls12`](crate::ProtocolVersions::Tls13AndHardenedTls12);
+    /// otherwise as [`Self::new`].
+    pub fn new_hardened_dtls12(
+        config: &ClientConfig,
+        server_name: &str,
+        now: Instant,
+    ) -> Result<Self> {
+        Self::open(config, server_name, CoreVersion::Tls12, None, now)
+    }
+
+    /// Common constructor.
+    fn open(
+        config: &ClientConfig,
+        server_name: &str,
+        version: CoreVersion,
+        session: Option<Session>,
+        now: Instant,
+    ) -> Result<Self> {
+        let core = client_core_for(config, version)?;
+        let dtls = DtlsConfig {
+            version: match version {
+                CoreVersion::Tls12 => DtlsVersion::Dtls12,
+                CoreVersion::Tls13 => DtlsVersion::Dtls13,
+            },
+            ..DtlsConfig::default()
+        };
+        let inner = DtlsConnection::client(core, server_name, dtls, session.map(|s| s.inner), now)
+            .facade()?;
+        Ok(Self { inner })
+    }
+
+    /// Passes a datagram received from the server.
+    ///
+    /// # Errors
+    ///
+    /// Fatal error of the connection (refused certificate, protocol
+    /// violation, alert received…): the matching alert is queued (send it
+    /// with [`Self::take_datagrams`]) and the connection stays unusable.
+    /// Datagrams that are merely invalid (forged, replayed, out of window)
+    /// are dropped without error, as RFC 9147 requires.
+    pub fn read_datagram(&mut self, now: Instant, datagram: &[u8]) -> Result<()> {
+        self.inner.recv(now, datagram);
+        failure(&self.inner)
+    }
+
+    /// Removes the sessions (tickets) received so far, oldest first, for
+    /// [`Self::resume`]. They arrive after the handshake.
+    pub fn take_sessions(&mut self) -> Vec<Session> {
+        self.inner
+            .take_sessions()
+            .into_iter()
+            .map(|inner| Session { inner })
+            .collect()
+    }
+
+    /// The core connection.
+    const fn conn(&self) -> Option<&DtlsConnection> {
+        Some(&self.inner)
+    }
+
+    /// The core connection, mutable.
+    const fn conn_mut(&mut self) -> Option<&mut DtlsConnection> {
+        Some(&mut self.inner)
+    }
+}
+
+/// Server side of a DTLS connection, without I/O: one object per client
+/// (the application routes datagrams by source address).
+///
+/// The core connection starts with the first datagram, whose `ClientHello`
+/// selects the version (DTLS 1.2 only when the configuration enables it).
+/// A cookie is always demanded first: until [`Self::hello_accepted`], the
+/// object holds no handshake state for the client, so an application can
+/// drop objects of clients that never answer the cookie.
+pub struct DtlsServerConnection {
+    /// Configuration, until the first datagram.
+    config: Option<ServerConfig>,
+    /// Connection of the core, from the first datagram.
+    inner: Option<DtlsConnection>,
+}
+
+impl core::fmt::Debug for DtlsServerConnection {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DtlsServerConnection")
+            .field("handshaking", &self.is_handshaking())
+            .finish_non_exhaustive()
+    }
+}
+
+dtls_api!(DtlsServerConnection);
+
+impl DtlsServerConnection {
+    /// Prepares a server connection for one client.
+    #[must_use]
+    pub fn new(config: &ServerConfig) -> Self {
+        Self {
+            config: Some(config.clone()),
+            inner: None,
+        }
+    }
+
+    /// Passes a datagram received from the client.
+    ///
+    /// # Errors
+    ///
+    /// Fatal error of the connection (protocol violation, refused client
+    /// certificate, alert received…): the matching alert is queued (send it
+    /// with [`Self::take_datagrams`]) and the connection stays unusable.
+    /// Invalid datagrams are dropped without error.
+    pub fn read_datagram(&mut self, now: Instant, datagram: &[u8]) -> Result<()> {
+        if let Some(config) = self.config.take() {
+            let allows12 = config
+                .inner
+                .protocol_versions()
+                .contains(&CoreVersion::Tls12);
+            let version = match tls_proto::dtls::client_hello_version(datagram) {
+                Some(DtlsVersion::Dtls12) if allows12 => DtlsVersion::Dtls12,
+                _ => DtlsVersion::Dtls13,
+            };
+            let core = server_core_for(
+                &config,
+                match version {
+                    DtlsVersion::Dtls12 => CoreVersion::Tls12,
+                    DtlsVersion::Dtls13 => CoreVersion::Tls13,
+                },
+            )?;
+            let dtls = DtlsConfig {
+                version,
+                ..DtlsConfig::default()
+            };
+            self.inner = Some(DtlsConnection::server(core, dtls, now).facade()?);
+        }
+        match self.inner.as_mut() {
+            Some(c) => {
+                c.recv(now, datagram);
+                failure(c)
+            }
+            None => Err(Error::invalid("DTLS: connection could not start")),
+        }
+    }
+
+    /// Has a `ClientHello` with a valid cookie been accepted (handshake
+    /// started with this client)?
+    #[must_use]
+    pub fn hello_accepted(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(DtlsConnection::hello_accepted)
+    }
+
+    /// Server name requested by the client (SNI).
+    #[must_use]
+    pub fn server_name(&self) -> Option<&str> {
+        self.inner.as_ref()?.server_name()
+    }
+
+    /// The core connection.
+    const fn conn(&self) -> Option<&DtlsConnection> {
+        self.inner.as_ref()
+    }
+
+    /// The core connection, mutable.
+    const fn conn_mut(&mut self) -> Option<&mut DtlsConnection> {
+        self.inner.as_mut()
+    }
+}

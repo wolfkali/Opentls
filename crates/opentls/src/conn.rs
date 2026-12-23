@@ -25,7 +25,7 @@ use std::sync::Arc;
 /// and never printed. A session should be used for one resumption only.
 pub struct Session {
     /// Session of the TLS stack.
-    inner: tls_proto::ticket::StoredSession,
+    pub(crate) inner: tls_proto::ticket::StoredSession,
 }
 
 impl core::fmt::Debug for Session {

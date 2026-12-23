@@ -68,6 +68,12 @@
 //! - [`TlsStream`] (blocking, `std::io`), [`AsyncTlsStream`] (`Poll` based,
 //!   no executor dependency), [`ClientConnection`] / [`ServerConnection`]
 //!   (I/O-free core for event loops and custom transports).
+//! - [`DtlsClientConnection`], [`DtlsServerConnection`]: I/O-free DTLS 1.3
+//!   (hardened DTLS 1.2 on request) over datagrams supplied by the
+//!   application.
+//! - [`QuicTlsClient`], [`QuicTlsServer`]: the TLS 1.3 handshake for an
+//!   external QUIC stack (RFC 9001), with [`EncryptionLevel`] and
+//!   [`QuicKeys`].
 //! - [`CtLog`], [`CtPolicy`], [`SignedCertificateTimestamp`]: Certificate
 //!   Transparency (RFC 6962) without network access.
 //! - [`verify`]: chain and host name verification outside TLS.
@@ -87,9 +93,11 @@ mod config;
 mod conn;
 mod ct;
 mod dane;
+mod dtls;
 mod error;
 mod params;
 mod pki;
+mod quic;
 mod stream;
 pub mod verify;
 
@@ -101,12 +109,14 @@ pub use conn::{
 };
 pub use ct::{CtLog, CtPolicy, SctSource, SctStatus, SignedCertificateTimestamp};
 pub use dane::{TlsaMatchingType, TlsaRecord, TlsaSelector, TlsaUsage};
+pub use dtls::{DtlsClientConnection, DtlsServerConnection};
 pub use error::{CertificateError, Error, ErrorKind, Result};
 pub use params::{
     CertificateType, CipherSuite, KeyExchangeGroup, MaxFragmentLength, ProtocolVersion,
     ProtocolVersions,
 };
 pub use pki::{Certificate, Identity, RawPublicKey, SharedTrustAnchors, TrustAnchors};
+pub use quic::{EncryptionLevel, QuicKeys, QuicTlsClient, QuicTlsServer};
 pub use stream::{AsyncTlsStream, AsyncTransport, TlsStream};
 
 #[cfg(test)]
@@ -131,6 +141,11 @@ mod tests {
         send_sync::<crate::TlsaRecord>();
         send_sync::<crate::ClientConnection>();
         send_sync::<crate::ServerConnection>();
+        send_sync::<crate::DtlsClientConnection>();
+        send_sync::<crate::DtlsServerConnection>();
+        send_sync::<crate::QuicTlsClient>();
+        send_sync::<crate::QuicTlsServer>();
+        send_sync::<crate::QuicKeys>();
         send::<crate::TlsStream<std::net::TcpStream>>();
     }
 

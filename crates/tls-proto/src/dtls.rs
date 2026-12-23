@@ -1640,7 +1640,13 @@ impl DtlsConnection {
         }
         if new_flight {
             self.flight_pending = true;
-            self.ack_list.clear();
+            // A handshake flight implicitly acknowledges the peer's; a
+            // post-handshake one (tickets sent as the handshake completes)
+            // does not: the client's final flight still needs its explicit
+            // ACK (§7.1), so the records to acknowledge are kept.
+            if tls!(&self.tls, t => t.is_handshaking()) {
+                self.ack_list.clear();
+            }
             // DTLS 1.2: the last handshake flight has no
             // timer (retransmitted when the peer retransmits).
             let last = self.v12 && !tls!(&self.tls, t => t.is_handshaking());
