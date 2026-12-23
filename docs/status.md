@@ -1,4 +1,4 @@
-# Implementation status (2026-12-23)
+# Implementation status (2026-12-24)
 
 What is implemented and what is not, against a review of possible next
 steps (performance, standards, targets, API, assurance, secret storage).
@@ -71,9 +71,11 @@ Legend: ✅ done · 🟡 partial · ❌ not done · ⛔ refused by design
 | `Identity`, `TrustStore` (hot reload), chain verification | ✅ |
 | Connection information: version, suite, group, `is_post_quantum`, peer, ALPN | ✅ |
 | One typed error | ✅ |
-| High-level `Signer` / `Verifier` / `Sealer` / `PasswordKdf` | ❌ exist in `crypto-core`, not in the façade |
-| Key generation by security profile, "post-quantum required" policy | ❌ |
-| `CsrBuilder`, revocation status in the façade | ❌ exist in `pki-x509` |
+| High-level `Signer` / `Verifier` / `SealingKey` / `PasswordHash` / `PasswordKdf`, OpenTLS envelope | ✅ (§1.34, `docs/specs/envelope.md`) |
+| Key generation by security profile, "post-quantum required" policy (`ErrorKind::Policy`) | ✅ |
+| `CsrBuilder`, `CertificateChain::verify`, revocation status (CRL / OCSP) | ✅ |
+| DTLS and QUIC-TLS connections, sessions, exporters, `ConnectionInfo`, `AuditHook` | ✅ |
+| C ABI `libopentls.so.0` (230 `otls_*` functions, `opentls.h`) and Python `ctypes` binding | ✅ |
 | Frozen list of public items: `opentls` API and `libopentls.so.0` ABI snapshots checked by `scripts/check.sh` (`scripts/check-api-surface.py`, `scripts/check-abi-surface.py`) | ✅ |
 
 ## 6. Assurance
@@ -81,7 +83,8 @@ Legend: ✅ done · 🟡 partial · ❌ not done · ⛔ refused by design
 | Item | Status |
 |---|---|
 | Wycheproof and ACVP vectors | ✅ found one Ed448 bug, fixed |
-| Independent pure-Python reference (`tools/mathref`) | ✅ 14,302 checks, 0 mismatches |
+| Independent pure-Python reference (`tools/mathref`) | ✅ 14,402 checks, 0 mismatches (Argon2 and envelope vectors included) |
+| C ABI under ASan / UBSan / LSan / TSan and valgrind; header as C99–C17 and C++17 (`scripts/opentls-ffi-tests.sh --sanitize`) | ✅ |
 | Constant-time audit (dudect, `scripts/ct-audit.sh`) | ✅ |
 | Local fuzzing (`fuzz/`) | ✅ |
 | Z3 solver proofs of bounds | ❌ waiting for Z3 on the build machine |
