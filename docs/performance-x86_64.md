@@ -1236,6 +1236,107 @@ bad lHash 3.60 and 4.15 (success / failure, returned by the API; the probe
 replays up to twice before failing); every other section below 4.5 except
 Argon2id (4.70 once, data-dependent by design).
 
+## Wave 2 — ML-DSA key generation, ChaCha20-Poly1305 analysis (2026-12-23, provisional)
+
+**Provisional figures**: busy shared machine (load average 1 – 4, other
+builds running), A/B alternating the `main` build at 811d0d92 (A) and this
+one (B), each figure the **minimum over 30 batches of 100 calls**, pinned to
+one core (`taskset`); cleanest alternation shown. The coordinator
+re-measures with `speed_all` on a quiet machine.
+
+### Profile before the changes (ML-DSA-65, µs per call, quiet moment)
+
+| Step | µs |
+|---|---:|
+| `generate` (keygen + PCT) | 225 |
+| of which signature of the consistency test (≈ 5 rejection rounds on average) | 110 – 120 |
+| of which verification of the consistency test | 13 |
+| of which `from_seed` (KeyGen proper, caches seeded) | 78 |
+| ExpandA (30 SHAKE128 XOFs) | 25 (8-way permutations 6.4, extraction / copies / wiping 9.4, scalar rejection 9) |
+| ExpandS (`s₁ ‖ s₂`, 11 SHAKE256 XOFs) | 7.4 |
+| NTT(s₁), Â·ŝ₁, inverse NTT, + s₂, Power2Round, t₁ packing | 7.8 |
+| `tr = SHAKE256(pk)` (1 952 bytes, scalar) | 3.2 |
+| skEncode (of which 5.4 for the locked `SecretBytes` allocation) | 11.1 |
+| `SecNtt` (NTT of s₁, s₂, t₀; of which 9.8 for the locked buffer) | 14 |
+| `NTT(t₁·2ᵈ)` for the public cache | 3.6 |
+
+The consistency test (FIPS 140-3 IG 10.3.A, sign then verify) is about
+55 % of `generate`; it already reuses the expanded forms computed by
+KeyGen (`Â`, `tr`, `ŝ₁, ŝ₂, t̂₀`, `NTT(t₁·2ᵈ)`), so there is nothing left
+to share without weakening it (the verification must run on the public
+key alone): **kept unchanged**. OpenSSL's default provider runs no
+consistency test, hence most of the remaining gap.
+
+### What was implemented
+
+- **`shake_batch_until`** (`digest/sha3`): the batched SHAKE XOFs are
+  handed block by block, straight from the 8-way state, to the rejection
+  sampler, which says when its polynomial is complete; a group of 8 keeps
+  permuting until all its XOFs are done. No prefix buffers, no allocation
+  per XOF, no byte-by-byte wiping of 25 KiB of public output (the
+  per-block copy and the states stay wiped: ExpandS inputs are secret).
+  Used by ExpandA and ExpandS. Test `batched_shake_until_matches_scalar`.
+- **`shake_batch` extraction** (still used by ExpandMask and ML-KEM):
+  direct 8-byte stores into preallocated prefixes instead of one
+  `extend_from_slice` per word, and wiping by 8-byte words
+  (`sys::zeroize_bytes`).
+- **Branch-free rejection steps**: `rej_ntt_step` (public, ExpandA) and
+  `rej_bounded_step` (**secret**, ExpandS): the slot is always written
+  and the count advances by the acceptance bit; `b mod 5` by
+  multiplication, canonical representative by masked addition of `q`.
+  The previous `rej_bounded_from` branched on each secret nibble; it is
+  kept as the test reference (`batched_rej_bounded_matches_scalar`,
+  `rej_ntt_step_matches_literal_on_edge_values`). New probe
+  `ML-DSA RejBoundedPoly step, η = 2 / 4` in `ct_probes`.
+- **SimpleBitPack by 32-bit words** (`pack`: pk, sk, w1 and signature
+  encodings), test `pack_matches_bytewise`.
+
+Keys, signatures and encodings are byte-identical (ACVP, Wycheproof and
+OpenSSL oracle tests unchanged and passing).
+
+### Results (A → B, µs, minimum of batches)
+
+| Operation | A | B | Gain |
+|---|---:|---:|---:|
+| ML-DSA-44 `from_seed` / `generate` | 54.8 / 137 | 46.8 / 133 | −15 % / ≈ −3 % |
+| ML-DSA-65 `from_seed` / `generate` | 96.1 / 214 | 67.6 / 185 | −30 % / −14 % (4 673 → 5 415 op/s) |
+| ML-DSA-87 `from_seed` / `generate` | 118.8 / 247 | 92.6 / 228 | −22 % / −7 % |
+| signature | 74 / 98 / 108 | 70 / 99 / 118 | noise |
+
+Expected ML-DSA-65 keygen ratio ≈ 0.85 – 0.9 (to be confirmed by the
+quiet-machine measurement).
+
+### Not done, with the reason
+
+- **Locked allocations** (`SecretBytes` for sk, `LockedBuf` for
+  `SecNtt`: `mmap` + guard pages + `mlock` + `madvise`, then `munmap`):
+  ≈ 15 µs per key, the largest remaining KeyGen cost outside Keccak. A
+  per-thread pool of locked pages, or a single mapping for both, would
+  change the protected-memory design (`sys/locked.rs`): left for a
+  decision.
+- **Cheaper consistency test**: not possible without weakening it (see
+  above); faster signing is the only lever.
+
+### ChaCha20-Poly1305: stitching estimate (not implemented)
+
+Internal measurement, same build, pinned core, best of 200 × 20 calls:
+
+| Size | ChaCha20 alone | Poly1305 alone | Sum | AEAD (seal) |
+|---|---:|---:|---:|---:|
+| 16 KiB | 2.98 µs (5 500 MB/s) | 1.34 µs (12 260 MB/s) | 4.32 µs | 4.54 µs (3 610 MB/s) |
+| 1 350 B | 0.64 µs | 0.32 µs | 0.96 µs | 1.17 µs |
+
+The AEAD costs the sum of its parts, so the naive bound for stitching is
+`max(parts)`, −34 %. But stitching only helps when the two halves use
+different execution ports: ChaCha20 (`VPROLD` port 0, `VPADDD` / `VPXORD`
+ports 0 and 5) and IFMA Poly1305 (`VPMADD52*` port 0) compete for the same
+ports, so the per-port uop count does not drop. Two stitched
+implementations were already measured as ties (batch 2, intrinsics; batch
+8, `asm!` with the Poly1305 steps spread through the rounds). Estimated
+gain below 10 %: **not implemented**. The 1 350-byte row shows a different
+lead: ≈ 0.2 µs of fixed cost per message (block 0 for the one-time key,
+Poly1305 key powers, length block), ≈ 18 % at MTU size.
+
 ## Wave 1 / O2 — PBKDF2-HMAC-SHA-2 and Ed448 (2026-12-23, provisional)
 
 **Provisional figures**: measured on a heavily loaded machine (load
@@ -1378,7 +1479,7 @@ the locked allocation of its 32-byte result (`SecretBytes`: `mmap` +
 | AES-GCM | 0.97 – 0.98 | stitched in batch 7; opening in two passes (security rule) |
 | ChaCha20-Poly1305 | 0.87 – 0.90 | stitched `asm!` loop discarded (batch 8: same ports); what remains is the deviation of the ChaCha20 (0.86 – 0.92) and Poly1305 kernels |
 | SHA-512 / SHA-384 | 0.93 – 1.00 | rounds already faster than OpenSSL's (batch 13); what remains is the cost of the schedule; SHA512-NI (Arrow Lake and later) to test under Intel SDE |
-| ML-DSA key generation | 0.60 – 0.88 | sign + verify consistency test (FIPS 140-3 IG 10.3.A) kept; signing and verification 6 to 12 times faster than OpenSSL |
+| ML-DSA key generation | 0.60 – 0.88 (before wave 2) | sign + verify consistency test (FIPS 140-3 IG 10.3.A) kept; ExpandA / ExpandS streamed and branch-free (wave 2, to re-measure); remaining: locked allocations (≈ 15 µs per key) |
 | SecP256r1MLKEM768 encapsulation | 0.84 | latency of the P-256 product (`ecp_nistz256` organisation), frozen |
 | X25519 (1.4 – 1.5), X25519MLKEM768 (1.6 – 1.8), ML-KEM (2.3 – 2.6), ML-DSA signature/verification, SLH-DSA, SHA3-256 (1.44 – 1.49), SHA-256 (1.03 – 1.08), RSA (signature 1.02 – 1.19, verification 1.9 – 2.2) | 1.02 – 12 | already faster than OpenSSL |
 

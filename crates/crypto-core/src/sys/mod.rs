@@ -27,9 +27,17 @@ pub(crate) fn zeroize<T: Copy + Default>(buf: &mut [T]) {
     compiler_fence(Ordering::SeqCst);
 }
 
+/// [`zeroize`] for byte buffers, by 8-byte words (one volatile store per
+/// word instead of one per byte), then the tail byte by byte.
+pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
+    let (words, tail) = buf.as_chunks_mut::<8>();
+    zeroize(words);
+    zeroize(tail);
+}
+
 #[cfg(test)]
 mod tests {
-    use super::zeroize;
+    use super::{zeroize, zeroize_bytes};
 
     #[test]
     fn zeroize_clears_all_words() {
@@ -39,5 +47,10 @@ mod tests {
         let mut b = [u64::MAX; 8];
         zeroize(&mut b);
         assert_eq!(b, [0; 8]);
+        for len in [0usize, 1, 7, 8, 9, 840] {
+            let mut c = vec![0x5Au8; len];
+            zeroize_bytes(&mut c);
+            assert!(c.iter().all(|&b| b == 0), "{len}");
+        }
     }
 }
