@@ -218,6 +218,7 @@ unsafe fn replace_material(k: &EvpPkey, key: Key, legacy: Legacy) {
     let old_key = unsafe { k.key.replace(key) };
     // SAFETY: as above.
     let old_legacy = unsafe { k.legacy.replace(legacy) };
+    k.restamp();
     drop(old_legacy);
     drop(old_key);
 }

@@ -832,12 +832,39 @@ fn x509_from_der(der: &[u8]) -> *mut X509 {
         .map_or(core::ptr::null_mut(), |x| crate::x509::from_pki(&x))
 }
 
-/// Certificate and key of `s`, if both are set.
+/// Certificate and key of `s`, if both are set; built once and then taken
+/// from the settings' cache while they are unchanged (`cert_cache.rs`).
 fn certified_from(s: &Settings) -> Option<Arc<CertifiedKey>> {
-    // SAFETY: (a)–(c) certificates and key held by the settings (null or
-    // live), read only.
-    unsafe { certified_parts(s.cert, &s.chain, s.key, s.sigalgs.as_deref()) }
-        .map(|ck| s.ct.attach(ck))
+    if s.cert.is_null() || s.key.is_null() {
+        return None;
+    }
+    let mut chain = Vec::with_capacity(1 + s.chain.len());
+    for &x in core::iter::once(&s.cert).chain(&s.chain) {
+        // SAFETY: (a)–(c) certificates held by the settings (null or live),
+        // read only.
+        chain.push(unsafe { x509_der(x) }?);
+    }
+    // SAFETY: (a) `s.key` non-null (checked above), a live key held by the
+    // settings, aligned by its `Box`; (b) valid for the whole object; (c)
+    // shared borrow, the key is not modified during the call (C API rule).
+    let key = unsafe { s.key.as_ref() }?;
+    let inputs = super::cert_cache::Inputs {
+        chain: &chain,
+        key,
+        key_addr: s.key as usize,
+        sigalgs: s.sigalgs.as_deref(),
+        sct: s.ct.serverinfo(),
+    };
+    if let Some(c) = s.certified_cache.get(&inputs) {
+        return Some(c);
+    }
+    // SAFETY: (a)–(c) live key held by the settings, read only.
+    let signer = unsafe { signer_for(s.key, s.sigalgs.as_deref()) }?;
+    let certified = Arc::new(CertifiedKey::new(chain.clone(), signer).ok()?);
+    // Serverinfo SCT list (Certificate Transparency), part of the cache key.
+    let certified = s.ct.attach(certified);
+    s.certified_cache.put(&inputs, &certified);
+    Some(certified)
 }
 
 /// Certificate (with its chain) and key ready for `tls-proto`, the key

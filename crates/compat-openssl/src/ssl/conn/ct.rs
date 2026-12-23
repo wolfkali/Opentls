@@ -87,6 +87,14 @@ impl CtSettings {
         self.cb.is_some()
     }
 
+    /// Server: serverinfo SCT list and its deliveries (TLS 1.3
+    /// certificate, TLS 1.2 `ServerHello`), if any.
+    pub(crate) fn serverinfo(&self) -> Option<(&[u8], bool, bool)> {
+        self.serverinfo
+            .as_ref()
+            .map(|(l, a, b)| (l.as_slice(), *a, *b))
+    }
+
     /// Server: `ck` with the serverinfo SCT list, if any.
     pub(crate) fn attach(
         &self,

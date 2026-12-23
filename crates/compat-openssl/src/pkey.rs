@@ -26,7 +26,7 @@
 use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char, c_int, c_uchar, c_void};
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crypto_core::curve448::{Ed448PrivateKey, Ed448PublicKey, Ed448Variant, X448PrivateKey};
 use crypto_core::curve25519::{
@@ -1077,6 +1077,19 @@ pub struct EvpPkey {
     key: InPlace<Key>,
     /// Low-level `RSA` / `EC_KEY` views (`EVP_PKEY_get0_RSA`…).
     legacy: InPlace<lowlevel::Legacy>,
+    /// Identity of the current material: unique in the process, renewed
+    /// whenever `key` is replaced. Lets a cache derived from the material
+    /// (the TLS certified key, `ssl/cert_cache.rs`) tell a key from one
+    /// freed and reallocated at the same address, or modified in place.
+    stamp: AtomicU64,
+}
+
+/// Next material identity ([`EvpPkey::stamp`]); a counter, not a lock.
+static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
+
+/// Fresh material identity.
+fn new_stamp() -> u64 {
+    NEXT_STAMP.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Allocates a key (one reference).
@@ -1085,7 +1098,20 @@ fn new_pkey(key: Key) -> *mut EvpPkey {
         refs: AtomicU32::new(1),
         key: InPlace::new(key),
         legacy: InPlace::new(lowlevel::Legacy::default()),
+        stamp: AtomicU64::new(new_stamp()),
     })
+}
+
+impl EvpPkey {
+    /// Identity of the current material (see [`EvpPkey::stamp`]).
+    pub(crate) fn stamp(&self) -> u64 {
+        self.stamp.load(Ordering::Acquire)
+    }
+
+    /// Gives the material a new identity (after an in-place replacement).
+    fn restamp(&self) {
+        self.stamp.store(new_stamp(), Ordering::Release);
+    }
 }
 
 /// Key from a C pointer.
