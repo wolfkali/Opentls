@@ -371,6 +371,50 @@ the page was never reachable and is unmapped right after. Result: wiping
 fell from 12.6 % to 4.5 % of user samples, and user CPU per handshake from
 275 to 257 µs (median of 4 alternated pairs, busy machine).
 
+### Follow-up: items 2 to 6 (2026-12-23, provisional)
+
+> **Provisional, busy machine** (1-minute load 1.1 to 2.8). A/B runs
+> alternate the old and new libraries; the coordinator re-measures on a
+> quiet machine. Figures in each commit message.
+
+| Item | Status | A/B (busy machine) |
+|---|---|---|
+| 2. Certified key rebuilt per connection | **done**: per-context cache (`crates/compat-openssl/src/ssl/cert_cache.rs`) | handshakes per server CPU s (`bench-e2e.sh`, 1 worker, X25519MLKEM768): ECDSA 1854 → 2040 (+10 %), RSA-2048 600 → 1370 (× 2.3); ratio to OpenSSL 0.68 → 0.73 (ECDSA), 0.38 → 0.87 (RSA) |
+| 3. HMAC re-keyed per HKDF-Expand-Label | **done**: `HkdfPrk` (crypto-core), kept by each `Secret` | `tls-proto` bench, instructions per iteration: resumption −2.6 %, full handshake −1.0 % |
+| 4. Write path copies | **partly**: `append_tls` (swap, no copy) and positional writes in `Inner::send` | bulk server efficiency ratio to OpenSSL (with item 5): AES-128-GCM 0.95 → 1.03, ChaCha20-Poly1305 0.99 → 1.02 |
+| 5. Allocations per read / record | **done**: one read buffer per connection; record buffer capacity reused through `append_tls` | measured with item 4 |
+| 6. Ticket issuance round trip | **not done** (see below) | — |
+
+How the certified-key cache stays correct: no setter invalidates it.
+An entry is reused only when every input matches at lookup time: the
+current DER of the certificate and chain (an `X509` can be modified in
+place), the key's address and its material stamp (`EvpPkey::stamp`,
+unique in the process and renewed by `EVP_PKEY_assign`, so a freed key
+reallocated at the same address does not match), the
+`SSL_CTX_set1_sigalgs_list` restriction and the serverinfo SCT list. The
+storage (4 entries) is shared by a context and its connections, behind a
+lock of that context only, never held while building. Each lookup still
+re-encodes the certificates (cheap next to the key rebuild).
+`tests/diff/libssl_cert_change.c` changes the pair, the chain, the
+sigalgs and the X509 itself between handshakes on one `SSL_CTX`.
+
+Not done, and why:
+
+- **Out-of-place record sealing** (`RecordCipher::seal` still copies the
+  plaintext into the record, then encrypts in place). Removing the copy
+  needs AES-GCM and ChaCha20 kernels reading from a separate source
+  (the stitched VAES kernel and its fallbacks), and `tls-proto` forbids
+  `unsafe`, so the output bytes would still have to be initialised (a
+  `memset` in place of the `memcpy`): a modest gain for audited `asm!`
+  changes. Left for a dedicated crypto-core change.
+- **Ticket issuance** (item 6): the server `SSL_SESSION` built for each
+  ticket is visible to C even without callbacks or an internal cache
+  (`SSL_get_session` / `SSL_get1_session` give the session of the last
+  ticket, as in OpenSSL), so it cannot be skipped. Only the decode of the
+  just-encoded state could go, and that needs a change of the public
+  `Ticketer` trait for about 1 % of the handshake. The resumption PSK of
+  each ticket already benefits from item 3.
+
 ## Batch 1 — AES, AES-GCM, GHASH/POLYVAL (2026-11-30)
 
 ### Results (MB/s, higher = better)
