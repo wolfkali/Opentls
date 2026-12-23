@@ -19,6 +19,7 @@ pki-x509 = { path = "../crates/pki-x509" }
 tls-proto = { path = "../crates/tls-proto" }
 compat-openssl = { path = "../crates/compat-openssl" }
 opentls-ffi = { path = "../crates/opentls-ffi" }
+opentls = { path = "../crates/opentls" }
 
 # Own workspace (the crate is not part of the project's workspace).
 [workspace]
@@ -327,6 +328,13 @@ bench = false
 [[bin]]
 name = "ffi-parse"
 path = "fuzz_targets/ffi_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "opentls-envelope"
+path = "fuzz_targets/opentls_envelope.rs"
 test = false
 doc = false
 bench = false

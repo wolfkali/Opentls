@@ -68,7 +68,7 @@ Legend: ✅ done · 🟡 partial · ❌ not done · ⛔ refused by design
 | Item | Status |
 |---|---|
 | `ClientConfig` / `ServerConfig`, I/O-free connections, `TlsStream`, `AsyncTlsStream` | ✅ |
-| `Identity`, `TrustAnchors` (hot reload), chain verification | ✅ |
+| `Identity`, `TrustStore` (hot reload), chain verification | ✅ |
 | Connection information: version, suite, group, `is_post_quantum`, peer, ALPN | ✅ |
 | One typed error | ✅ |
 | High-level `Signer` / `Verifier` / `Sealer` / `PasswordKdf` | ❌ exist in `crypto-core`, not in the façade |

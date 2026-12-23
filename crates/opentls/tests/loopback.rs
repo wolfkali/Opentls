@@ -17,8 +17,8 @@ use common::{Ca, HOST, PASSWORD, pump};
 use opentls::{
     AsyncTlsStream, AsyncTransport, Certificate, CertificateError, ClientAuth, ClientConfig,
     ClientConnection, EarlyDataStatus, EchKey, EchStatus, ErrorKind, Identity, KeyExchangeGroup,
-    ProtocolVersion, ProtocolVersions, ServerConfig, ServerConnection, SharedTrustAnchors,
-    TlsStream, TrustAnchors,
+    ProtocolVersion, ProtocolVersions, ServerConfig, ServerConnection, SharedTrustStore, TlsStream,
+    TrustStore,
 };
 use std::cell::RefCell;
 use std::io::{self, Read, Write};
@@ -373,16 +373,16 @@ fn invalid_configurations_are_refused() {
         .build();
     assert_eq!(zero.unwrap_err().kind(), ErrorKind::Config);
     let empty_auth = ServerConfig::builder(ca.server())
-        .client_auth(ClientAuth::Required(TrustAnchors::new()))
+        .client_auth(ClientAuth::Required(TrustStore::new()))
         .build();
     assert_eq!(empty_auth.unwrap_err().kind(), ErrorKind::Config);
     let empty_shared = ClientConfig::builder()
-        .shared_trust_anchors(SharedTrustAnchors::new(TrustAnchors::new()))
+        .shared_trust_anchors(SharedTrustStore::new(TrustStore::new()))
         .build();
     assert_eq!(empty_shared.unwrap_err().kind(), ErrorKind::Config);
     let empty_shared_auth = ServerConfig::builder(ca.server())
-        .client_auth(ClientAuth::OptionalShared(SharedTrustAnchors::new(
-            TrustAnchors::new(),
+        .client_auth(ClientAuth::OptionalShared(SharedTrustStore::new(
+            TrustStore::new(),
         )))
         .build();
     assert_eq!(empty_shared_auth.unwrap_err().kind(), ErrorKind::Config);
@@ -436,7 +436,7 @@ fn resumption_with_session_tickets() {
 #[test]
 fn shared_trust_anchors_are_replaced_in_service() {
     let (old, new) = (Ca::new("Old CA"), Ca::new("New CA"));
-    let shared = SharedTrustAnchors::new(old.anchors());
+    let shared = SharedTrustStore::new(old.anchors());
     let client = ClientConfig::builder()
         .shared_trust_anchors(shared.clone())
         .build()
@@ -485,7 +485,7 @@ fn shared_trust_anchors_are_replaced_in_service() {
 fn shared_client_auth_anchors_are_replaced_in_service() {
     let ca = Ca::new("Server CA");
     let (old, new) = (Ca::new("Client CA 1"), Ca::new("Client CA 2"));
-    let shared = SharedTrustAnchors::new(old.anchors());
+    let shared = SharedTrustStore::new(old.anchors());
     let server = ServerConfig::builder(ca.server())
         .client_auth(ClientAuth::RequiredShared(shared.clone()))
         .build()
@@ -694,8 +694,8 @@ fn files_certificates_and_anchors() {
     std::fs::write(&key, &p.encrypted_key).unwrap();
     std::fs::write(&bundle, ca.pem() + &Ca::new("Second CA").pem()).unwrap();
     let id = Identity::from_pem_files(&chain, &key, Some(PASSWORD));
-    let anchors = TrustAnchors::from_pem_file(&bundle);
-    let missing = TrustAnchors::from_pem_file(dir.join("missing.pem"));
+    let anchors = TrustStore::from_pem_file(&bundle);
+    let missing = TrustStore::from_pem_file(dir.join("missing.pem"));
     std::fs::remove_dir_all(&dir).unwrap();
     id.unwrap();
     let mut anchors = anchors.unwrap();
@@ -706,7 +706,7 @@ fn files_certificates_and_anchors() {
     assert!(!anchors.add(&ca_cert).unwrap());
     assert_eq!(anchors.add_pem(ca.pem().as_bytes()).unwrap(), 0);
     assert_eq!(
-        TrustAnchors::from_pem(b"no PEM here").unwrap_err().kind(),
+        TrustStore::from_pem(b"no PEM here").unwrap_err().kind(),
         ErrorKind::InvalidInput
     );
     assert_eq!(

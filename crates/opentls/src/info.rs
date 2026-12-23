@@ -192,7 +192,7 @@ pub(crate) const fn post_quantum_signature(s: Option<SignatureScheme>) -> bool {
 ///
 /// ```no_run
 /// # fn main() -> opentls::Result<()> {
-/// let anchors = opentls::TrustAnchors::from_pem_file("ca.pem")?;
+/// let anchors = opentls::TrustStore::from_pem_file("ca.pem")?;
 /// let config = opentls::ClientConfig::builder()
 ///     .trust_anchors(anchors)
 ///     .audit_hook(|info: &opentls::ConnectionInfo| {

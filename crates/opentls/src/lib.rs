@@ -20,7 +20,7 @@
 //! use std::net::TcpStream;
 //!
 //! fn main() -> opentls::Result<()> {
-//!     let anchors = opentls::TrustAnchors::from_pem_file("ca.pem")?;
+//!     let anchors = opentls::TrustStore::from_pem_file("ca.pem")?;
 //!     let config = opentls::ClientConfig::builder()
 //!         .trust_anchors(anchors)
 //!         .alpn_protocols(["http/1.1"])
@@ -62,7 +62,7 @@
 //!
 //! - [`ClientConfig`], [`ServerConfig`] and their builders: immutable,
 //!   shared configurations.
-//! - [`TrustAnchors`], [`SharedTrustAnchors`] (hot reload), [`Identity`],
+//! - [`TrustStore`], [`SharedTrustStore`] (hot reload), [`Identity`],
 //!   [`Certificate`]: PKI inputs (PEM, DER, PKCS#8 including PBES2-encrypted
 //!   keys); [`RawPublicKey`]: keys trusted without certificate (RFC 7250).
 //! - [`TlsStream`] (blocking, `std::io`), [`AsyncTlsStream`] (`Poll` based,
@@ -74,6 +74,12 @@
 //! - [`QuicTlsClient`], [`QuicTlsServer`]: the TLS 1.3 handshake for an
 //!   external QUIC stack (RFC 9001), with [`EncryptionLevel`] and
 //!   [`QuicKeys`].
+//! - [`SecurityProfile`], [`KeyPair`], [`PublicKey`]: keys generated for a
+//!   security intent; exported only encrypted.
+//! - [`Signer`], [`Verifier`], [`Signature`]; [`SealingKey`], [`Envelope`],
+//!   [`PasswordHash`], [`PasswordKdf`], [`Secret`]: signatures, encryption at
+//!   rest and passwords in the self-describing OpenTLS envelope
+//!   (`docs/specs/envelope.md`).
 //! - [`CtLog`], [`CtPolicy`], [`SignedCertificateTimestamp`]: Certificate
 //!   Transparency (RFC 6962) without network access.
 //! - [`CertificateChain`] (verified for a [`Purpose`] into a
@@ -106,13 +112,17 @@ mod csr;
 mod ct;
 mod dane;
 mod dtls;
+mod envelope;
 mod error;
 mod info;
+mod keys;
 mod params;
 mod pki;
 mod profile;
 mod quic;
 mod revocation;
+mod seal;
+mod sign;
 mod stream;
 pub mod verify;
 
@@ -127,16 +137,24 @@ pub use csr::{CertificateRequest, CsrBuilder};
 pub use ct::{CtLog, CtPolicy, SctSource, SctStatus, SignedCertificateTimestamp};
 pub use dane::{TlsaMatchingType, TlsaRecord, TlsaSelector, TlsaUsage};
 pub use dtls::{DtlsClientConnection, DtlsServerConnection};
+pub use envelope::{Envelope, EnvelopeKind};
 pub use error::{CertificateError, Error, ErrorKind, Result};
 pub use info::{AuditHook, ConnectionInfo, PeerIdentity, version};
+pub use keys::{KeyPair, PublicKey};
 pub use params::{
     CertificateType, CipherSuite, KeyExchangeGroup, MaxFragmentLength, ProtocolVersion,
     ProtocolVersions,
 };
-pub use pki::{Certificate, Identity, RawPublicKey, SharedTrustAnchors, TrustAnchors};
+#[allow(deprecated)]
+pub use pki::{
+    Certificate, Identity, RawPublicKey, SharedTrustAnchors, SharedTrustStore, TrustAnchors,
+    TrustStore,
+};
 pub use profile::SecurityProfile;
 pub use quic::{EncryptionLevel, QuicKeys, QuicTlsClient, QuicTlsServer};
 pub use revocation::{Crl, OcspResponse, RevocationReason, RevocationSource, RevocationStatus};
+pub use seal::{PasswordHash, PasswordKdf, SealingKey, Secret};
+pub use sign::{Signature, Signer, Verifier};
 pub use stream::{AsyncTlsStream, AsyncTransport, TlsStream};
 pub use verify::VerifiedChain;
 
@@ -152,8 +170,15 @@ mod tests {
         send_sync::<crate::ClientConfig>();
         send_sync::<crate::ServerConfig>();
         send_sync::<crate::Identity>();
-        send_sync::<crate::TrustAnchors>();
-        send_sync::<crate::SharedTrustAnchors>();
+        send_sync::<crate::KeyPair>();
+        send_sync::<crate::PublicKey>();
+        send_sync::<crate::SealingKey>();
+        send_sync::<crate::Secret>();
+        send_sync::<crate::Envelope>();
+        send_sync::<crate::Signature>();
+        send_sync::<crate::PasswordHash>();
+        send_sync::<crate::TrustStore>();
+        send_sync::<crate::SharedTrustStore>();
         send_sync::<crate::Certificate>();
         send_sync::<crate::RawPublicKey>();
         send_sync::<crate::EchKey>();

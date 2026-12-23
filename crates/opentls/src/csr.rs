@@ -17,6 +17,7 @@
 
 use crate::chain::{SubjectAltName, alt_names};
 use crate::error::{Error, Facade, Result};
+use crate::keys::KeyPair;
 use formats_store::key::PrivateKey;
 use pki_x509::csr::{Csr, RequestBuilder, subject_alt_name};
 use pki_x509::general_name::GeneralName;
@@ -100,10 +101,31 @@ impl CsrBuilder {
         self
     }
 
-    /// Signs the request with `key` (core key; the public entry point takes
-    /// a key pair).
-    // Used by the public `build(&KeyPair)` once `KeyPair` (block 1) lands.
-    #[allow(dead_code)]
+    /// Builds the request and signs it with `key` (proof of possession);
+    /// the signature algorithm follows the key.
+    ///
+    /// ```
+    /// use opentls::{CsrBuilder, KeyPair, SecurityProfile};
+    ///
+    /// let key = KeyPair::generate(SecurityProfile::PostQuantumHybrid)?;
+    /// let request = CsrBuilder::new()
+    ///     .subject_common_name("app.example")
+    ///     .dns_name("app.example")
+    ///     .build(&key)?;
+    /// request.verify_signature()?;
+    /// # Ok::<(), opentls::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for
+    /// invalid attributes or names, or a request without subject nor name;
+    /// [`ErrorKind::Crypto`](crate::ErrorKind::Crypto) if signing fails.
+    pub fn build(&self, key: &KeyPair) -> Result<CertificateRequest> {
+        self.build_with_key(key.core())
+    }
+
+    /// Signs the request with `key` (core key).
     pub(crate) fn build_with_key(&self, key: &PrivateKey) -> Result<CertificateRequest> {
         let mut subject = NameBuilder::new(StringMask::default());
         for (attr, value) in [
@@ -270,6 +292,27 @@ mod tests {
 
     fn key() -> PrivateKey {
         PrivateKey::generate(KeySpec::Ed25519).unwrap()
+    }
+
+    /// A request built from a key pair of each profile verifies.
+    #[test]
+    fn build_from_key_pair_of_each_profile() {
+        use crate::SecurityProfile;
+        for profile in [
+            SecurityProfile::Standard,
+            SecurityProfile::PostQuantumHybrid,
+            SecurityProfile::SovereignPqc,
+        ] {
+            let key = KeyPair::generate(profile).unwrap();
+            let req = CsrBuilder::new()
+                .subject_common_name("app.example")
+                .dns_name("app.example")
+                .build(&key)
+                .unwrap();
+            req.verify_signature().unwrap();
+            let back = CertificateRequest::from_der(req.to_der()).unwrap();
+            back.verify_signature().unwrap();
+        }
     }
 
     #[test]

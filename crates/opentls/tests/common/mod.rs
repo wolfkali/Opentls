@@ -149,8 +149,8 @@ impl Ca {
     }
 
     /// Anchors made of this CA.
-    pub(crate) fn anchors(&self) -> opentls::TrustAnchors {
-        opentls::TrustAnchors::from_pem(self.pem().as_bytes()).unwrap()
+    pub(crate) fn anchors(&self) -> opentls::TrustStore {
+        opentls::TrustStore::from_pem(self.pem().as_bytes()).unwrap()
     }
 }
 

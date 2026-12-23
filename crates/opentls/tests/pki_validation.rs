@@ -15,7 +15,7 @@ use formats_store::key::PrivateKey;
 use formats_store::signature::SignatureAlgorithm;
 use opentls::{
     Certificate, CertificateChain, CertificateError, Crl, ErrorKind, OcspResponse, Purpose,
-    RevocationReason, RevocationSource, RevocationStatus, SubjectAltName, TrustAnchors,
+    RevocationReason, RevocationSource, RevocationStatus, SubjectAltName, TrustStore,
 };
 use pki_x509::X509;
 use pki_x509::issue::{CertBuilder, Issuer};
@@ -131,8 +131,8 @@ impl Pki {
         }
     }
 
-    fn anchors(&self) -> TrustAnchors {
-        TrustAnchors::from_pem(self.root.to_pem().unwrap().as_bytes()).unwrap()
+    fn anchors(&self) -> TrustStore {
+        TrustStore::from_pem(self.root.to_pem().unwrap().as_bytes()).unwrap()
     }
 
     fn chain(&self) -> CertificateChain {
@@ -444,4 +444,29 @@ fn ocsp_status() {
     // Unsuccessful response.
     let try_later = OcspResponse::from_der(vec![0x30, 0x03, 0x0A, 0x01, 0x03]).unwrap();
     assert_eq!(bad(&try_later), Some(CertificateError::BadStatusResponse));
+}
+
+#[test]
+fn certificate_public_key_verifies_the_holders_signature() {
+    use opentls::{KeyPair, SecurityProfile, Signer, Verifier};
+    let pki = Pki::new();
+    let root = Pki::cert(&pki.root);
+    let der = pki.root_key.to_der().unwrap();
+    let holder = KeyPair::from_pkcs8_der(der.expose_secret()).unwrap();
+    assert_eq!(root.public_key().unwrap(), holder.public_key());
+    let signature = holder.sign(b"statement").unwrap();
+    root.public_key()
+        .unwrap()
+        .verify(b"statement", &signature)
+        .unwrap();
+    root.verify(b"statement", &signature).unwrap();
+    assert!(root.verify(b"other", &signature).is_err());
+    let stranger = KeyPair::generate(SecurityProfile::Standard).unwrap();
+    let forged = stranger.sign(b"statement").unwrap();
+    assert!(root.verify(b"statement", &forged).is_err());
+    assert!(
+        Pki::cert(&pki.int)
+            .verify(b"statement", &signature)
+            .is_err()
+    );
 }

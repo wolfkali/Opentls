@@ -2,9 +2,9 @@
 //!
 //! - [`Certificate`]: one X.509 certificate (strict DER, parsed on
 //!   construction), with a few read-only accessors.
-//! - [`TrustAnchors`]: the certificates trusted to issue peer chains
+//! - [`TrustStore`]: the certificates trusted to issue peer chains
 //!   (PEM bundles, DER certificates).
-//! - [`SharedTrustAnchors`]: anchors shared by configurations and replaceable
+//! - [`SharedTrustStore`]: anchors shared by configurations and replaceable
 //!   while they serve (hot reload).
 //! - [`Identity`]: a certificate chain and its private key, presented to the
 //!   peer (server certificate, client certificate for mTLS), or a private key
@@ -22,15 +22,16 @@
 //! Validation: this module's tests; `tests/loopback.rs`.
 
 use crate::error::{Error, Facade, Result};
+use crate::keys::{KeyPair, check_export_password};
 use crypto_core::secret::SecretBytes;
 use formats_store::key::{PrivateKey, PublicKey};
 use pki_x509::X509;
-use pki_x509::verify::TrustStore;
+use pki_x509::verify::TrustStore as CoreTrustStore;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tls_proto::sign::{CertifiedKey, LocalSigningKey};
-use tls_proto::verify::SharedTrustStore;
+use tls_proto::verify::SharedTrustStore as CoreSharedTrustStore;
 
 /// An X.509 certificate (DER).
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -164,6 +165,21 @@ impl Certificate {
             .unwrap_or_default()
     }
 
+    /// The subject public key, for example to verify a
+    /// [`Signature`](crate::Signature) made by the certificate's holder
+    /// (the certificate itself is not validated here: see
+    /// [`CertificateChain::verify`](crate::CertificateChain::verify)).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for an
+    /// unsupported key; [`ErrorKind::Prohibited`](crate::ErrorKind::Prohibited)
+    /// for a refused algorithm.
+    pub fn public_key(&self) -> Result<crate::PublicKey> {
+        let cert = pki_x509::Certificate::parse(&self.der).facade()?;
+        crate::PublicKey::from_der(cert.spki)
+    }
+
     /// Start of the validity period.
     #[must_use]
     pub fn not_before(&self) -> SystemTime {
@@ -182,22 +198,22 @@ impl Certificate {
 /// Certificates trusted to issue the peer's chain.
 ///
 /// Cheap to clone (shared); fixed once given to a configuration. To replace
-/// the anchors of running configurations, use [`SharedTrustAnchors`].
+/// the anchors of running configurations, use [`SharedTrustStore`].
 #[derive(Clone, Default)]
-pub struct TrustAnchors {
+pub struct TrustStore {
     /// `pki-x509` store.
-    store: Arc<TrustStore>,
+    store: Arc<CoreTrustStore>,
 }
 
-impl core::fmt::Debug for TrustAnchors {
+impl core::fmt::Debug for TrustStore {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("TrustAnchors")
+        f.debug_struct("TrustStore")
             .field("certificates", &self.len())
             .finish()
     }
 }
 
-impl TrustAnchors {
+impl TrustStore {
     /// Empty set.
     #[must_use]
     pub fn new() -> Self {
@@ -214,6 +230,62 @@ impl TrustAnchors {
         let mut a = Self::new();
         a.add_pem(pem)?;
         Ok(a)
+    }
+
+    /// The distribution's trust anchors: the first readable bundle among
+    /// [`Self::SYSTEM_BUNDLES`] (Fedora / RHEL, then Debian / Ubuntu).
+    /// Certificates of the bundle that OpenTLS refuses (malformed, or of a
+    /// prohibited algorithm) are left out: they are never trusted.
+    ///
+    /// ```no_run
+    /// let anchors = opentls::TrustStore::system()?;
+    /// assert!(!anchors.is_empty());
+    /// # Ok::<(), opentls::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Io`](crate::ErrorKind::Io) if no bundle is readable;
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) if the
+    /// bundle holds no usable certificate.
+    pub fn system() -> Result<Self> {
+        let mut last = None;
+        for path in Self::SYSTEM_BUNDLES {
+            match std::fs::read(path) {
+                Ok(pem) => return Self::from_bundle_lenient(&pem),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.map_or_else(|| Error::invalid("no system trust bundle"), Error::from))
+    }
+
+    /// Bundles read by [`Self::system`], in order.
+    pub const SYSTEM_BUNDLES: [&'static str; 3] = [
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/certs/ca-certificates.crt",
+    ];
+
+    /// Anchors of `pem`, leaving out the certificates that cannot be
+    /// parsed; error if none is left.
+    fn from_bundle_lenient(text: &[u8]) -> Result<Self> {
+        use formats_store::pem::{self, Label};
+        let mut certs = Vec::new();
+        for block in pem::iter(text) {
+            let block = block.facade()?;
+            if block.label() == Label::Certificate
+                && let Ok(c) = block.decode_public().map(X509::from_der)
+                && let Ok(c) = c
+            {
+                certs.push(c);
+            }
+        }
+        if certs.is_empty() {
+            return Err(Error::invalid("no usable certificate in the trust bundle"));
+        }
+        let mut anchors = Self::new();
+        anchors.add_all(certs)?;
+        Ok(anchors)
     }
 
     /// Anchors of a PEM bundle file.
@@ -285,12 +357,12 @@ impl TrustAnchors {
     }
 
     /// `pki-x509` store (shared).
-    pub(crate) fn store(&self) -> &TrustStore {
+    pub(crate) fn store(&self) -> &CoreTrustStore {
         &self.store
     }
 
     /// Owned `pki-x509` store (copied only if still shared).
-    fn into_store(self) -> TrustStore {
+    fn into_store(self) -> CoreTrustStore {
         Arc::try_unwrap(self.store).unwrap_or_else(|shared| (*shared).clone())
     }
 }
@@ -307,49 +379,57 @@ impl TrustAnchors {
 /// anchors is not resumed (full handshake instead). Cheap to clone (all
 /// clones share the same anchors).
 #[derive(Clone)]
-pub struct SharedTrustAnchors {
+pub struct SharedTrustStore {
     /// Store of the TLS stack (its lock is never held during a
     /// verification).
-    inner: Arc<SharedTrustStore>,
+    inner: Arc<CoreSharedTrustStore>,
 }
 
-impl core::fmt::Debug for SharedTrustAnchors {
+impl core::fmt::Debug for SharedTrustStore {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("SharedTrustAnchors")
+        f.debug_struct("SharedTrustStore")
             .field("certificates", &self.current().len())
             .field("generation", &self.inner.generation())
             .finish()
     }
 }
 
-impl SharedTrustAnchors {
+impl SharedTrustStore {
     /// Shared anchors initialised to `anchors`.
     #[must_use]
-    pub fn new(anchors: TrustAnchors) -> Self {
+    pub fn new(anchors: TrustStore) -> Self {
         Self {
-            inner: Arc::new(SharedTrustStore::new(anchors.into_store())),
+            inner: Arc::new(CoreSharedTrustStore::new(anchors.into_store())),
         }
     }
 
     /// Replaces the anchors for every verification that starts from now on
     /// (an empty set refuses every peer until the next replacement).
-    pub fn replace(&self, anchors: TrustAnchors) {
+    pub fn replace(&self, anchors: TrustStore) {
         self.inner.replace(anchors.into_store());
     }
 
     /// The current anchors (snapshot).
     #[must_use]
-    pub fn current(&self) -> TrustAnchors {
-        TrustAnchors {
+    pub fn current(&self) -> TrustStore {
+        TrustStore {
             store: self.inner.snapshot(),
         }
     }
 
     /// Store of the TLS stack.
-    pub(crate) fn shared(&self) -> Arc<SharedTrustStore> {
+    pub(crate) fn shared(&self) -> Arc<CoreSharedTrustStore> {
         Arc::clone(&self.inner)
     }
 }
+
+/// Former name of [`TrustStore`].
+#[deprecated(since = "0.1.0", note = "renamed `TrustStore`")]
+pub type TrustAnchors = TrustStore;
+
+/// Former name of [`SharedTrustStore`].
+#[deprecated(since = "0.1.0", note = "renamed `SharedTrustStore`")]
+pub type SharedTrustAnchors = SharedTrustStore;
 
 /// A certificate chain and its private key.
 ///
@@ -359,6 +439,8 @@ impl SharedTrustAnchors {
 pub struct Identity {
     /// Chain and signing key, as the TLS stack uses them.
     pub(crate) certified: Arc<CertifiedKey>,
+    /// The same private key, for signatures and encrypted exports.
+    key: KeyPair,
 }
 
 impl core::fmt::Debug for Identity {
@@ -481,10 +563,11 @@ impl Identity {
 
     /// Identity of `key` alone (raw public key).
     fn key_only(key: PrivateKey) -> Result<Self> {
-        let signer = LocalSigningKey::new(key).facade()?;
-        let certified = CertifiedKey::raw_public_key(Arc::new(signer)).facade()?;
+        let (pair, signer) = signing_parts(key)?;
+        let certified = CertifiedKey::raw_public_key(signer).facade()?;
         Ok(Self {
             certified: Arc::new(certified),
+            key: pair,
         })
     }
 
@@ -514,6 +597,7 @@ impl Identity {
             .map_err(|e| Error::tls(e).into_config())?;
         Ok(Self {
             certified: Arc::new(certified),
+            key: self.key,
         })
     }
 
@@ -531,11 +615,128 @@ impl Identity {
         if chain.is_empty() {
             return Err(Error::invalid("empty certificate chain"));
         }
-        let signer = LocalSigningKey::new(key).facade()?;
-        let certified = CertifiedKey::new(chain, Arc::new(signer)).facade()?;
+        let (pair, signer) = signing_parts(key)?;
+        let certified = CertifiedKey::new(chain, signer).facade()?;
         Ok(Self {
             certified: Arc::new(certified),
+            key: pair,
         })
+    }
+
+    /// Identity from DER certificates (end entity first) and a key pair
+    /// (for example a key generated with [`KeyPair::generate`] and
+    /// certified since).
+    ///
+    /// # Errors
+    ///
+    /// Empty chain, invalid certificate, key not matching the end-entity
+    /// certificate or without a TLS signature scheme.
+    pub fn from_key_pair(chain: &[Certificate], key: &KeyPair) -> Result<Self> {
+        Self::assemble(
+            chain.iter().map(|c| c.der().to_vec()).collect(),
+            duplicate(key.core())?,
+        )
+    }
+
+    /// Identity from a PKCS#12 file (DER) protected by `password`: one
+    /// private key, its certificate and the other certificates of the file
+    /// as the chain (file order). Only modern PKCS#12 is read (PBES2 with
+    /// AES, PBMAC1 or HMAC-SHA-2 integrity); a file without integrity
+    /// protection is refused.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Decryption`](crate::ErrorKind::Decryption) for a wrong
+    /// password or a tampered file;
+    /// [`ErrorKind::Prohibited`](crate::ErrorKind::Prohibited) for legacy
+    /// protection (3DES, RC2, SHA-1 MAC…);
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for a
+    /// malformed file, a file without exactly one private key, or without
+    /// the key's certificate.
+    pub fn from_pkcs12(der: &[u8], password: &[u8]) -> Result<Self> {
+        let p12 = formats_store::pkcs12::parse(der, password, &Default::default()).facade()?;
+        let mut keys = p12.keys.into_iter();
+        let (Some(entry), None) = (keys.next(), keys.next()) else {
+            return Err(Error::invalid(
+                "the PKCS#12 file must hold exactly one private key",
+            ));
+        };
+        let spki = entry.key.public_key().to_der().facade()?;
+        let is_end_entity =
+            |der: &[u8]| pki_x509::Certificate::parse(der).is_ok_and(|c| c.spki == spki.as_slice());
+        let (end_entity, others): (Vec<_>, Vec<_>) = p12
+            .certs
+            .into_iter()
+            .map(|c| c.der)
+            .partition(|der| is_end_entity(der));
+        let mut chain = end_entity;
+        if chain.is_empty() {
+            return Err(Error::invalid(
+                "no certificate of the PKCS#12 file matches its key",
+            ));
+        }
+        chain.truncate(1);
+        chain.extend(others);
+        Self::assemble(chain, entry.key)
+    }
+
+    /// The private key as an `ENCRYPTED PRIVATE KEY` PEM (PBES2, as
+    /// [`KeyPair::to_encrypted_pkcs8_pem`]); the chain is available from
+    /// [`Self::certificates`].
+    ///
+    /// # Errors
+    ///
+    /// As [`KeyPair::to_encrypted_pkcs8_pem`].
+    pub fn to_encrypted_pkcs8_pem(&self, password: &[u8]) -> Result<String> {
+        self.key.to_encrypted_pkcs8_pem(password)
+    }
+
+    /// The identity as a PKCS#12 file (DER) protected by `password`: key
+    /// and certificates encrypted with PBES2 (PBKDF2-HMAC-SHA-256, 600,000
+    /// iterations, AES-256-CBC), PBMAC1 integrity (RFC 9579), the key and
+    /// its certificate linked by `localKeyID`.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for an
+    /// empty password or an identity without certificate (raw public key);
+    /// [`ErrorKind::Crypto`](crate::ErrorKind::Crypto) if the random
+    /// generator is unavailable.
+    pub fn to_pkcs12(&self, password: &[u8]) -> Result<Vec<u8>> {
+        self.pkcs12_with(
+            password,
+            &formats_store::pkcs12::ExportParams::recommended(),
+        )
+    }
+
+    /// PKCS#12 with `params`.
+    pub(crate) fn pkcs12_with(
+        &self,
+        password: &[u8],
+        params: &formats_store::pkcs12::ExportParams,
+    ) -> Result<Vec<u8>> {
+        check_export_password(password)?;
+        let chain = self.certified.chain();
+        let Some((end_entity, rest)) = chain.split_first() else {
+            return Err(Error::invalid("the identity has no certificate"));
+        };
+        let rest: Vec<&[u8]> = rest.iter().map(Vec::as_slice).collect();
+        let p12 = formats_store::pkcs12::export(
+            Some(self.key.core()),
+            Some(end_entity),
+            &rest,
+            None,
+            password,
+            params,
+        )
+        .facade()?;
+        // The file is encrypted: it is no longer a secret.
+        Ok(p12.expose_secret().to_vec())
+    }
+
+    /// The private key (signatures).
+    pub(crate) fn key_pair(&self) -> &KeyPair {
+        &self.key
     }
 
     /// The certificate chain, end entity first.
@@ -605,6 +806,21 @@ impl RawPublicKey {
     pub fn to_pem(&self) -> Result<String> {
         PublicKey::from_der(&self.der).facade()?.to_pem().facade()
     }
+}
+
+/// Splits `key` into the façade's key pair and the TLS stack's signing
+/// key, each holding its own copy of the private key (both wiped on
+/// release; the copy goes through protected memory only).
+fn signing_parts(key: PrivateKey) -> Result<(KeyPair, Arc<LocalSigningKey>)> {
+    let copy = duplicate(&key)?;
+    let signer = LocalSigningKey::new(key).facade()?;
+    Ok((KeyPair::from_core(copy)?, Arc::new(signer)))
+}
+
+/// Copy of `key` through its PKCS#8 encoding (protected memory).
+fn duplicate(key: &PrivateKey) -> Result<PrivateKey> {
+    let der = key.to_der().facade()?;
+    PrivateKey::from_der(der.expose_secret()).facade()
 }
 
 /// DER certificates of a PEM chain.

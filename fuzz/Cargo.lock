@@ -115,6 +115,7 @@ dependencies = [
  "crypto-core",
  "formats-store",
  "libfuzzer-sys",
+ "opentls",
  "opentls-ffi",
  "pki-x509",
  "tls-proto",

@@ -15,7 +15,7 @@
 //! Validation: this module's tests; `tests/pki_validation.rs`.
 
 use crate::error::{Error, Facade, Result};
-use crate::pki::{Certificate, TrustAnchors};
+use crate::pki::{Certificate, TrustStore};
 use crate::verify::{VerifiedChain, check_host, verify_path};
 use pki_x509::general_name::GeneralName;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -113,10 +113,10 @@ impl CertificateChain {
     /// last.
     ///
     /// ```no_run
-    /// use opentls::{CertificateChain, Purpose, TrustAnchors};
+    /// use opentls::{CertificateChain, Purpose, TrustStore};
     ///
     /// fn check(chain_pem: &[u8], ca_pem: &[u8]) -> opentls::Result<()> {
-    ///     let anchors = TrustAnchors::from_pem(ca_pem)?;
+    ///     let anchors = TrustStore::from_pem(ca_pem)?;
     ///     let chain = CertificateChain::from_pem(chain_pem)?;
     ///     let path = chain.verify(&anchors, &Purpose::server("example.org"), None)?;
     ///     println!("anchored at {:?}", path.anchor().map(|c| c.subject()));
@@ -132,7 +132,7 @@ impl CertificateChain {
     /// for an empty server name or a time outside the representable range.
     pub fn verify(
         &self,
-        anchors: &TrustAnchors,
+        anchors: &TrustStore,
         purpose: &Purpose,
         time: Option<SystemTime>,
     ) -> Result<VerifiedChain> {

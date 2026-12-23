@@ -1,0 +1,143 @@
+# Specification — OpenTLS envelope (format version 1)
+
+The OpenTLS envelope is the binary format of the high-level `opentls` API
+for data at rest (`decisions.md` §1.34, `opentls-api.md` §6.2): sealed data,
+detached signatures, password hashes and password-protected sealing keys.
+It is self-describing (the algorithm travels with the data), compact, and
+strict: one byte string has exactly one meaning, anything unknown is
+refused. It is new to OpenTLS and has no external equivalent; it is
+versioned from 1.
+
+Implementation: `crates/opentls/src/envelope.rs` (codec only: framing and
+bounds, no cryptography), used by `sign.rs` (signatures) and `seal.rs`
+(sealing, password hashing, password-derived keys). The codec lives in the
+`opentls` façade and not in `formats-store` because the format belongs to
+the façade's stable contract only: no core crate, CLI command or C ABI
+function of `compat-openssl` reads it, and it carries no ASN.1.
+
+## 1. Layout
+
+All integers are unsigned, big-endian.
+
+```text
+envelope  = header field*
+header    = magic version kind algorithm
+magic     = 4 bytes  "OTLS" (0x4F 0x54 0x4C 0x53)
+version   = 1 byte   0x01
+kind      = 1 byte   (§2)
+algorithm = 2 bytes  (§3)
+field     = length value
+length    = 4 bytes  number of bytes of value
+value     = length bytes
+```
+
+The number of fields, their order and their sizes are fixed by the kind
+(§2). Fixed-size fields still carry their length, which must equal the
+fixed size.
+
+## 2. Kinds and fields
+
+| Kind | Code | Fields, in order (size in bytes) |
+| :--- | :--- | :--- |
+| sealed data | `0x01` | key id (8), nonce (12), ciphertext and tag (16 to 2³⁰ + 16) |
+| signature | `0x02` | signature (bounds of the algorithm, §3) |
+| password hash | `0x03` | Argon2id parameters (12), salt (16 to 64), hash (32) |
+| protected key | `0x04` | Argon2id parameters (12), salt (16 to 64), key id (8), nonce (12), wrapped key and tag (48) |
+
+Argon2id parameters (12 bytes): memory in KiB (u32), passes (u32), lanes
+(u32). Accepted on reading and writing: memory 19,456 to 1,048,576 KiB
+(19 MiB to 1 GiB) and at least 8 × lanes, passes 2 to 16, lanes 1 to 16.
+The lower bounds are the OWASP minimum for Argon2id (19 MiB, 2 passes): an
+envelope with weaker parameters is refused, not verified. The upper bounds
+stop an untrusted envelope from exhausting the host. Argon2 version 0x13,
+no secret, no associated data, 32-byte output.
+
+Maximum size of an envelope: 2³⁰ + 64 bytes (sealed data of 1 GiB).
+
+## 3. Algorithm registry
+
+| Code | Kind | Algorithm | Field bounds |
+| :--- | :--- | :--- | :--- |
+| `0x0001` | sealed data | AES-256-GCM-SIV (RFC 8452) | as §2 |
+| `0x0101` | signature | ECDSA P-256 with SHA-256, DER `Ecdsa-Sig-Value`, RFC 6979 nonces | 8 to 72 |
+| `0x0102` | signature | ECDSA P-384 with SHA-384, idem | 8 to 104 |
+| `0x0103` | signature | Ed25519 (pure) | 64 |
+| `0x0104` | signature | Ed448 (pure, empty context) | 114 |
+| `0x0105` | signature | ML-DSA-44 (pure, empty context, hedged) | 2420 |
+| `0x0106` | signature | ML-DSA-65 (idem) | 3309 |
+| `0x0107` | signature | ML-DSA-87 (idem) | 4627 |
+| `0x0108` | signature | RSASSA-PSS, SHA-256, MGF1-SHA-256, 32-byte salt (key ≥ 2048 bits) | 256 to 1024 |
+| `0x0201` | password hash | Argon2id (RFC 9106) | as §2 |
+| `0x0301` | protected key | Argon2id, then AES-256-GCM-SIV | as §2 |
+
+A code is valid only with its kind. New algorithms receive new codes;
+a code is never reused nor redefined.
+
+## 4. Parsing rules
+
+A reader refuses (`ErrorKind::InvalidInput`), before any cryptographic
+operation:
+
+- a total size above the maximum (§2), or a truncated header or field;
+- a wrong magic;
+- a version other than 1 (no fallback: a future version is refused by a
+  version-1 reader);
+- an unknown kind, an unknown algorithm, or an algorithm of another kind;
+- a field count other than the kind's, a length outside the field's bounds,
+  invalid Argon2id parameters;
+- trailing bytes after the last field.
+
+Writers produce exactly this form, so encoding a parsed envelope gives back
+the same bytes.
+
+## 5. Cryptographic bindings
+
+- **Key id**: the first 8 bytes of HMAC-SHA-256 keyed with the 32-byte
+  sealing key, over the ASCII text `OpenTLS sealing key id v1`. It is public;
+  it lets a program pick the right key among several (rotation) and lets
+  `open` refuse an envelope sealed under another key before decryption.
+- **Sealed data**: AES-256-GCM-SIV with a random 12-byte nonce. The AEAD
+  associated data is the envelope's first 36 bytes (header, key id field,
+  nonce field: everything before the ciphertext field) followed by the
+  application's associated data. A wrong key, wrong associated data or any
+  change is `ErrorKind::Decryption`. Plaintext at most 2³⁰ bytes.
+- **Signature**: the signed message is the application's data as is (no
+  envelope prefix). The verifier takes the algorithm from its key; an
+  envelope naming another algorithm is refused (`ErrorKind::InvalidInput`)
+  without verification. A wrong signature is `ErrorKind::InvalidInput`.
+- **Password hash**: Argon2id of the password with a random 16-byte salt;
+  verification recomputes it and compares in constant time. A wrong
+  password is `ErrorKind::Decryption`.
+- **Protected key**: a 32-byte wrapping key is derived by Argon2id from the
+  password and a random 16-byte salt, then seals the 32-byte sealing key
+  with AES-256-GCM-SIV (random nonce). The associated data is everything
+  before the wrapped-key field. After decryption the key id is recomputed
+  and must match the envelope's (`ErrorKind::Decryption` otherwise).
+
+## 6. Argon2id parameters per use
+
+| Use | Memory | Passes | Lanes |
+| :--- | :--- | :--- | :--- |
+| `PasswordHash::new` | 64 MiB (65,536 KiB) | 3 | 4 |
+| `SealingKey::to_protected` | 64 MiB | 3 | 4 |
+| `PasswordKdf` `Standard`, `PostQuantumHybrid` | 64 MiB | 3 | 4 |
+| `PasswordKdf` `SovereignPqc` | 128 MiB (131,072 KiB) | 4 | 4 |
+
+64 MiB, 3 passes, 4 lanes is the second recommended setting of RFC 9106
+§4. Lanes are computed sequentially (no thread is started). `PasswordKdf`
+takes a caller salt of 16 to 1024 bytes and stores no parameters: the
+caller keeps the profile and the salt.
+
+## 7. Validation
+
+Known-answer vectors, in the unit tests of `crates/opentls/src`:
+`seal.rs` (a sealed envelope with a fixed key, nonce and AAD,
+cross-checked with an independent AES-GCM-SIV and HMAC implementation; a
+password hash with a fixed salt and the minimum parameters), `sign.rs`
+(ECDSA P-256 with RFC 6979 §A.2.5 and Ed25519 with RFC 8032 §7.1 test 1,
+inside version-1 signature envelopes), `envelope.rs` (layout and each
+refusal of §4: magic, version, kind, algorithm, kind / algorithm mismatch,
+length, Argon2id parameters, salt, truncation, trailing bytes). Fuzz target
+`opentls-envelope` (`fuzz/fuzz_targets/opentls_envelope.rs`, seeds from
+`gen-seeds`): parsing never panics, every accepted input re-encodes to
+itself, and the typed readers agree with the generic parser on the kind.
