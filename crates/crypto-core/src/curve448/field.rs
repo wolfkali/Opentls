@@ -10,8 +10,13 @@
 //! ≤ 2⁵⁶ + 2⁴, bounds checked in tests); full reduction only happens on
 //! encoding.
 //!
+//! Inversion and inverse square root by fixed addition chains (451 – 453
+//! squares, 12 – 13 products, input-independent sequence).
+//!
 //! Validation: test `golden_karatsuba_matches_schoolbook` (schoolbook
-//! reference, limbs at the bounds); vectors in `tests/curve448.rs`.
+//! reference, limbs at the bounds),
+//! `addition_chains_match_square_and_multiply`; vectors in
+//! `tests/curve448.rs`.
 
 /// Element: 8 limbs of 56 bits (not necessarily reduced).
 #[derive(Clone, Copy, Default)]
@@ -244,77 +249,45 @@ impl Fe {
         Self(Self::carry(r))
     }
 
-    /// `a^e`, public exponent (64-bit little-endian words); the sequence of
-    /// operations depends only on `e`. 5-bit sliding window: ~448 squares and
-    /// ~80 products, versus ~890 operations in binary for these almost all-ones
-    /// exponents.
-    fn pow(&self, e: &[u64; 7]) -> Self {
-        let bit = |i: usize| (e.get(i / 64).copied().unwrap_or(0) >> (i % 64)) & 1;
-        let a2 = self.sqr();
-        let mut tbl = [*self; 16];
-        for i in 1..16 {
-            let next = tbl.get(i - 1).map(|t| t.mul(&a2));
-            if let (Some(v), Some(t)) = (next, tbl.get_mut(i)) {
-                *t = v;
-            }
+    /// `a^(2^n)` (`n` squarings).
+    #[inline(always)]
+    fn sqr_n(&self, n: u32) -> Self {
+        let mut r = *self;
+        for _ in 0..n {
+            r = r.sqr();
         }
-        let mut acc = Self::ONE;
-        let mut i = 448;
-        while i > 0 {
-            let top = i - 1;
-            if bit(top) == 0 {
-                acc = acc.sqr();
-                i -= 1;
-                continue;
-            }
-            let mut j = top.saturating_sub(4);
-            while bit(j) == 0 {
-                j += 1;
-            }
-            let mut val = 0usize;
-            for k in (j..=top).rev() {
-                acc = acc.sqr();
-                val = (val << 1) | bit(k) as usize;
-            }
-            if let Some(t) = tbl.get(val >> 1) {
-                acc = acc.mul(t);
-            }
-            i = j;
-        }
-        for t in &mut tbl {
-            crate::sys::zeroize(&mut t.0);
-        }
-        acc
+        r
     }
 
-    /// Inverse `a^(p − 2)` (0 ↦ 0).
+    /// `a^((p − 3)/4) = a^(2⁴⁴⁶ − 2²²² − 1)` by a fixed addition chain
+    /// (451 squares, 12 products, the same sequence for every input; OpenSSL
+    /// `gf_isr` uses a chain of the same shape). With `xₖ = a^(2ᵏ − 1)`:
+    /// `x₂₂₃ = x₂₂₂²·a`, then `x₂₂₃^(2²²³)·x₂₂₂ = a^((2²²³ − 1)·2²²³ + 2²²² − 1)`.
+    fn pow_p34_chain(&self) -> Self {
+        let x1 = *self;
+        let x2 = x1.sqr().mul(&x1);
+        let x3 = x2.sqr().mul(&x1);
+        let x6 = x3.sqr_n(3).mul(&x3);
+        let x12 = x6.sqr_n(6).mul(&x6);
+        let x24 = x12.sqr_n(12).mul(&x12);
+        let x30 = x24.sqr_n(6).mul(&x6);
+        let x48 = x24.sqr_n(24).mul(&x24);
+        let x96 = x48.sqr_n(48).mul(&x48);
+        let x192 = x96.sqr_n(96).mul(&x96);
+        let x222 = x192.sqr_n(30).mul(&x30);
+        let x223 = x222.sqr().mul(&x1);
+        x223.sqr_n(223).mul(&x222)
+    }
+
+    /// Inverse `a^(p − 2)` (0 ↦ 0): `p − 2 = 4·(p − 3)/4 + 1`, so
+    /// `a^(p − 2) = (a^((p − 3)/4))⁴·a` (453 squares, 13 products).
     pub(crate) fn invert(&self) -> Self {
-        // p − 2 = 2⁴⁴⁸ − 2²²⁴ − 3.
-        let e = [
-            0xffff_ffff_ffff_fffd,
-            u64::MAX,
-            u64::MAX,
-            0xffff_fffe_ffff_ffff,
-            u64::MAX,
-            u64::MAX,
-            u64::MAX,
-        ];
-        self.pow(&e)
+        self.pow_p34_chain().sqr_n(2).mul(self)
     }
 
     /// `a^((p − 3)/4)` (inverse square root, RFC 8032 §5.2.3).
     pub(crate) fn pow_p34(&self) -> Self {
-        // (p − 3)/4 = 2⁴⁴⁶ − 2²²² − 1.
-        let e = [
-            u64::MAX,
-            u64::MAX,
-            u64::MAX,
-            0xffff_ffff_bfff_ffff,
-            u64::MAX,
-            u64::MAX,
-            0x3fff_ffff_ffff_ffff,
-        ];
-        self.pow(&e)
+        self.pow_p34_chain()
     }
 
     /// "Reduced value is zero" mask (constant time).
@@ -419,6 +392,62 @@ mod tests {
         }
         let a = Fe([123_456_789, 7, 0, 0, 5, 0, 0, 9]);
         assert_eq!(a.mul(&a.invert()).to_bytes(), Fe::ONE.to_bytes());
+    }
+
+    /// Square-and-multiply reference `a^e` (public exponent, little-endian
+    /// words).
+    fn pow_reference(a: &Fe, e: &[u64; 7]) -> Fe {
+        let mut acc = Fe::ONE;
+        for i in (0..448).rev() {
+            acc = acc.sqr();
+            if (e[i / 64] >> (i % 64)) & 1 == 1 {
+                acc = acc.mul(a);
+            }
+        }
+        acc
+    }
+
+    /// The addition chains of `invert` and `pow_p34` agree with
+    /// square-and-multiply on the exponents `p − 2` and `(p − 3)/4`
+    /// (zero, one, `p − 1`, unreduced limbs, random values).
+    #[test]
+    fn addition_chains_match_square_and_multiply() {
+        const P_MINUS_2: [u64; 7] = [
+            0xffff_ffff_ffff_fffd,
+            u64::MAX,
+            u64::MAX,
+            0xffff_fffe_ffff_ffff,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+        ];
+        const P34: [u64; 7] = [
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            0xffff_ffff_bfff_ffff,
+            u64::MAX,
+            u64::MAX,
+            0x3fff_ffff_ffff_ffff,
+        ];
+        let mut st = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            st
+        };
+        let mut inputs = vec![Fe::ZERO, Fe::ONE, Fe::ONE.neg(), Fe([MASK + 16; 8])];
+        for _ in 0..40 {
+            inputs.push(Fe(core::array::from_fn(|_| next() & MASK)));
+        }
+        for a in &inputs {
+            assert_eq!(
+                a.invert().to_bytes(),
+                pow_reference(a, &P_MINUS_2).to_bytes()
+            );
+            assert_eq!(a.pow_p34().to_bytes(), pow_reference(a, &P34).to_bytes());
+        }
     }
 }
 
