@@ -1488,6 +1488,54 @@ mod tests {
         );
     }
 
+    /// SHA-1 in the C ABI (decisions.md §1.29): the plain digest grants the
+    /// traced exception `Sha1CAbiDigest`; HMAC and PBKDF2 over SHA-1 are
+    /// refused and grant nothing (`docs/specs/exceptions.md`).
+    #[test]
+    fn sha1_exception_is_granted_only_for_plain_digests() {
+        use crypto_core::policy::exception::{Exception, thread_snapshot};
+        err::clear();
+        let before = thread_snapshot();
+        assert_eq!(
+            hex_digest(EVP_sha1(), b"abc"),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        let after = thread_snapshot();
+        for (i, e) in Exception::ALL.iter().enumerate() {
+            let want = u64::from(*e == Exception::Sha1CAbiDigest);
+            assert_eq!(after[i].1 - before[i].1, want, "{e}");
+        }
+        let mut out = [0u8; 32];
+        let mut n: c_uint = 0;
+        let r = unsafe {
+            crate::hmac::HMAC(
+                EVP_sha1(),
+                b"k".as_ptr().cast(),
+                1,
+                b"m".as_ptr(),
+                1,
+                out.as_mut_ptr(),
+                &mut n,
+            )
+        };
+        assert!(r.is_null());
+        let r = unsafe {
+            crate::kdf::PKCS5_PBKDF2_HMAC(
+                c"pw".as_ptr(),
+                2,
+                b"salt".as_ptr(),
+                4,
+                1,
+                EVP_sha1(),
+                32,
+                out.as_mut_ptr(),
+            )
+        };
+        assert_eq!(r, 0);
+        assert_eq!(thread_snapshot(), after, "refused uses grant nothing");
+        err::clear();
+    }
+
     #[test]
     fn prohibited_constructors_are_unusable_with_reason() {
         err::clear();

@@ -210,7 +210,7 @@ Each line points to tests that exist in the repository. RFC numbers ≥ 9500 wer
 
 | Standard | Status |
 | :--- | :--- |
-| MD2/MD4/MD5, SHA-1 for security, RIPEMD-160, DES/3DES, RC2, RC4, Blowfish, IDEA, CAST5, ECB, unauthenticated CBC/CTR/CFB/OFB | **Forbidden** (`CLAUDE.md` §0.2). SHA-1 survives only as an identifier and as a plain C ABI digest (decisions.md §1.11, §1.29) |
+| MD2/MD4/MD5, SHA-1 for security, RIPEMD-160, DES/3DES, RC2, RC4, Blowfish, IDEA, CAST5, ECB, unauthenticated CBC/CTR/CFB/OFB | **Forbidden** (`CLAUDE.md` §0.2). SHA-1 survives only as an identifier and as a plain C ABI digest (decisions.md §1.11, §1.29); every bounded exception is listed and traced in [`docs/specs/exceptions.md`](docs/specs/exceptions.md) |
 | SSLv2/3, TLS 1.0/1.1 (RFC 8996), DTLS 1.0, TLS 1.2 outside the hardened profile, renegotiation | **Forbidden**, fail-closed |
 | RSAES-PKCS1-v1_5 encryption, RSA < 2048, multi-prime RSA, explicit or binary curves, PBES1, `EVP_BytesToKey`, legacy PEM encryption, BER | **Forbidden** |
 | CCM, OCB, GMAC, public CMAC, KMAC / cSHAKE (SP 800-185), SipHash, SHA-224 family, SHA3-224, BLAKE2 as a digest, scrypt, SM2/3/4, Camellia, ARIA, SEED, P-224, P-521, secp256k1, Brainpool, DSA, finite-field DH, Ed25519ctx/ph, Ed448ph, CMS / PKCS#7, JOSE / JWT / JWK, OpenSSH formats, SPKAC | **Removed** from the project (decisions.md §1.12) |
@@ -256,6 +256,7 @@ Everything runs from the repository root. Durations were measured on the machine
 | `cargo test --workspace` | unit and integration tests of every crate (698 tests), including the differential oracles | `openssl` 4.0, Python `cryptography`, Go (missing oracles are skipped) | 7 min |
 | `cargo test --workspace --release` | same, in release | same | ~10 min |
 | `cargo test -p opentls` | native Rust API: loopback client ↔ server (I/O-free, TCP, async), failures by category, resumption, 0-RTT, ECH, interop with `openssl s_server` / `s_client`; `cargo run -p opentls --example server` / `--example client` run against each other | `openssl` 4.0 for interop (skipped otherwise) | ~5 s |
+| `cargo test -p crypto-core --test wycheproof --test acvp` and `cargo test -p formats-store --test wycheproof` | vendored Project Wycheproof vectors (AEADs, AES-KW/KWP, HKDF, HMAC, ECDH, X25519/X448, EdDSA, RSA, ECDSA DER, ML-KEM, ML-DSA) and NIST ACVP samples (SHA-2/3, SHAKE, HMAC, HKDF, AES-GCM/-SIV); refused parameters asserted as refused | — | ~10 s (release) |
 | `scripts/verify-math.sh` | mathematical proofs, including the full-domain ones (2³² and 3 × 2³²) ignored by default | — | 21 s + build |
 | `scripts/ct-audit.sh [section]` | constant-time audit (dudect): harness controls, internal ML-KEM / ML-DSA / RSA-OAEP probes, 25 API sections | quiet machine (load < 1.5) | 35 s + build |
 | `python3 -I scripts/bench_vs_openssl.py [filter]` | performance against `openssl speed` | `openssl` 4.0 | ~4 min |

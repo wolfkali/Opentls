@@ -1033,6 +1033,13 @@ fn verify_with(
         return Err(fail);
     }
     let big_r = Ge::decode(&r, c).ok_or(fail)?;
+    // `R` must be the canonical encoding of its point: `decode` accepts
+    // `x = 0` with the sign bit set (OpenSSL's rule for public keys), which
+    // RFC 8032 §5.2.3 step 4 refuses and which OpenSSL's verification never
+    // matches, since it compares encodings (Wycheproof ed448 tcId 87).
+    if big_r.x.is_zero() != 0 && r[56] != 0 {
+        return Err(fail);
+    }
     let h = hash_dom4(variant, &[&r, pk, msg]).map_err(|_| fail)?;
     let k = sc_reduce(c, &h);
     // Public data: variable time allowed. Twisted curve (Straus), otherwise

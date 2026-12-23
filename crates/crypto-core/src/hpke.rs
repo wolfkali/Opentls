@@ -500,6 +500,8 @@ pub fn setup_base_sender(
     info: &[u8],
 ) -> Result<(Vec<u8>, Context), Error> {
     crate::selftest::gate(crate::selftest::Family::Hpke)?;
+    // Bounded HPKE exception, ECH only (decisions.md §1.20).
+    crate::policy::exception::grant(crate::policy::exception::Exception::HpkeForEch);
     let eph = PrivateKey::generate(suite.kem)?;
     setup_base_sender_with(suite, &eph, pk_r, info)
 }
@@ -534,6 +536,7 @@ pub fn setup_base_receiver(
     info: &[u8],
 ) -> Result<Context, Error> {
     crate::selftest::gate(crate::selftest::Family::Hpke)?;
+    crate::policy::exception::grant(crate::policy::exception::Exception::HpkeForEch);
     if sk_r.kem() != suite.kem {
         return Err(Error::InvalidParameter);
     }

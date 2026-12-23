@@ -209,6 +209,29 @@ fn version_selection() {
     assert!(rc.is_err());
 }
 
+/// The hardened TLS 1.2 exception (decisions.md §1.18) is traced by the
+/// registry `crypto_core::policy::exception` only when TLS 1.2 is actually
+/// negotiated: once per side, never for TLS 1.3 nor for a refused 1.2.
+#[test]
+fn tls12_exception_is_traced_only_when_negotiated() {
+    use crypto_core::policy::exception::{Exception, thread_count};
+    let e = Exception::Tls12Hardened;
+    let before = thread_count(e);
+    let (_, _, rc, rs) = connect(client_config(&BOTH), server_config(Kind::P256, &BOTH));
+    rc.unwrap();
+    rs.unwrap();
+    assert_eq!(thread_count(e), before, "TLS 1.3 must not grant it");
+    let default_client = ClientConfig::new(Arc::new(WebPkiVerifier::new(ca().store())));
+    let (_, _, rc, _) = connect(default_client, server_config(Kind::P256, &ONLY12));
+    assert!(rc.is_err());
+    assert_eq!(thread_count(e), before, "refused TLS 1.2 must not grant it");
+    let (c, _, rc, rs) = connect(client_config(&ONLY12), server_config(Kind::P256, &ONLY12));
+    rc.unwrap();
+    rs.unwrap();
+    assert_eq!(c.protocol_version(), Some(ProtocolVersion::Tls12));
+    assert_eq!(thread_count(e), before + 2, "one grant per side");
+}
+
 /// First (plaintext) record of `bytes`: message body.
 fn first_handshake(bytes: &[u8]) -> Vec<u8> {
     let (h, n) = split_record(bytes, 1 << 15).unwrap().unwrap();

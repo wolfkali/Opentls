@@ -94,6 +94,8 @@ fn v5_keys(k: &[u8], n: &[u8; V5_NONCE_LEN]) -> Result<V5Keys, Error> {
 /// In-place AES-256-CTR: first key-stream block = `AES(Ek, n2)`, counter
 /// incremented as a 128-bit big-endian integer (modulo 2^128).
 fn ctr(ek: &[u8], n2: [u8; 16], buf: &mut [u8]) -> Result<(), Error> {
+    // Bounded AES-256-CTR exception (decisions.md §1.24).
+    crate::policy::exception::grant(crate::policy::exception::Exception::AesCtrInPasetoV5);
     let aes = Aes::new(ek)?;
     let mut counter = u128::from_be_bytes(n2);
     for chunk in buf.chunks_mut(16) {

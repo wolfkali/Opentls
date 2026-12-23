@@ -1,0 +1,9 @@
+Project Wycheproof test vectors, copied unmodified from
+https://github.com/C2SP/wycheproof (directory testvectors_v1),
+commit cb2308fa39a7451e03405ef4796d62dc9924d82d (2026-12-14).
+Licensed under the Apache License, Version 2.0 (see LICENSE in this
+directory). Copyright the Project Wycheproof authors.
+
+Used by crates/crypto-core/tests/wycheproof.rs and
+crates/formats-store/tests/wycheproof.rs. To refresh, download the same
+file names from a newer commit and update the commit above.

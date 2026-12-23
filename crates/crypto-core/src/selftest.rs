@@ -231,6 +231,12 @@ pub(crate) fn gate(family: Family) -> Result<(), Error> {
     run(family)
 }
 
+/// `true` while a KAT runs on the calling thread (its use of restricted
+/// constructions is not traced by [`crate::policy::exception`]).
+pub(crate) fn in_kat() -> bool {
+    IN_KAT.try_with(Cell::get).unwrap_or(false)
+}
+
 /// PCT result: on failure, error state.
 ///
 /// # Errors
