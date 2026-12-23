@@ -22,7 +22,12 @@
 //! - [`chain`], chain verification, certificate requests, CRL, OCSP,
 //!   revocation;
 //! - [`dtls`], I/O-free DTLS connections;
-//! - [`quic`], TLS for an external QUIC stack.
+//! - [`quic`], TLS for an external QUIC stack;
+//! - [`session`], resumable sessions (`otls_session`) and resumption;
+//! - [`settings`], DTLS and early data configuration settings;
+//! - [`extras`], exporters, key updates, DTLS server bound to a peer
+//!   address, QUIC transport parameters responder, verified chain end
+//!   entity and anchor.
 //!
 //! ## `unsafe`
 //!
@@ -47,10 +52,13 @@ pub mod config;
 pub mod conn;
 pub mod dtls;
 pub mod error;
+pub mod extras;
 pub mod ffi;
 pub mod info;
 pub mod keys;
 pub mod pki;
 pub mod quic;
 pub mod seal;
+pub mod session;
+pub mod settings;
 pub mod stream;

@@ -1266,3 +1266,30 @@ fn quic_transport_parameters_responder() {
         ErrorKind::InvalidInput
     );
 }
+
+/// A server bound to its peer's address with small datagrams on both
+/// sides (fragmented ClientHello) completes the handshake.
+#[test]
+fn dtls_for_peer_with_small_datagrams() {
+    let ca = Ca::new("DTLS CA");
+    let cc = ClientConfig::builder()
+        .trust_anchors(ca.anchors())
+        .alpn_protocols(["coap"])
+        .dtls_max_datagram_size(600)
+        .build()
+        .unwrap();
+    let sc = ServerConfig::builder(ca.server())
+        .alpn_protocols(["coap"])
+        .dtls_max_datagram_size(600)
+        .build()
+        .unwrap();
+    let now = Instant::now();
+    let c = DtlsClientConnection::new(&cc, HOST, now).unwrap();
+    let mut s = DtlsServerConnection::for_peer(&sc, "[2001:db8::1]:5684".parse().unwrap());
+    s.read_datagram(now, b"garbage").unwrap();
+    let mut net = Net::new(c, s, now);
+    // With fragmented flights the core may need a retransmission timer
+    // to finish (run fires them).
+    net.run(10);
+    assert!(net.established(), "{:?} {:?}", net.ec, net.es);
+}
