@@ -49,6 +49,7 @@ use crate::ticket::ServerSessionState;
 use crate::tls12::{
     Transcript12, check_verify_data, ems_required, master_secret, record_ciphers, verify_data,
 };
+use crypto_core::policy::exception::{self, Exception};
 use crypto_core::secret::SecretBytes;
 use std::sync::Arc;
 
@@ -172,6 +173,8 @@ impl ServerConnection {
         ch: &ClientHello<'_>,
         msg: &[u8],
     ) -> Result<State12, Error> {
+        // Hardened TLS 1.2 / DTLS 1.2, explicitly allowed (decisions.md §1.18).
+        exception::grant(Exception::Tls12Hardened);
         let cfg = Arc::clone(&self.config);
         let e = &ch.extensions;
         match e.get(typ::EXTENDED_MASTER_SECRET) {

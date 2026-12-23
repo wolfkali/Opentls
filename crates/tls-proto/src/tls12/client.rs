@@ -47,6 +47,7 @@ use crate::ticket::{DEFAULT_LIFETIME, StoredSession};
 use crate::tls12::{
     Transcript12, check_verify_data, ems_required, master_secret, record_ciphers, verify_data,
 };
+use crypto_core::policy::exception::{self, Exception};
 use crypto_core::secret::SecretBytes;
 use std::sync::Arc;
 
@@ -189,6 +190,8 @@ impl ClientConnection {
         if sh.legacy_version != wire {
             return Err(version_refused("SSL, TLS 1.0 and TLS 1.1"));
         }
+        // Hardened TLS 1.2 / DTLS 1.2, explicitly allowed (decisions.md §1.18).
+        exception::grant(Exception::Tls12Hardened);
         if w.retry_suite.is_some() {
             return Err(Error::illegal("TLS 1.2 after a HelloRetryRequest"));
         }

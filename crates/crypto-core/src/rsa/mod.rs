@@ -48,6 +48,7 @@ use crate::bigint::{
     random_prime, resized, sub_assign, to_be_bytes,
 };
 use crate::digest::DigestAlgorithm;
+use crate::policy::exception::{self, Exception};
 use crate::secret::{KeyLimbs, SecretBuf, SecretBytes, SecretLimbs};
 use crate::sys::zeroize;
 
@@ -196,6 +197,18 @@ impl RsaPublicKey {
         digest: &[u8],
         signature: &[u8],
     ) -> Result<(), Error> {
+        exception::grant(pkcs1v15_exception(alg));
+        self.verify_pkcs1v15_untraced(alg, digest, signature)
+    }
+
+    /// [`Self::verify_pkcs1v15`] without the exception trace (pairwise
+    /// consistency test).
+    fn verify_pkcs1v15_untraced(
+        &self,
+        alg: Option<DigestAlgorithm>,
+        digest: &[u8],
+        signature: &[u8],
+    ) -> Result<(), Error> {
         let k = self.size();
         if signature.len() != k {
             return Err(Error::VerificationFailed);
@@ -219,6 +232,7 @@ impl RsaPublicKey {
     ///
     /// [`Error::VerificationFailed`] if the encoding is invalid.
     pub fn verify_recover_pkcs1v15(&self, signature: &[u8]) -> Result<Vec<u8>, Error> {
+        exception::grant(Exception::RsaPkcs1v15WithoutDigest);
         let mut em = SecretBuf::zeroed(self.size());
         self.raw_public(signature, &mut em)
             .map_err(|_| Error::VerificationFailed)?;
@@ -593,6 +607,18 @@ impl RsaPrivateKey {
         digest: &[u8],
         out: &mut [u8],
     ) -> Result<(), Error> {
+        exception::grant(pkcs1v15_exception(alg));
+        self.sign_pkcs1v15_untraced(alg, digest, out)
+    }
+
+    /// [`Self::sign_pkcs1v15`] without the exception trace (pairwise
+    /// consistency test).
+    fn sign_pkcs1v15_untraced(
+        &self,
+        alg: Option<DigestAlgorithm>,
+        digest: &[u8],
+        out: &mut [u8],
+    ) -> Result<(), Error> {
         let mut em = SecretBuf::zeroed(self.public.size());
         padding::emsa_pkcs1_encode(alg, digest, &mut em)?;
         self.raw_private(&em, out)
@@ -713,12 +739,12 @@ impl RsaPrivateKey {
         let mut dg = [0u8; 32];
         crate::digest::hash(DigestAlgorithm::Sha256, crate::selftest::PCT_MSG, &mut dg)?;
         let mut sig = vec![0u8; self.public.size()];
-        let signed = self.sign_pkcs1v15(Some(DigestAlgorithm::Sha256), &dg, &mut sig);
+        let signed = self.sign_pkcs1v15_untraced(Some(DigestAlgorithm::Sha256), &dg, &mut sig);
         crate::selftest::pct(
             signed.is_ok()
                 && self
                     .public
-                    .verify_pkcs1v15(Some(DigestAlgorithm::Sha256), &dg, &sig)
+                    .verify_pkcs1v15_untraced(Some(DigestAlgorithm::Sha256), &dg, &sig)
                     .is_ok(),
         )
     }
@@ -973,6 +999,15 @@ fn inv_e_mod_even(e: &[u64], m: &[u64]) -> Result<SecretLimbs, Error> {
     let mut d = SecretLimbs::from_slice(m);
     sub_assign(&mut d, q.get(..len).unwrap_or(&[]));
     Ok(d)
+}
+
+/// Registry entry for a PKCS#1 v1.5 signature with digest `alg`
+/// (`None`: no `DigestInfo`, C ABI only; decisions.md §1.25).
+const fn pkcs1v15_exception(alg: Option<DigestAlgorithm>) -> Exception {
+    match alg {
+        Some(_) => Exception::RsaPkcs1v15Signature,
+        None => Exception::RsaPkcs1v15WithoutDigest,
+    }
 }
 
 #[cfg(test)]
