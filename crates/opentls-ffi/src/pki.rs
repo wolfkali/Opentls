@@ -1,5 +1,5 @@
 //! Certificates (`otls_certificate`), trust stores (`otls_trust_store`,
-//! `opentls::TrustAnchors`) and identities (`otls_identity`): thin
+//! `opentls::TrustStore`) and identities (`otls_identity`): thin
 //! translations to `opentls` (`docs/specs/opentls-ffi.md` §6).
 
 use crate::buffer::OtlsBuffer;
@@ -19,7 +19,7 @@ pub struct OtlsCertificate {
 #[derive(Debug, Clone)]
 pub struct OtlsTrustStore {
     /// Anchors of the native API.
-    pub(crate) inner: opentls::TrustAnchors,
+    pub(crate) inner: opentls::TrustStore,
 }
 
 /// Opaque `otls_identity`: certificate chain and private key (immutable;
@@ -245,7 +245,7 @@ pub unsafe extern "C" fn otls_certificate_free(cert: *mut OtlsCertificate) {
 pub unsafe extern "C" fn otls_trust_store_new(out: *mut *mut OtlsTrustStore) -> c_int {
     ffi::call(|| {
         let out = Out::new(out, "out")?;
-        let inner = opentls::TrustAnchors::new();
+        let inner = opentls::TrustStore::new();
         // SAFETY: `out` writable for one pointer (contract).
         unsafe { out.set_handle(OtlsTrustStore { inner }) };
         Ok(())
@@ -315,7 +315,7 @@ pub unsafe extern "C" fn otls_trust_store_from_pem_file(
         let out = Out::new(out, "out")?;
         // SAFETY: `path` NULL (refused) or a C string (contract), bounded.
         let path = unsafe { ffi::cstr(path, "path") }?;
-        let inner = opentls::TrustAnchors::from_pem_file(path)?;
+        let inner = opentls::TrustStore::from_pem_file(path)?;
         // SAFETY: `out` writable for one pointer (contract).
         unsafe { out.set_handle(OtlsTrustStore { inner }) };
         Ok(())
