@@ -186,6 +186,15 @@ pub trait ServerCertVerifier: Send + Sync {
     fn trust_generation(&self) -> u64 {
         0
     }
+
+    /// DER `SubjectPublicKeyInfo` of the issuer of `end_entity` when it is
+    /// not among the `intermediates` received (a trust anchor): needed to
+    /// check precertificate SCTs (Certificate Transparency policy,
+    /// decisions.md §1.32). Default: `None` (such SCTs stay unverified).
+    fn issuer_spki(&self, end_entity: &[u8], intermediates: &[&[u8]]) -> Option<Vec<u8>> {
+        let _ = (end_entity, intermediates);
+        None
+    }
 }
 
 /// Verification of a client's certificate, on the server side.
@@ -516,6 +525,14 @@ impl ServerCertVerifier for WebPkiVerifier {
     fn trust_generation(&self) -> u64 {
         self.generation()
     }
+
+    fn issuer_spki(&self, end_entity: &[u8], _: &[&[u8]]) -> Option<Vec<u8>> {
+        let store = match &self.store {
+            Anchors::Fixed(s) => Arc::clone(s),
+            Anchors::Shared(s) => s.snapshot(),
+        };
+        crate::ct::find_issuer(end_entity, store.certificates().map(X509::der))
+    }
 }
 
 impl ClientCertVerifier for WebPkiVerifier {
@@ -627,6 +644,12 @@ impl ServerCertVerifier for RawPublicKeyVerifier {
 
     fn verify_server_raw_public_key(&self, spki: &[u8], _: &str) -> Result<Step<()>, Error> {
         self.check(spki)
+    }
+
+    fn issuer_spki(&self, end_entity: &[u8], intermediates: &[&[u8]]) -> Option<Vec<u8>> {
+        self.x509
+            .as_ref()
+            .and_then(|v| v.issuer_spki(end_entity, intermediates))
     }
 
     fn trust_generation(&self) -> u64 {

@@ -385,6 +385,23 @@ impl ClientConnection {
         self.inner.write_early_data(data).facade()
     }
 
+    /// Signed certificate timestamps of the server certificate with their
+    /// status, when a Certificate Transparency policy is configured
+    /// ([`ClientConfigBuilder::certificate_transparency`](crate::ClientConfigBuilder::certificate_transparency));
+    /// empty otherwise or before the server certificate is verified.
+    #[must_use]
+    pub fn peer_signed_certificate_timestamps(&self) -> Vec<crate::SignedCertificateTimestamp> {
+        self.inner
+            .certificate_transparency()
+            .map(|e| {
+                e.scts
+                    .iter()
+                    .map(crate::SignedCertificateTimestamp::from_core)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Encrypted Client Hello outcome.
     #[must_use]
     pub fn ech_status(&self) -> EchStatus {

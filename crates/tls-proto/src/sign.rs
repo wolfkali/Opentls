@@ -93,6 +93,7 @@ impl SigningKey for LocalSigningKey {
 
 /// Certificate chain and associated key, or a key alone presented as a raw
 /// public key (RFC 7250, [`CertifiedKey::raw_public_key`]).
+#[derive(Clone)]
 pub struct CertifiedKey {
     /// DER certificates, end entity first (empty for a raw key alone).
     chain: Vec<Vec<u8>>,
@@ -103,6 +104,27 @@ pub struct CertifiedKey {
     key: Arc<dyn SigningKey>,
     /// OCSP response (DER) to staple, if any.
     ocsp: Option<Vec<u8>>,
+    /// SCT list to send (`signed_certificate_timestamp`), if any.
+    scts: Option<(Vec<u8>, SctDelivery)>,
+}
+
+/// Where a configured SCT list is sent (OpenSSL's serverinfo contexts):
+/// only to a client that requested SCTs, never with a raw public key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SctDelivery {
+    /// In the end-entity `CertificateEntry` (TLS 1.3, RFC 8446 §4.4.2).
+    pub tls13_certificate: bool,
+    /// In the `ServerHello` (TLS 1.2, RFC 6962 §3.3.1), not on resumption.
+    pub tls12_server_hello: bool,
+}
+
+impl Default for SctDelivery {
+    fn default() -> Self {
+        Self {
+            tls13_certificate: true,
+            tls12_server_hello: true,
+        }
+    }
 }
 
 impl core::fmt::Debug for CertifiedKey {
@@ -151,6 +173,7 @@ impl CertifiedKey {
             chain,
             key,
             ocsp: None,
+            scts: None,
         })
     }
 
@@ -180,6 +203,7 @@ impl CertifiedKey {
             spki,
             key,
             ocsp: None,
+            scts: None,
         })
     }
 
@@ -200,6 +224,28 @@ impl CertifiedKey {
     pub fn with_ocsp(mut self, response: Vec<u8>) -> Self {
         self.ocsp = Some(response);
         self
+    }
+
+    /// Adds a `SignedCertificateTimestampList` (TLS encoding, RFC 6962
+    /// §3.3) sent to clients that request SCTs, as `delivery` says.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`] for a malformed or empty list.
+    pub fn with_sct_list(mut self, list: Vec<u8>, delivery: SctDelivery) -> Result<Self, Error> {
+        match pki_x509::ct::parse_sct_list(&list) {
+            Ok(v) if !v.is_empty() => {
+                self.scts = Some((list, delivery));
+                Ok(self)
+            }
+            _ => Err(Error::InvalidConfig("malformed or empty SCT list")),
+        }
+    }
+
+    /// SCT list to send, and where.
+    #[must_use]
+    pub fn sct_list(&self) -> Option<(&[u8], SctDelivery)> {
+        self.scts.as_ref().map(|(l, d)| (l.as_slice(), *d))
     }
 
     /// Chain (DER).

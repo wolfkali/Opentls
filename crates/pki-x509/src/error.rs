@@ -43,6 +43,11 @@ pub enum Error {
     /// Serial number refused at issuance: empty, zero or negative (RFC 5280
     /// §4.1.2.2 requires a positive integer).
     InvalidSerialNumber,
+    /// Malformed signed certificate timestamp or SCT list (RFC 6962 §3.3).
+    InvalidSct,
+    /// Certificate Transparency log refused (unreadable or forbidden key)
+    /// or log list file outside the supported syntax.
+    InvalidCtLog,
 }
 
 impl From<formats_store::Error> for Error {
@@ -77,6 +82,8 @@ impl fmt::Display for Error {
                 f.write_str("requested extension refused by the issuing policy")
             }
             Self::InvalidSerialNumber => f.write_str("invalid serial number"),
+            Self::InvalidSct => f.write_str("invalid signed certificate timestamp"),
+            Self::InvalidCtLog => f.write_str("invalid Certificate Transparency log"),
         }
     }
 }

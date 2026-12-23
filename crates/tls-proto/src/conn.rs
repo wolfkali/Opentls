@@ -1298,6 +1298,23 @@ macro_rules! connection_api {
                 &self.info.peer_certs
             }
 
+            /// Raw `SignedCertificateTimestampList` received in the
+            /// server's `signed_certificate_timestamp` extension (client
+            /// side, when SCTs were requested; RFC 6962 §3.3.1).
+            #[must_use]
+            pub fn peer_sct_list(&self) -> Option<&[u8]> {
+                self.info.peer_sct_list.as_deref()
+            }
+
+            /// Certificate Transparency evaluation of the server
+            /// certificate (client side, when a policy is configured:
+            /// `ClientConfig::with_ct_policy`): every SCT found, its source
+            /// and status.
+            #[must_use]
+            pub const fn certificate_transparency(&self) -> Option<&pki_x509::ct::CtEvaluation> {
+                self.info.ct.as_ref()
+            }
+
             /// The peer's raw public key (DER `SubjectPublicKeyInfo`,
             /// RFC 7250), when it presented one instead of a certificate.
             #[must_use]
@@ -1482,6 +1499,12 @@ pub(crate) struct Negotiated {
     pub(crate) peer_certs: Vec<Vec<u8>>,
     /// The peer's raw public key (DER `SubjectPublicKeyInfo`, RFC 7250).
     pub(crate) peer_rpk: Option<Vec<u8>>,
+    /// Raw `signed_certificate_timestamp` list received from the server
+    /// (client side, RFC 6962 §3.3.1).
+    pub(crate) peer_sct_list: Option<Vec<u8>>,
+    /// Certificate Transparency evaluation (client side, when a policy is
+    /// configured, decisions.md §1.32).
+    pub(crate) ct: Option<pki_x509::ct::CtEvaluation>,
     /// Negotiated server certificate type (RFC 7250; X.509 by default).
     pub(crate) server_cert_type: crate::rpk::CertificateType,
     /// Negotiated client certificate type (RFC 7250; X.509 by default).

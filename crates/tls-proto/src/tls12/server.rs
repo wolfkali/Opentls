@@ -340,6 +340,17 @@ impl ServerConnection {
         if staple.is_some() {
             x.push_empty(typ::STATUS_REQUEST)?;
         }
+        // SCTs (RFC 6962 §3.3.1): full handshakes only, if requested.
+        if let Some(f) = &full
+            && e.contains(typ::SIGNED_CERTIFICATE_TIMESTAMP)
+            && let Some((list, d)) = f.certified.sct_list()
+            && d.tls12_server_hello
+        {
+            x.push_with(typ::SIGNED_CERTIFICATE_TIMESTAMP, |w| {
+                w.bytes(list);
+                Ok(())
+            })?;
+        }
         let own_limit = cfg.record_size_limit.unwrap_or(OWN_RECORD_SIZE_LIMIT);
         if peer_limit.is_some() {
             x.push_with(typ::RECORD_SIZE_LIMIT, |w| {

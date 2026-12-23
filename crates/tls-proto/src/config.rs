@@ -206,6 +206,11 @@ pub struct ClientConfig {
     pub(crate) client_cert_resolver: Option<Arc<dyn crate::sign::ResolvesClientCert>>,
     /// Request a stapled OCSP response.
     pub(crate) request_ocsp: bool,
+    /// Request SCTs (`signed_certificate_timestamp`, RFC 6962 §3.3.1).
+    pub(crate) request_scts: bool,
+    /// Certificate Transparency policy applied after chain verification
+    /// (none by default, decisions.md §1.32).
+    pub(crate) ct_policy: Option<Arc<pki_x509::ct::CtPolicy>>,
     /// Maximum size of a received handshake message.
     pub(crate) max_message_len: usize,
     /// Clock (ticket age).
@@ -274,6 +279,8 @@ impl ClientConfig {
             client_auth: Vec::new(),
             client_cert_resolver: None,
             request_ocsp: false,
+            request_scts: false,
+            ct_policy: None,
             max_message_len: DEFAULT_MAX_MESSAGE_LEN,
             clock: system_clock,
             key_log: None,
@@ -548,6 +555,31 @@ impl ClientConfig {
     #[must_use]
     pub const fn with_ocsp_stapling(mut self) -> Self {
         self.request_ocsp = true;
+        self
+    }
+
+    /// Requests signed certificate timestamps (empty
+    /// `signed_certificate_timestamp` extension, RFC 6962 §3.3.1) without
+    /// judging them: the received list is readable with `peer_sct_list`
+    /// (the C ABI's `SSL_enable_ct` applies its own callback).
+    #[must_use]
+    pub const fn with_sct_request(mut self) -> Self {
+        self.request_scts = true;
+        self
+    }
+
+    /// Certificate Transparency (decisions.md §1.32): requests SCTs and,
+    /// once the server chain is verified, evaluates those of the TLS
+    /// extension, of the certificate and of the stapled OCSP response
+    /// (if [`Self::with_ocsp_stapling`] is set) against `policy`; fewer
+    /// valid SCTs from distinct logs than required ends the handshake
+    /// ([`CertificateError::CtPolicy`](crate::error::CertificateError::CtPolicy),
+    /// `handshake_failure`). The evaluation is readable with
+    /// `certificate_transparency`. Disabled by default.
+    #[must_use]
+    pub fn with_ct_policy(mut self, policy: pki_x509::ct::CtPolicy) -> Self {
+        self.request_scts = true;
+        self.ct_policy = Some(Arc::new(policy));
         self
     }
 

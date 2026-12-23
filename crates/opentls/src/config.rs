@@ -146,6 +146,8 @@ pub struct ClientConfigBuilder {
     raw_keys: Vec<RawPublicKey>,
     /// Requested `max_fragment_length`.
     max_fragment_length: Option<MaxFragmentLength>,
+    /// Certificate Transparency policy.
+    ct: Option<crate::CtPolicy>,
 }
 
 /// Raw-key verifier over `keys`, delegating X.509 chains to `x509`.
@@ -260,6 +262,18 @@ impl ClientConfigBuilder {
         self
     }
 
+    /// Requires Certificate Transparency (RFC 6962): after chain
+    /// verification, at least `policy.min_scts` valid SCTs from distinct
+    /// logs of `policy.logs` (certificate extension, TLS extension, stapled
+    /// OCSP response); otherwise the handshake fails with
+    /// [`CertificateError::CertificateTransparency`](crate::CertificateError::CertificateTransparency).
+    /// The SCTs and their status are reported by
+    /// [`ClientConnection::peer_signed_certificate_timestamps`](crate::ClientConnection::peer_signed_certificate_timestamps).
+    pub fn certificate_transparency(mut self, policy: crate::CtPolicy) -> Self {
+        self.ct = Some(policy);
+        self
+    }
+
     /// Checks the settings and builds the configuration.
     ///
     /// # Errors
@@ -321,6 +335,9 @@ impl ClientConfigBuilder {
         }
         if let Some(l) = self.max_fragment_length {
             c = c.with_max_fragment_length(l.to_core());
+        }
+        if let Some(p) = &self.ct {
+            c = c.with_ct_policy(p.to_core());
         }
         Ok(ClientConfig { inner: Arc::new(c) })
     }

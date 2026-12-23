@@ -30,6 +30,8 @@ pub mod typ {
     pub const SIGNATURE_ALGORITHMS: u16 = 13;
     /// `application_layer_protocol_negotiation` (RFC 7301).
     pub const ALPN: u16 = 16;
+    /// `signed_certificate_timestamp` (RFC 6962 §3.3.1).
+    pub const SIGNED_CERTIFICATE_TIMESTAMP: u16 = 18;
     /// `client_certificate_type` (RFC 7250).
     pub const CLIENT_CERTIFICATE_TYPE: u16 = 19;
     /// `server_certificate_type` (RFC 7250).

@@ -38,6 +38,10 @@ pub enum CertificateError {
     /// trusted ones (`certificate_unknown`, OpenSSL's
     /// `X509_V_ERR_RPK_UNTRUSTED`).
     UntrustedRawPublicKey,
+    /// The Certificate Transparency policy is not met: fewer valid SCTs
+    /// from distinct logs than required (decisions.md §1.32;
+    /// `handshake_failure`, as OpenSSL's `SSL_R_NO_VALID_SCTS`).
+    CtPolicy,
     /// Any other defect (unreadable certificate, bad signature, path length
     /// exceeded…; `bad_certificate`).
     Invalid,
