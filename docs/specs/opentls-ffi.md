@@ -299,6 +299,22 @@ exposed.
 - The header is hand-written; `scripts/check-ffi-guard.py` fails when an
   exported function is missing from it or a declared function is not
   exported.
+- **Frozen ABI** (decisions.md §1.34): `crates/opentls-ffi/abi/abi.txt`
+  lists the soname, every exported dynamic symbol with its version node
+  (`readelf --dyn-syms`) and every `#define`, typedef, enumeration constant
+  (value computed), structure and function prototype of `opentls.h`,
+  normalised (comments, layout and parameter names ignored).
+  `scripts/check-abi-surface.py` (part of the default `scripts/check.sh`)
+  rebuilds `libopentls.so.0`, checks the soname `libopentls.so.0`, that
+  every symbol is under `OPENTLS_0` and that the header declares exactly the
+  exported functions, then compares with the snapshot: a removed symbol, a
+  changed prototype or constant value fails (it would need a new soname);
+  an addition fails too until it is reviewed and recorded with
+  `scripts/check-abi-surface.py --update`, the snapshot being committed with
+  the code. The header parser accepts only the constructs `opentls.h` uses
+  (object-like and function-like `#define`, include guard, `#include`,
+  `__cplusplus` blocks, typedefs, enums, structures, prototypes) and fails
+  on any other preprocessor directive.
 
 ## 14. Validation
 

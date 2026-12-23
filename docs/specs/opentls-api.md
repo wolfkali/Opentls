@@ -49,6 +49,24 @@ packages keep carrying the C libraries only.
   behaviour).
 - Error messages are informative text, not part of the API; programs match
   on `Error::kind()`, `Error::certificate_error()` and `Error::alert()`.
+- **Frozen list of public items** (decisions.md §1.34):
+  `crates/opentls/api/public-api.txt` lists every public item of the crate
+  with its full signature, one per line, sorted: modules, structs and their
+  public fields, enums and their variants, traits and their items, type
+  aliases, constants, functions, inherent methods, trait implementations
+  (auto traits `Send` / `Sync` / `Unpin` / `UnwindSafe` / `RefUnwindSafe`
+  included, blanket implementations excluded) with their associated types,
+  and the `#[non_exhaustive]` / `#[deprecated]` markers.
+  `scripts/check-api-surface.py` (part of the default `scripts/check.sh`,
+  skipped without a nightly toolchain) rebuilds the list from the rustdoc
+  JSON of the crate (`cargo +nightly rustdoc -- --output-format json`, format
+  version pinned in the script) and fails on any difference, with a diff:
+  lines only added mean a minor release, any removed or changed line a
+  major one. An intended change is recorded with
+  `scripts/check-api-surface.py --update` and the snapshot is committed with
+  the code. The same script fails when a type of a core crate
+  (`crypto_core`, `formats_store`, `pki_x509`, `tls_proto`) appears in a
+  public signature (rule above).
 
 ## 3. Surface (first version)
 

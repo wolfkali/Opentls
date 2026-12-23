@@ -74,6 +74,7 @@ Legend: ✅ done · 🟡 partial · ❌ not done · ⛔ refused by design
 | High-level `Signer` / `Verifier` / `Sealer` / `PasswordKdf` | ❌ exist in `crypto-core`, not in the façade |
 | Key generation by security profile, "post-quantum required" policy | ❌ |
 | `CsrBuilder`, revocation status in the façade | ❌ exist in `pki-x509` |
+| Frozen list of public items: `opentls` API and `libopentls.so.0` ABI snapshots checked by `scripts/check.sh` (`scripts/check-api-surface.py`, `scripts/check-abi-surface.py`) | ✅ |
 
 ## 6. Assurance
 
