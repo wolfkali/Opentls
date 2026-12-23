@@ -1051,6 +1051,14 @@ impl ServerConnection {
             }
             _ => None,
         };
+        // SCTs (RFC 6962 §3.3.1): only to a client that asked for them.
+        let scts = match &certified {
+            Some((c, _)) if e.contains(typ::SIGNED_CERTIFICATE_TIMESTAMP) && !rpk => c
+                .sct_list()
+                .filter(|(_, d)| d.tls13_certificate)
+                .map(|(l, _)| l.to_vec()),
+            _ => None,
+        };
         let early = early_offered
             && resumed
                 .as_ref()
@@ -1308,6 +1316,14 @@ impl ServerConnection {
                         x.push_with(typ::STATUS_REQUEST, |w| {
                             w.u8(1);
                             w.vec(LenPrefix::U24, resp)
+                        })?;
+                    }
+                    if i == 0
+                        && let Some(list) = scts.as_deref()
+                    {
+                        x.push_with(typ::SIGNED_CERTIFICATE_TIMESTAMP, |w| {
+                            w.bytes(list);
+                            Ok(())
                         })?;
                     }
                     Ok(CertificateEntry {

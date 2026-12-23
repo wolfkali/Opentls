@@ -498,6 +498,25 @@ impl Identity {
         RawPublicKey::from_der(self.certified.spki())
     }
 
+    /// Sends `list`, a TLS-encoded `SignedCertificateTimestampList`
+    /// (RFC 6962 §3.3, obtained from CT logs), to clients that request
+    /// SCTs: in the end-entity certificate entry (TLS 1.3) or the
+    /// `ServerHello` (TLS 1.2).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Config`](crate::ErrorKind::Config) for a malformed or
+    /// empty list.
+    pub fn with_signed_certificate_timestamps(self, list: &[u8]) -> Result<Self> {
+        let certified = (*self.certified)
+            .clone()
+            .with_sct_list(list.to_vec(), tls_proto::sign::SctDelivery::default())
+            .map_err(|e| Error::tls(e).into_config())?;
+        Ok(Self {
+            certified: Arc::new(certified),
+        })
+    }
+
     /// Does the identity hold a certificate chain (otherwise a key alone)?
     #[must_use]
     pub fn has_certificate(&self) -> bool {

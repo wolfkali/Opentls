@@ -667,6 +667,9 @@ impl ClientConnection {
             (State::Tls12(s), c) => self.complete12(s, c)?,
             (State::VerifyingCert(h), Completion::Verified(r)) => {
                 r.map_err(fatal)?;
+                if self.info.peer_rpk.is_none() {
+                    crate::ct::enforce(&self.config, &mut self.info, h.ocsp.as_deref())?;
+                }
                 State::CertificateVerify(h)
             }
             (State::Signing(f), Completion::Signed(r)) => {
@@ -916,6 +919,9 @@ impl ClientConnection {
                     crate::rpk::write_offer(w, t)
                 })?;
             }
+        }
+        if cfg.request_scts {
+            e.push_empty(typ::SIGNED_CERTIFICATE_TIMESTAMP)?;
         }
         if cfg.request_ocsp {
             // CertificateStatusRequest: ocsp(1), no list and no extension.
@@ -1612,6 +1618,9 @@ impl ClientConnection {
             });
         }
         let ocsp = self.stapled_ocsp(leaf)?;
+        if let Some(d) = leaf.extensions.get(typ::SIGNED_CERTIFICATE_TIMESTAMP) {
+            crate::ct::keep_list(&mut self.info, d)?;
+        }
         for e in rest {
             e.extensions.check_only(&[])?;
         }
@@ -1626,7 +1635,10 @@ impl ClientConnection {
         self.info.peer_certs = cert.entries.iter().map(|e| e.cert.to_vec()).collect();
         h.transcript.add(msg)?;
         Ok(match step {
-            Step::Ready(()) => State::CertificateVerify(h),
+            Step::Ready(()) => {
+                crate::ct::enforce(&self.config, &mut self.info, ocsp.as_deref())?;
+                State::CertificateVerify(h)
+            }
             Step::Deferred => {
                 h.ocsp = ocsp;
                 State::VerifyingCert(h)
@@ -1636,11 +1648,14 @@ impl ClientConnection {
 
     /// Stapled OCSP response in the `leaf` entry (if requested).
     fn stapled_ocsp(&self, leaf: &CertificateEntry<'_>) -> Result<Option<Vec<u8>>, Error> {
+        let mut allowed = Vec::with_capacity(2);
         if self.config.request_ocsp {
-            leaf.extensions.check_only(&[typ::STATUS_REQUEST])?;
-        } else {
-            leaf.extensions.check_only(&[])?;
+            allowed.push(typ::STATUS_REQUEST);
         }
+        if self.config.request_scts {
+            allowed.push(typ::SIGNED_CERTIFICATE_TIMESTAMP);
+        }
+        leaf.extensions.check_only(&allowed)?;
         let Some(d) = leaf.extensions.get(typ::STATUS_REQUEST) else {
             return Ok(None);
         };

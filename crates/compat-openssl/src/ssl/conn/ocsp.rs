@@ -79,14 +79,18 @@ impl Inner {
     /// If so, it is set aside and the operation stops (`Stop::Status`) so the
     /// callback can be called outside the borrow.
     pub(super) fn defer_for_status(&mut self, completion: Completion) -> Result<Completion, Stop> {
-        let wanted = self.s.status_type == STATUSTYPE_OCSP
-            && status_cb(self).0.is_some()
+        let wanted = (self.wants_status_cb() || self.ct_wanted())
             && matches!(completion, Completion::Verified(Ok(())));
         if wanted {
             self.status_wait = Some(completion);
             return Err(Stop::Status);
         }
         Ok(completion)
+    }
+
+    /// Client: OCSP status callback to call after the verification?
+    fn wants_status_cb(&self) -> bool {
+        self.s.status_type == STATUSTYPE_OCSP && status_cb(self).0.is_some()
     }
 
     /// Completes the set-aside verification with the callback's verdict;
@@ -194,12 +198,21 @@ pub(super) unsafe fn with_status<R>(
             return Some(r);
         };
         let (cb, arg) = status_cb(&x);
+        let ocsp = x.wants_status_cb();
         drop(x);
         let rc = match cb {
             // SAFETY: application callback, state released; argument supplied by
             // the application.
-            Some(cb) => unsafe { cb(p.cast_mut(), arg as *mut c_void) },
-            None => 1,
+            Some(cb) if ocsp => unsafe { cb(p.cast_mut(), arg as *mut c_void) },
+            _ => 1,
+        };
+        // Certificate Transparency after the OCSP callback (OpenSSL's
+        // `tls_process_initial_server_flight` order).
+        let completion = if rc > 0 {
+            // SAFETY: `p`: valid connection (contract), state released.
+            unsafe { super::ct::run(p, completion) }?
+        } else {
+            completion
         };
         // SAFETY: (a) `p`: null (gives `None`) or a live object handed out by
         // this library (C contract), aligned by its `Box`; (b) valid for the

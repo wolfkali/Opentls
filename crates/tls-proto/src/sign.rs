@@ -93,6 +93,7 @@ impl SigningKey for LocalSigningKey {
 
 /// Certificate chain and associated key, or a key alone presented as a raw
 /// public key (RFC 7250, [`CertifiedKey::raw_public_key`]).
+#[derive(Clone)]
 pub struct CertifiedKey {
     /// DER certificates, end entity first (empty for a raw key alone).
     chain: Vec<Vec<u8>>,
@@ -103,6 +104,27 @@ pub struct CertifiedKey {
     key: Arc<dyn SigningKey>,
     /// OCSP response (DER) to staple, if any.
     ocsp: Option<Vec<u8>>,
+    /// SCT list to send (`signed_certificate_timestamp`), if any.
+    scts: Option<(Vec<u8>, SctDelivery)>,
+}
+
+/// Where a configured SCT list is sent (OpenSSL's serverinfo contexts):
+/// only to a client that requested SCTs, never with a raw public key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SctDelivery {
+    /// In the end-entity `CertificateEntry` (TLS 1.3, RFC 8446 §4.4.2).
+    pub tls13_certificate: bool,
+    /// In the `ServerHello` (TLS 1.2, RFC 6962 §3.3.1), not on resumption.
+    pub tls12_server_hello: bool,
+}
+
+impl Default for SctDelivery {
+    fn default() -> Self {
+        Self {
+            tls13_certificate: true,
+            tls12_server_hello: true,
+        }
+    }
 }
 
 impl core::fmt::Debug for CertifiedKey {
@@ -151,6 +173,7 @@ impl CertifiedKey {
             chain,
             key,
             ocsp: None,
+            scts: None,
         })
     }
 
@@ -180,6 +203,7 @@ impl CertifiedKey {
             spki,
             key,
             ocsp: None,
+            scts: None,
         })
     }
 
@@ -200,6 +224,28 @@ impl CertifiedKey {
     pub fn with_ocsp(mut self, response: Vec<u8>) -> Self {
         self.ocsp = Some(response);
         self
+    }
+
+    /// Adds a `SignedCertificateTimestampList` (TLS encoding, RFC 6962
+    /// §3.3) sent to clients that request SCTs, as `delivery` says.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`] for a malformed or empty list.
+    pub fn with_sct_list(mut self, list: Vec<u8>, delivery: SctDelivery) -> Result<Self, Error> {
+        match pki_x509::ct::parse_sct_list(&list) {
+            Ok(v) if !v.is_empty() => {
+                self.scts = Some((list, delivery));
+                Ok(self)
+            }
+            _ => Err(Error::InvalidConfig("malformed or empty SCT list")),
+        }
+    }
+
+    /// SCT list to send, and where.
+    #[must_use]
+    pub fn sct_list(&self) -> Option<(&[u8], SctDelivery)> {
+        self.scts.as_ref().map(|(l, d)| (l.as_slice(), *d))
     }
 
     /// Chain (DER).
@@ -390,4 +436,55 @@ pub(crate) fn choose_client_cert(
         fallback.get_or_insert_with(|| (Arc::clone(c), s));
     }
     fallback
+}
+
+/// One extension of an OpenSSL serverinfo block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerInfoEntry<'a> {
+    /// `SSL_EXT_*` contexts (v2); for v1, OpenSSL's synthesised context
+    /// (`ClientHello` and TLS 1.2 `ServerHello`, TLS 1.2 and earlier only).
+    pub context: u32,
+    /// Extension type.
+    pub extension_type: u16,
+    /// Extension data.
+    pub data: &'a [u8],
+}
+
+/// `SSL_EXT_TLS1_2_AND_BELOW_ONLY | SSL_EXT_CLIENT_HELLO |
+/// SSL_EXT_TLS1_2_SERVER_HELLO | SSL_EXT_IGNORE_ON_RESUMPTION`: context of
+/// a v1 serverinfo entry.
+pub const SERVERINFO_V1_CONTEXT: u32 = 0x0004 | 0x0080 | 0x0100 | 0x0010;
+
+/// Parses an OpenSSL serverinfo block (`SSL_CTX_use_serverinfo_ex`):
+/// version 1 entries `{type u16, length u16, data}`, version 2 entries
+/// `{context u32, type u16, length u16, data}`, back to back.
+///
+/// # Errors
+///
+/// [`Error::InvalidConfig`]: unknown version, empty or truncated block.
+pub fn parse_serverinfo(version: u32, mut data: &[u8]) -> Result<Vec<ServerInfoEntry<'_>>, Error> {
+    let bad = |(): ()| Error::InvalidConfig("invalid serverinfo data");
+    if data.is_empty() || !(1..=2).contains(&version) {
+        return Err(bad(()));
+    }
+    let mut out = Vec::new();
+    while !data.is_empty() {
+        let mut r = crate::codec::Reader::new(data);
+        let context = if version == 2 {
+            r.u32().map_err(|_| bad(()))?
+        } else {
+            SERVERINFO_V1_CONTEXT
+        };
+        let extension_type = r.u16().map_err(|_| bad(()))?;
+        let d = r
+            .bytes(crate::codec::LenPrefix::U16, 0, 0xffff)
+            .map_err(|_| bad(()))?;
+        out.push(ServerInfoEntry {
+            context,
+            extension_type,
+            data: d,
+        });
+        data = r.rest();
+    }
+    Ok(out)
 }

@@ -97,6 +97,16 @@ pub(crate) struct ConnDane {
 }
 
 impl ConnDane {
+    /// Did the last verification match a DANE-TA(2) or DANE-EE(3) record?
+    /// (OpenSSL's `ssl_validate_ct` then skips Certificate Transparency.)
+    pub(super) fn matched_dane_usage(&self) -> bool {
+        self.set.is_some()
+            && self
+                .result
+                .as_ref()
+                .is_some_and(|m| matches!(m.record.usage(), Usage::DaneTa | Usage::DaneEe))
+    }
+
     /// State of a new connection, with the context's flags.
     pub(super) const fn new(flags: c_ulong) -> Self {
         Self {

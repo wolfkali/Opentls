@@ -6,9 +6,6 @@
 //! verification), peer identity checks (RFC 9525) and OpenSSL-identical text
 //! output.
 //!
-//! Certificate Transparency (SCT) is deferred (CLAUDE.md §0.4): only the
-//! `X509_V_ERR_NO_VALID_SCTS` verification code exists, for the C ABI.
-//!
 //! ## Layout
 //!
 //! - [`certificate`]: strict certificate parsing, signature verification,
@@ -18,6 +15,9 @@
 //!   building; requested extensions read in isolation, other PKCS#9
 //!   attributes not interpreted).
 //! - [`ocsp`]: OCSP requests and responses (RFC 6960), verification.
+//! - [`ct`]: Certificate Transparency (RFC 6962, decisions.md §1.32): SCT
+//!   lists from the certificate, the TLS extension and the stapled OCSP
+//!   response, verification against an application log list, policy.
 //! - [`name`]: distinguished names (DN) and their construction.
 //! - [`general_name`]: alternative names (`GeneralName`).
 //! - [`extension`]: v3 extensions and their typed decoders.
@@ -53,6 +53,7 @@
 pub mod certificate;
 pub mod crl;
 pub mod csr;
+pub mod ct;
 pub mod dane;
 pub mod display;
 mod error;

@@ -231,6 +231,15 @@ pub use ech::{
 mod ocsp;
 pub(crate) use ocsp::StatusCb;
 pub use ocsp::{SSL_get_peer_signature_type_nid, SSL_get_signature_type_nid};
+mod ct;
+pub(crate) use ct::CtSettings;
+pub use ct::{
+    CtCb, SSL_CTX_ct_is_enabled, SSL_CTX_enable_ct, SSL_CTX_get0_ctlog_store,
+    SSL_CTX_set_ct_validation_callback, SSL_CTX_set_ctlog_list_file,
+    SSL_CTX_set_default_ctlog_list_file, SSL_CTX_set0_ctlog_store, SSL_CTX_use_serverinfo,
+    SSL_CTX_use_serverinfo_ex, SSL_ct_is_enabled, SSL_enable_ct, SSL_get0_peer_scts,
+    SSL_set_ct_validation_callback,
+};
 mod psk;
 pub use psk::{
     SSL_CTX_set_psk_client_callback, SSL_CTX_set_psk_find_session_callback,
@@ -617,6 +626,8 @@ pub(crate) struct Inner {
     v1: hooks_v1::ConnV1,
     /// Raw public keys (RFC 7250): the peer key as an `EVP_PKEY`.
     rpk: rpk::ConnRpk,
+    /// Peer SCTs (`SSL_get0_peer_scts`).
+    ct: ct::ConnCt,
     /// DANE TLSA records and match (`SSL_DANE`).
     dane: dane::ConnDane,
 }
@@ -826,6 +837,7 @@ fn certified_from(s: &Settings) -> Option<Arc<CertifiedKey>> {
     // SAFETY: (a)–(c) certificates and key held by the settings (null or
     // live), read only.
     unsafe { certified_parts(s.cert, &s.chain, s.key, s.sigalgs.as_deref()) }
+        .map(|ck| s.ct.attach(ck))
 }
 
 /// Certificate (with its chain) and key ready for `tls-proto`, the key
@@ -1318,6 +1330,9 @@ impl Inner {
         }
         if self.s.status_type == ocsp::STATUSTYPE_OCSP {
             cfg = cfg.with_ocsp_stapling();
+        }
+        if self.s.ct.enabled() {
+            cfg = cfg.with_sct_request();
         }
         if let Some(sigalgs) = &self.s.sigalgs {
             cfg = cfg.with_signature_schemes(sigalgs)?;
@@ -2215,6 +2230,7 @@ pub unsafe extern "C" fn SSL_new(ctx: *mut SslCtx) -> *mut Ssl {
                 status_wait: None,
                 v1: hooks_v1::ConnV1::new(c),
                 rpk: rpk::ConnRpk::default(),
+                ct: ct::ConnCt::default(),
                 dane: dane::ConnDane::new(c.dane.flags),
             }),
             sh: Shared {

@@ -219,6 +219,9 @@ impl ClientConnection {
         if cfg.request_ocsp {
             allowed.push(typ::STATUS_REQUEST);
         }
+        if cfg.request_scts {
+            allowed.push(typ::SIGNED_CERTIFICATE_TIMESTAMP);
+        }
         let own_limit = cfg.record_size_limit.filter(|_| self.core.quic.is_none());
         if own_limit.is_some() {
             allowed.push(typ::RECORD_SIZE_LIMIT);
@@ -271,6 +274,9 @@ impl ClientConnection {
         }
         if let Some(d) = e.get(typ::STATUS_REQUEST) {
             empty(d)?;
+        }
+        if let Some(d) = e.get(typ::SIGNED_CERTIFICATE_TIMESTAMP) {
+            crate::ct::keep_list(&mut self.info, d)?;
         }
         if let Some(d) = e.get(typ::ALPN) {
             let list = ext::alpn(d)?;
@@ -410,6 +416,7 @@ impl ClientConnection {
         let next = match (state, c) {
             (State12::VerifyingCert(h, stash), Completion::Verified(r)) => {
                 r.map_err(fatal)?;
+                crate::ct::enforce(&self.config, &mut self.info, h.ocsp.as_deref())?;
                 match stash {
                     Some(m) => {
                         let body = m.get(4..).unwrap_or_default();
@@ -462,6 +469,9 @@ impl ClientConnection {
             &self.server_name,
             h.ocsp.as_deref(),
         )?;
+        if step == Step::Ready(()) {
+            crate::ct::enforce(&self.config, &mut self.info, h.ocsp.as_deref())?;
+        }
         match (step, then) {
             (Step::Ready(()), Some(m)) => {
                 let body = m.get(4..).unwrap_or_default();

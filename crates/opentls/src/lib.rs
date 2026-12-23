@@ -68,6 +68,8 @@
 //! - [`TlsStream`] (blocking, `std::io`), [`AsyncTlsStream`] (`Poll` based,
 //!   no executor dependency), [`ClientConnection`] / [`ServerConnection`]
 //!   (I/O-free core for event loops and custom transports).
+//! - [`CtLog`], [`CtPolicy`], [`SignedCertificateTimestamp`]: Certificate
+//!   Transparency (RFC 6962) without network access.
 //! - [`verify`]: chain and host name verification outside TLS.
 //! - [`Error`], [`ErrorKind`], [`Result`]: the single error type.
 //!
@@ -83,6 +85,7 @@
 
 mod config;
 mod conn;
+mod ct;
 mod dane;
 mod error;
 mod params;
@@ -96,6 +99,7 @@ pub use config::{
 pub use conn::{
     ClientConnection, Connection, EarlyDataStatus, EchStatus, ServerConnection, Session,
 };
+pub use ct::{CtLog, CtPolicy, SctSource, SctStatus, SignedCertificateTimestamp};
 pub use dane::{TlsaMatchingType, TlsaRecord, TlsaSelector, TlsaUsage};
 pub use error::{CertificateError, Error, ErrorKind, Result};
 pub use params::{

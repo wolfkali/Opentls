@@ -85,6 +85,7 @@ pub mod bio_addr;
 pub mod bn;
 pub mod cipher;
 pub mod crl;
+pub mod ct;
 pub mod digest;
 pub mod ec_key;
 pub mod err;

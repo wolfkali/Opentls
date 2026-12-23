@@ -189,6 +189,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "ct_sct_list"
+path = "fuzz_targets/ct_sct_list.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "x509-text"
 path = "fuzz_targets/x509_text.rs"
 test = false

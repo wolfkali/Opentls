@@ -70,6 +70,9 @@ pub enum CertificateError {
     Required,
     /// The peer's raw public key (RFC 7250) is not among the trusted keys.
     UntrustedRawPublicKey,
+    /// The Certificate Transparency policy is not met (fewer valid SCTs from
+    /// distinct logs than [`CtPolicy::min_scts`](crate::CtPolicy::min_scts)).
+    CertificateTransparency,
     /// None of the destination's DANE TLSA records matches the chain
     /// (RFC 6698, RFC 7671).
     DaneMismatch,
@@ -89,6 +92,7 @@ impl fmt::Display for CertificateError {
             Self::BadStatusResponse => "missing or unusable stapled OCSP response",
             Self::Required => "certificate required",
             Self::UntrustedRawPublicKey => "untrusted raw public key",
+            Self::CertificateTransparency => "Certificate Transparency policy not met",
             Self::DaneMismatch => "no matching DANE TLSA record",
             Self::Invalid => "invalid certificate chain",
         })
@@ -225,6 +229,7 @@ const fn typed_reason(e: tls_proto::CertificateError) -> CertificateError {
         tls_proto::CertificateError::UntrustedRawPublicKey => {
             CertificateError::UntrustedRawPublicKey
         }
+        tls_proto::CertificateError::CtPolicy => CertificateError::CertificateTransparency,
         tls_proto::CertificateError::DaneMismatch => CertificateError::DaneMismatch,
         // `Invalid` and future reasons of the core.
         _ => CertificateError::Invalid,
