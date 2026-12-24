@@ -41,6 +41,9 @@ __pycache__/
 *.pfx
 *.p8
 *.jks
+# Public certificates only (no private key): RFC 9802 examples and generated
+# hash-based chains, tests of pki-x509 (decisions.md §1.35).
+!crates/pki-x509/tests/data/hbs/*.pem
 SSLKEYLOGFILE
 *.keylog
 
