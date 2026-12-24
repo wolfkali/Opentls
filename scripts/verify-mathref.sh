@@ -12,7 +12,8 @@
 #   4. recomputes the OpenTLS envelope vectors (crates/opentls/src/seal.rs
 #      tests) from docs/specs/envelope.md with the reference Argon2id,
 #      HMAC-SHA-256 and AES-256-GCM-SIV.
-# This is an independent cross-check, not a formal proof.
+# This is an independent cross-check, not a formal proof. The Rust side is
+# compiled optimised (`release-test` profile, shared with scripts/check.sh).
 #
 # Usage: scripts/verify-mathref.sh [run.py options], e.g. --n-fast 50
 #        --n-pqc 6 --quick (faster), --seed X, --only ML-DSA, -v,
@@ -22,12 +23,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
-cargo build -q --release -p crypto-core --example mathref_oracle
+cargo build -q --profile release-test -p crypto-core --example mathref_oracle
 dump=$(mktemp)
 trap 'rm -f "$dump"' EXIT
 # Internal constant tables (ignored test, not part of the public API).
-cargo test -q --release -p crypto-core --lib mathref_dump -- --ignored --nocapture > "$dump"
+cargo test -q --profile release-test -p crypto-core --lib mathref_dump -- --ignored --nocapture > "$dump"
 grep -q '^MATHREF ' "$dump" || { echo "mathref: empty table dump" >&2; exit 1; }
 
 exec python3 -I tools/mathref/run.py \
-    --oracle target/release/examples/mathref_oracle --dump "$dump" "$@"
+    --oracle "${CARGO_TARGET_DIR:-target}/release-test/examples/mathref_oracle" --dump "$dump" "$@"

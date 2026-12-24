@@ -35,7 +35,7 @@ scripts/verify-mathref.sh --slow            # + envelope vectors with the 64 / 1
 scripts/check.sh --mathref                  # as an opt-in step of check.sh (also in --all)
 ```
 
-The script builds `crates/crypto-core/examples/mathref_oracle.rs` in release,
+The script builds `crates/crypto-core/examples/mathref_oracle.rs` optimised (`release-test` profile),
 runs the ignored `mathref_dump` test (table dump, `crates/crypto-core/src/mathref_dump.rs`),
 then `tools/mathref/run.py`. Exit status 0 only if every check passed; a
 failure prints the input, the reference value and the OpenTLS value.

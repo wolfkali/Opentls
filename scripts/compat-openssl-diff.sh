@@ -12,10 +12,13 @@
 # OpenTLS and their output is compared with the neighbouring `.expected`
 # file.
 #
+# The libraries are built with the `release-test` profile (optimised, no
+# LTO; scripts/build-libcrypto.sh), or in debug with `--debug`.
+#
 # Usage: scripts/compat-openssl-diff.sh [--debug]
 set -euo pipefail
 cd "$(dirname "$0")/.."
-scripts/build-libssl.sh "$@"
+scripts/build-libssl.sh "${1:---release-test}"
 lib=$(realpath -m "${CARGO_TARGET_DIR:-target}/opentls")
 work=$lib/diff
 mkdir -p "$work"

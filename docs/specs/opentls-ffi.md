@@ -448,7 +448,7 @@ tool is missing:
 | Header | `opentls.h` with gcc and clang as C99, C11, C17 (`-pedantic -Wall -Wextra -Werror -Wstrict-prototypes -Wmissing-prototypes`); `test_header.cpp` with g++ and clang++ as C++17 (`-pedantic -Wall -Wextra -Werror`), linked and run | any warning, missing C linkage |
 | ASan + UBSan + LSan | library built by `scripts/build-opentls-ffi.sh --sanitize=address`: nightly `-Zsanitizer=address -Zbuild-std` (the Rust standard library is instrumented too), optimised with debug assertions and overflow checks, linked with clang into `target/opentls-address/`; every C test built with clang `-fsanitize=address,undefined -fno-sanitize-recover=all`, `ASAN_OPTIONS=detect_leaks=1`. Without nightly + rust-src only the C side is instrumented | any report, any leak (tests free every handle) |
 | TSan | same with `--sanitize=thread` (`target/opentls-thread/`); `test_threads.c` and `test_stream.c` built with clang `-fsanitize=thread`. Skipped without nightly: an uninstrumented std reports false positives | any report |
-| valgrind | memcheck (`--leak-check=full --errors-for-leak-kinds=definite --error-exitcode=1`) on every C test and on the Python tests (`PYTHONMALLOC=malloc`, `python3 -s -P` because `-I` ignores it), release library | any error, definite leak |
+| valgrind | memcheck (`--leak-check=full --errors-for-leak-kinds=definite --error-exitcode=1`) on every C test and on the Python tests (`PYTHONMALLOC=malloc`, `python3 -s -P` because `-I` ignores it), optimised library (`release-test` profile) | any error, definite leak |
 
 No suppression is used: the Python suite is clean under memcheck with the
 system allocator. Results of the first run (2026-12-23): no ASan, UBSan,

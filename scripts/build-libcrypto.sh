@@ -17,17 +17,32 @@
 # objects are built with -ffile-prefix-map so that no absolute path is
 # embedded (reproducible builds, scripts/build-release.sh).
 #
-# Usage: scripts/build-libcrypto.sh [--debug]
+# `--release-test` builds with the `release-test` profile (optimised, no
+# LTO, faster to build) for the differential tests; the default `release`
+# profile is the shipped one (packages, benchmarks).
+#
+# Usage: scripts/build-libcrypto.sh [--debug | --release-test]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
 tgt=${CARGO_TARGET_DIR:-target}
 profile=release
 cargo_flags=(--release)
-if [[ "${1:-}" == "--debug" ]]; then
-    profile=debug
-    cargo_flags=()
-fi
+case "${1:-}" in
+    --debug)
+        profile=debug
+        cargo_flags=()
+        ;;
+    --release-test)
+        profile=release-test
+        cargo_flags=(--profile release-test)
+        ;;
+    "") ;;
+    *)
+        echo "usage: $0 [--debug | --release-test]" >&2
+        exit 2
+        ;;
+esac
 cargo build -q -p compat-openssl "${cargo_flags[@]}"
 out="$tgt/opentls"
 mkdir -p "$out"

@@ -47,3 +47,34 @@ debug = "line-tables-only"
 
 [profile.bench]
 inherits = "release"
+
+# Tests (dev / test profiles): crypto-core is the hot code of nearly every
+# test (big integers, RSA key generation, Argon2id, SLH-DSA, ML-DSA), and
+# unoptimised it made `cargo test --workspace` take about 8 minutes, almost
+# all in running it. Optimising this one crate cuts the run to under half a
+# minute for some 30 s more of compile time; the other crates stay at
+# opt-level 0 (fast to rebuild, full debug info). Debug assertions and
+# overflow checks stay on: what the tests verify does not change. Line
+# tables only: full debug info of optimised code is of little use and slows
+# the build.
+[profile.dev.package.crypto-core]
+opt-level = 2
+debug = "line-tables-only"
+debug-assertions = true
+overflow-checks = true
+
+# Optimised builds made only for testing (`cargo test --profile
+# release-test` in scripts/check.sh, the C libraries of
+# scripts/compat-openssl-diff.sh and scripts/opentls-ffi-tests.sh
+# --release / --sanitize): same optimisation level, no debug assertions and
+# no overflow checks like `release`, but no cross-crate LTO and parallel
+# code generation. Every test binary is otherwise linked with fat LTO:
+# building the workspace tests took 18 minutes in `release`, 2 minutes in
+# this profile (thin LTO was slower still: 22 minutes). Packages
+# (scripts/build-release.sh), benchmarks and the constant-time audit
+# (scripts/ct-audit.sh, scripts/bench-e2e.sh) keep the real `release`
+# profile: LTO and code generation units change timings.
+[profile.release-test]
+inherits = "release"
+lto = false
+codegen-units = 16

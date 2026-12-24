@@ -252,21 +252,24 @@ Everything runs from the repository root. Durations were measured on the machine
 
 | Command | What it covers | Prerequisites | Duration |
 | :--- | :--- | :--- | :--- |
-| `cargo test --workspace` | unit and integration tests of every crate (698 tests), including the differential oracles | `openssl` 4.0, Python `cryptography`, Go (missing oracles are skipped) | 7 min |
-| `cargo test --workspace --release` | same, in release | same | ~10 min |
+| `scripts/check.sh --quick` | fmt, clippy, FFI guard, then the unit tests (`--lib --bins`) of the crates changed since `main` (`CHECK_BASE` to change it) and of the crates that depend on them, every crate when a file outside `crates/` changed; no docs, integration tests, C or optimised build | — | 10 – 20 s after a small change, incremental build |
+| `scripts/check.sh` | everything a pull request must pass: fmt, clippy, FFI guard, docs, `cargo test` in debug and in the `release-test` profile, fuzz build check, Miri, `cli-diff`, `compat-openssl-diff`, `libssl-interop`, FFI C / Python tests, frozen API / ABI surfaces; prints the time of each step | as the steps below (missing tools are skipped) | 1.5 min warm, 4.5 – 5.5 min from an empty `target/` |
+| `scripts/check.sh --all` | the default tier plus `--math`, `--mathref`, `--ct-audit`, `--ffi-sanitize` and `--fuzz-smoke` (every fuzz target for 10 s, 4 at a time) | nightly, `cargo-fuzz`, quiet machine for the constant-time audit | about 20 min from an empty `target/` (sanitizers 7 min, fuzz 5 min) |
+| `cargo test --workspace` | unit and integration tests of every crate (976 tests and the doc tests), including the differential oracles; `crypto-core` is optimised (`opt-level = 2`, debug assertions and overflow checks kept) in the dev / test profiles, the other crates are not | `openssl` 4.0, Python `cryptography`, Go (missing oracles are skipped) | 25 s + 75 s build |
+| `cargo test --workspace --profile release-test` | same, optimised without debug assertions or overflow checks (`release-test` profile: `release` without LTO, 16 code generation units). `--release` also works but links every test binary with fat LTO (about 18 min of build) | same | 35 s + 2 min build |
 | `cargo test -p opentls` | native Rust API: loopback client ↔ server (I/O-free, TCP, async), failures by category, resumption, 0-RTT, ECH, interop with `openssl s_server` / `s_client`; `cargo run -p opentls --example server` / `--example client` run against each other | `openssl` 4.0 for interop (skipped otherwise) | ~5 s |
 | `cargo test -p crypto-core --test wycheproof --test acvp` and `cargo test -p formats-store --test wycheproof` | vendored Project Wycheproof vectors (AEADs, AES-KW/KWP, HKDF, HMAC, ECDH, X25519/X448, EdDSA, RSA, ECDSA DER, ML-KEM, ML-DSA) and NIST ACVP samples (SHA-2/3, SHAKE, HMAC, HKDF, AES-GCM/-SIV); refused parameters asserted as refused | — | ~10 s (release) |
-| `scripts/verify-math.sh` | mathematical proofs, including the full-domain ones (2³² and 3 × 2³²) ignored by default | — | 21 s + build |
+| `scripts/verify-math.sh` | mathematical proofs, including the full-domain ones (2³² and 3 × 2³²) ignored by default (`release-test` profile) | — | 17 s + build |
 | `scripts/verify-mathref.sh` | independent pure-Python reference written from the standards ([`docs/specs/mathref.md`](docs/specs/mathref.md)): validated first against the ACVP / Wycheproof / RFC vectors, then parameter checks (primality, curve orders and cofactors, roots of unity, field polynomials, OpenTLS constant tables recomputed) and cross-checks of OpenTLS outputs on pseudo-random inputs (14 300 checks); a cross-check, not a formal proof | Python 3 | ~1.5 min + build |
 | `scripts/ct-audit.sh [section]` | constant-time audit (dudect): harness controls, internal ML-KEM / ML-DSA / RSA-OAEP probes, 25 API sections | quiet machine (load < 1.5) | 35 s + build |
 | `python3 -I scripts/bench_vs_openssl.py [filter]` | performance against `openssl speed` | `openssl` 4.0 | ~4 min |
 | `scripts/bench-e2e.sh [--profile]` | end-to-end TLS through nginx, server on OpenTLS vs on the system OpenSSL (clients always on OpenSSL): full and resumed handshakes per second, bulk throughput per AEAD, key exchange groups, server CPU and kernel share; `--profile` adds `perf` profiles | `NGINX_BIN`, `ab`, `curl`, `openssl` 4.0; `perf` for `--profile`; quiet machine | ~10 min + build |
 | `cargo bench -p crypto-core --bench primitives` (also `formats-store`, `pki-x509`, `tls-proto`) | fixed-iteration micro-benchmarks | — | ~1 – 3 min each |
-| `scripts/cli-diff.sh` | `opentls` CLI against the `openssl` CLI (588 checks) | `openssl` 4.0 | 103 s |
+| `scripts/cli-diff.sh` | `opentls` CLI against the `openssl` CLI (588 checks) | `openssl` 4.0 | 6 s |
 | `scripts/compat-openssl-diff.sh` | C ABI: 89 C programs run on the system OpenSSL and on OpenTLS, outputs compared byte for byte (`policy_*.c` against `.expected` files) | OpenSSL 4.0 headers, `cc` | ~3 – 5 min |
 | `scripts/libssl-interop.sh` | OpenTLS `libssl` clients / servers against `openssl s_server` / `s_client` | libraries built, `openssl`, `ss`, `cc` | ~2 min |
 | `scripts/system-integration.sh` | real programs on OpenTLS ([table above](#what-runs-on-opentls)) | libraries built, programs installed | ~5 – 10 min |
-| `scripts/fuzz.sh [seconds] [target…]` | libFuzzer on 40 targets (DER, PEM, PKCS#8/#12, PASETO, X.509, CRL, CSR, OCSP, TLS / DTLS client and server, ECH, QUIC-TLS, AEAD, HPKE, C ABI decoders) | nightly, `cargo-fuzz` | 60 s per target by default |
+| `[FUZZ_JOBS=N] scripts/fuzz.sh [seconds] [target…]` | libFuzzer on 43 targets, `FUZZ_JOBS` at a time (1 by default) (DER, PEM, PKCS#8/#12, PASETO, X.509, CRL, CSR, OCSP, TLS / DTLS client and server, ECH, QUIC-TLS, AEAD, HPKE, C ABI decoders) | nightly, `cargo-fuzz` | 60 s per target by default |
 | `MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test -p crypto-core --lib -- arch:: sys::` | Miri on the `unsafe` modules of `crypto-core` | nightly + Miri | ~10 – 20 min |
 | `python3 scripts/check-ffi-guard.py` | every C entry point is wrapped in `ffi::guard` | Python 3 | < 1 s |
 | `scripts/package-test.sh [rpm\|deb\|all]` | install, coexistence with the system OpenSSL, removal, in clean containers | `scripts/build-packages.sh` first, `podman` | ~5 – 15 min |
@@ -274,8 +277,10 @@ Everything runs from the repository root. Durations were measured on the machine
 ### Common invocations
 
 ```bash
-# Everything a pull request must pass (fmt, clippy, ffi guard, docs, tests debug + release,
-# fuzz build check, Miri, cli-diff, compat-openssl-diff, libssl-interop):
+# While working: fmt, clippy, unit tests of the changed crates (and their dependents)
+scripts/check.sh --quick
+# Everything a pull request must pass (fmt, clippy, ffi guard, docs, tests debug + release-test,
+# fuzz build check, Miri, cli-diff, compat-openssl-diff, libssl-interop, FFI, API / ABI surfaces):
 scripts/check.sh
 scripts/check.sh --math --mathref --ct-audit --fuzz-smoke   # or: scripts/check.sh --all
 

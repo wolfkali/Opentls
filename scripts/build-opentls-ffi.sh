@@ -20,7 +20,12 @@
 # and overflow checks on, and linked with clang. Programs using it must be
 # built with clang `-fsanitize=<kind>` (the runtime comes from them).
 #
-# Usage: scripts/build-opentls-ffi.sh [--debug | --sanitize=address|thread]
+# `--release-test` builds with the `release-test` profile (optimised, no
+# LTO, faster to build) for the tests; the default `release` profile is the
+# shipped one.
+#
+# Usage: scripts/build-opentls-ffi.sh [--debug | --release-test |
+#                                     --sanitize=address|thread]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -33,6 +38,10 @@ case "${1:-}" in
     --debug)
         profile=debug
         cargo_flags=()
+        ;;
+    --release-test)
+        profile=release-test
+        cargo_flags=(--profile release-test)
         ;;
     --sanitize=address | --sanitize=thread)
         kind=${1#--sanitize=}
@@ -50,7 +59,7 @@ case "${1:-}" in
         ;;
     "") ;;
     *)
-        echo "usage: $0 [--debug | --sanitize=address|thread]" >&2
+        echo "usage: $0 [--debug | --release-test | --sanitize=address|thread]" >&2
         exit 2
         ;;
 esac

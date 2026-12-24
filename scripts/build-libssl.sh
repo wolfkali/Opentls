@@ -10,7 +10,7 @@
 #
 # Honours CARGO_TARGET_DIR like scripts/build-libcrypto.sh.
 #
-# Usage: scripts/build-libssl.sh [--debug]
+# Usage: scripts/build-libssl.sh [--debug | --release-test]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD

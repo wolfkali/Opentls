@@ -4,7 +4,9 @@
 # target for SECONDS (60 by default). Without TARGET, every `[[bin]]` of
 # fuzz/Cargo.toml whose source lives in fuzz_targets/ is run.
 # Crashes are stored in fuzz/artifacts/<target>/.
-# Usage: scripts/fuzz.sh [SECONDS] [TARGET…]
+# FUZZ_JOBS targets run at the same time (1 by default; each libFuzzer
+# process uses one core); their reports are printed in target order.
+# Usage: [FUZZ_JOBS=N] scripts/fuzz.sh [SECONDS] [TARGET…]
 set -euo pipefail
 cd "$(dirname "$0")/../fuzz"
 secs="${1:-60}"
@@ -19,13 +21,25 @@ if [[ ${#targets[@]} -eq 0 ]]; then
 fi
 cargo +nightly fuzz build
 cargo +nightly run --release --quiet --bin gen-seeds -- corpus
+logs=$(mktemp -d)
+trap 'rm -rf "$logs"' EXIT
+run_one() { # target, seconds, log directory
+    mkdir -p "corpus/$1"
+    {
+        echo "== $1 ($2 s)"
+        cargo +nightly fuzz run "$1" "corpus/$1" -- -max_total_time="$2" -max_len=16384 -print_final_stats=1 2>&1 \
+            | grep -E "^(#[0-9]+ +DONE|Done|stat::number_of_executed_units|stat::peak_rss)|ERROR|panicked|SUMMARY" || true
+    } > "$3/$1.log"
+}
+export -f run_one
+printf '%s\0' "${targets[@]}" \
+    | xargs -0 -P "${FUZZ_JOBS:-1}" -I{} bash -c 'run_one "$1" "$2" "$3"' _ {} "$secs" "$logs"
+status=0
 for t in "${targets[@]}"; do
-    mkdir -p "corpus/$t"
-    echo "== $t ($secs s)"
-    cargo +nightly fuzz run "$t" "corpus/$t" -- -max_total_time="$secs" -max_len=16384 -print_final_stats=1 2>&1 \
-        | grep -E "^(#[0-9]+ +DONE|Done|stat::number_of_executed_units|stat::peak_rss)|ERROR|panicked|SUMMARY" || true
+    cat "$logs/$t.log"
     if compgen -G "artifacts/$t/crash-*" > /dev/null; then
         echo "crash: fuzz/artifacts/$t/" >&2
-        exit 1
+        status=1
     fi
 done
+exit $status

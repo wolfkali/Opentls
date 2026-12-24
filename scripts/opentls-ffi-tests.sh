@@ -22,8 +22,11 @@
 # 3. TSan: library built with `-Zsanitizer=thread` (std included, so no
 #    false positive from an uninstrumented std), the threaded C tests
 #    (test_threads.c, test_stream.c) built with clang `-fsanitize=thread`;
-# 4. valgrind memcheck on every C test (release library) and on the Python
-#    tests (PYTHONMALLOC=malloc; no suppression needed so far).
+# 4. valgrind memcheck on every C test (optimised library, `release-test`
+#    profile) and on the Python tests (PYTHONMALLOC=malloc; no suppression
+#    needed so far).
+#
+# `--release` tests the optimised library (`release-test` profile).
 #
 # Usage: scripts/opentls-ffi-tests.sh [--release | --sanitize]
 set -euo pipefail
@@ -32,8 +35,8 @@ tgt=${CARGO_TARGET_DIR:-target}
 mode=--debug
 sanitize=0
 case "${1:-}" in
-    --release) mode= ;;
-    --sanitize) sanitize=1 mode= ;;
+    --release) mode=--release-test ;;
+    --sanitize) sanitize=1 mode=--release-test ;;
     "") ;;
     *)
         echo "usage: $0 [--release | --sanitize]" >&2
@@ -149,7 +152,7 @@ else
     done
 fi
 
-# 4. valgrind memcheck (release library, no sanitizer).
+# 4. valgrind memcheck (optimised `release-test` library, no sanitizer).
 if ! have valgrind; then
     echo "valgrind: skipped (missing)"
 else
