@@ -108,6 +108,7 @@ fn main() {
     }
     revocation_and_pkcs12(root, &ca);
     envelopes(root);
+    hbs(root);
     println!("corpus written to {}", root.display());
 }
 
@@ -353,5 +354,48 @@ fn envelopes(root: &Path) {
             &format!("signature-{profile:?}"),
             &sig.to_bytes(),
         );
+    }
+}
+
+/// crypto-hbs: the HSS (RFC 8554 Appendix F, RFC 9858 Appendix A) and XMSS
+/// reference vectors of `crypto-core/tests/data/hbs`, in the target's
+/// layout (selector, `u16` key and message lengths, key, message,
+/// signature).
+fn hbs(root: &Path) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/crypto-core/tests/data/hbs");
+    let unhex = |h: &str| -> Vec<u8> {
+        (0..h.len() / 2)
+            .map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap())
+            .collect()
+    };
+    let mut n = 0;
+    for file in ["rfc8554-appendix-f.txt", "rfc9858-appendix-a.txt", "xmss-reference.txt"] {
+        let text = std::fs::read_to_string(dir.join(file)).unwrap();
+        for block in text.split("\n[").skip(1) {
+            let field = |k: &str| {
+                unhex(
+                    block
+                        .lines()
+                        .find_map(|l| l.strip_prefix(&format!("{k} = ")))
+                        .unwrap(),
+                )
+            };
+            let (pk, msg, sig) = (field("pk"), field("msg"), field("sig"));
+            let sel = if block.starts_with("XMSSMT") {
+                3
+            } else if block.starts_with("XMSS") {
+                2
+            } else {
+                0
+            };
+            let mut v = vec![sel];
+            v.extend((pk.len() as u16).to_be_bytes());
+            v.extend((msg.len() as u16).to_be_bytes());
+            v.extend(&pk);
+            v.extend(&msg);
+            v.extend(&sig);
+            write(root, "crypto-hbs", &format!("vector-{n}"), &v);
+            n += 1;
+        }
     }
 }

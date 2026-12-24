@@ -592,6 +592,9 @@ registry! {
     SLH_DSA_SHAKE_256S = "2.16.840.1.101.3.4.3.30", "id-slh-dsa-shake-256s", "SLH-DSA-SHAKE-256s";
     /// SLH-DSA-SHAKE-256f.
     SLH_DSA_SHAKE_256F = "2.16.840.1.101.3.4.3.31", "id-slh-dsa-shake-256f", "SLH-DSA-SHAKE-256f";
+    /// `id-alg-hss-lms-hashsig` (RFC 9708, RFC 9802 §4.1): HSS / LMS public
+    /// keys and signatures (verification only, decisions.md §1.35).
+    HSS_LMS_HASHSIG = "1.2.840.113549.1.9.16.3.17", "id-alg-hss-lms-hashsig", "id-alg-hss-lms-hashsig";
 
     // --- Signatures with SHA-3 (NIST CSOR) -----------------------------------
     /// ECDSA with SHA3-224.
@@ -820,6 +823,16 @@ registry! {
 /// `id-alg-AEADChaCha20Poly1305` (RFC 8103): outside the registry, since OpenSSL
 /// gives it no name (CMS encryption that it does not support).
 pub const AEAD_CHACHA20_POLY1305: Oid = Oid::from_dotted("1.2.840.113549.1.9.16.3.18");
+
+/// `id-alg-xmss-hashsig` (RFC 9802 §4.2): XMSS public keys and signatures
+/// (verification only, decisions.md §1.35). Outside the registry: OpenSSL
+/// 4.0 gives it no name.
+pub const XMSS_HASHSIG: Oid = Oid::from_dotted("1.3.6.1.5.5.7.6.34");
+
+/// `id-alg-xmssmt-hashsig` (RFC 9802 §4.3): XMSS^MT public keys and
+/// signatures (verification only, decisions.md §1.35). Outside the
+/// registry: OpenSSL 4.0 gives it no name.
+pub const XMSSMT_HASHSIG: Oid = Oid::from_dotted("1.3.6.1.5.5.7.6.35");
 
 /// OpenSSL `(short, long)` names of an OID given by its DER content, in
 /// OpenSSL's full table (`oid_names`, generated, more than 1,300

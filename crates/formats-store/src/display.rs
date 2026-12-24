@@ -318,6 +318,32 @@ fn public_body(t: &mut Text<'_>, key: &PublicKey, header: bool) -> Result<(), Er
             }
             labeled_buf(t, "pub:", k.as_bytes())
         }
+        // Stateful hash-based keys (verification only, §1.35): parameter
+        // sets named as in the IANA registries, then the raw key.
+        PublicKey::Hss(k) => {
+            if header {
+                let top = k.top();
+                t.s(&format!(
+                    "LMS Public-Key: (HSS levels: {}, {}, {})\n",
+                    k.levels(),
+                    top.lms_params().name(),
+                    top.lmots_params().name()
+                ))?;
+            }
+            labeled_buf(t, "pub:", k.as_bytes())
+        }
+        PublicKey::Xmss(k) => {
+            if header {
+                t.s(&format!("XMSS Public-Key: ({})\n", k.params().name()))?;
+            }
+            labeled_buf(t, "pub:", k.as_bytes())
+        }
+        PublicKey::XmssMt(k) => {
+            if header {
+                t.s(&format!("XMSSMT Public-Key: ({})\n", k.params().name()))?;
+            }
+            labeled_buf(t, "pub:", k.as_bytes())
+        }
     }
 }
 

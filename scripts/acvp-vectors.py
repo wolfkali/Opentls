@@ -8,8 +8,9 @@ algorithms, no multi-gigabyte LDT groups), caps their size, and writes
 compact JSON to `crates/crypto-core/tests/data/acvp/<dir>.json`, read by
 `crates/crypto-core/tests/acvp.rs`.
 
-Usage: scripts/acvp-vectors.py [--commit SHA] [--from DIR]
+Usage: scripts/acvp-vectors.py [--commit SHA] [--from DIR] [--only DIR]...
   --from DIR  read <DIR>/<dir>.json instead of downloading.
+  --only DIR  process only this vector set (repeatable).
 
 Standard library only. The trimming is deterministic: rerunning on the same
 commit gives the same files.
@@ -36,6 +37,9 @@ HMACS = ["HMAC-SHA2-256-2.0", "HMAC-SHA2-384-2.0", "HMAC-SHA2-512-2.0",
          "HMAC-SHA3-256-2.0", "HMAC-SHA3-384-2.0", "HMAC-SHA3-512-2.0"]
 AEADS = ["ACVP-AES-GCM-1.0", "ACVP-AES-GCM-SIV-1.0"]
 KDA = ["KDA-HKDF-Sp800-56Cr2"]
+# LMS signature verification (RFC 8554 and SP 800-208 parameter sets), kept
+# whole: both files are small (decisions.md §1.35, verification only).
+LMS = ["LMS-sigVer-1.0", "LMS-sigVer-SP800-208"]
 # HKDF digests of the OpenTLS base (SHA-224, SHA-512/t, SHA3-224 refused).
 KDA_DIGESTS = {"SHA2-256", "SHA2-384", "SHA2-512", "SHA3-256", "SHA3-384", "SHA3-512"}
 
@@ -83,10 +87,13 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--commit", default=COMMIT)
     p.add_argument("--from", dest="src")
+    p.add_argument("--only", action="append")
     a = p.parse_args()
     COMMIT = a.commit
     os.makedirs(OUT, exist_ok=True)
-    for d in HASHES + XOFS + HMACS + AEADS + KDA:
+    for d in HASHES + XOFS + HMACS + AEADS + KDA + LMS:
+        if a.only and d not in a.only:
+            continue
         if a.src:
             with open(os.path.join(a.src, d + ".json"), encoding="utf-8") as f:
                 doc = json.load(f)

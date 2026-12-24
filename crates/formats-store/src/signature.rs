@@ -297,6 +297,13 @@ pub enum SignatureAlgorithm {
     MlDsa(MlDsaParams),
     /// Pure SLH-DSA (empty context).
     SlhDsa(SlhDsaParams),
+    /// HSS / LMS (`id-alg-hss-lms-hashsig`, RFC 9802 §7.1), verification
+    /// only (decisions.md §1.35).
+    Hss,
+    /// XMSS (`id-alg-xmss-hashsig`, RFC 9802 §7.2), verification only.
+    Xmss,
+    /// XMSS^MT (`id-alg-xmssmt-hashsig`, RFC 9802 §7.3), verification only.
+    XmssMt,
 }
 
 impl SignatureAlgorithm {
@@ -329,6 +336,12 @@ impl SignatureAlgorithm {
             Some(Self::Ed448)
         } else if let Some(p) = key::find(&key::ML_DSA, alg.oid) {
             Some(Self::MlDsa(p))
+        } else if alg.oid == oid::HSS_LMS_HASHSIG {
+            Some(Self::Hss)
+        } else if alg.oid == oid::XMSS_HASHSIG {
+            Some(Self::Xmss)
+        } else if alg.oid == oid::XMSSMT_HASHSIG {
+            Some(Self::XmssMt)
         } else {
             key::find(&key::SLH_DSA, alg.oid).map(Self::SlhDsa)
         };
@@ -375,6 +388,11 @@ impl SignatureAlgorithm {
             PublicKey::Ed448(_) => Self::Ed448,
             PublicKey::MlDsa(k) => Self::MlDsa(k.params()),
             PublicKey::SlhDsa(k) => Self::SlhDsa(k.params()),
+            // The only algorithm of the key (no private key can sign with
+            // it: verification only, §1.35).
+            PublicKey::Hss(_) => Self::Hss,
+            PublicKey::Xmss(_) => Self::Xmss,
+            PublicKey::XmssMt(_) => Self::XmssMt,
             _ => return Err(Error::UnsupportedParameters),
         })
     }
@@ -426,6 +444,9 @@ impl SignatureAlgorithm {
             Self::Ed448 => f(&bare(oid::ED448)),
             Self::MlDsa(p) => f(&bare(key::oid_of(&key::ML_DSA, *p))),
             Self::SlhDsa(p) => f(&bare(key::oid_of(&key::SLH_DSA, *p))),
+            Self::Hss => f(&bare(oid::HSS_LMS_HASHSIG)),
+            Self::Xmss => f(&bare(oid::XMSS_HASHSIG)),
+            Self::XmssMt => f(&bare(oid::XMSSMT_HASHSIG)),
         })
     }
 
@@ -619,6 +640,10 @@ impl PublicKey {
             (Self::SlhDsa(k), SignatureAlgorithm::SlhDsa(p)) if k.params() == *p => {
                 k.verify(msg, &[], sig).map_err(bad)
             }
+            // RFC 9802 §7: the full message is signed, no prehash.
+            (Self::Hss(k), SignatureAlgorithm::Hss) => k.verify(msg, sig).map_err(bad),
+            (Self::Xmss(k), SignatureAlgorithm::Xmss) => k.verify(msg, sig).map_err(bad),
+            (Self::XmssMt(k), SignatureAlgorithm::XmssMt) => k.verify(msg, sig).map_err(bad),
             _ => Err(Error::UnsupportedParameters),
         }
     }

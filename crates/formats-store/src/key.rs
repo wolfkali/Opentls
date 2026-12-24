@@ -39,6 +39,7 @@ use core::fmt;
 use crypto_core::curve448::{Ed448PrivateKey, Ed448PublicKey, X448PrivateKey};
 use crypto_core::curve25519::{Ed25519PrivateKey, Ed25519PublicKey, X25519PrivateKey};
 use crypto_core::ec::{EcCurve, EcPrivateKey, EcPublicKey};
+use crypto_core::pqc::hbs::{HssPublicKey, XmssMtPublicKey, XmssPublicKey};
 use crypto_core::pqc::{
     MlDsaParams, MlDsaPrivateKey, MlDsaPublicKey, MlKemDecapsKey, MlKemEncapsKey, MlKemParams,
     SlhDsaParams, SlhDsaPrivateKey, SlhDsaPublicKey,
@@ -154,6 +155,12 @@ pub enum PublicKey {
     MlDsa(MlDsaPublicKey),
     /// SLH-DSA.
     SlhDsa(SlhDsaPublicKey),
+    /// HSS / LMS (RFC 8554, RFC 9802 §5.1), verification only (§1.35).
+    Hss(HssPublicKey),
+    /// XMSS (RFC 8391, RFC 9802 §5.2), verification only (§1.35).
+    Xmss(XmssPublicKey),
+    /// XMSS^MT (RFC 8391, RFC 9802 §5.3), verification only (§1.35).
+    XmssMt(XmssMtPublicKey),
 }
 
 /// Private key of one of the supported families. Every
@@ -237,6 +244,17 @@ fn pss_params(alg: &AlgorithmIdentifier<'_>) -> Result<Option<Vec<u8>>, Error> {
     }
 }
 
+/// Refusal of a stateful hash-based private key (HSS / LMS, XMSS,
+/// XMSS^MT; decisions.md §1.35): such a key must never reuse a one-time
+/// key, which software cannot guarantee across backups, snapshots and
+/// clones (NIST SP 800-208 §8), so OpenTLS only verifies.
+pub(crate) const fn stateful_private_key() -> Error {
+    Error::Crypto(crypto_core::Error::Prohibited {
+        algorithm: "stateful hash-based private key (HSS / LMS, XMSS, XMSS^MT)",
+        reason: "verification only: a stateful key cannot be protected against one-time key reuse (SP 800-208 §8, decisions.md §1.35)",
+    })
+}
+
 /// Fixed-size view over `b`.
 fn array<const N: usize>(b: &[u8]) -> Result<&[u8; N], Error> {
     <&[u8; N]>::try_from(b).map_err(|_| Error::InvalidKey)
@@ -265,6 +283,12 @@ enum Family {
     MlDsa(MlDsaParams),
     /// SLH-DSA.
     SlhDsa(SlhDsaParams),
+    /// HSS / LMS (`id-alg-hss-lms-hashsig`).
+    Hss,
+    /// XMSS (`id-alg-xmss-hashsig`).
+    Xmss,
+    /// XMSS^MT (`id-alg-xmssmt-hashsig`).
+    XmssMt,
 }
 
 /// Family designated by `oid`.
@@ -282,6 +306,9 @@ fn family(oid: ObjectIdentifier<'_>) -> Result<Family, Error> {
         (oid::X448, Family::X448),
         (oid::ED25519, Family::Ed25519),
         (oid::ED448, Family::Ed448),
+        (oid::HSS_LMS_HASHSIG, Family::Hss),
+        (oid::XMSS_HASHSIG, Family::Xmss),
+        (oid::XMSSMT_HASHSIG, Family::XmssMt),
     ];
     if let Some(f) = find(&simple, oid) {
         return Ok(f);
@@ -318,6 +345,10 @@ impl PublicKey {
             Self::MlKem(k) => k.params().name(),
             Self::MlDsa(k) => k.params().name(),
             Self::SlhDsa(k) => k.params().name(),
+            // OpenSSL 3.6+ names the `id-alg-hss-lms-hashsig` key type "LMS".
+            Self::Hss(_) => "LMS",
+            Self::Xmss(_) => "XMSS",
+            Self::XmssMt(_) => "XMSSMT",
         }
     }
 
@@ -377,6 +408,20 @@ impl PublicKey {
                 no_params(alg)?;
                 Self::SlhDsa(SlhDsaPublicKey::from_bytes(p, bytes)?)
             }
+            // RFC 9802 §4: parameters absent; the key is the raw RFC 8554 /
+            // RFC 8391 encoding (no ASN.1 wrapping).
+            Family::Hss => {
+                no_params(alg)?;
+                Self::Hss(HssPublicKey::from_bytes(bytes)?)
+            }
+            Family::Xmss => {
+                no_params(alg)?;
+                Self::Xmss(XmssPublicKey::from_bytes(bytes)?)
+            }
+            Family::XmssMt => {
+                no_params(alg)?;
+                Self::XmssMt(XmssMtPublicKey::from_bytes(bytes)?)
+            }
         })
     }
 
@@ -405,6 +450,9 @@ impl PublicKey {
             Self::MlKem(k) => k.as_bytes().to_vec(),
             Self::MlDsa(k) => k.as_bytes().to_vec(),
             Self::SlhDsa(k) => k.as_bytes().to_vec(),
+            Self::Hss(k) => k.as_bytes().to_vec(),
+            Self::Xmss(k) => k.as_bytes().to_vec(),
+            Self::XmssMt(k) => k.as_bytes().to_vec(),
         })
     }
 
@@ -436,6 +484,9 @@ impl PublicKey {
             Self::MlKem(k) => f(&bare(oid_of(&ML_KEM, k.params()))),
             Self::MlDsa(k) => f(&bare(oid_of(&ML_DSA, k.params()))),
             Self::SlhDsa(k) => f(&bare(oid_of(&SLH_DSA, k.params()))),
+            Self::Hss(_) => f(&bare(oid::HSS_LMS_HASHSIG)),
+            Self::Xmss(_) => f(&bare(oid::XMSS_HASHSIG)),
+            Self::XmssMt(_) => f(&bare(oid::XMSSMT_HASHSIG)),
         }
     }
 
@@ -683,6 +734,10 @@ impl PrivateKey {
             Family::SlhDsa(p) => {
                 no_params(alg)?;
                 Self::SlhDsa(SlhDsaPrivateKey::from_bytes(p, sk)?)
+            }
+            // Stateful hash-based keys: verification only (§1.35).
+            Family::Hss | Family::Xmss | Family::XmssMt => {
+                return Err(stateful_private_key());
             }
         };
         // Attached public key (v2): must be that of the private key.

@@ -6,7 +6,8 @@ Modified on 2026-12-23 by scripts/acvp-vectors.py: groups OpenTLS cannot
 run were removed (large-data LDT groups, bit-oriented lengths, HKDF digests
 outside the base, multi-expansion KDA), groups were capped to a sample of
 their tests, Monte Carlo results were truncated, and the JSON was
-re-serialised compactly. Source: National Institute of Standards and
+re-serialised compactly; on 2026-12-24 the LMS-sigVer-1.0 and
+LMS-sigVer-SP800-208 sets were added whole (only re-serialised). Source: National Institute of Standards and
 Technology.
 
 License notice of the ACVP-Server repository (README.md):

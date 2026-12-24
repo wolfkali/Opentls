@@ -1,0 +1,23 @@
+Stateful hash-based signature certificates (decisions.md §1.35).
+
+rfc9802-hss.pem, rfc9802-xmss.pem, rfc9802-xmssmt.pem
+  Self-signed example certificates of RFC 9802 (Use of the HSS and XMSS
+  Hash-Based Signature Algorithms in Internet X.509 PKI), Appendices A
+  (HSS, LMS_SHA256_M32_H5 / LMOTS_SHA256_N32_W8), B (XMSS-SHA2_10_256) and
+  C (XMSSMT-SHA2_20/2_256), copied verbatim from
+  https://www.rfc-editor.org/rfc/rfc9802.txt (page headers removed).
+
+xmss-ca.pem, xmss-leaf.pem, xmssmt-ca.pem, xmssmt-leaf.pem
+  Generated test fixtures (NOT official vectors): a self-signed XMSS
+  (XMSS-SHA2_10_256) and XMSS^MT (XMSSMT-SHA2_20/4_256) CA, each issuing an
+  EC P-256 end-entity certificate (CN and DNS name leaf.example, valid
+  2026-01-01 to 2046-01-01). Made by generator/mkchain.py: OpenSSL 4.0
+  builds EC-signed templates, the script swaps in the hash-based
+  SubjectPublicKeyInfo and signature AlgorithmIdentifier (RFC 9802 §4, §7:
+  parameters absent) and signs each TBSCertificate with generator/sign.c,
+  a deterministic signer built on the RFC 8391 reference implementation
+  https://github.com/XMSS/xmss-reference commit
+  171ccbd26f098542a67eb5d2b128281c80bd71a6 (leaf index 0 for the CA, 1 for
+  the end entity). Build: gcc -O2 -I<xmss-reference> sign.c params.c hash.c
+  fips202.c hash_address.c randombytes.c wots.c xmss_core.c xmss_commons.c
+  utils.c -lcrypto; run: python3 mkchain.py <out-dir> <sign binary>.

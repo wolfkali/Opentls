@@ -6,7 +6,9 @@
 //! Validation: see `tests/pqc_mlkem.rs`, `tests/pqc_mldsa.rs`,
 //! `tests/pqc_slhdsa.rs`, `tests/pqc_hybrid.rs` (against OpenSSL 4.0) and
 //! `tests/pqc_composite.rs` (vectors of RFC 10073, which OpenSSL 4.0 does
-//! not know).
+//! not know). Stateful hash-based signatures (LMS / HSS, XMSS / XMSS^MT,
+//! verification only, decisions.md §1.35): [`hbs`], validated by
+//! `tests/pqc_hbs.rs`.
 
 pub mod composite;
 pub mod hybrid;
@@ -22,3 +24,6 @@ pub use mldsa::{MlDsaParams, MlDsaPrivateKey, MlDsaPublicKey};
 pub mod slhdsa;
 
 pub use slhdsa::{SlhDsaParams, SlhDsaPrivateKey, SlhDsaPublicKey};
+
+// Stateful hash-based signatures, verification only (decisions.md §1.35).
+pub mod hbs;

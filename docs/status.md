@@ -49,7 +49,7 @@ Legend: ✅ done · 🟡 partial · ❌ not done · ⛔ refused by design
 | Certificate compression (RFC 8879) | ❌ excluded for now |
 | TLS 1.3 revision (RFC 9846) | ❌ not yet reviewed |
 | Exported Authenticators (RFC 9261), PSK Importer (RFC 9258), DTLS Connection ID (RFC 9146), Delegated Credentials (RFC 9345) | ❌ need a new API |
-| LMS / XMSS | ❌ deferred (§1.30) |
+| LMS / HSS (RFC 8554, RFC 9858), XMSS / XMSS^MT (RFC 8391), SP 800-208 sets | ✅ verification only (§1.35): `crypto-core` `pqc::hbs`, SPKI and certificates (RFC 9802) in `formats-store` / `pki-x509`; no signing, stateful private keys refused; not in the C ABI (OpenSSL 4.0.4 has no LMS) nor yet in `opentls` (wave D) |
 | HQC, Classic McEliece | ❌ deferred (§1.27) |
 | FN-DSA / Falcon (FIPS 206) | ❌ |
 | Merkle Tree Certificates, chameleon certificates | ❌ still drafts |
