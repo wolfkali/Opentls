@@ -1,8 +1,11 @@
 //! `opentls genpkey`: private key generation (PKCS#8, PEM or DER).
 //!
 //! Options: `-algorithm name` (RSA, RSA-PSS, EC, X25519, X448, ED25519,
-//! ED448, ML-KEM-*, ML-DSA-*, SLH-DSA-*; DSA, DH, SM2… refused by the
-//! policy), `-pkeyopt rsa_keygen_bits:n` (≥ 2048, default 2048),
+//! ED448, ML-KEM-*, ML-DSA-*, SLH-DSA-*, the 15 composite ML-DSA variants of
+//! RFC 10073 under their RFC names with or without `id-` (for example
+//! `MLDSA65-ECDSA-P256-SHA512`; OpenSSL 4.0 has no names for them),
+//! or their OIDs; DSA, DH, SM2, the Brainpool and P-521 composites… refused
+//! by the policy), `-pkeyopt rsa_keygen_bits:n` (≥ 2048, default 2048),
 //! `-pkeyopt ec_paramgen_curve:P-256|P-384`, `-out f` (mode `0600`),
 //! `-outform PEM|DER`, `-aes256` / `-aes128` with `-pass src` (PBES2,
 //! PBKDF2-HMAC-SHA256 600 000 iterations, decisions.md §1.10), `-text`,
@@ -13,7 +16,7 @@ use crate::io::{SecretArg, secret_str, write_parts};
 use crate::pkey::encode_private;
 use crate::{CliError, CliResult};
 use crypto_core::ec::EcCurve;
-use crypto_core::pqc::{MlDsaParams, MlKemParams, SlhDsaParams};
+use crypto_core::pqc::{CompositeMlDsaParams, MlDsaParams, MlKemParams, SlhDsaParams};
 use crypto_core::secret::SecretBytes;
 use formats_store::key::{KeySpec, PrivateKey};
 
@@ -122,6 +125,8 @@ pub(crate) fn key_spec(
                 .find(|p| p.name().eq_ignore_ascii_case(name))
             {
                 KeySpec::SlhDsa(p)
+            } else if let Ok(p) = CompositeMlDsaParams::from_name(name) {
+                KeySpec::CompositeMlDsa(p)
             } else {
                 return Err(CliError::new(format!("unknown algorithm: {name}")));
             }
@@ -197,5 +202,20 @@ mod tests {
         assert!(key_spec("RSA", None, Some(EcCurve::P256)).is_err());
         assert!(key_spec("EC", Some(2048), Some(EcCurve::P256)).is_err());
         assert!(key_spec("rsa-pss", Some(3072), None).is_ok());
+        // Composite ML-DSA (RFC 10073 names, `id-` optional, OID).
+        for n in [
+            "MLDSA65-ECDSA-P256-SHA512",
+            "id-MLDSA65-ECDSA-P256-SHA512",
+            "mldsa65-ecdsa-p256-sha512",
+            "1.3.6.1.5.5.7.6.45",
+        ] {
+            assert!(matches!(
+                key_spec(n, None, None).unwrap(),
+                KeySpec::CompositeMlDsa(CompositeMlDsaParams::MlDsa65EcdsaP256)
+            ));
+        }
+        assert!(key_spec("MLDSA87-ECDSA-P521-SHA512", None, None).is_err());
+        assert!(key_spec("id-MLDSA65-ECDSA-brainpoolP256r1-SHA512", None, None).is_err());
+        assert!(key_spec("MLDSA44-Ed25519-SHA512", Some(2048), None).is_err());
     }
 }

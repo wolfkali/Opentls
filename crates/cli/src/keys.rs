@@ -58,7 +58,7 @@ pub(crate) fn load_private_id(
 /// Signature algorithm for key `pk` and the requested digest (`-sha256`…):
 /// OpenSSL's default for the key if `md` is absent; otherwise RSA PKCS#1
 /// v1.5, RSA-PSS and ECDSA with `md` (RSA-PSS: MGF1 with `md` and a salt of
-/// the digest size, or the key's restrictions when they name `md`). EdDSA, ML-DSA and SLH-DSA sign the
+/// the digest size, or the key's restrictions when they name `md`). EdDSA, ML-DSA, SLH-DSA and composite ML-DSA (RFC 10073) sign the
 /// whole message: an explicit digest is refused, as by OpenSSL.
 ///
 /// # Errors

@@ -366,5 +366,22 @@ refuse "paseto ML-DSA-65 key" "paseto -sign -inkey p65.pem -in claims.json"
 refuse "paseto Ed25519 key" "paseto -sign -inkey ed.pem -in claims.json"
 printf 'v4.local.AAAA\n' > v4.txt
 refuse "paseto v4 token" "paseto -decrypt -keyfile lk.bin -in v4.txt"
+# Composite ML-DSA (RFC 10073, decisions.md §1.35): OpenSSL 4.0 has no such
+# algorithms, so opentls-only round trips (CA, CSR, issuance, dgst) plus
+# OpenSSL's dotted-OID display of the certificate; retired variants refused.
+"$B" genpkey -algorithm MLDSA87-ECDSA-P384-SHA512 -out cca.key
+"$B" genpkey -algorithm id-MLDSA44-RSA2048-PSS-SHA256 -out cee.key
+"$B" req -new -x509 -key cca.key -subj /CN=CompositeCA -days 30 -out cca.pem
+"$B" req -new -key cee.key -subj /CN=composite.example -out cee.csr
+must "composite req -verify" "$B req -in cee.csr -verify -noout"
+"$B" x509 -req -in cee.csr -CA cca.pem -CAkey cca.key -days 10 -out cee.pem 2> /dev/null
+same "composite x509 -noout -subject" "x509 -in cee.pem -noout -subject -issuer" "x509 -in cee.pem -noout -subject -issuer"
+must "composite certificate OIDs" "openssl x509 -in cee.pem -noout -text | grep -q 'Public Key Algorithm: 1.3.6.1.5.5.7.6.37'"
+"$B" pkey -in cee.key -pubout -out cee.pub
+"$B" dgst -sign cee.key -out cee.sig abc.txt
+must "composite dgst -verify" "$B dgst -verify cee.pub -signature cee.sig abc.txt"
+refuse "composite dgst with explicit digest" "dgst -sha256 -sign cee.key abc.txt"
+refuse "composite P-521" "genpkey -algorithm MLDSA87-ECDSA-P521-SHA512"
+refuse "composite Brainpool" "genpkey -algorithm id-MLDSA65-ECDSA-brainpoolP256r1-SHA512"
 echo "cli: $ok checks identical or compliant"
 exit $fail

@@ -318,6 +318,14 @@ fn public_body(t: &mut Text<'_>, key: &PublicKey, header: bool) -> Result<(), Er
             }
             labeled_buf(t, "pub:", k.as_bytes())
         }
+        // No OpenSSL format (OpenSSL 4.0 lacks these algorithms): same
+        // layout as ML-DSA, RFC 10073 name, raw `pkML ‖ pkTrad`.
+        PublicKey::CompositeMlDsa(k) => {
+            if header {
+                t.s(&format!("{} Public-Key:\n", key.algorithm()))?;
+            }
+            labeled_buf(t, "pub:", k.as_bytes())
+        }
     }
 }
 
@@ -415,6 +423,11 @@ pub fn private_key_text(key: &PrivateKey, indent: usize) -> Result<SecretBytes, 
         PrivateKey::SlhDsa(k) => {
             t.s(&format!("{} Private-Key:\n", slh_name(k.params())))?;
             labeled_buf(t, "priv:", k.to_bytes().expose_secret())?;
+            public_body(t, &pk, false)
+        }
+        PrivateKey::CompositeMlDsa(k) => {
+            t.s(&format!("{} Private-Key:\n", key.algorithm()))?;
+            labeled_buf(t, "priv:", k.to_bytes()?.expose_secret())?;
             public_body(t, &pk, false)
         }
     })

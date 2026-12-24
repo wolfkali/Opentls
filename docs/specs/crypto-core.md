@@ -34,7 +34,7 @@
 ### 1.5 Post-quantum (PQC) & hybrids
 - **KEM**: `ML-KEM-512`, `ML-KEM-768`, `ML-KEM-1024` (*FIPS 203*).
 - **Signatures**: `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87` (*FIPS 204*) and `SLH-DSA` (*FIPS 205*).
-- **Hybrids**: classical + PQC hybrid combinations, notably `X25519MLKEM768`, and ML-DSA + classical composite signatures (RFC 10073, `pqc::composite`, decisions.md §1.15; `crypto-core` only for now: no X.509, PKCS#8, C ABI, CLI or TLS exposure).
+- **Hybrids**: classical + PQC hybrid combinations, notably `X25519MLKEM768`, and ML-DSA + classical composite signatures (RFC 10073, `pqc::composite`, decisions.md §1.15, §1.35; exposed in PKCS#8 / SPKI, X.509 and the CLI; not yet in TLS; no C ABI, OpenSSL 4.0 having no composites).
 
 ### 1.6 Deferred or optional extensions
 - Building blocks not essential to the v1 base (`BLAKE3`, `SPAKE2` / `OPAQUE`, `VRF`, `HQC`, `McEliece`, `BLS12-381`) stay deferred or optional to keep v1 focused.

@@ -60,7 +60,7 @@ it parses options and calls `crypto-core`, `formats-store` and `pki-x509`
 | Command | Options |
 | :--- | :--- |
 | `dgst` | `-<digest>` (SHA-2, SHA-3, SHAKE with mandatory `-xoflen`), `-hex`, `-c`, `-binary`, `-r`, `-out`, `-hmac key` (key in the vault), `-sign key [-passin]`, `-verify pub` / `-prverify key` with `-signature`, `-keyform PEM` (only PEM accepted) |
-| `genpkey` | `-algorithm` (RSA, RSA-PSS, EC, X25519, X448, ED25519, ED448, ML-KEM-*, ML-DSA-*, SLH-DSA-*), `-pkeyopt rsa_keygen_bits:n` / `ec_paramgen_curve:P-256\|P-384`, `-out`, `-outform`, `-aes256`/`-aes128` + `-pass`, `-text`, `-quiet` (no effect: no progress output) |
+| `genpkey` | `-algorithm` (RSA, RSA-PSS, EC, X25519, X448, ED25519, ED448, ML-KEM-*, ML-DSA-*, SLH-DSA-*, composite ML-DSA of RFC 10073 by RFC name with or without `id-`, case-insensitive, or OID, e.g. `MLDSA65-ECDSA-P256-SHA512`: OpenSSL 4.0 has no names for them; then usable by `pkey`, `pkcs8`, `req`, `x509`, `dgst -sign` / `-verify`, without explicit digest), `-pkeyopt rsa_keygen_bits:n` / `ec_paramgen_curve:P-256\|P-384`, `-out`, `-outform`, `-aes256`/`-aes128` + `-pass`, `-text`, `-quiet` (no effect: no progress output) |
 | `pkey` | `-in`, `-inform`, `-passin`, `-pubin`, `-out`, `-outform`, `-pubout`, `-traditional`, `-aes256`/`-aes128` + `-passout`, `-text`, `-text_pub`, `-noout` |
 | `pkcs8` | `-in`, `-inform`, `-passin`, `-out`, `-outform`, `-topk8`, `-nocrypt`, `-traditional`, `-passout`, `-v2` (`aes-128-cbc`, `aes-192-cbc`, `aes-256-cbc`), `-v2prf` (`hmacWithSHA256/384/512`), `-iter`, `-noiter`, `-saltlen`; refused: `-v1`, `-scrypt`, `-scrypt_N/r/p` (decisions.md §1.26) |
 

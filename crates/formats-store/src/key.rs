@@ -12,6 +12,7 @@
 //! | ML-KEM (RFC 9935) | absent | `ek` | seed / expanded / both |
 //! | ML-DSA (RFC 9881) | absent | `pk` | seed / expanded / both |
 //! | SLH-DSA (RFC 9909) | absent | `pk` | raw `sk` (4n bytes) |
+//! | Composite ML-DSA (RFC 10073) | absent | `pkML ‖ pkTrad` | raw `seed ‖ skTrad` |
 //!
 //! ## Guarantees
 //!
@@ -40,8 +41,9 @@ use crypto_core::curve448::{Ed448PrivateKey, Ed448PublicKey, X448PrivateKey};
 use crypto_core::curve25519::{Ed25519PrivateKey, Ed25519PublicKey, X25519PrivateKey};
 use crypto_core::ec::{EcCurve, EcPrivateKey, EcPublicKey};
 use crypto_core::pqc::{
-    MlDsaParams, MlDsaPrivateKey, MlDsaPublicKey, MlKemDecapsKey, MlKemEncapsKey, MlKemParams,
-    SlhDsaParams, SlhDsaPrivateKey, SlhDsaPublicKey,
+    CompositeMlDsaParams, CompositeMlDsaPrivateKey, CompositeMlDsaPublicKey, MlDsaParams,
+    MlDsaPrivateKey, MlDsaPublicKey, MlKemDecapsKey, MlKemEncapsKey, MlKemParams, SlhDsaParams,
+    SlhDsaPrivateKey, SlhDsaPublicKey,
 };
 use crypto_core::rsa::{RsaPrivateKey, RsaPublicKey};
 use crypto_core::secret::SecretBytes;
@@ -154,6 +156,9 @@ pub enum PublicKey {
     MlDsa(MlDsaPublicKey),
     /// SLH-DSA.
     SlhDsa(SlhDsaPublicKey),
+    /// Composite ML-DSA + classical signature (RFC 10073; boxed, the
+    /// key carries both components).
+    CompositeMlDsa(Box<CompositeMlDsaPublicKey>),
 }
 
 /// Private key of one of the supported families. Every
@@ -187,6 +192,8 @@ pub enum PrivateKey {
     MlDsa(MlDsaPrivateKey),
     /// SLH-DSA.
     SlhDsa(SlhDsaPrivateKey),
+    /// Composite ML-DSA + classical signature (RFC 10073; boxed).
+    CompositeMlDsa(Box<CompositeMlDsaPrivateKey>),
 }
 
 impl fmt::Debug for PublicKey {
@@ -265,6 +272,8 @@ enum Family {
     MlDsa(MlDsaParams),
     /// SLH-DSA.
     SlhDsa(SlhDsaParams),
+    /// Composite ML-DSA (RFC 10073).
+    CompositeMlDsa(CompositeMlDsaParams),
 }
 
 /// Family designated by `oid`.
@@ -295,6 +304,9 @@ fn family(oid: ObjectIdentifier<'_>) -> Result<Family, Error> {
     if let Some(p) = find(&SLH_DSA, oid) {
         return Ok(Family::SlhDsa(p));
     }
+    if let Some(p) = crate::composite::params_from_oid(oid) {
+        return Ok(Family::CompositeMlDsa(p));
+    }
     if oid == oid::DSA {
         crypto_core::policy::check_name("DSA")?;
     }
@@ -318,6 +330,7 @@ impl PublicKey {
             Self::MlKem(k) => k.params().name(),
             Self::MlDsa(k) => k.params().name(),
             Self::SlhDsa(k) => k.params().name(),
+            Self::CompositeMlDsa(k) => k.params().name(),
         }
     }
 
@@ -377,6 +390,10 @@ impl PublicKey {
                 no_params(alg)?;
                 Self::SlhDsa(SlhDsaPublicKey::from_bytes(p, bytes)?)
             }
+            Family::CompositeMlDsa(p) => {
+                no_params(alg)?;
+                Self::CompositeMlDsa(Box::new(CompositeMlDsaPublicKey::from_bytes(p, bytes)?))
+            }
         })
     }
 
@@ -405,6 +422,7 @@ impl PublicKey {
             Self::MlKem(k) => k.as_bytes().to_vec(),
             Self::MlDsa(k) => k.as_bytes().to_vec(),
             Self::SlhDsa(k) => k.as_bytes().to_vec(),
+            Self::CompositeMlDsa(k) => k.as_bytes().to_vec(),
         })
     }
 
@@ -436,6 +454,7 @@ impl PublicKey {
             Self::MlKem(k) => f(&bare(oid_of(&ML_KEM, k.params()))),
             Self::MlDsa(k) => f(&bare(oid_of(&ML_DSA, k.params()))),
             Self::SlhDsa(k) => f(&bare(oid_of(&SLH_DSA, k.params()))),
+            Self::CompositeMlDsa(k) => f(&bare(crate::composite::oid_of(k.params()))),
         }
     }
 
@@ -573,6 +592,7 @@ impl PrivateKey {
             Self::MlKem(k) => k.params().name(),
             Self::MlDsa(k) => k.params().name(),
             Self::SlhDsa(k) => k.params().name(),
+            Self::CompositeMlDsa(k) => k.params().name(),
         }
     }
 
@@ -593,6 +613,7 @@ impl PrivateKey {
             Self::MlKem(k) => PublicKey::MlKem(Box::new(k.encaps_key())),
             Self::MlDsa(k) => PublicKey::MlDsa(k.public_key().clone()),
             Self::SlhDsa(k) => PublicKey::SlhDsa(k.public_key().clone()),
+            Self::CompositeMlDsa(k) => PublicKey::CompositeMlDsa(Box::new(k.public_key().clone())),
         }
     }
 
@@ -684,6 +705,10 @@ impl PrivateKey {
                 no_params(alg)?;
                 Self::SlhDsa(SlhDsaPrivateKey::from_bytes(p, sk)?)
             }
+            Family::CompositeMlDsa(p) => {
+                no_params(alg)?;
+                Self::CompositeMlDsa(Box::new(CompositeMlDsaPrivateKey::from_bytes(p, sk)?))
+            }
         };
         // Attached public key (v2): must be that of the private key.
         if let Some(bits) = info.public_key {
@@ -754,6 +779,10 @@ impl PrivateKey {
             }
             Self::SlhDsa(k) => {
                 let b = k.to_bytes();
+                public.with_alg_id(|alg| f(alg, &Raw(b.expose_secret())))
+            }
+            Self::CompositeMlDsa(k) => {
+                let b = k.to_bytes()?;
                 public.with_alg_id(|alg| f(alg, &Raw(b.expose_secret())))
             }
         }
@@ -1004,6 +1033,9 @@ mod tests {
             PrivateKey::SlhDsa(
                 SlhDsaPrivateKey::from_seed(SlhDsaParams::Shake128f, &[2; 48]).unwrap(),
             ),
+            PrivateKey::CompositeMlDsa(Box::new(
+                CompositeMlDsaPrivateKey::generate(CompositeMlDsaParams::MlDsa65EcdsaP256).unwrap(),
+            )),
         ];
         for key in keys {
             let der = key.to_der().unwrap();
@@ -1079,6 +1111,8 @@ pub enum KeySpec {
     MlDsa(MlDsaParams),
     /// SLH-DSA.
     SlhDsa(SlhDsaParams),
+    /// Composite ML-DSA (RFC 10073).
+    CompositeMlDsa(CompositeMlDsaParams),
 }
 
 impl PrivateKey {
@@ -1105,6 +1139,9 @@ impl PrivateKey {
             KeySpec::MlKem(p) => Self::MlKem(Box::new(MlKemDecapsKey::generate(p)?)),
             KeySpec::MlDsa(p) => Self::MlDsa(MlDsaPrivateKey::generate(p)?),
             KeySpec::SlhDsa(p) => Self::SlhDsa(SlhDsaPrivateKey::generate(p)?),
+            KeySpec::CompositeMlDsa(p) => {
+                Self::CompositeMlDsa(Box::new(CompositeMlDsaPrivateKey::generate(p)?))
+            }
         })
     }
 }

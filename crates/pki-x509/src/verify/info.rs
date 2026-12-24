@@ -414,7 +414,11 @@ pub(crate) fn check_sig_alg_match(
         (SigAlgKind::Known(SignatureAlgorithm::Ed25519), PublicKey::Ed25519(_))
         | (SigAlgKind::Known(SignatureAlgorithm::Ed448), PublicKey::Ed448(_)) => true,
         (
-            SigAlgKind::Known(a @ (SignatureAlgorithm::MlDsa(_) | SignatureAlgorithm::SlhDsa(_))),
+            SigAlgKind::Known(
+                a @ (SignatureAlgorithm::MlDsa(_)
+                | SignatureAlgorithm::SlhDsa(_)
+                | SignatureAlgorithm::CompositeMlDsa(_)),
+            ),
             k,
         ) => SignatureAlgorithm::default_for(k).is_ok_and(|d| d == a),
         _ => false,

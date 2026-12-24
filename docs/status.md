@@ -45,7 +45,7 @@ Legend: ✅ done · 🟡 partial · ❌ not done · ⛔ refused by design
 | DANE / TLSA (RFC 6698, RFC 7671) | ✅ |
 | Certificate Transparency (RFC 6962) | ✅ without network I/O (§1.32) |
 | `max_fragment_length` (RFC 6066) | ✅ not in DTLS |
-| Composite ML-DSA signatures (RFC 10073) | 🟡 `crypto-core` only; X.509, PKCS#8, TLS, CLI and C ABI not done (§1.15) |
+| Composite ML-DSA signatures (RFC 10073) | 🟡 `crypto-core`, PKCS#8 / SPKI, X.509 (certificates, CSRs, chains, OCSP) and CLI done; TLS 1.3 to do (wave B); no C ABI (OpenSSL 4.0 has no composites) (§1.15, §1.35) |
 | Certificate compression (RFC 8879) | ❌ excluded for now |
 | TLS 1.3 revision (RFC 9846) | ❌ not yet reviewed |
 | Exported Authenticators (RFC 9261), PSK Importer (RFC 9258), DTLS Connection ID (RFC 9146), Delegated Credentials (RFC 9345) | ❌ need a new API |

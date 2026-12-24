@@ -108,6 +108,7 @@ fn main() {
     }
     revocation_and_pkcs12(root, &ca);
     envelopes(root);
+    composites(root);
     println!("corpus written to {}", root.display());
 }
 
@@ -354,4 +355,61 @@ fn envelopes(root: &Path) {
             &sig.to_bytes(),
         );
     }
+}
+
+/// Composite ML-DSA (RFC 10073) seeds: the appendix E certificates, PKCS#8
+/// keys and SPKIs of three variants (EdDSA, ECDSA, RSA classical
+/// components), and a CSR signed with a composite key, for the X.509, key
+/// and decoder targets.
+fn composites(root: &Path) {
+    use formats_store::base64::decode_public_to_vec;
+    use formats_store::key::{KeySpec, PrivateKey};
+    use pki_x509::csr::RequestBuilder;
+
+    const VECTORS: &str =
+        include_str!("../../crates/pki-x509/tests/data/composite_mldsa_rfc10073/vectors.txt");
+    const KEEP: [&str; 3] = [
+        "id-MLDSA44-Ed25519-SHA512",
+        "id-MLDSA65-ECDSA-P256-SHA512",
+        "id-MLDSA44-RSA2048-PSS-SHA256",
+    ];
+    let mut tc = "";
+    for line in VECTORS.lines().filter(|l| !l.starts_with('#')) {
+        let Some((k, v)) = line.split_once(" = ") else {
+            continue;
+        };
+        if k == "tcId" {
+            tc = v;
+            continue;
+        }
+        if !KEEP.contains(&tc) {
+            continue;
+        }
+        let der = decode_public_to_vec(v.as_bytes()).unwrap();
+        let name = tc.trim_start_matches("id-");
+        match k {
+            "x5c" => {
+                for t in ["x509-cert", "fs-decoder", "compat-d2i-x509"] {
+                    write(root, t, &format!("composite-{name}"), &der);
+                }
+                let c = pki_x509::certificate::Certificate::parse(&der).unwrap();
+                for t in ["fs-public-key", "compat-d2i-key"] {
+                    write(root, t, &format!("composite-spki-{name}"), c.spki);
+                }
+            }
+            "sk_pkcs8" => {
+                for t in ["fs-private-key", "fs-decoder", "compat-d2i-key"] {
+                    write(root, t, &format!("composite-key-{name}"), &der);
+                }
+            }
+            _ => {}
+        }
+    }
+    let k = PrivateKey::generate(KeySpec::CompositeMlDsa(
+        crypto_core::pqc::CompositeMlDsaParams::MlDsa44Ed25519,
+    ))
+    .unwrap();
+    let subject = vec![0x30, 0x00];
+    let csr = RequestBuilder { subject }.sign(&k, None).unwrap();
+    write(root, "x509-csr", "composite-csr", csr.der());
 }
