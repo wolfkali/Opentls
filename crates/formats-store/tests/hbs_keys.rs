@@ -132,6 +132,8 @@ fn spki_round_trip_and_verify() {
         } else {
             SignatureAlgorithm::Hss
         };
+        assert!(sa.matches_key(&key));
+        assert!(!other.matches_key(&key));
         assert!(matches!(
             key.verify(&other, &msg, &sig),
             Err(Error::UnsupportedParameters)

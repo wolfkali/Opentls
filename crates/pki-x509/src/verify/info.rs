@@ -419,7 +419,8 @@ pub(crate) fn check_sig_alg_match(
                 | SignatureAlgorithm::SlhDsa(_)
                 | SignatureAlgorithm::Hss
                 | SignatureAlgorithm::Xmss
-                | SignatureAlgorithm::XmssMt),
+                | SignatureAlgorithm::XmssMt
+                | SignatureAlgorithm::CompositeMlDsa(_)),
             ),
             k,
         ) => SignatureAlgorithm::default_for(k).is_ok_and(|d| d == a),

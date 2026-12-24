@@ -9,6 +9,7 @@
 //! | Ed25519 / Ed448 (RFC 8410) | `id-Ed25519` / `id-Ed448` | absent | message (pure) |
 //! | ML-DSA (FIPS 204, RFC 9881) | `id-ml-dsa-*` | absent | message (pure, empty context) |
 //! | SLH-DSA (FIPS 205, RFC 9909) | `id-slh-dsa-*` | absent | message (pure, empty context) |
+//! | Composite ML-DSA (RFC 10073) | `id-MLDSA*-*` (`1.3.6.1.5.5.7.6.37`–`.53`) | absent | message (empty context) |
 //!
 //! ## Guarantees and choices (decisions.md §1.1, §1.7, §1.9)
 //!
@@ -40,7 +41,7 @@ use crypto_core::curve448::Ed448Variant;
 use crypto_core::curve25519::Ed25519Variant;
 use crypto_core::digest::{DigestAlgorithm, Hasher};
 use crypto_core::ec::EcdsaNonce;
-use crypto_core::pqc::{MlDsaParams, SlhDsaParams};
+use crypto_core::pqc::{CompositeMlDsaParams, MlDsaParams, SlhDsaParams};
 use crypto_core::rsa::PssSaltLen;
 
 use crate::Error;
@@ -304,6 +305,9 @@ pub enum SignatureAlgorithm {
     Xmss,
     /// XMSS^MT (`id-alg-xmssmt-hashsig`, RFC 9802 §7.3), verification only.
     XmssMt,
+    /// Composite ML-DSA + classical signature (RFC 10073); empty
+    /// application context in X.509 (§5.2).
+    CompositeMlDsa(CompositeMlDsaParams),
 }
 
 impl SignatureAlgorithm {
@@ -342,6 +346,8 @@ impl SignatureAlgorithm {
             Some(Self::Xmss)
         } else if alg.oid == oid::XMSSMT_HASHSIG {
             Some(Self::XmssMt)
+        } else if let Some(p) = crate::composite::params_from_oid(alg.oid) {
+            Some(Self::CompositeMlDsa(p))
         } else {
             key::find(&key::SLH_DSA, alg.oid).map(Self::SlhDsa)
         };
@@ -393,6 +399,7 @@ impl SignatureAlgorithm {
             PublicKey::Hss(_) => Self::Hss,
             PublicKey::Xmss(_) => Self::Xmss,
             PublicKey::XmssMt(_) => Self::XmssMt,
+            PublicKey::CompositeMlDsa(k) => Self::CompositeMlDsa(k.params()),
             _ => return Err(Error::UnsupportedParameters),
         })
     }
@@ -447,7 +454,34 @@ impl SignatureAlgorithm {
             Self::Hss => f(&bare(oid::HSS_LMS_HASHSIG)),
             Self::Xmss => f(&bare(oid::XMSS_HASHSIG)),
             Self::XmssMt => f(&bare(oid::XMSSMT_HASHSIG)),
+            Self::CompositeMlDsa(p) => f(&bare(crate::composite::oid_of(*p))),
         })
+    }
+
+    /// Whether `key` can produce or verify signatures of this algorithm:
+    /// same family and, for ML-DSA, SLH-DSA and composites, same
+    /// parameter set (HSS / XMSS / XMSS^MT keys can only verify). An `RSASSA-PSS` key matches only PSS. This is the
+    /// key-type side of a protocol's signature-scheme mapping (TLS 1.3
+    /// `signature_algorithms`); the PSS restrictions of a key are checked
+    /// when signing or verifying.
+    #[must_use]
+    pub fn matches_key(&self, key: &PublicKey) -> bool {
+        match (self, key) {
+            (Self::RsaPkcs1(_), PublicKey::Rsa(_))
+            | (Self::RsaPss(_), PublicKey::Rsa(_) | PublicKey::RsaPss { .. })
+            | (Self::Ecdsa(_), PublicKey::Ec(_))
+            | (Self::Ed25519, PublicKey::Ed25519(_))
+            | (Self::Ed448, PublicKey::Ed448(_))
+            // Stateful hash-based keys verify only (§1.35): the parameter
+            // set is carried by the key and the signature, not the OID.
+            | (Self::Hss, PublicKey::Hss(_))
+            | (Self::Xmss, PublicKey::Xmss(_))
+            | (Self::XmssMt, PublicKey::XmssMt(_)) => true,
+            (Self::MlDsa(p), PublicKey::MlDsa(k)) => k.params() == *p,
+            (Self::SlhDsa(p), PublicKey::SlhDsa(k)) => k.params() == *p,
+            (Self::CompositeMlDsa(p), PublicKey::CompositeMlDsa(k)) => k.params() == *p,
+            _ => false,
+        }
     }
 
     /// DER encoding of the `AlgorithmIdentifier`.
@@ -589,7 +623,32 @@ impl PrivateKey {
             (Self::SlhDsa(k), SignatureAlgorithm::SlhDsa(p)) if k.params() == *p => {
                 Ok(k.sign(msg, &[], false)?)
             }
+            (Self::CompositeMlDsa(k), SignatureAlgorithm::CompositeMlDsa(p))
+                if k.params() == *p =>
+            {
+                Ok(k.sign(msg, &[])?)
+            }
             _ => Err(mismatch),
+        }
+    }
+
+    /// Composite ML-DSA signature of `msg` in the application context
+    /// `ctx` (≤ 255 bytes; RFC 10073 §3.2), for protocols that fix a
+    /// non-empty context. X.509 uses [`PrivateKey::sign`] (empty context).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnsupportedParameters`] if the key is not a composite of
+    /// variant `params`; `crypto-core` errors (context too long…).
+    pub fn sign_composite(
+        &self,
+        params: CompositeMlDsaParams,
+        msg: &[u8],
+        ctx: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        match self {
+            Self::CompositeMlDsa(k) if k.params() == params => Ok(k.sign(msg, ctx)?),
+            _ => Err(Error::UnsupportedParameters),
         }
     }
 }
@@ -644,6 +703,37 @@ impl PublicKey {
             (Self::Hss(k), SignatureAlgorithm::Hss) => k.verify(msg, sig).map_err(bad),
             (Self::Xmss(k), SignatureAlgorithm::Xmss) => k.verify(msg, sig).map_err(bad),
             (Self::XmssMt(k), SignatureAlgorithm::XmssMt) => k.verify(msg, sig).map_err(bad),
+            (Self::CompositeMlDsa(k), SignatureAlgorithm::CompositeMlDsa(p))
+                if k.params() == *p =>
+            {
+                k.verify(msg, &[], sig).map_err(bad)
+            }
+            _ => Err(Error::UnsupportedParameters),
+        }
+    }
+
+    /// Verifies a composite ML-DSA signature of `msg` in the application
+    /// context `ctx` (RFC 10073 §3.3); see [`PrivateKey::sign_composite`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::SignatureInvalid`] if either component is invalid;
+    /// [`Error::UnsupportedParameters`] if the key is not a composite of
+    /// variant `params`.
+    pub fn verify_composite(
+        &self,
+        params: CompositeMlDsaParams,
+        msg: &[u8],
+        ctx: &[u8],
+        sig: &[u8],
+    ) -> Result<(), Error> {
+        match self {
+            Self::CompositeMlDsa(k) if k.params() == params => {
+                k.verify(msg, ctx, sig).map_err(|e| match e {
+                    crypto_core::Error::VerificationFailed => Error::SignatureInvalid,
+                    other => Error::Crypto(other),
+                })
+            }
             _ => Err(Error::UnsupportedParameters),
         }
     }
@@ -765,6 +855,65 @@ mod tests {
         );
         let alg = SignatureAlgorithm::RsaPss(p);
         assert_eq!(parse_alg(&alg.to_der().unwrap()), alg);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod composite_tests {
+    use super::*;
+    use crate::key::KeySpec;
+
+    /// Composite ML-DSA: X.509 form (empty context), explicit context,
+    /// identifier round trip and key matching.
+    #[test]
+    fn composite_sign_verify_and_matching() {
+        let p = CompositeMlDsaParams::MlDsa44Ed25519;
+        let key = PrivateKey::generate(KeySpec::CompositeMlDsa(p)).unwrap();
+        let pk = key.public_key();
+        let alg = SignatureAlgorithm::default_for(&pk).unwrap();
+        assert_eq!(alg, SignatureAlgorithm::CompositeMlDsa(p));
+        let der = alg.to_der().unwrap();
+        // SEQUENCE { OID 1.3.6.1.5.5.7.6.39 }, parameters absent.
+        assert_eq!(
+            der,
+            [
+                0x30, 0x0A, 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x27
+            ]
+        );
+        let read = AlgorithmIdentifier::read(&mut Reader::new(&der)).unwrap();
+        assert_eq!(SignatureAlgorithm::from_algorithm(&read).unwrap(), alg);
+        assert!(alg.matches_key(&pk));
+        let other = SignatureAlgorithm::CompositeMlDsa(CompositeMlDsaParams::MlDsa65Ed25519);
+        assert!(!other.matches_key(&pk));
+        assert!(!SignatureAlgorithm::Ed25519.matches_key(&pk));
+
+        let sig = key.sign(&alg, b"msg").unwrap();
+        pk.verify(&alg, b"msg", &sig).unwrap();
+        assert_eq!(
+            pk.verify(&alg, b"msh", &sig).err(),
+            Some(Error::SignatureInvalid)
+        );
+        assert_eq!(
+            key.sign(&other, b"msg").err(),
+            Some(Error::UnsupportedParameters)
+        );
+        // Explicit context: distinct from the empty-context signature.
+        let sc = key.sign_composite(p, b"msg", b"ctx").unwrap();
+        pk.verify_composite(p, b"msg", b"ctx", &sc).unwrap();
+        assert_eq!(
+            pk.verify_composite(p, b"msg", b"", &sc).err(),
+            Some(Error::SignatureInvalid)
+        );
+        assert_eq!(
+            pk.verify(&alg, b"msg", &sc).err(),
+            Some(Error::SignatureInvalid)
+        );
+        // Truncated signature.
+        assert_eq!(
+            pk.verify(&alg, b"msg", &sig[..sig.len() - 1]).err(),
+            Some(Error::SignatureInvalid)
+        );
     }
 }
 

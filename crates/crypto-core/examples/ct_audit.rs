@@ -38,6 +38,9 @@
 //! leak: LLVM compiled the masked shift of `ct_extract` into branches on
 //! the 0x01 separator position, i.e. on the plaintext length; fixed with
 //! `black_box` barriers on the masks.
+//! Composite ML-DSA (2026-12-24, busy shared machine): private key
+//! encoding and decoding behind PKCS#8 (`MLDSA44-Ed25519`, fixed / random
+//! key), |t| = 2.4 and 3.5.
 //! ML-KEM, ML-DSA and RSA-OAEP internal steps are audited by the `ct_probes` modules
 //! (ignored tests); everything runs via `scripts/ct-audit.sh`, which also
 //! runs the harness controls (deliberate leak detected, A/A control).
@@ -64,7 +67,8 @@ use crypto_core::kdf::{
 };
 use crypto_core::mac::HmacAny;
 use crypto_core::pqc::{
-    HybridDecapsKey, HybridKemParams, MlKemDecapsKey, MlKemParams, SlhDsaParams, SlhDsaPrivateKey,
+    CompositeMlDsaParams, CompositeMlDsaPrivateKey, HybridDecapsKey, HybridKemParams,
+    MlKemDecapsKey, MlKemParams, SlhDsaParams, SlhDsaPrivateKey,
 };
 use crypto_core::rsa::{PssSaltLen, RsaPrivateKey};
 
@@ -1031,6 +1035,40 @@ fn main() {
                 if let Some(k) = k {
                     black_box(k.sign(b"message public", b"", true).is_ok());
                 }
+            },
+        );
+    }
+    if want("composite") {
+        // Composite ML-DSA (RFC 10073) private key encoding, the secret path
+        // behind PKCS#8 export (`formats-store`): `seed ‖ skTrad`. Ed25519
+        // variant: every 64-byte string is a valid key, so the random class
+        // needs no rejection.
+        let p = CompositeMlDsaParams::MlDsa44Ed25519;
+        let prep = |c: u8, r: &mut Rng| {
+            let mut sk = [0x42u8; 64];
+            if c == 1 {
+                r.fill(&mut sk);
+            }
+            sk
+        };
+        audit(
+            "composite MLDSA44-Ed25519 to_bytes (fixed / random key)",
+            4_000,
+            20,
+            |c, r| CompositeMlDsaPrivateKey::from_bytes(p, &prep(c, r)).ok(),
+            |k| {
+                if let Some(k) = k {
+                    black_box(k.to_bytes().is_ok());
+                }
+            },
+        );
+        audit(
+            "composite MLDSA44-Ed25519 from_bytes (fixed / random key)",
+            4_000,
+            1,
+            prep,
+            |sk| {
+                black_box(CompositeMlDsaPrivateKey::from_bytes(p, sk).is_ok());
             },
         );
     }

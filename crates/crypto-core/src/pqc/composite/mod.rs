@@ -458,6 +458,7 @@ const fn curve_oid(curve: EcCurve) -> &'static [u8] {
 }
 
 /// Public key of the classical component.
+#[derive(Clone)]
 enum TradPublic {
     /// RSA.
     Rsa(RsaPublicKey),
@@ -539,6 +540,7 @@ impl TradPublic {
 }
 
 /// Composite public key (`pkML ‖ pkTrad`).
+#[derive(Clone)]
 pub struct CompositeMlDsaPublicKey {
     /// Variant.
     params: CompositeMlDsaParams,

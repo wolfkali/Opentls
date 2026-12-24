@@ -37,6 +37,7 @@
 //!   `file:`, `fd:`, `stdin`).
 //! - [`key`]: public and private keys of every `crypto-core` family,
 //!   read and written in DER and PEM.
+//! - [`composite`]: composite ML-DSA OIDs (RFC 10073).
 //!
 //! ## Guarantees
 //!
@@ -63,6 +64,7 @@
 pub mod base64;
 mod cbc;
 mod certref;
+pub mod composite;
 pub mod decoder;
 pub mod der;
 pub mod display;
