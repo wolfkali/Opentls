@@ -51,7 +51,7 @@ Legend: ✅ done · 🟡 partial · ❌ not done · ⛔ refused by design
 | Exported Authenticators (RFC 9261), PSK Importer (RFC 9258), DTLS Connection ID (RFC 9146), Delegated Credentials (RFC 9345) | ❌ need a new API |
 | LMS / XMSS | ❌ deferred (§1.30) |
 | HQC, Classic McEliece | ❌ deferred (§1.27) |
-| FN-DSA / Falcon (FIPS 206) | ❌ |
+| FN-DSA / Falcon (FIPS 206) | 🟡 `crypto-core` only: Falcon round 3 (v1.2), byte-exact with the round-3 KATs; FIPS 206 not published, differences unverified; no X.509 / PKCS#8 / TLS / CLI / C ABI (OIDs TBD) |
 | Merkle Tree Certificates, chameleon certificates | ❌ still drafts |
 
 ## 4. Target applications
