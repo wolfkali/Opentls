@@ -40,6 +40,18 @@ fn default_suites() -> Vec<CipherSuite> {
         .collect()
 }
 
+/// `groups` without repetition, first occurrence kept (RFC 9846 §4.3.7:
+/// `named_group_list` MUST NOT contain duplicate entries).
+fn dedup_groups(groups: &[NamedGroup]) -> Vec<NamedGroup> {
+    let mut out: Vec<NamedGroup> = Vec::with_capacity(groups.len());
+    for g in groups {
+        if !out.contains(g) {
+            out.push(*g);
+        }
+    }
+    out
+}
+
 /// Consistency check: each enabled version has at least one suite,
 /// and TLS 1.2 a classical group (no hybrid in TLS 1.2).
 fn check_coherence(
@@ -487,7 +499,9 @@ impl ClientConfig {
     }
 
     /// Accepted groups; the shares of the first `ClientHello` are taken
-    /// from `initial_shares` (one or two groups of the list).
+    /// from `initial_shares` (one or two groups of the list). Repeated
+    /// groups are kept once, at their first position: `supported_groups`
+    /// never carries a duplicate (RFC 9846 §4.3.7).
     ///
     /// # Errors
     ///
@@ -507,8 +521,8 @@ impl ClientConfig {
             ));
         }
         check_coherence(&self.versions, &self.suites, groups)?;
-        self.groups = groups.to_vec();
-        self.initial_shares = initial_shares.to_vec();
+        self.groups = dedup_groups(groups);
+        self.initial_shares = dedup_groups(initial_shares);
         Ok(self)
     }
 
@@ -931,7 +945,8 @@ impl ServerConfig {
         Ok(self)
     }
 
-    /// Accepted groups, by preference.
+    /// Accepted groups, by preference (repeated groups kept once, at
+    /// their first position).
     ///
     /// # Errors
     ///
@@ -939,7 +954,7 @@ impl ServerConfig {
     /// group if TLS 1.2 is enabled.
     pub fn with_groups(mut self, groups: &[NamedGroup]) -> Result<Self, Error> {
         check_coherence(&self.versions, &self.suites, groups)?;
-        self.groups = groups.to_vec();
+        self.groups = dedup_groups(groups);
         Ok(self)
     }
 

@@ -47,7 +47,7 @@ Legend: ✅ done · 🟡 partial · ❌ not done · ⛔ refused by design
 | `max_fragment_length` (RFC 6066) | ✅ not in DTLS |
 | Composite ML-DSA signatures (RFC 10073) | 🟡 `crypto-core` only; X.509, PKCS#8, TLS, CLI and C ABI not done (§1.15) |
 | Certificate compression (RFC 8879) | ❌ excluded for now |
-| TLS 1.3 revision (RFC 9846) | ❌ not yet reviewed |
+| TLS 1.3 revision (RFC 9846) | ✅ reviewed against RFC 8446 (32 items, `docs/specs/tls-proto.md` §1.1 ter); DTLS 1.3 labels now `"dtls13"` |
 | Exported Authenticators (RFC 9261), PSK Importer (RFC 9258), DTLS Connection ID (RFC 9146), Delegated Credentials (RFC 9345) | ❌ need a new API |
 | LMS / XMSS | ❌ deferred (§1.30) |
 | HQC, Classic McEliece | ❌ deferred (§1.27) |

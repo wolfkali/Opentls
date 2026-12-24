@@ -504,6 +504,23 @@ mod tests {
         assert_eq!(d, sh);
     }
 
+    /// RFC 9846 §4.4.2, §4.7.1 (syntax corrections): a `CertificateRequest`
+    /// may carry an empty extensions block (0 bytes, then `missing_extension`
+    /// in the state machine, not `decode_error`), and `NewSessionTicket`
+    /// extensions go up to 2^16 − 1 bytes.
+    #[test]
+    fn corrected_extension_bounds() {
+        let cr = CertificateRequest::decode(&[0, 0, 0]).unwrap();
+        assert!(cr.context.is_empty() && cr.extensions.types().next().is_none());
+        let mut body = vec![0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 1, 7];
+        body.extend_from_slice(&0xffffu16.to_be_bytes());
+        body.extend_from_slice(&0xfafau16.to_be_bytes());
+        body.extend_from_slice(&0xfffbu16.to_be_bytes());
+        body.extend_from_slice(&[0; 0xfffb]);
+        let t = NewSessionTicket::decode(&body).unwrap();
+        assert_eq!(t.extensions.get(0xfafa).map(<[u8]>::len), Some(0xfffb));
+    }
+
     #[test]
     fn malformed_messages_are_refused() {
         // 33-byte session.

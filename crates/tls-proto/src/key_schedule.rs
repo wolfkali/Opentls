@@ -1,4 +1,4 @@
-//! TLS 1.3 key schedule (RFC 8446 §7).
+//! TLS 1.3 key schedule (RFC 9846 §7, formerly RFC 8446 §7).
 //!
 //! ```text
 //!            0 or PSK ─▶ HKDF-Extract = Early Secret ──▶ PSK binders
@@ -12,6 +12,11 @@
 //! stage (the previous secret is wiped). All secrets are
 //! [`Secret`]s (protected buffer from `crypto-core`, wiped on release,
 //! redacted `Debug`). Only SHA-256 and SHA-384 are accepted.
+//!
+//! `HKDF-Expand-Label` prefix (RFC 9846 §7.1): `"tls13 "` for TLS 1.3 (and
+//! QUIC, RFC 9001 §5.1); `"dtls13"` for DTLS 1.3 (RFC 9147 §5.9, which RFC
+//! 9846 §7.1 points to): a schedule started with
+//! [`KeySchedule::new_dtls13`] carries it into every secret it derives.
 //!
 //! Validation: RFC 8448 secrets, keys and `Finished`
 //! (`tests/rfc8448.rs`); tests of this module.
@@ -29,12 +34,17 @@ use std::sync::OnceLock;
 /// Prefix of TLS 1.3 labels.
 const PREFIX: &[u8] = b"tls13 ";
 
+/// Prefix of DTLS 1.3 labels (RFC 9147 §5.9: no trailing space).
+pub(crate) const DTLS13_PREFIX: &[u8] = b"dtls13";
+
 /// TLS 1.3 secret (digest size of its hash function).
 pub struct Secret {
     /// Associated hash function.
     alg: DigestAlgorithm,
     /// Secret bytes.
     bytes: SecretBytes,
+    /// `HKDF-Expand-Label` prefix (`"tls13 "` or `"dtls13"`).
+    prefix: &'static [u8],
     /// HMAC keyed with `bytes`, built on the first expansion and reused by
     /// the next ones (a secret is expanded several times: traffic secrets,
     /// key, IV, `finished`…). Derived from the secret: wiped on drop.
@@ -71,17 +81,34 @@ impl Secret {
 
     /// Secret of `alg` holding `bytes` (length checked by the callers).
     const fn new(alg: DigestAlgorithm, bytes: SecretBytes) -> Self {
+        Self::with_prefix(alg, bytes, PREFIX)
+    }
+
+    /// Like [`Self::new`], with the label prefix `prefix`.
+    const fn with_prefix(alg: DigestAlgorithm, bytes: SecretBytes, prefix: &'static [u8]) -> Self {
         Self {
             alg,
             bytes,
+            prefix,
             prk: OnceLock::new(),
         }
+    }
+
+    /// Secret `bytes` derived from `self` (same function and prefix).
+    const fn child(&self, bytes: SecretBytes) -> Self {
+        Self::with_prefix(self.alg, bytes, self.prefix)
     }
 
     /// Explicit duplication.
     #[must_use]
     pub fn duplicate(&self) -> Self {
-        Self::new(self.alg, self.bytes.duplicate())
+        self.child(self.bytes.duplicate())
+    }
+
+    /// Is this a DTLS 1.3 secret (`"dtls13"` labels)?
+    #[must_use]
+    pub fn is_dtls13(&self) -> bool {
+        self.prefix == DTLS13_PREFIX
     }
 
     /// The secret keyed for HKDF-Expand (built once).
@@ -97,17 +124,20 @@ impl Secret {
     /// `HKDF-Expand-Label(self, label, context, len)`.
     fn expand_label(&self, label: &[u8], context: &[u8], len: usize) -> Result<SecretBytes, Error> {
         let mut out = SecretBytes::zeroed(len);
-        tls13_expand_label_with(self.prk()?, PREFIX, label, context, out.expose_secret_mut())?;
+        tls13_expand_label_with(
+            self.prk()?,
+            self.prefix,
+            label,
+            context,
+            out.expose_secret_mut(),
+        )?;
         Ok(out)
     }
 
     /// `Derive-Secret(self, label, context)` for an already computed
     /// `context` digest (RFC 8446 §7.1).
     fn derive(&self, label: &[u8], context: &[u8]) -> Result<Self, Error> {
-        Ok(Self::new(
-            self.alg,
-            self.expand_label(label, context, self.alg.output_len())?,
-        ))
+        Ok(self.child(self.expand_label(label, context, self.alg.output_len())?))
     }
 
     /// `Derive-Secret(self, label, "")`.
@@ -131,8 +161,14 @@ fn check_alg(alg: DigestAlgorithm) -> Result<(), Error> {
     }
 }
 
-/// `HKDF-Extract(salt, ikm)`; `ikm` absent ⇒ HashLen zeros.
-fn extract(alg: DigestAlgorithm, salt: &[u8], ikm: Option<&[u8]>) -> Result<Secret, Error> {
+/// `HKDF-Extract(salt, ikm)`; `ikm` absent ⇒ HashLen zeros; labels of the
+/// result with `prefix`.
+fn extract(
+    alg: DigestAlgorithm,
+    salt: &[u8],
+    ikm: Option<&[u8]>,
+    prefix: &'static [u8],
+) -> Result<Secret, Error> {
     let zeros = [0u8; MAX_OUTPUT_LEN];
     let ikm = match ikm {
         Some(k) => k,
@@ -140,7 +176,7 @@ fn extract(alg: DigestAlgorithm, salt: &[u8], ikm: Option<&[u8]>) -> Result<Secr
     };
     let mut bytes = SecretBytes::zeroed(alg.output_len());
     hkdf_extract(alg, salt, ikm, bytes.expose_secret_mut())?;
-    Ok(Secret::new(alg, bytes))
+    Ok(Secret::with_prefix(alg, bytes, prefix))
 }
 
 /// Schedule stage.
@@ -170,10 +206,47 @@ impl KeySchedule {
     ///
     /// [`Error::InvalidConfig`] for a hash function that is not accepted.
     pub fn new(alg: DigestAlgorithm, psk: Option<&[u8]>) -> Result<Self, Error> {
+        Self::with_prefix(alg, psk, PREFIX)
+    }
+
+    /// Like [`Self::new`], for DTLS 1.3: every label of the schedule (and
+    /// of the secrets it derives) is prefixed with `"dtls13"` (RFC 9147
+    /// §5.9, RFC 9846 §7.1).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`] for a hash function that is not accepted.
+    pub fn new_dtls13(alg: DigestAlgorithm, psk: Option<&[u8]>) -> Result<Self, Error> {
+        Self::with_prefix(alg, psk, DTLS13_PREFIX)
+    }
+
+    /// TLS 1.3 (`dtls` false) or DTLS 1.3 schedule.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`] for a hash function that is not accepted.
+    pub(crate) fn for_mode(
+        alg: DigestAlgorithm,
+        psk: Option<&[u8]>,
+        dtls: bool,
+    ) -> Result<Self, Error> {
+        if dtls {
+            Self::new_dtls13(alg, psk)
+        } else {
+            Self::new(alg, psk)
+        }
+    }
+
+    /// Early Secret with the label prefix `prefix`.
+    fn with_prefix(
+        alg: DigestAlgorithm,
+        psk: Option<&[u8]>,
+        prefix: &'static [u8],
+    ) -> Result<Self, Error> {
         check_alg(alg)?;
         Ok(Self {
             stage: Stage::Early,
-            secret: extract(alg, &[], psk)?,
+            secret: extract(alg, &[], psk, prefix)?,
         })
     }
 
@@ -204,7 +277,12 @@ impl KeySchedule {
         let salt = self.secret.derive_empty(b"derived")?;
         Ok(Self {
             stage: next,
-            secret: extract(self.secret.alg, salt.expose_secret(), ikm)?,
+            secret: extract(
+                self.secret.alg,
+                salt.expose_secret(),
+                ikm,
+                self.secret.prefix,
+            )?,
         })
     }
 
@@ -351,10 +429,7 @@ pub fn check_finished(base: &Secret, transcript: &HashValue, received: &[u8]) ->
 ///
 /// `crypto-core` error.
 pub fn next_traffic_secret(secret: &Secret) -> Result<Secret, Error> {
-    Ok(Secret::new(
-        secret.alg,
-        secret.expand_label(b"traffic upd", b"", secret.alg.output_len())?,
-    ))
+    Ok(secret.child(secret.expand_label(b"traffic upd", b"", secret.alg.output_len())?))
 }
 
 /// Resumption PSK associated with the ticket with nonce `ticket_nonce`
@@ -364,14 +439,11 @@ pub fn next_traffic_secret(secret: &Secret) -> Result<Secret, Error> {
 ///
 /// `crypto-core` error (nonce longer than 255 bytes).
 pub fn resumption_psk(resumption_master: &Secret, ticket_nonce: &[u8]) -> Result<Secret, Error> {
-    Ok(Secret::new(
-        resumption_master.alg,
-        resumption_master.expand_label(
-            b"resumption",
-            ticket_nonce,
-            resumption_master.alg.output_len(),
-        )?,
-    ))
+    Ok(resumption_master.child(resumption_master.expand_label(
+        b"resumption",
+        ticket_nonce,
+        resumption_master.alg.output_len(),
+    )?))
 }
 
 /// Keying material exporter (RFC 8446 §7.5):
@@ -389,7 +461,13 @@ pub fn export_keying_material(
 ) -> Result<(), Error> {
     let derived = exporter_master.derive_empty(label)?;
     let ctx = HashValue::of(derived.alg, context)?;
-    tls13_expand_label_with(derived.prk()?, PREFIX, b"exporter", ctx.as_slice(), out)?;
+    tls13_expand_label_with(
+        derived.prk()?,
+        derived.prefix,
+        b"exporter",
+        ctx.as_slice(),
+        out,
+    )?;
     Ok(())
 }
 
@@ -476,6 +554,42 @@ mod tests {
         let ks = ks.into_master().unwrap();
         assert_eq!(ks.stage(), Stage::Master);
         assert!(ks.application_traffic_secrets(&h).is_ok());
+    }
+
+    /// RFC 9147 §5.9 (referenced by RFC 9846 §7.1): DTLS 1.3 labels are
+    /// `"dtls13" ‖ label` (no space), checked against an `HkdfLabel` built
+    /// by hand and a single-block HKDF-Expand (RFC 5869 §2.3); the prefix
+    /// follows every derived secret.
+    #[test]
+    fn dtls13_label_prefix() {
+        let alg = DigestAlgorithm::Sha256;
+        let dtls = KeySchedule::new_dtls13(alg, None).unwrap();
+        let tls = KeySchedule::new(alg, None).unwrap();
+        let early = dtls.secret.expose_secret().to_vec();
+        assert_eq!(early, tls.secret.expose_secret());
+        let empty = HashValue::of(alg, b"").unwrap();
+        let mut info = vec![0, 32, 16];
+        info.extend_from_slice(b"dtls13res binder");
+        info.push(32);
+        info.extend_from_slice(empty.as_slice());
+        info.push(1);
+        let mut mac = HmacAny::new(alg, &early).unwrap();
+        mac.update(&info);
+        let mut want = [0u8; 32];
+        mac.finalize_into(&mut want).unwrap();
+        let got = dtls.binder_key(false).unwrap();
+        assert!(got.is_dtls13());
+        assert_eq!(got.expose_secret(), want);
+        assert_ne!(tls.binder_key(false).unwrap().expose_secret(), want);
+        // Inherited by the following stages and their secrets.
+        let h = HashValue::of(alg, b"x").unwrap();
+        let ks = dtls.into_handshake(&[3; 32]).unwrap();
+        let (c, _) = ks.handshake_traffic_secrets(&h).unwrap();
+        assert!(c.is_dtls13() && next_traffic_secret(&c).unwrap().is_dtls13());
+        let ks = ks.into_master().unwrap();
+        assert!(ks.resumption_master_secret(&h).unwrap().is_dtls13());
+        let tls_ks = tls.into_handshake(&[3; 32]).unwrap();
+        assert!(!tls_ks.handshake_traffic_secrets(&h).unwrap().0.is_dtls13());
     }
 
     #[test]

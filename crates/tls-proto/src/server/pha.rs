@@ -8,7 +8,8 @@
 //!
 //! - Possible only if the client offered `post_handshake_auth`, on an
 //!   established TLS 1.3 connection over TLS records (never QUIC, RFC 9001
-//!   §4.4, nor DTLS), not closed; one request outstanding at a time.
+//!   §4.4, nor DTLS), not closed, not authenticated by an external PSK
+//!   (RFC 9846 §4.4.2); one request outstanding at a time.
 //! - Request: random 32-byte `certificate_request_context`,
 //!   `signature_algorithms` (the configured client schemes) and the
 //!   `certificate_authorities` given by the caller. The verifier is given
@@ -180,7 +181,8 @@ impl ServerConnection {
     ///
     /// [`Error::InvalidConfig`] (nothing sent): connection failed, closed,
     /// not established, not TLS 1.3, QUIC or DTLS, extension not offered
-    /// by the client, request already outstanding, names too long.
+    /// by the client, external-PSK connection, request already outstanding,
+    /// names too long.
     pub fn request_client_auth(
         &mut self,
         verifier: Arc<dyn ClientCertVerifier>,
@@ -203,6 +205,14 @@ impl ServerConnection {
         if !self.pha.offered {
             return Err(Error::InvalidConfig(
                 "post_handshake_auth not offered by the client",
+            ));
+        }
+        if self.info.external_psk.is_some() {
+            // RFC 9846 §4.4.2: a server authenticating with an external
+            // PSK never requests a certificate, during or after the
+            // handshake.
+            return Err(Error::InvalidConfig(
+                "post-handshake authentication refused on an external-PSK connection",
             ));
         }
         if self.pha.is_outstanding() {
