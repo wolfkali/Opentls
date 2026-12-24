@@ -19,6 +19,10 @@
 //! and wakes the connection when [`DtlsConnection::timeout`] expires.
 //! No socket, no internal clock.
 //!
+//! - Key schedule: that of TLS 1.3 with the `"dtls13"` label prefix
+//!   (§5.9, RFC 9846 §7.1) for every `HKDF-Expand-Label`: handshake and
+//!   application secrets, `Finished`, binders, resumption, exporters,
+//!   `key` / `iv` / `sn` and `traffic upd`.
 //! - Records (§4): plaintext at epoch 0 (`DTLSPlaintext`), then the
 //!   unified header `001CSLEE` (no CID, 16-bit number, length
 //!   present); the suite's AEAD, nonce = IV ⊕ 64-bit sequence number
@@ -430,7 +434,8 @@ struct EpochKeys {
 }
 
 impl EpochKeys {
-    /// Keys derived from the traffic secret (RFC 9147 §4.2.3: `sn`).
+    /// Keys derived from the traffic secret (RFC 9147 §4.2.3: `sn`; labels
+    /// prefixed with `"dtls13"`, RFC 9147 §5.9).
     fn derive(suite: CipherSuite, secret: &[u8]) -> Result<Self, Error> {
         let alg = suite.aead();
         let hash = suite.hash();
@@ -439,7 +444,7 @@ impl EpochKeys {
             crypto_core::kdf::tls13_expand_label(
                 hash,
                 secret,
-                b"tls13 ",
+                crate::key_schedule::DTLS13_PREFIX,
                 label,
                 &[],
                 out.expose_secret_mut(),
@@ -649,14 +654,15 @@ struct AppSecrets {
     rx: Option<SecretBytes>,
 }
 
-/// Next traffic secret (RFC 8446 §7.2: `traffic upd`).
+/// Next traffic secret (RFC 9846 §7.2: `traffic upd`, `"dtls13"` label
+/// prefix of RFC 9147 §5.9).
 fn next_secret(suite: CipherSuite, secret: &SecretBytes) -> Result<SecretBytes, Error> {
     let hash = suite.hash();
     let mut out = SecretBytes::zeroed(hash.output_len());
     crypto_core::kdf::tls13_expand_label(
         hash,
         secret.expose_secret(),
-        b"tls13 ",
+        crate::key_schedule::DTLS13_PREFIX,
         b"traffic upd",
         &[],
         out.expose_secret_mut(),
@@ -2036,6 +2042,27 @@ fn split_messages(mut data: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    /// RFC 9147 §5.9 (RFC 9846 §7.1): DTLS 1.3 traffic secret update with
+    /// the `"dtls13"` prefix, against an `HkdfLabel` built by hand and a
+    /// single-block HKDF-Expand (RFC 5869 §2.3).
+    #[test]
+    fn traffic_update_uses_the_dtls13_prefix() {
+        let secret = SecretBytes::from_slice(&[0x5a; 32]);
+        let got = next_secret(CipherSuite::Tls13Aes128GcmSha256, &secret).unwrap();
+        let mut info = vec![0, 32, 17];
+        info.extend_from_slice(b"dtls13traffic upd");
+        info.extend_from_slice(&[0, 1]);
+        let mut mac = crypto_core::mac::HmacAny::new(
+            crypto_core::digest::DigestAlgorithm::Sha256,
+            &[0x5a; 32],
+        )
+        .unwrap();
+        mac.update(&info);
+        let mut want = [0u8; 32];
+        mac.finalize_into(&mut want).unwrap();
+        assert_eq!(got.expose_secret(), want);
+    }
 
     /// RFC 9147 §4.5.3: forged records are ignored until the integrity
     /// limit of the receive key, then the connection closes.

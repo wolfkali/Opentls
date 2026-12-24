@@ -11,8 +11,11 @@
 //!
 //! - Nonce: traffic IV ⊕ sequence number (64 bits, big-endian,
 //!   right-aligned); never reused, the sequence number never goes
-//!   backwards and the key is refused beyond its
-//!   confidentiality limit (a key update must happen before).
+//!   backwards nor wraps, and the key is refused for sending beyond its
+//!   confidentiality limit (a key update must happen before, RFC 9846
+//!   §5.5). TLS 1.3 receivers do not enforce that limit (RFC 9846 §5.5:
+//!   SHOULD NOT, future analyses may change it); TLS 1.2, which has no key
+//!   update, refuses it in both directions (fail-closed).
 //! - Associated data: the header of the protected record.
 //! - Content: `TLSInnerPlaintext` = data ‖ real type ‖ zero
 //!   padding; the outer type is always `application_data`.
@@ -165,10 +168,19 @@ impl RecordCipher {
         self.seq >= limit - (limit >> 3)
     }
 
-    /// Nonce of the next record; refuses an exhausted key.
-    fn next_nonce(&self) -> Result<SecretArray<12>, Error> {
-        if self.seq >= self.alg.confidentiality_limit() || self.seq == u64::MAX {
+    /// Refuses a key that reached its confidentiality limit (sending; TLS
+    /// 1.2 receiving).
+    const fn check_limit(&self) -> Result<(), Error> {
+        if self.seq >= self.alg.confidentiality_limit() {
             return Err(Error::internal("traffic key exhausted"));
+        }
+        Ok(())
+    }
+
+    /// Nonce of the next record; refuses a sequence number that would wrap.
+    fn next_nonce(&self) -> Result<SecretArray<12>, Error> {
+        if self.seq == u64::MAX {
+            return Err(Error::internal("sequence number exhausted"));
         }
         let mut nonce = self.iv.duplicate();
         for (n, s) in nonce
@@ -197,6 +209,7 @@ impl RecordCipher {
         padding: usize,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
+        self.check_limit()?;
         if self.tls12 {
             return self.seal12(content_type, payload, out);
         }
@@ -284,6 +297,7 @@ impl RecordCipher {
     /// TLS 1.2 verification: returns the type (that of the header) and the
     /// plaintext.
     fn open12<'b>(&mut self, record: &'b mut [u8]) -> Result<(ContentType, &'b mut [u8]), Error> {
+        self.check_limit()?;
         let (header, body) = record
             .split_at_mut_checked(HEADER_LEN)
             .ok_or(Error::decode("truncated record"))?;
@@ -508,7 +522,8 @@ impl RecordCipher {
     /// `bad_record_mac` if the record does not authenticate,
     /// `record_overflow` for an excessive length, `unexpected_message`
     /// for an outer type other than `application_data` or content
-    /// without a real type, `internal_error` for an exhausted key.
+    /// without a real type, `internal_error` for an exhausted sequence
+    /// number (TLS 1.3) or key (TLS 1.2).
     pub fn open<'b>(&mut self, record: &'b mut [u8]) -> Result<(ContentType, &'b mut [u8]), Error> {
         if self.tls12 {
             return self.open12(record);
@@ -719,6 +734,40 @@ mod tests {
             assert!(r.open(&mut altered).is_err());
         }
         assert!(RecordCipher::tls12(AeadAlgorithm::Aes128Gcm, &[0; 16], &[0; 12]).is_err());
+    }
+
+    /// RFC 9846 §5.5: the sender never exceeds the limit, the TLS 1.3
+    /// receiver does not enforce it.
+    #[test]
+    fn receiver_does_not_enforce_the_confidentiality_limit() {
+        let (mut w, mut r) = pair(AeadAlgorithm::Aes128Gcm);
+        let limit = AeadAlgorithm::Aes128Gcm.confidentiality_limit();
+        // Record forged at the limit (a sender ignoring it).
+        w.seq = limit;
+        let mut out = Vec::new();
+        assert!(
+            w.seal(ContentType::ApplicationData, b"x", 0, &mut out)
+                .is_err()
+        );
+        let nonce = w.next_nonce().unwrap();
+        let mut body = b"late\x17".to_vec();
+        let header = [23, 3, 3, 0, 21];
+        let tag = w.seal_in_place(&nonce, &header, &mut body).unwrap();
+        let mut wire = header.to_vec();
+        wire.extend_from_slice(&body);
+        wire.extend_from_slice(&tag);
+        r.seq = limit;
+        let (t, p) = r.open(&mut wire).unwrap();
+        assert_eq!((t, &*p), (ContentType::ApplicationData, &b"late"[..]));
+        assert_eq!(r.sequence(), limit + 1);
+        // The sequence number itself never wraps.
+        r.seq = u64::MAX;
+        assert!(
+            r.open(&mut [
+                23, 3, 3, 0, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ])
+            .is_err()
+        );
     }
 
     #[test]

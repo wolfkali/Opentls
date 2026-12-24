@@ -208,6 +208,9 @@ pub struct ServerConnection {
     /// TLS 1.3 tickets issued on this connection (handshake and after a
     /// post-handshake authentication): source of unique `ticket_nonce`s.
     tickets_issued: u64,
+    /// The client offered `psk_dhe_ke` in `psk_key_exchange_modes`: only
+    /// then are tickets issued (RFC 9846 §4.7.1).
+    tickets_wanted: bool,
 }
 
 impl core::fmt::Debug for ServerConnection {
@@ -284,6 +287,7 @@ impl ServerConnection {
             quic_responder: None,
             pha: pha::ServerPha::default(),
             tickets_issued: 0,
+            tickets_wanted: false,
         }
     }
 
@@ -719,16 +723,30 @@ impl ServerConnection {
                 })
             };
         }
+        // RFC 9846 §4.2.2 and appendix E.5: legacy_version is always
+        // 0x0303, with or without supported_versions; anything else is
+        // refused with protocol_version (OpenSSL 4.0.4 accepts any value
+        // above SSL 3.0 when supported_versions is present: RFC chosen).
+        if ch.legacy_version < ProtocolVersion::TLS12_WIRE {
+            return Err(Error::Prohibited {
+                alert: AlertDescription::ProtocolVersion,
+                what: "offered version",
+                reason: "SSL, TLS 1.0 and TLS 1.1 are forbidden (CLAUDE.md §0.2, RFC 8996)",
+            });
+        }
+        if ch.legacy_version != ProtocolVersion::TLS12_WIRE {
+            return Err(Error::protocol(
+                AlertDescription::ProtocolVersion,
+                "ClientHello.legacy_version other than 0x0303 (RFC 9846 §4.2.2)",
+            ));
+        }
         let offered: Vec<ProtocolVersion> = match ch.extensions.get(typ::SUPPORTED_VERSIONS) {
             Some(d) => ext::supported_versions_client(d)?
                 .into_iter()
                 .filter_map(ProtocolVersion::from_u16)
                 .collect(),
-            // Without supported_versions: TLS 1.2 at most (RFC 8446 §4.2.1).
-            None if ch.legacy_version >= ProtocolVersion::TLS12_WIRE => {
-                vec![ProtocolVersion::Tls12]
-            }
-            None => Vec::new(),
+            // Without supported_versions: TLS 1.2 (RFC 9846 appendix E.2).
+            None => vec![ProtocolVersion::Tls12],
         };
         let version = self
             .config
@@ -945,6 +963,13 @@ impl ServerConnection {
             return self.client_hello12(&ch, msg).map(State::Tls12);
         }
         self.info.version = Some(ProtocolVersion::Tls13);
+        // RFC 9846 §4.7.1: tickets only for a client whose hello carries a
+        // suitable psk_key_exchange_modes (psk_dhe_ke, the only mode used).
+        self.tickets_wanted = e
+            .get(typ::PSK_KEY_EXCHANGE_MODES)
+            .map(ext::psk_modes)
+            .transpose()?
+            .is_some_and(|m| m.contains(&ext::PSK_DHE_KE));
         self.pha.offered = match e.get(typ::POST_HANDSHAKE_AUTH) {
             Some(d) if !d.is_empty() => return Err(Error::decode("non-empty post_handshake_auth")),
             // Never in QUIC (RFC 9001 §4.4) nor in DTLS (decisions.md §1.28).
@@ -1132,7 +1157,7 @@ impl ServerConnection {
                 self.info.peer_certs = p.state.peer_certs;
                 p.ks
             }
-            None => KeySchedule::new(suite.hash(), None)?,
+            None => KeySchedule::for_mode(suite.hash(), None, self.core.is_dtls())?,
         };
         let ks = early_ks.into_handshake(shared.expose_secret())?;
         let th = transcript.current_hash()?;
@@ -1467,7 +1492,11 @@ impl ServerConnection {
                     .and_then(|n| msg.get(..n))
                     .ok_or(Error::decode("PSK binders outside the message"))?;
                 let th = transcript.hash_with(alg, truncated)?;
-                let ks = KeySchedule::new(alg, Some(psk.secret.expose_secret()))?;
+                let ks = KeySchedule::for_mode(
+                    alg,
+                    Some(psk.secret.expose_secret()),
+                    self.core.is_dtls(),
+                )?;
                 check_finished(&ks.binder_key(true)?, &th, binder).map_err(|_| {
                     Error::protocol(AlertDescription::DecryptError, "invalid PSK binder")
                 })?;
@@ -1513,7 +1542,11 @@ impl ServerConnection {
                 .and_then(|n| msg.get(..n))
                 .ok_or(Error::decode("PSK binders outside the message"))?;
             let th = transcript.hash_with(alg, truncated)?;
-            let ks = KeySchedule::new(alg, Some(state.secret.expose_secret()))?;
+            let ks = KeySchedule::for_mode(
+                alg,
+                Some(state.secret.expose_secret()),
+                self.core.is_dtls(),
+            )?;
             check_finished(&ks.binder_key(false)?, &th, binder).map_err(|_| {
                 Error::protocol(AlertDescription::DecryptError, "invalid PSK binder")
             })?;
@@ -1769,7 +1802,7 @@ impl ServerConnection {
     /// OpenSSL: the session of those carries the new peer chain). The
     /// `ticket_nonce`s stay unique on the connection (RFC 8446 §4.6.1).
     fn send_tickets(&mut self, suite: CipherSuite, resumption: &Secret) -> Result<(), Error> {
-        let Some(ticketer) = self.config.ticketer.clone() else {
+        let Some(ticketer) = self.config.ticketer.clone().filter(|_| self.tickets_wanted) else {
             return Ok(());
         };
         let lifetime = ticketer.lifetime().min(NewSessionTicket::MAX_LIFETIME);

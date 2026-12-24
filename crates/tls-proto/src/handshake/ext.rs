@@ -564,6 +564,27 @@ pub fn write_distinguished_names(w: &mut Writer<'_>, names: &[Vec<u8>]) -> Resul
 mod tests {
     use super::*;
 
+    /// RFC 9846 §4.3: data after an extension's structure gives
+    /// `decode_error`.
+    #[test]
+    fn trailing_extension_data_is_a_decode_error() {
+        use crate::alert::AlertDescription::DecodeError;
+        let cases: [Result<(), Error>; 8] = [
+            supported_version_server(&[3, 4, 0]).map(drop),
+            supported_versions_client(&[2, 3, 4, 0]).map(drop),
+            key_share_server(&[0, 0x1d, 0, 1, 9, 0]).map(drop),
+            key_share_hrr(&[0, 0x1d, 0]).map(drop),
+            psk_modes(&[1, 1, 0]).map(drop),
+            alpn(&[0, 3, 2, b'h', b'2', 0]).map(drop),
+            cookie(&[0, 1, 7, 0]).map(drop),
+            u16_list(&[0, 2, 0, 0x1d, 0], LenPrefix::U16).map(drop),
+        ];
+        for r in cases {
+            assert_eq!(r.unwrap_err().alert(), Some(DecodeError));
+        }
+        assert_eq!(supported_version_server(&[3, 4]).unwrap(), 0x0304);
+    }
+
     #[test]
     fn distinguished_name_lists() {
         assert_eq!(

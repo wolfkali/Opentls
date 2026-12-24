@@ -14,10 +14,15 @@
 //! - Received application data kept until it is read; beyond
 //!   a threshold, the following records stay pending
 //!   (back-pressure, no unbounded growth).
-//! - `KeyUpdate` (RFC 8446 §4.6.3): update of the read keys,
+//! - `KeyUpdate` (RFC 9846 §4.7.3): update of the read keys,
 //!   response if the peer requests it; spontaneous update of the write
-//!   keys before the confidentiality limit. TLS 1.2 has no
-//!   update: an exhausted key ends the connection (fail-closed).
+//!   keys before the confidentiality limit (RFC 9846 §5.5: a key is never
+//!   used beyond it, the connection fails instead). No second
+//!   `update_requested` before a `KeyUpdate` of the peer (a later request
+//!   goes out as `update_not_requested`), at most 2^48 − 1 updates sent
+//!   ([`MAX_KEY_UPDATES`], the peer's count is not limited); at that bound
+//!   a request of the peer is ignored. TLS 1.2 has no update: an
+//!   exhausted key ends the connection (fail-closed).
 //! - Any fatal error sends its alert (best effort) and makes the connection
 //!   permanently unusable.
 //! - 0-RTT (RFC 8446 §4.2.10, decisions.md §1.20): the client protects its
@@ -55,6 +60,11 @@ const MAX_RECEIVED: usize = 4 * MAX_PLAINTEXT_LEN;
 /// Maximum number of bytes of refused early records the server skips
 /// (RFC 8446 §4.2.10).
 pub(crate) const EARLY_SKIP_LIMIT: usize = 64 * 1024 + 4 * MAX_CIPHERTEXT_LEN_TLS13;
+
+/// Maximum number of `KeyUpdate`s sent on a connection (RFC 9846 §4.7.3:
+/// the sender never lets the epoch exceed 2^48 − 1; receivers do not
+/// enforce it).
+pub(crate) const MAX_KEY_UPDATES: u64 = (1 << 48) - 1;
 
 /// Outcome of a connection's early data (0-RTT).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -169,6 +179,11 @@ pub(crate) struct Core {
     pub(crate) finished_sent: Vec<u8>,
     /// `verify_data` of the last `Finished` received.
     pub(crate) finished_received: Vec<u8>,
+    /// `KeyUpdate`s sent (application write key generation).
+    key_updates_sent: u64,
+    /// Our `update_requested` not yet followed by a `KeyUpdate` of the
+    /// peer (RFC 9846 §4.7.3: no second request meanwhile).
+    key_update_requested: bool,
 }
 
 impl Core {
@@ -265,6 +280,8 @@ impl Core {
             observer: None,
             finished_sent: Vec::new(),
             finished_received: Vec::new(),
+            key_updates_sent: 0,
+            key_update_requested: false,
             peer_closed: false,
             local_closed: false,
             failed: None,
@@ -766,7 +783,10 @@ impl Core {
             return Err(Error::InvalidConfig("handshake not finished"));
         }
         for chunk in data.chunks(self.max_fragment.max(1)) {
+            // At the update bound, the key is used up to its limit, where
+            // sealing fails and the connection closes (RFC 9846 §5.5).
             if !self.tls12
+                && self.key_updates_sent < MAX_KEY_UPDATES
                 && self
                     .write
                     .as_ref()
@@ -780,7 +800,9 @@ impl Core {
         Ok(())
     }
 
-    /// Sends a `KeyUpdate` then switches to the next write keys.
+    /// Sends a `KeyUpdate` then switches to the next write keys;
+    /// `request_peer` is dropped while an earlier request is unanswered
+    /// (RFC 9846 §4.7.3).
     pub(crate) fn update_write_keys(&mut self, request_peer: bool) -> Result<(), Error> {
         if self.local_closed {
             return Err(Error::ConnectionClosed);
@@ -793,8 +815,14 @@ impl Core {
                 "QUIC: key update by the QUIC layer (RFC 9001 §6)",
             ));
         }
+        if self.key_updates_sent >= MAX_KEY_UPDATES {
+            return Err(Error::InvalidConfig(
+                "KeyUpdate: 2^48 - 1 updates already sent (RFC 9846 §4.7.3)",
+            ));
+        }
+        let request = request_peer && !self.key_update_requested;
         let mut msg = Vec::new();
-        encode_key_update(request_peer, &mut msg)?;
+        encode_key_update(request, &mut msg)?;
         self.send_handshake(&msg)?;
         let app = self
             .write_app
@@ -802,7 +830,10 @@ impl Core {
             .ok_or(Error::internal("application keys absent"))?;
         let next = next_traffic_secret(&app.secret)?;
         let aead = app.aead;
-        self.set_write_app(next, aead)
+        self.set_write_app(next, aead)?;
+        self.key_updates_sent += 1;
+        self.key_update_requested |= request;
+        Ok(())
     }
 
     /// `KeyUpdate` received: new read keys; response if requested.
@@ -816,7 +847,9 @@ impl Core {
         let next = next_traffic_secret(&app.secret)?;
         let aead = app.aead;
         self.set_read_app(next, aead)?;
-        if update_requested && !self.local_closed {
+        self.key_update_requested = false;
+        // RFC 9846 §4.7.3: at the update bound, the request is ignored.
+        if update_requested && !self.local_closed && self.key_updates_sent < MAX_KEY_UPDATES {
             self.update_write_keys(false)?;
         }
         Ok(())
@@ -1606,6 +1639,85 @@ mod tests {
         b.append_tls(&mut out);
         assert_eq!(out, [expected, more].concat());
         assert!(b.outgoing.is_empty());
+    }
+
+    /// Reads one `KeyUpdate` from `r`, moves `r` to the next read keys
+    /// (without answering) and returns its `request_update` flag.
+    fn read_key_update(r: &mut Core) -> bool {
+        let m = r.next_handshake().unwrap().unwrap();
+        assert_eq!(m[0], crate::handshake::HandshakeType::KeyUpdate.to_u8());
+        let requested = crate::handshake::msgs::decode_key_update(&m[4..]).unwrap();
+        let next = next_traffic_secret(&r.read_app.as_ref().unwrap().secret).unwrap();
+        r.set_read_app(next, AeadAlgorithm::Aes128Gcm).unwrap();
+        requested
+    }
+
+    /// RFC 9846 §4.7.3: no second `update_requested` until a `KeyUpdate`
+    /// of the peer arrives; the later updates go out as
+    /// `update_not_requested`, and the flag comes back afterwards.
+    #[test]
+    fn key_update_request_waits_for_the_peer() {
+        let (mut w, mut r) = pair();
+        w.update_write_keys(true).unwrap();
+        w.update_write_keys(true).unwrap();
+        w.update_write_keys(false).unwrap();
+        r.read_tls(&w.take_tls());
+        assert!(read_key_update(&mut r));
+        assert!(!read_key_update(&mut r));
+        assert!(!read_key_update(&mut r));
+        assert_eq!(w.key_updates_sent, 3);
+        // KeyUpdate of the peer (whatever its flag): requests allowed again.
+        let secret = || Secret::from_slice(DigestAlgorithm::Sha256, &[9; 32]).unwrap();
+        let mut peer = Core::new(1 << 16);
+        peer.set_write_app(secret(), AeadAlgorithm::Aes128Gcm)
+            .unwrap();
+        w.set_read_app(secret(), AeadAlgorithm::Aes128Gcm).unwrap();
+        peer.update_write_keys(false).unwrap();
+        w.read_tls(&peer.take_tls());
+        let m = w.next_handshake().unwrap().unwrap();
+        w.key_update_received(crate::handshake::msgs::decode_key_update(&m[4..]).unwrap())
+            .unwrap();
+        w.update_write_keys(true).unwrap();
+        r.read_tls(&w.take_tls());
+        assert!(read_key_update(&mut r));
+    }
+
+    /// RFC 9846 §4.7.3: at most 2^48 − 1 updates are sent; at the bound a
+    /// request of the peer is ignored (no answer) and an explicit update is
+    /// refused without failing the connection; the peer's own count is not
+    /// limited.
+    #[test]
+    fn key_update_count_is_bounded_on_sending_only() {
+        let (mut w, mut r) = pair();
+        w.key_updates_sent = MAX_KEY_UPDATES - 1;
+        w.update_write_keys(false).unwrap();
+        assert_eq!(w.key_updates_sent, MAX_KEY_UPDATES);
+        assert!(matches!(
+            w.update_write_keys(false),
+            Err(Error::InvalidConfig(_))
+        ));
+        assert!(w.failure().is_none());
+        // The receiver accepts the 2^48 − 1-th update (it counts nothing).
+        r.read_tls(&w.take_tls());
+        assert!(!read_key_update(&mut r));
+        // Peer request at the bound: read keys updated, no answer.
+        let secret = || Secret::from_slice(DigestAlgorithm::Sha256, &[9; 32]).unwrap();
+        let mut peer = Core::new(1 << 16);
+        peer.set_write_app(secret(), AeadAlgorithm::Aes128Gcm)
+            .unwrap();
+        w.set_read_app(secret(), AeadAlgorithm::Aes128Gcm).unwrap();
+        peer.update_write_keys(true).unwrap();
+        w.read_tls(&peer.take_tls());
+        let m = w.next_handshake().unwrap().unwrap();
+        w.key_update_received(crate::handshake::msgs::decode_key_update(&m[4..]).unwrap())
+            .unwrap();
+        assert!(w.take_tls().is_empty());
+        // Application data still flows under the last keys.
+        w.send_app(b"data").unwrap();
+        r.read_tls(&w.take_tls());
+        assert!(r.next_handshake().unwrap().is_none());
+        let mut buf = [0u8; 8];
+        assert_eq!(r.recv(&mut buf), 4);
     }
 
     /// RFC 8449: the peer's limit is honoured when sending (inner type

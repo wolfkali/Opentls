@@ -82,6 +82,9 @@ use std::sync::Arc;
 pub(crate) const MAX_SESSIONS: usize = 8;
 
 pub(crate) mod pha;
+#[cfg(test)]
+#[path = "client/rfc9846_tests.rs"]
+mod rfc9846_tests;
 
 /// Messages mode of the connection.
 enum Mode {
@@ -777,7 +780,8 @@ impl ClientConnection {
             // Early keys: digest of the complete ClientHello.
             let alg = suite.hash();
             let th = wait.transcript.hash_with(alg, &msg)?;
-            let ks = KeySchedule::new(alg, Some(o.secret.expose_secret()))?;
+            let ks =
+                KeySchedule::for_mode(alg, Some(o.secret.expose_secret()), self.core.is_dtls())?;
             let secret = ks.client_early_traffic_secret(&th)?;
             self.core
                 .log_secret(keylog::CLIENT_EARLY_TRAFFIC_SECRET, secret.expose_secret());
@@ -1066,7 +1070,7 @@ impl ClientConnection {
                 let th = wait
                     .transcript
                     .hash_with(p.hash, msg.get(..cut).unwrap_or_default())?;
-                let ks = KeySchedule::new(p.hash, Some(p.secret))?;
+                let ks = KeySchedule::for_mode(p.hash, Some(p.secret), self.core.is_dtls())?;
                 let binder = finished_verify_data(&ks.binder_key(p.external)?, &th)?;
                 let n = p.hash.output_len();
                 msg.get_mut(at + 1..at + 1 + n)
@@ -1131,6 +1135,15 @@ impl ClientConnection {
         body: &[u8],
     ) -> Result<State, Error> {
         let sh = ServerHello::decode(body)?;
+        // RFC 9846 §4.2.3, §4.3.1: the random is examined first; a
+        // HelloRetryRequest is TLS 1.3 only and must carry
+        // supported_versions (never read as a TLS 1.2 ServerHello).
+        if sh.is_hello_retry() && !sh.extensions.contains(typ::SUPPORTED_VERSIONS) {
+            return Err(Error::protocol(
+                AlertDescription::MissingExtension,
+                "HelloRetryRequest without supported_versions (RFC 9846 §4.2.4)",
+            ));
+        }
         let Some(sv) = sh.extensions.get(typ::SUPPORTED_VERSIONS) else {
             // The server chose TLS 1.2 or earlier. With ECH, the
             // ClientHelloOuter (and the inner one) offered TLS 1.3 only:
@@ -1158,10 +1171,14 @@ impl ClientConnection {
         } else {
             ProtocolVersion::TLS12_WIRE
         };
-        if sh.legacy_version != legacy
-            || sh.compression_method != 0
-            || sh.session_id != w.session_id.as_slice()
-        {
+        if sh.legacy_version != legacy {
+            // RFC 9846 §4.2.3 and appendix E.5: protocol_version.
+            return Err(Error::protocol(
+                AlertDescription::ProtocolVersion,
+                "TLS 1.3 ServerHello: legacy_version other than 0x0303",
+            ));
+        }
+        if sh.compression_method != 0 || sh.session_id != w.session_id.as_slice() {
             return Err(Error::illegal("ServerHello: invalid legacy field"));
         }
         let suite = CipherSuite::from_u16(sh.cipher_suite)
@@ -1237,9 +1254,17 @@ impl ClientConnection {
         w.transcript.start_hash(suite.hash())?;
         w.transcript.add(msg)?;
         let early = match (&resumed, &external) {
-            (Some(o), _) => KeySchedule::new(suite.hash(), Some(o.secret.expose_secret()))?,
-            (None, Some(p)) => KeySchedule::new(suite.hash(), Some(p.secret.expose_secret()))?,
-            (None, None) => KeySchedule::new(suite.hash(), None)?,
+            (Some(o), _) => KeySchedule::for_mode(
+                suite.hash(),
+                Some(o.secret.expose_secret()),
+                self.core.is_dtls(),
+            )?,
+            (None, Some(p)) => KeySchedule::for_mode(
+                suite.hash(),
+                Some(p.secret.expose_secret()),
+                self.core.is_dtls(),
+            )?,
+            (None, None) => KeySchedule::for_mode(suite.hash(), None, self.core.is_dtls())?,
         };
         let ks = early.into_handshake(shared.expose_secret())?;
         let th = w.transcript.current_hash()?;

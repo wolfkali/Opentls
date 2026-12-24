@@ -1,8 +1,10 @@
-//! TLS alerts (RFC 8446 §6, RFC 5246 §7.2).
+//! TLS alerts (RFC 9846 §6, RFC 5246 §7.2).
 //!
 //! In TLS 1.3, any alert other than `close_notify` and `user_canceled`
 //! is fatal, whatever the advertised level; the level is still encoded
-//! for TLS 1.2.
+//! for TLS 1.2. `close_notify` is always sent at the warning level (RFC 9846
+//! §6.1); `user_canceled` is never sent and ignored on receipt (reading
+//! continues until `close_notify`, RFC 9846 §6.1).
 //!
 //! Validation: this module's tests (code round trips).
 
@@ -107,6 +109,10 @@ alerts! {
     UnknownPskIdentity = 115,
     /// Client certificate required.
     CertificateRequired = 116,
+    /// Generic error, or specific error deliberately concealed (RFC 9846
+    /// §6.2): recognised on receipt, never sent (more specific alerts are
+    /// always available to this stack).
+    GeneralError = 117,
     /// No common application protocol.
     NoApplicationProtocol = 120,
     /// ECH required (refused by the server, RFC 9849 §11.2).
@@ -200,6 +206,21 @@ mod tests {
             AlertDescription::from_u8(20),
             AlertDescription::BadRecordMac
         );
+        // RFC 9846 §6.2: general_error (117).
+        assert_eq!(
+            AlertDescription::from_u8(117),
+            AlertDescription::GeneralError
+        );
+        assert_eq!(AlertDescription::GeneralError.to_u8(), 117);
+    }
+
+    /// RFC 9846 §6.1: `close_notify` is sent with `AlertLevel=warning`.
+    #[test]
+    fn close_notify_is_a_warning() {
+        let mut out = Vec::new();
+        Alert::close_notify().encode(&mut Writer::new(&mut out));
+        assert_eq!(out, [1, 0]);
+        assert!(Alert::decode(&[2, 117]).unwrap().description == AlertDescription::GeneralError);
     }
 
     #[test]
