@@ -266,6 +266,10 @@ pub struct ClientConfig {
     /// (`client_certificate_type`, RFC 7250); `None`: extension not sent,
     /// X.509 only.
     pub(crate) client_cert_types: Option<Vec<CertificateType>>,
+    /// Schemes accepted for a server delegated credential's
+    /// `dc_cert_verify_algorithm` (RFC 9345 §4.1.1, `delegated_credential`
+    /// extension); `None`: extension not sent, credentials refused.
+    pub(crate) dc_schemes: Option<Vec<SignatureScheme>>,
 }
 
 /// Client-side ECH.
@@ -318,6 +322,7 @@ impl ClientConfig {
             post_handshake_auth: false,
             server_cert_types: None,
             client_cert_types: None,
+            dc_schemes: None,
         }
     }
 
@@ -649,6 +654,41 @@ impl ClientConfig {
         self.clock = clock;
         self
     }
+
+    /// Accepts server delegated credentials (RFC 9345, TLS 1.3 only):
+    /// sends the `delegated_credential` extension listing `schemes`, the
+    /// accepted `dc_cert_verify_algorithm` values. A received credential is
+    /// validated (module [`crate::delegated_credential`]) and its key then
+    /// verifies the server's `CertificateVerify`. Disabled by default.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`] for an empty list or a scheme refused for
+    /// credentials (`rsa_pss_rsae_*`, RSASSA-PKCS1-v1_5 composites).
+    pub fn with_delegated_credentials(
+        mut self,
+        schemes: &[SignatureScheme],
+    ) -> Result<Self, Error> {
+        self.dc_schemes = Some(check_dc_schemes(schemes)?);
+        Ok(self)
+    }
+}
+
+/// Checks a list of accepted `dc_cert_verify_algorithm` schemes (RFC 9345
+/// §4): non-empty, no `rsa_pss_rsae_*`, no PKCS#1 v1.5 composite.
+fn check_dc_schemes(schemes: &[SignatureScheme]) -> Result<Vec<SignatureScheme>, Error> {
+    if schemes.is_empty() {
+        return Err(Error::InvalidConfig("no delegated credential scheme"));
+    }
+    if !schemes
+        .iter()
+        .all(|s| crate::delegated_credential::dc_scheme_allowed(*s))
+    {
+        return Err(Error::InvalidConfig(
+            "scheme refused for delegated credentials (RFC 9345 §4)",
+        ));
+    }
+    Ok(schemes.to_vec())
 }
 
 /// Decision of an [`AlpnSelector`].
@@ -746,6 +786,10 @@ pub struct ServerConfig {
     /// Signature schemes requested from the client (`CertificateRequest`)
     /// and accepted in its `CertificateVerify`.
     pub(crate) client_schemes: Vec<SignatureScheme>,
+    /// Schemes accepted for a client delegated credential's
+    /// `dc_cert_verify_algorithm` (RFC 9345 §4.1.2, extension in the
+    /// in-handshake `CertificateRequest`); `None`: not requested.
+    pub(crate) client_dc_schemes: Option<Vec<SignatureScheme>>,
     /// Inspection of the received `ClientHello` (none by default).
     pub(crate) client_hello_hook: Option<Arc<dyn ClientHelloHook>>,
     /// Observer of the protocol messages (none by default).
@@ -805,6 +849,7 @@ impl ServerConfig {
             record_size_limit: None,
             client_ca_names: Vec::new(),
             client_schemes: SignatureScheme::DEFAULT.to_vec(),
+            client_dc_schemes: None,
             client_auth_post_handshake: false,
             early_data_window_ms: DEFAULT_EARLY_DATA_WINDOW_MS,
             ech_keys: Vec::new(),
@@ -1034,6 +1079,24 @@ impl ServerConfig {
         }
         check_handshake_schemes(schemes)?;
         self.client_schemes = schemes.to_vec();
+        Ok(self)
+    }
+
+    /// Accepts client delegated credentials (RFC 9345 §4.1.2, TLS 1.3, in
+    /// the in-handshake client authentication only): the
+    /// `CertificateRequest` carries the `delegated_credential` extension
+    /// listing `schemes` (accepted `dc_cert_verify_algorithm` values).
+    /// Disabled by default.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`] for an empty list or a scheme refused for
+    /// credentials (`rsa_pss_rsae_*`, RSASSA-PKCS1-v1_5 composites).
+    pub fn with_client_delegated_credentials(
+        mut self,
+        schemes: &[SignatureScheme],
+    ) -> Result<Self, Error> {
+        self.client_dc_schemes = Some(check_dc_schemes(schemes)?);
         Ok(self)
     }
 

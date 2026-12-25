@@ -120,6 +120,9 @@ impl ClientConnection {
             context,
             schemes,
             authorities,
+            // Delegated credentials are only sent in the in-handshake
+            // authentication (decisions.md §1.35).
+            dc_schemes: _,
         } = CertRequest::from_message(&cr)?;
         self.pha.seen.push(context.clone());
         if self.core.local_closed() {

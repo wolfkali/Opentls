@@ -523,6 +523,28 @@ pub fn verify_with_raw_public_key(
     )
 }
 
+/// Verifies a TLS 1.3 `CertificateVerify` signature with the public key
+/// `key` (delegated credential key, RFC 9345).
+///
+/// # Errors
+///
+/// `illegal_parameter` if the scheme does not suit the key, `decrypt_error`
+/// if the signature is wrong.
+pub fn verify_with_public_key(
+    key: &PublicKey,
+    scheme: SignatureScheme,
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), Error> {
+    verify_key_sig(
+        key,
+        scheme,
+        message,
+        signature,
+        SignatureScheme::matches_key,
+    )
+}
+
 /// Signature check with `key`, under the matching rule `matches`.
 fn verify_key_sig(
     key: &PublicKey,

@@ -115,6 +115,9 @@ pub(crate) struct WaitClient {
     client_hs: Secret,
     /// Client application traffic secret.
     client_ap: Secret,
+    /// Validated client delegated credential (RFC 9345): its key must sign
+    /// the client's `CertificateVerify`.
+    dc: Option<crate::delegated_credential::Validated>,
 }
 
 /// First flight interrupted before `CertificateVerify`.
@@ -1049,6 +1052,30 @@ impl ServerConnection {
                 Some((c, scheme))
             }
         };
+        // Delegated credential (RFC 9345 §4.1.1): offered by the client,
+        // X.509 certificate, full handshake; its scheme then signs the
+        // CertificateVerify.
+        let dc_offer = e
+            .get(typ::DELEGATED_CREDENTIAL)
+            .map(crate::delegated_credential::parse_scheme_list)
+            .transpose()?
+            .filter(|_| !rpk);
+        let dc_now = (self.config.clock)() / 1000;
+        let dc_used: Option<(Vec<u8>, SignatureScheme)> = match &certified {
+            Some((c, _)) if !rpk => c
+                .delegated_for(
+                    crate::delegated_credential::Role::Server,
+                    dc_offer.as_deref(),
+                    &schemes,
+                    dc_now,
+                )
+                .map(|u| (u.encoded.to_vec(), u.scheme)),
+            _ => None,
+        };
+        let certified = match (certified, &dc_used) {
+            (Some((c, _)), Some((_, dc_scheme))) => Some((c, *dc_scheme)),
+            (c, _) => c,
+        };
         // ALPN.
         let alpn = match e.get(typ::ALPN) {
             Some(d) => crate::config::choose_alpn(&self.config, &ext::alpn(d)?)?,
@@ -1310,6 +1337,13 @@ impl ServerConnection {
             cr_ext.push_with(typ::SIGNATURE_ALGORITHMS, |w| {
                 ext::write_u16_list(w, LenPrefix::U16, &list)
             })?;
+            if let Some(dc) = &self.config.client_dc_schemes {
+                // RFC 9345 §4.1.2: client delegated credentials accepted.
+                let dc: Vec<u16> = dc.iter().map(|s| s.to_u16()).collect();
+                cr_ext.push_with(typ::DELEGATED_CREDENTIAL, |w| {
+                    ext::write_u16_list(w, LenPrefix::U16, &dc)
+                })?;
+            }
             let names = &self.config.client_ca_names;
             if !names.is_empty() {
                 cr_ext.push_with(typ::CERTIFICATE_AUTHORITIES, |w| {
@@ -1351,6 +1385,14 @@ impl ServerConnection {
                             Ok(())
                         })?;
                     }
+                    if i == 0
+                        && let Some((dc, _)) = &dc_used
+                    {
+                        x.push_with(typ::DELEGATED_CREDENTIAL, |w| {
+                            w.bytes(dc);
+                            Ok(())
+                        })?;
+                    }
                     Ok(CertificateEntry {
                         cert: d.as_slice(),
                         extensions: x,
@@ -1370,7 +1412,22 @@ impl ServerConnection {
         let th = transcript.current_hash()?;
         let content = tls13_signed_content(true, th.as_slice());
         self.info.local_signature = Some(scheme);
-        let step = certified.key().sign(scheme, &content)?;
+        let step = match &dc_used {
+            Some(_) => {
+                self.info.local_dc = true;
+                certified
+                    .delegated_for(
+                        crate::delegated_credential::Role::Server,
+                        dc_offer.as_deref(),
+                        &schemes,
+                        dc_now,
+                    )
+                    .ok_or(Error::internal("delegated credential vanished"))?
+                    .key
+                    .sign(scheme, &content)?
+            }
+            _ => certified.key().sign(scheme, &content)?,
+        };
         let flight = Flight {
             suite,
             ks,
@@ -1419,6 +1476,7 @@ impl ServerConnection {
         self.core.set_write_app(server_ap, f.suite.aead())?;
 
         let wait = Box::new(WaitClient {
+            dc: None,
             suite: f.suite,
             ks,
             transcript: f.transcript,
@@ -1706,6 +1764,10 @@ impl ServerConnection {
             return Err(Error::illegal("unexpected Certificate context"));
         }
         w.transcript.add(msg)?;
+        let dc = crate::delegated_credential::from_entries(
+            &cert.entries,
+            self.config.client_dc_schemes.is_some(),
+        )?;
         let Some((leaf, rest)) = cert.entries.split_first() else {
             if verifier.mandatory() {
                 return Err(Error::certificate(
@@ -1716,10 +1778,18 @@ impl ServerConnection {
             }
             return Ok(State::Finished(w));
         };
-        for e in &cert.entries {
+        for e in rest {
             e.extensions.check_only(&[])?;
         }
+        leaf.extensions.check_only(if dc.is_some() {
+            &[typ::DELEGATED_CREDENTIAL]
+        } else {
+            &[]
+        })?;
         if self.info.client_cert_type == CertificateType::RawPublicKey {
+            if dc.is_some() {
+                return Err(Error::illegal("delegated credential with a raw public key"));
+            }
             // RFC 7250 §3: a single entry, the SubjectPublicKeyInfo.
             if !rest.is_empty() {
                 return Err(Error::illegal("several raw public keys"));
@@ -1734,6 +1804,21 @@ impl ServerConnection {
         }
         let intermediates: Vec<&[u8]> = rest.iter().map(|e| e.cert).collect();
         let step = verifier.verify_client_cert(leaf.cert, &intermediates)?;
+        if let (Some(dc), Some(dc_schemes)) = (&dc, &self.config.client_dc_schemes) {
+            // RFC 9345 §4.1.3 (after the chain checks).
+            let accepted = crate::delegated_credential::Accepted {
+                signature_algorithms: &self.config.client_schemes,
+                dc_algorithms: dc_schemes,
+            };
+            w.dc = Some(crate::delegated_credential::verify(
+                dc,
+                crate::delegated_credential::Role::Client,
+                leaf.cert,
+                (self.config.clock)() / 1000,
+                &accepted,
+            )?);
+            self.info.peer_dc = Some(dc.encode()?);
+        }
         self.info.peer_certs = cert.entries.iter().map(|e| e.cert.to_vec()).collect();
         Ok(match step {
             Step::Ready(()) => State::CertificateVerify(w),
@@ -1754,11 +1839,23 @@ impl ServerConnection {
             .clone()
             .ok_or(Error::internal("client verifier absent"))?;
         let cv = CertificateVerify::decode(body)?;
+        let th = w.transcript.current_hash()?;
+        let content = tls13_signed_content(false, th.as_slice());
+        if let Some(dc) = &w.dc {
+            // RFC 9345 §4.1.3: signed by the credential key with its scheme.
+            let scheme = crate::delegated_credential::verify_certificate_verify(
+                dc,
+                cv.scheme,
+                &content,
+                cv.signature,
+            )?;
+            self.info.peer_signature = Some(scheme);
+            w.transcript.add(msg)?;
+            return Ok(State::Finished(w));
+        }
         let scheme = SignatureScheme::from_u16(cv.scheme)
             .filter(|s| self.config.client_schemes.contains(s))
             .ok_or(Error::illegal("signature scheme not offered"))?;
-        let th = w.transcript.current_hash()?;
-        let content = tls13_signed_content(false, th.as_slice());
         if let Some(spki) = &self.info.peer_rpk {
             crate::sigs::verify_with_raw_public_key(spki, scheme, &content, cv.signature)?;
         } else {

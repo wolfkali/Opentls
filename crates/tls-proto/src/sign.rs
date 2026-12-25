@@ -106,6 +106,38 @@ pub struct CertifiedKey {
     ocsp: Option<Vec<u8>>,
     /// SCT list to send (`signed_certificate_timestamp`), if any.
     scts: Option<(Vec<u8>, SctDelivery)>,
+    /// Delegated credential presented with the chain (RFC 9345), if any.
+    dc: Option<Arc<DcAttachment>>,
+}
+
+/// Delegated credential attached to a [`CertifiedKey`] (RFC 9345).
+struct DcAttachment {
+    /// Side the credential authenticates (from its signature's context).
+    role: crate::delegated_credential::Role,
+    /// Encoded `DelegatedCredential` (extension content).
+    encoded: Vec<u8>,
+    /// `dc_cert_verify_algorithm`.
+    scheme: SignatureScheme,
+    /// `algorithm` (signature by the certificate key).
+    algorithm: SignatureScheme,
+    /// Expiry (Unix seconds).
+    expiry: i64,
+    /// Credential signing key.
+    key: Arc<dyn SigningKey>,
+    /// Sent unconditionally, without any check (negative tests only,
+    /// [`CertifiedKey::with_unchecked_delegated_credential`]).
+    forced: bool,
+}
+
+/// Delegated credential chosen for a handshake: encoded credential, the
+/// `CertificateVerify` scheme and the key that signs it.
+pub(crate) struct DcUse<'a> {
+    /// Encoded `DelegatedCredential`.
+    pub(crate) encoded: &'a [u8],
+    /// `dc_cert_verify_algorithm`.
+    pub(crate) scheme: SignatureScheme,
+    /// Credential signing key.
+    pub(crate) key: &'a dyn SigningKey,
 }
 
 /// Where a configured SCT list is sent (OpenSSL's serverinfo contexts):
@@ -174,6 +206,7 @@ impl CertifiedKey {
             key,
             ocsp: None,
             scts: None,
+            dc: None,
         })
     }
 
@@ -204,6 +237,166 @@ impl CertifiedKey {
             key,
             ocsp: None,
             scts: None,
+            dc: None,
+        })
+    }
+
+    /// Attaches the delegated credential `dc` (RFC 9345) and its signing
+    /// key `key`: sent in the end-entity `CertificateEntry` (TLS 1.3, X.509
+    /// only) to a peer that offered the `delegated_credential` extension
+    /// with its `dc_cert_verify_algorithm` and whose `signature_algorithms`
+    /// hold its `algorithm`, while it is valid (not expired, at most 7 days
+    /// left); `key` then signs the `CertificateVerify`. The side (server or
+    /// client) is the one the credential's signature was made for
+    /// ([`crate::delegated_credential::issue`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`] without a certificate, for a credential not
+    /// signed by the end-entity key for either side, a certificate without
+    /// `DelegationUsage` / `digitalSignature`, a refused scheme, or a `key`
+    /// unable to produce `dc_cert_verify_algorithm`; [`Error::KeyMismatch`]
+    /// when the public key of `key` (if known) is not the credential's.
+    pub fn with_delegated_credential(
+        mut self,
+        dc: &crate::delegated_credential::DelegatedCredential,
+        key: Arc<dyn SigningKey>,
+    ) -> Result<Self, Error> {
+        use crate::delegated_credential::{Role, dc_scheme_allowed, delegation_allowed};
+        let bad = Error::InvalidConfig;
+        let leaf = self
+            .chain
+            .first()
+            .ok_or(bad("delegated credential without a certificate"))?;
+        let cert = pki_x509::Certificate::parse(leaf).map_err(|_| bad("unreadable certificate"))?;
+        if !delegation_allowed(&cert) {
+            return Err(bad(
+                "certificate without DelegationUsage or digitalSignature (RFC 9345 §4.2)",
+            ));
+        }
+        let scheme = SignatureScheme::from_u16(dc.dc_cert_verify_algorithm)
+            .filter(|s| dc_scheme_allowed(*s) && key.schemes().contains(s))
+            .ok_or(bad(
+                "delegated credential scheme refused or not supported by the key",
+            ))?;
+        let algorithm = SignatureScheme::from_u16(dc.algorithm)
+            .ok_or(bad("unknown delegated credential algorithm"))?;
+        let public = cert
+            .public_key()
+            .map_err(|_| bad("unsupported certificate key"))?;
+        if !algorithm.matches_key(&public) {
+            return Err(bad(
+                "delegated credential algorithm unsuited to the certificate",
+            ));
+        }
+        let signed_for = |role| {
+            dc.signed_content(role, leaf).is_ok_and(|m| {
+                public
+                    .verify(&algorithm.algorithm(), &m, &dc.signature)
+                    .is_ok()
+            })
+        };
+        let role = if signed_for(Role::Server) {
+            Role::Server
+        } else if signed_for(Role::Client) {
+            Role::Client
+        } else {
+            return Err(bad(
+                "delegated credential not signed by the certificate key",
+            ));
+        };
+        let dc_public = PublicKey::from_der(&dc.spki)
+            .map_err(|_| bad("unreadable delegated credential key"))?;
+        if !scheme.matches_key(&dc_public) {
+            return Err(bad("delegated credential scheme unsuited to its key"));
+        }
+        if let Some(own) = key.public_key() {
+            let same = matches!(
+                (dc_public.key_bytes(), own.key_bytes()),
+                (Ok(a), Ok(b)) if a == b
+            );
+            if !same {
+                return Err(Error::KeyMismatch);
+            }
+        }
+        self.dc = Some(Arc::new(DcAttachment {
+            role,
+            encoded: dc.encode()?,
+            scheme,
+            algorithm,
+            expiry: dc.expiry(cert.not_before.unix()),
+            key,
+            forced: false,
+        }));
+        Ok(self)
+    }
+
+    /// **Tests only**: attaches `dc` without any check and sends it as
+    /// `role` in every TLS 1.3 X.509 handshake, offered or not, signing the
+    /// `CertificateVerify` with `key` under `dc_cert_verify_algorithm` (or
+    /// the first scheme of `key` if it cannot produce that one). Lets tests check that a
+    /// peer refuses invalid or unsolicited credentials (RFC 9345 §4.1.3).
+    ///
+    /// # Errors
+    ///
+    /// `internal_error` for an unencodable credential or a key without
+    /// schemes.
+    #[doc(hidden)]
+    pub fn with_unchecked_delegated_credential(
+        mut self,
+        role: crate::delegated_credential::Role,
+        dc: &crate::delegated_credential::DelegatedCredential,
+        key: Arc<dyn SigningKey>,
+    ) -> Result<Self, Error> {
+        let scheme = SignatureScheme::from_u16(dc.dc_cert_verify_algorithm)
+            .filter(|s| key.schemes().contains(s))
+            .or_else(|| key.schemes().first().copied())
+            .ok_or(Error::internal("key without schemes"))?;
+        let algorithm = SignatureScheme::from_u16(dc.algorithm).unwrap_or(scheme);
+        self.dc = Some(Arc::new(DcAttachment {
+            role,
+            encoded: dc.encode()?,
+            scheme,
+            algorithm,
+            expiry: i64::MAX,
+            key,
+            forced: true,
+        }));
+        Ok(self)
+    }
+
+    /// Delegated credential to present as `role` to a peer that accepts the
+    /// credential schemes `dc_schemes` (its `delegated_credential` list,
+    /// `None` if it sent none)
+    /// and the signature schemes `sig_schemes`, at `now` (Unix seconds).
+    pub(crate) fn delegated_for(
+        &self,
+        role: crate::delegated_credential::Role,
+        dc_schemes: Option<&[SignatureScheme]>,
+        sig_schemes: &[SignatureScheme],
+        now: u64,
+    ) -> Option<DcUse<'_>> {
+        let d = self.dc.as_deref()?;
+        if d.forced && d.role == role && !self.chain.is_empty() {
+            return Some(DcUse {
+                encoded: &d.encoded,
+                scheme: d.scheme,
+                key: d.key.as_ref(),
+            });
+        }
+        let dc_schemes = dc_schemes?;
+        let now = i64::try_from(now).ok()?;
+        let max = i64::try_from(crate::delegated_credential::MAX_VALIDITY).ok()?;
+        let usable = d.role == role
+            && !self.chain.is_empty()
+            && dc_schemes.contains(&d.scheme)
+            && sig_schemes.contains(&d.algorithm)
+            && now < d.expiry
+            && d.expiry <= now.saturating_add(max);
+        usable.then_some(DcUse {
+            encoded: &d.encoded,
+            scheme: d.scheme,
+            key: d.key.as_ref(),
         })
     }
 
