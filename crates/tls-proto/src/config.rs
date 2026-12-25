@@ -193,6 +193,19 @@ pub(crate) fn requested_max_fragment_length(
     Ok((!e.contains(typ::RECORD_SIZE_LIMIT)).then_some(l))
 }
 
+/// Refuses a configured `signature_algorithms` list holding a scheme that
+/// may not sign a `CertificateVerify` (the RSASSA-PKCS1-v1_5 composites,
+/// draft-ietf-tls-composite-mldsa-00 §5).
+fn check_handshake_schemes(schemes: &[SignatureScheme]) -> Result<(), Error> {
+    if schemes.iter().all(|s| s.allowed_in_certificate_verify()) {
+        Ok(())
+    } else {
+        Err(Error::InvalidConfig(
+            "signature scheme not usable in CertificateVerify",
+        ))
+    }
+}
+
 /// Client configuration.
 #[derive(Clone)]
 pub struct ClientConfig {
@@ -526,15 +539,19 @@ impl ClientConfig {
         Ok(self)
     }
 
-    /// Accepted signature schemes.
+    /// Accepted signature schemes. The experimental composite ML-DSA schemes
+    /// ([`crate::sigs::COMPOSITE_SCHEMES`], decisions.md §1.35) are offered
+    /// only when listed here (TLS 1.3 only).
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidConfig`] for an empty list.
+    /// [`Error::InvalidConfig`] for an empty list or a scheme that cannot
+    /// sign a `CertificateVerify` (RSASSA-PKCS1-v1_5 composites).
     pub fn with_signature_schemes(mut self, schemes: &[SignatureScheme]) -> Result<Self, Error> {
         if schemes.is_empty() {
             return Err(Error::InvalidConfig("no signature scheme"));
         }
+        check_handshake_schemes(schemes)?;
         self.schemes = schemes.to_vec();
         Ok(self)
     }
@@ -1004,7 +1021,10 @@ impl ServerConfig {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidConfig`] for an empty list.
+    /// [`Error::InvalidConfig`] for an empty list or a scheme that cannot
+    /// sign a `CertificateVerify` (RSASSA-PKCS1-v1_5 composites). The
+    /// experimental composite ML-DSA schemes are requested only when listed
+    /// here (decisions.md §1.35).
     pub fn with_client_signature_schemes(
         mut self,
         schemes: &[SignatureScheme],
@@ -1012,6 +1032,7 @@ impl ServerConfig {
         if schemes.is_empty() {
             return Err(Error::InvalidConfig("no client signature scheme"));
         }
+        check_handshake_schemes(schemes)?;
         self.client_schemes = schemes.to_vec();
         Ok(self)
     }

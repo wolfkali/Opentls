@@ -27,6 +27,8 @@ pub(crate) enum Kind {
     MlDsa65,
     SlhDsa(SlhDsaParams),
     Rsa2048,
+    /// Composite ML-DSA (RFC 10073).
+    Composite(crypto_core::pqc::CompositeMlDsaParams),
 }
 
 pub(crate) fn key(kind: Kind) -> PrivateKey {
@@ -40,6 +42,9 @@ pub(crate) fn key(kind: Kind) -> PrivateKey {
         Kind::SlhDsa(p) => PrivateKey::SlhDsa(SlhDsaPrivateKey::generate(p).unwrap()),
         Kind::Rsa2048 => {
             PrivateKey::Rsa(crypto_core::rsa::RsaPrivateKey::generate(2048, &[1, 0, 1]).unwrap())
+        }
+        Kind::Composite(p) => {
+            PrivateKey::generate(formats_store::key::KeySpec::CompositeMlDsa(p)).unwrap()
         }
     }
 }
