@@ -264,7 +264,7 @@ pub unsafe extern "C" fn otls_dtls_server_connection_new_for_peer(
             .map_err(|_| Failure::invalid("peer_address", "not an IP address and port"))?;
         let c = DtlsServerConnection::for_peer(&config.inner, peer);
         // SAFETY: `out` writable for one pointer (contract).
-        unsafe { out.set_handle(wrap(DtlsSide::Server(c), Instant::now())) };
+        unsafe { out.set_handle(wrap(DtlsSide::Server(Box::new(c)), Instant::now())) };
         Ok(())
     })
 }

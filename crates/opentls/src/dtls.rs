@@ -77,6 +77,9 @@ pub(crate) struct DtlsSettings {
     pub(crate) initial_timeout: Duration,
     /// Largest retransmission delay (the delay doubles up to it).
     pub(crate) max_timeout: Duration,
+    /// Length of the connection IDs this side receives (RFC 9146 / RFC
+    /// 9147 §9), `None`: connection IDs not used.
+    pub(crate) connection_id_len: Option<usize>,
 }
 
 impl Default for DtlsSettings {
@@ -87,6 +90,7 @@ impl Default for DtlsSettings {
             max_datagram_size: d.mtu,
             initial_timeout: d.initial_timeout,
             max_timeout: d.max_timeout,
+            connection_id_len: None,
         }
     }
 }
@@ -109,18 +113,32 @@ impl DtlsSettings {
                 "DTLS maximum retransmission delay must be the first delay to 120 s",
             ));
         }
+        if let Some(len) = self.connection_id_len
+            && (len > crate::dtls_cid::MAX_CONNECTION_ID_LEN
+                || self.max_datagram_size < MIN_DATAGRAM + len)
+        {
+            return Err(Error::config(
+                "DTLS connection ID length must be 0 to 255 bytes, with datagrams of at least 256 bytes plus that length",
+            ));
+        }
         Ok(())
     }
 
-    /// Core settings for `version`.
-    fn core(&self, version: DtlsVersion) -> DtlsConfig {
-        DtlsConfig {
+    /// Core settings for `version`, with a new random connection ID when
+    /// they are enabled.
+    fn core(&self, version: DtlsVersion) -> Result<DtlsConfig> {
+        let connection_id = self
+            .connection_id_len
+            .map(crate::dtls_cid::random_connection_id)
+            .transpose()?;
+        Ok(DtlsConfig {
             version,
             mtu: self.max_datagram_size,
             initial_timeout: self.initial_timeout,
             max_timeout: self.max_timeout,
+            connection_id,
             ..DtlsConfig::default()
-        }
+        })
     }
 }
 
@@ -600,7 +618,7 @@ impl DtlsClientConnection {
         let dtls = config.dtls.core(match version {
             CoreVersion::Tls12 => DtlsVersion::Dtls12,
             CoreVersion::Tls13 => DtlsVersion::Dtls13,
-        });
+        })?;
         let inner = DtlsConnection::client(core, server_name, dtls, session.map(|s| s.inner), now)
             .facade()?;
         Ok(Self {
@@ -634,7 +652,7 @@ impl DtlsClientConnection {
     }
 
     /// The core connection.
-    const fn conn(&self) -> Option<&DtlsConnection> {
+    pub(crate) const fn conn(&self) -> Option<&DtlsConnection> {
         Some(&self.inner)
     }
 
@@ -645,7 +663,7 @@ impl DtlsClientConnection {
     }
 
     /// The core connection, mutable.
-    const fn conn_mut(&mut self) -> Option<&mut DtlsConnection> {
+    pub(crate) const fn conn_mut(&mut self) -> Option<&mut DtlsConnection> {
         Some(&mut self.inner)
     }
 }
@@ -687,6 +705,8 @@ pub struct DtlsServerConnection {
     hello_random: Option<[u8; 32]>,
     /// Connection of the core, from the first `ClientHello`.
     inner: Option<DtlsConnection>,
+    /// Connection ID this object receives, chosen at the first start.
+    connection_id: Option<Vec<u8>>,
     /// Profile and audit hook of the configuration.
     audit: Audit,
 }
@@ -717,6 +737,7 @@ impl DtlsServerConnection {
             started: false,
             hello_random: None,
             inner: None,
+            connection_id: None,
             audit: Audit::new(config.profile, &config.audit),
         }
     }
@@ -866,7 +887,14 @@ impl DtlsServerConnection {
                 DtlsVersion::Dtls13 => CoreVersion::Tls13,
             },
         )?;
-        let mut dtls = config.dtls.core(version);
+        let mut dtls = config.dtls.core(version)?;
+        // The same connection ID for every start of this object, so that
+        // the application can route by it.
+        match (&self.connection_id, &dtls.connection_id) {
+            (Some(own), Some(_)) => dtls.connection_id = Some(own.clone()),
+            (None, Some(new)) => self.connection_id = Some(new.clone()),
+            _ => {}
+        }
         if version == DtlsVersion::Dtls12 {
             let key = match &self.cookie_key {
                 Some(k) => Arc::clone(k),
@@ -899,7 +927,7 @@ impl DtlsServerConnection {
     }
 
     /// The core connection.
-    const fn conn(&self) -> Option<&DtlsConnection> {
+    pub(crate) const fn conn(&self) -> Option<&DtlsConnection> {
         self.inner.as_ref()
     }
 
@@ -909,7 +937,7 @@ impl DtlsServerConnection {
     }
 
     /// The core connection, mutable.
-    const fn conn_mut(&mut self) -> Option<&mut DtlsConnection> {
+    pub(crate) const fn conn_mut(&mut self) -> Option<&mut DtlsConnection> {
         self.inner.as_mut()
     }
 }

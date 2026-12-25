@@ -46,7 +46,7 @@ fn entries(list: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
-fn p256() -> PrivateKey {
+pub(crate) fn p256() -> PrivateKey {
     PrivateKey::Ec(EcPrivateKey::generate(EcCurve::P256).unwrap())
 }
 
@@ -97,6 +97,18 @@ impl Ca {
 
     /// As [`Self::issue`], for the end-entity key `key`.
     pub(crate) fn issue_with_key(&self, san: &str, eku: &str, key: PrivateKey) -> Pem {
+        self.issue_with_extensions(san, eku, key, &[])
+    }
+
+    /// As [`Self::issue_with_key`], with the `extra` extensions (OpenSSL
+    /// configuration syntax).
+    pub(crate) fn issue_with_extensions(
+        &self,
+        san: &str,
+        eku: &str,
+        key: PrivateKey,
+        extra: &[(&str, &str)],
+    ) -> Pem {
         let now = Time::now().unwrap().unix();
         let ca = self.cert.cert().unwrap();
         let mut b = CertBuilder {
@@ -116,7 +128,10 @@ impl Ca {
                 ("extendedKeyUsage", eku),
                 ("subjectAltName", san),
                 ("authorityKeyIdentifier", "keyid"),
-            ]),
+            ])
+            .into_iter()
+            .chain(entries(extra))
+            .collect::<Vec<_>>(),
             Issuer::Ca(&self.cert),
         )
         .unwrap();

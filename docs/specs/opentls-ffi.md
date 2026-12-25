@@ -367,6 +367,67 @@ is spent even if the new connection fails; a spent session is refused
 (`OTLS_ERR_INVALID_INPUT`) and must still be freed. Resumption falls back to
 a full handshake when the server no longer accepts the ticket.
 
+### 10.4 TLS extensions with their own API (decisions.md §1.35)
+
+Module `src/tls_ext.rs`, over `opentls-api.md` §3.7; no new handle type.
+OpenSSL 4.0 has none of these APIs, so they exist in this ABI only (never
+in `compat-openssl`).
+
+- **Exported Authenticators (RFC 9261)**, established TLS 1.3
+  `otls_connection` only (`OTLS_ERR_INVALID_INPUT` otherwise):
+  `otls_connection_exported_authenticator_request(c, server_name,
+  authorities, &out)` (client: optional host name, `authorities` NULL;
+  server: optional `otls_trust_store` whose subjects are named,
+  `server_name` NULL; the wrong one non-NULL is `OTLS_ERR_INVALID_INPUT`),
+  `otls_connection_exported_authenticator(c, request, len, identity, &out)`
+  (`identity` NULL declines; a server may pass `request` NULL for a
+  spontaneous authenticator, a client may not: `OTLS_ERR_NULL_POINTER`),
+  `otls_connection_validate_exported_authenticator(c, request, len,
+  authenticator, len, &chain)`: `*chain` is a new `otls_certificate_chain`,
+  **not verified** (verify it with `otls_certificate_chain_verify` for the
+  identity expected), or NULL when the peer declined; invalid, replayed or
+  foreign authenticators are `OTLS_ERR_PROTOCOL` and leave the connection
+  usable. Readers: `otls_exported_authenticator_request_server_name`,
+  `otls_exported_authenticator_context` (NULL for an empty authenticator).
+- **PSK importer (RFC 9258)**: `otls_client_config_builder_set_imported_psk(b,
+  identity, len, key, len, hash, context, len)` (replaces),
+  `otls_server_config_builder_add_imported_psk` (one call per PSK), `hash`
+  `OTLS_PSK_HASH_SHA256` 1 / `_SHA384` 2, `context` NULL for none; bounds
+  of `opentls::ImportedPsk` (`OTLS_ERR_INVALID_INPUT`); the key is copied
+  into the builder and wiped with the last configuration using it.
+  `otls_connection_external_psk_identity(c, &out)` (NULL when no PSK was
+  selected).
+- **Delegated Credentials (RFC 9345)**:
+  `otls_client_config_builder_accept_delegated_credentials`,
+  `otls_server_config_builder_accept_client_delegated_credentials`,
+  `otls_delegated_credential_issue(identity, credential_public_key, role,
+  lifetime_seconds, &out)` (`OTLS_DELEGATION_SERVER` 1 / `_CLIENT` 2;
+  encoded credential), `otls_identity_with_delegated_credential(identity,
+  credential, len, key_pair, &out)` (new identity),
+  `otls_connection_peer_delegated_credential` (NULL if none),
+  `otls_connection_used_delegated_credential(c, &int)`.
+- **Composite ML-DSA schemes, experimental**:
+  `otls_client_config_builder_enable_experimental_composite_signatures`,
+  `otls_server_config_builder_enable_experimental_composite_signatures`
+  (private-use code points, OpenTLS only, subject to change);
+  `otls_connection_info_peer_signature_is_post_quantum` reports them as
+  post-quantum.
+- **DTLS connection IDs (RFC 9146, RFC 9147 §9)**:
+  `otls_{client,server}_config_builder_set_dtls_connection_ids(b, length)`
+  (0 to 255, datagram size ≥ 256 + length, checked by `*_build`:
+  `OTLS_ERR_CONFIG`); on `otls_dtls_connection`:
+  `connection_id_negotiated`, `peer_connection_id` (NULL if not
+  negotiated), `local_connection_id_count` / `local_connection_id(index)`,
+  `spare_peer_connection_ids`, `use_spare_connection_id(&int)`,
+  `take_connection_id_request(&size_t)` (0: none),
+  `send_new_connection_ids(count, usage)` (`OTLS_CONNECTION_ID_IMMEDIATE`
+  0 / `_SPARE` 1), `request_connection_ids(count ≤ 255)`,
+  `last_datagram_is_newest`; `otls_dtls_datagram_connection_id(datagram,
+  len, cid_length, &out)` for routing (NULL without ID).
+
+The `otls_dtls_connection` handle boxes both sides internally (sizes of
+the two variants); nothing visible to C changes.
+
 ## 11. Diagnostics
 
 `otls_connection_info` is an immutable snapshot of `opentls::ConnectionInfo`
@@ -460,8 +521,16 @@ exposed.
   outputs), FN-DSA raw keys from the official Falcon KAT, composite
   ML-DSA keys and certificates of RFC 10073, RFC 9802 certificates and an
   XMSS CA chain verified only (`test_pqc.c`, vectors read from the source
-  tree). The test PKI adds a CRL
-  revoking the client certificate and an OCSP response for the server.
+  tree);
+  exported authenticators both ways (tampered, replayed, declined,
+  spontaneous, wrong side, before the handshake), imported PSKs (selected,
+  other context, bad arguments), delegated credentials (server and client,
+  fallback, refusals), composite schemes only when opted in, DTLS
+  connection IDs (routing, newest datagram, spare IDs, request, settings
+  out of range, one side only) (`test_tls_ext.c`). The test PKI adds a CRL
+  revoking the client certificate and an OCSP response for the server,
+  plus `other.example`, `DelegationUsage` and composite ML-DSA
+  certificates.
 - Python tests (`bindings/python/tests/test_opentls.py`, `python3 -I`):
   the same scenarios through the `ctypes` binding.
 - Thread safety (`test_threads.c`): 8 threads run handshakes on shared
@@ -539,6 +608,19 @@ callable gets the client parameters and returns the server's, or None to
 refuse; an exception refuses); `VerifiedChain.end_entity` / `anchor`;
 `LEVEL_ZERO_RTT`; `KeyPair.from_raw_private_key`, `PublicKey.from_raw` /
 `to_raw` (FN-DSA).
+TLS extensions (§10.4): `ImportedPsk` (frozen dataclass, key not in its
+`repr`) with `imported_psk=` / `imported_psks=`,
+`accept_delegated_credentials=` / `accept_client_delegated_credentials=`,
+`experimental_composite_signatures=`, `dtls_connection_ids=` on the
+configurations; `exported_authenticator_request`, `exported_authenticator`,
+`validate_exported_authenticator` (a `CertificateChain` to verify, or
+None), `external_psk_identity`, `peer_delegated_credential`,
+`used_delegated_credential` on TLS connections; the connection ID methods
+on DTLS connections; `Identity.with_delegated_credential`, the functions
+`delegated_credential_issue`, `exported_authenticator_context`,
+`exported_authenticator_request_server_name`,
+`dtls_datagram_connection_id` and the `PSK_HASH_*`, `DELEGATION_*`,
+`CONNECTION_ID_*` constants.
 Secrets returned to Python (opened plaintext, QUIC secrets) are `bytes`
 copies: the library wipes its own buffer, Python cannot wipe `bytes`. The library is found through
 `$OPENTLS_LIBRARY`, then the packaged layout

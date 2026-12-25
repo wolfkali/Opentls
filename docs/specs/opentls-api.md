@@ -41,7 +41,8 @@ packages keep carrying the C libraries only.
 - Public enums that may grow are `#[non_exhaustive]`: `ErrorKind`,
   `CertificateError`, `ProtocolVersion`, `ProtocolVersions`, `CipherSuite`,
   `KeyExchangeGroup`, `ClientAuth`, `EarlyDataStatus`, `EchStatus`,
-  `SecurityProfile`, `PeerIdentity`, `EnvelopeKind`, `KemAlgorithm`.
+  `SecurityProfile`, `PeerIdentity`, `EnvelopeKind`, `KemAlgorithm`,
+  `ExportedAuthenticator`, `PskHash`, `DelegationRole`, `ConnectionIdUsage`.
   `Connection` (client or server) is exhaustive.
 - Builders: setters never fail; `build()` validates everything and reports
   the first problem as `ErrorKind::Config`. New settings are added as new
@@ -189,12 +190,92 @@ seen (`SignedCertificateTimestamp`: `log_id`, `log_name`, `timestamp`,
 `Identity::with_signed_certificate_timestamps(list)` sends a serialized SCT
 list to clients that ask. Validation: `tests/ct.rs`.
 
+### 3.7 TLS extensions with their own API (decisions.md §1.35, wave D)
+
+Façade over the wave B features of `tls-proto` (`docs/specs/tls-proto.md`
+§1.4, §2.2 points 14–16), with the façade's own types; every setting is
+off by default. Validation: `tests/tls_extensions.rs` (both directions and
+a refusal per feature), unit tests of each module.
+
+- **Exported Authenticators (RFC 9261)**, `src/exported_auth.rs`, TLS 1.3
+  connections (`ClientConnection`, `ServerConnection`; not DTLS, not the
+  façade's QUIC-TLS endpoints). Client:
+  `exported_authenticator_request(server_name: Option<&str>)`,
+  `exported_authenticator(request, identity: Option<&Identity>)` (`None`
+  declines), `validate_exported_authenticator(request: Option<&[u8]>,
+  authenticator)` (`None`: spontaneous server authenticator). Server:
+  `exported_authenticator_request(authorities: Option<&TrustStore>)` (the
+  store's subjects as `certificate_authorities`),
+  `exported_authenticator(request: Option<&[u8]>, identity)`,
+  `validate_exported_authenticator(request, authenticator)`.
+  `ExportedAuthenticatorRequest::parse` (`is_from_client`, `context`,
+  `server_name`) lets the application choose its identity.
+  `ExportedAuthenticator` (non-exhaustive): `Certificate { context, chain }`
+  or `Declined { context }`; `context_of(bytes)` (RFC 9261 §7
+  `get_context`). **The chain is not verified by the validation**: the
+  identity asserted (for example another host name) is the application's
+  choice, so it verifies with `ExportedAuthenticator::verify(&anchors,
+  &Purpose, time)` (a declined request gives
+  `CertificateError::Required`) or `CertificateChain::verify`. Errors:
+  `InvalidInput` (not established, TLS 1.2, too many contexts), `Protocol`
+  with the alert (malformed, replayed, foreign request, bad signature or
+  MAC); the connection is never affected.
+- **External PSK importer (RFC 9258)**, `src/psk_import.rs`:
+  `ImportedPsk::new(external_identity, key, PskHash)` (identity 1 to 1024
+  bytes, key 16 to 256 bytes, `PskHash::{Sha256, Sha384}`,
+  non-exhaustive), `with_context` (≤ 1024 bytes), redacted `Debug`, key
+  wiped with the last clone. `ClientConfigBuilder::imported_psk(psk)`,
+  `ServerConfigBuilder::imported_psks(iter)` (TLS 1.3 and DTLS 1.3,
+  `psk_dhe_ke`, no 0-RTT; without a match the certificate is used).
+  `external_psk_identity()` on both TLS connections: external identity of
+  the selected PSK (`PeerIdentity::None` then). External PSKs used as is
+  stay unexposed (§4).
+- **Delegated Credentials (RFC 9345)**, `src/delegated.rs`:
+  `DelegatedCredential::issue(&identity, &credential_public_key,
+  DelegationRole::{Server, Client}, lifetime)` (certificate with
+  `DelegationUsage`, at most 7 days, not past `notAfter`; schemes follow
+  the keys: the certificate key's first TLS 1.3 scheme, the credential
+  key's first scheme allowed for credentials), `from_bytes`, `to_bytes`,
+  `public_key`, `expires_at(&certificate)`;
+  `Identity::with_delegated_credential(&dc, &key_pair)` (checked against
+  the certificate by the core); `ClientConfigBuilder::accept_delegated_credentials()`,
+  `ServerConfigBuilder::accept_client_delegated_credentials()` (accepted
+  credential schemes: the configuration's signature schemes allowed for
+  credentials, composites included when enabled); `peer_delegated_credential()`
+  and `used_delegated_credential()` on both TLS connections. Refusals at
+  issuance or attachment: `InvalidInput`; in a handshake, the core's
+  alerts.
+- **DTLS connection IDs (RFC 9146, RFC 9147 §9)**, `src/dtls_cid.rs`:
+  `dtls_connection_ids(length)` on both builders (0 to 255; `build()`
+  refuses more, or a maximum datagram size below 256 + length:
+  `ErrorKind::Config`). Each DTLS connection draws a random ID of that
+  length (a server object keeps the same one across restarts before the
+  hello is accepted). On `DtlsClientConnection` / `DtlsServerConnection`:
+  `connection_id_negotiated`, `peer_connection_id`, `local_connection_ids`
+  (routing table keys), `spare_peer_connection_ids`,
+  `use_spare_connection_id`, `take_connection_id_request`,
+  `send_new_connection_ids(count, ConnectionIdUsage::{Immediate, Spare})`
+  (random IDs, returned; DTLS 1.3 only), `request_connection_ids(count)`,
+  `last_datagram_is_newest` (RFC 9146 §6, before moving a peer address);
+  `DtlsServerConnection::datagram_connection_id(datagram, length)` for
+  routing by ID instead of by address.
+- **Composite ML-DSA signature schemes (RFC 10073 keys,
+  draft-ietf-tls-composite-mldsa), experimental**:
+  `enable_experimental_composite_signatures()` on the client builder
+  (offered in `signature_algorithms`) and on the server builder (requested
+  from authenticating clients). Private-use code points `0xFE01`–`0xFE10`
+  that only OpenTLS understands and that will change once IANA assigns
+  values. An identity with a composite key (imported PKCS#8) signs with it
+  when the peer offered the scheme; `ConnectionInfo::peer_signature_is_post_quantum`
+  counts composite schemes as post-quantum.
+
 ## 4. Not exposed yet (existing in the core)
 
 Kept out of the first version to stay small; each can be added without a
 new decision since the core already implements it: CRLs in verification,
 custom certificate verifiers and signing keys
-(HSM, deferred operations), external PSKs, post-handshake client
+(HSM, deferred operations), external PSKs used as is (imported ones are
+exposed, §3.7), post-handshake client
 authentication, OCSP stapling on the server side, key log, record size
 limit, cipher suite selection. DTLS and the QUIC-TLS interface are exposed
 by §6 items 24 and 25, with the datagram size and retransmission timers
@@ -207,8 +288,9 @@ trust store loader does not exist in the core; the C ABI's default paths are
 ## 5. Promotion of features that need a new API
 
 As decided in §1.31: a feature that needs a new API (Exported
-Authenticators RFC 9261, Raw Public Keys RFC 7250 (done, §3.4), certificate compression
-RFC 8879, Delegated Credentials RFC 9345, LMS / XMSS (verification done, §6.2.2), DANE / TLSA without I/O (done, §3.5),
+Authenticators RFC 9261 (done, §3.7), Raw Public Keys RFC 7250 (done, §3.4), certificate compression
+RFC 8879, Delegated Credentials RFC 9345 (done, §3.7), PSK importer RFC 9258 and DTLS
+connection IDs (done, §3.7), LMS / XMSS (verification done, §6.2.2), DANE / TLSA without I/O (done, §3.5),
 Certificate Transparency (done, §3.6), batch APIs, named validation profiles) is promoted
 by its own entry in `decisions.md`, implemented in the core crate that owns
 it, then exposed **first** in `opentls` (new builder method or type, the
@@ -331,7 +413,7 @@ algorithms belongs to a security profile (`profile()` is `None`) and
 | 34 | `ConnectionInfo` | one snapshot: `protocol_version`, `cipher_suite`, `key_exchange_group`, `alpn_protocol`, `is_resumed`, `early_data_status`, `ech_status`, `peer_identity`, `is_post_quantum`; also `is_handshake_complete`, `security_profile` (of the local configuration). Public facts only, `Clone + Eq`. **Implemented.** | — |
 | 35 | `info()` on every connection (TLS, DTLS, QUIC-TLS) and stream | returns `ConnectionInfo`. **Implemented** for `ClientConnection`, `ServerConnection`, `Connection`, `TlsStream`, `AsyncTlsStream`, `DtlsClientConnection`, `DtlsServerConnection`, `QuicTlsClient`, `QuicTlsServer`. | — |
 | 36 | `PeerIdentity` | `None`, `Certificates(Vec<Certificate>)`, `RawPublicKey(RawPublicKey)` (`#[non_exhaustive]`, `end_entity()`). **Implemented.** | — |
-| 37 | `ConnectionInfo::is_post_quantum()` | true when the key exchange is hybrid or pure ML-KEM; signature algorithm reported separately (`peer_signature_is_post_quantum`: ML-DSA or SLH-DSA handshake signature of the peer). **Implemented.** | — |
+| 37 | `ConnectionInfo::is_post_quantum()` | true when the key exchange is hybrid or pure ML-KEM; signature algorithm reported separately (`peer_signature_is_post_quantum`: ML-DSA, SLH-DSA or experimental composite ML-DSA handshake signature of the peer). **Implemented.** | — |
 | 38 | `Error` | existing, plus `ErrorKind::Policy`. **Implemented.** | — |
 | 39 | `ErrorKind`, `CertificateError` | existing, `#[non_exhaustive]`; `CertificateError::code()` gives the reason's stable code (6.5.1). **Implemented.** | — |
 | 40 | `AuditHook` (trait) | `ServerConfigBuilder::audit_hook`, `ClientConfigBuilder::audit_hook`: called once per completed handshake with `&ConnectionInfo`; no secret passed; any `Fn(&ConnectionInfo) + Send + Sync` is a hook. Called on the thread driving the connection, no lock held; a panicking hook is an application bug (it unwinds through the calling function; the FFI catches it). Not called for a failed handshake. **Implemented.** | — |
@@ -477,6 +559,16 @@ in this workspace (no Tokio dependency).
 - `src/sign.rs`: SLH-DSA "f" sets (sign, verify, wrong data, changed and
   truncated signature, other set refused); "s" sets in an ignored test
   (`cargo test -p opentls --release --lib -- --ignored slh_dsa_small_sets`).
+- `tests/tls_extensions.rs` (§3.7): exported authenticators both ways
+  (named host verified by the application, wrong name, replay, tampered,
+  declined, spontaneous, wrong direction, before the handshake); imported
+  PSK selected (SHA-256, SHA-384 under `SovereignPqc`), other context
+  (certificate fallback), other key (refused), DTLS 1.3; server and client
+  delegated credentials, fallback to the certificate key, refusals (no
+  `DelegationUsage`, over 7 days, wrong key, other certificate); composite
+  server and client signatures only when opted in; DTLS connection IDs
+  (asymmetric lengths, one side only, routing, replay not newest, spare IDs
+  used on a new path, request, settings refused).
 - `tests/openssl_interop.rs`: façade client against `openssl s_server`
   (TLS 1.3 hybrid group, TLS 1.2 refused then opted in, wrong name) and
   `openssl s_client` against the façade server (verification by OpenSSL,

@@ -84,6 +84,13 @@
 //!   encapsulation (ML-KEM, HQC, Classic McEliece) outside TLS.
 //! - [`CtLog`], [`CtPolicy`], [`SignedCertificateTimestamp`]: Certificate
 //!   Transparency (RFC 6962) without network access.
+//! - TLS extensions with their own API (decisions.md §1.35):
+//!   [`ExportedAuthenticator`] / [`ExportedAuthenticatorRequest`]
+//!   (RFC 9261), [`ImportedPsk`] (external PSK importer, RFC 9258),
+//!   [`DelegatedCredential`] (RFC 9345), DTLS connection IDs
+//!   ([`ConnectionIdUsage`], RFC 9146 / RFC 9147 §9) and the experimental
+//!   composite ML-DSA signature schemes
+//!   ([`ClientConfigBuilder::enable_experimental_composite_signatures`]).
 //! - [`CertificateChain`] (verified for a [`Purpose`] into a
 //!   [`VerifiedChain`]), [`CsrBuilder`] / [`CertificateRequest`], [`Crl`],
 //!   [`OcspResponse`] and [`RevocationStatus::check`]: PKI validation
@@ -113,15 +120,19 @@ mod conn;
 mod csr;
 mod ct;
 mod dane;
+mod delegated;
 mod dtls;
+mod dtls_cid;
 mod envelope;
 mod error;
+mod exported_auth;
 mod info;
 mod kem;
 mod keys;
 mod params;
 mod pki;
 mod profile;
+mod psk_import;
 mod quic;
 mod revocation;
 mod seal;
@@ -139,9 +150,12 @@ pub use conn::{
 pub use csr::{CertificateRequest, CsrBuilder};
 pub use ct::{CtLog, CtPolicy, SctSource, SctStatus, SignedCertificateTimestamp};
 pub use dane::{TlsaMatchingType, TlsaRecord, TlsaSelector, TlsaUsage};
+pub use delegated::{DelegatedCredential, DelegationRole};
 pub use dtls::{DtlsClientConnection, DtlsServerConnection};
+pub use dtls_cid::ConnectionIdUsage;
 pub use envelope::{Envelope, EnvelopeKind};
 pub use error::{CertificateError, Error, ErrorKind, Result};
+pub use exported_auth::{ExportedAuthenticator, ExportedAuthenticatorRequest};
 pub use info::{AuditHook, ConnectionInfo, PeerIdentity, version};
 pub use kem::{DecapsulationKey, EncapsulationKey, KemAlgorithm};
 pub use keys::{KeyPair, PublicKey};
@@ -155,6 +169,7 @@ pub use pki::{
     TrustStore,
 };
 pub use profile::SecurityProfile;
+pub use psk_import::{ImportedPsk, PskHash};
 pub use quic::{EncryptionLevel, QuicKeys, QuicTlsClient, QuicTlsServer};
 pub use revocation::{Crl, OcspResponse, RevocationReason, RevocationSource, RevocationStatus};
 pub use seal::{PasswordHash, PasswordKdf, SealingKey, Secret};
@@ -202,6 +217,10 @@ mod tests {
         send_sync::<crate::QuicKeys>();
         send_sync::<crate::ConnectionInfo>();
         send_sync::<crate::SecurityProfile>();
+        send_sync::<crate::ImportedPsk>();
+        send_sync::<crate::DelegatedCredential>();
+        send_sync::<crate::ExportedAuthenticator>();
+        send_sync::<crate::ExportedAuthenticatorRequest>();
         send::<crate::TlsStream<std::net::TcpStream>>();
     }
 

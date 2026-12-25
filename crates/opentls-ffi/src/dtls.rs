@@ -21,10 +21,10 @@ use std::time::{Duration, Instant};
 
 /// Either side.
 pub(crate) enum Side {
-    /// Client side.
-    Client(DtlsClientConnection),
+    /// Client side (boxed, as the server side: both are large).
+    Client(Box<DtlsClientConnection>),
     /// Server side.
-    Server(DtlsServerConnection),
+    Server(Box<DtlsServerConnection>),
 }
 
 /// Forwards a call to the side held by a [`Side`].
@@ -102,7 +102,7 @@ pub unsafe extern "C" fn otls_dtls_client_connection_new(
         unsafe {
             out_handle(out, || {
                 let c = DtlsClientConnection::new(&config.inner, name, origin)?;
-                Ok(wrap(Side::Client(c), origin))
+                Ok(wrap(Side::Client(Box::new(c)), origin))
             })
         }
     })
@@ -130,7 +130,7 @@ pub unsafe extern "C" fn otls_dtls_client_connection_new_hardened_dtls12(
         unsafe {
             out_handle(out, || {
                 let c = DtlsClientConnection::new_hardened_dtls12(&config.inner, name, origin)?;
-                Ok(wrap(Side::Client(c), origin))
+                Ok(wrap(Side::Client(Box::new(c)), origin))
             })
         }
     })
@@ -154,7 +154,7 @@ pub unsafe extern "C" fn otls_dtls_server_connection_new(
         unsafe {
             out_handle(out, || {
                 Ok(wrap(
-                    Side::Server(DtlsServerConnection::new(&config.inner)),
+                    Side::Server(Box::new(DtlsServerConnection::new(&config.inner))),
                     Instant::now(),
                 ))
             })

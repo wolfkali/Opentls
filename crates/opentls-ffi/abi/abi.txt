@@ -14,6 +14,10 @@ define OTLS_CERT_UNKNOWN_ISSUER 1
 define OTLS_CERT_UNTRUSTED_RAW_PUBLIC_KEY 8
 define OTLS_CLIENT_AUTH_OPTIONAL 2
 define OTLS_CLIENT_AUTH_REQUIRED 1
+define OTLS_CONNECTION_ID_IMMEDIATE 0
+define OTLS_CONNECTION_ID_SPARE 1
+define OTLS_DELEGATION_CLIENT 2
+define OTLS_DELEGATION_SERVER 1
 define OTLS_EARLY_DATA_ACCEPTED 2
 define OTLS_EARLY_DATA_NOT_OFFERED 0
 define OTLS_EARLY_DATA_OFFERED 1
@@ -72,6 +76,8 @@ define OTLS_PROFILE_POST_QUANTUM_HYBRID 1
 define OTLS_PROFILE_SOVEREIGN_PQC 2
 define OTLS_PROFILE_STANDARD 0
 define OTLS_PROFILE_UNKNOWN (-1)
+define OTLS_PSK_HASH_SHA256 1
+define OTLS_PSK_HASH_SHA384 2
 define OTLS_PURPOSE_ANY 3
 define OTLS_PURPOSE_CLIENT 2
 define OTLS_PURPOSE_SERVER 1
@@ -118,16 +124,20 @@ function otls_certificate_to_der(const otls_certificate *, otls_buffer **) -> ot
 function otls_certificate_to_pem(const otls_certificate *, otls_buffer **) -> otls_status
 function otls_certificate_verify(const otls_certificate *, const uint8_t *, size_t, const uint8_t *, size_t) -> otls_status
 function otls_cipher_suite_name(uint16_t, otls_buffer **) -> otls_status
+function otls_client_config_builder_accept_delegated_credentials(otls_client_config_builder *) -> otls_status
 function otls_client_config_builder_add_alpn(otls_client_config_builder *, const uint8_t *, size_t) -> otls_status
 function otls_client_config_builder_build(const otls_client_config_builder *, otls_client_config **) -> otls_status
 function otls_client_config_builder_enable_early_data(otls_client_config_builder *) -> otls_status
+function otls_client_config_builder_enable_experimental_composite_signatures(otls_client_config_builder *) -> otls_status
 function otls_client_config_builder_free(otls_client_config_builder *) -> void
 function otls_client_config_builder_new(otls_client_config_builder **) -> otls_status
 function otls_client_config_builder_request_ocsp_stapling(otls_client_config_builder *) -> otls_status
 function otls_client_config_builder_set_audit_hook(otls_client_config_builder *, otls_audit_callback, void *, otls_audit_user_free) -> otls_status
+function otls_client_config_builder_set_dtls_connection_ids(otls_client_config_builder *, size_t) -> otls_status
 function otls_client_config_builder_set_dtls_max_datagram_size(otls_client_config_builder *, size_t) -> otls_status
 function otls_client_config_builder_set_dtls_retransmission_timeout(otls_client_config_builder *, uint32_t, uint32_t) -> otls_status
 function otls_client_config_builder_set_identity(otls_client_config_builder *, const otls_identity *) -> otls_status
+function otls_client_config_builder_set_imported_psk(otls_client_config_builder *, const uint8_t *, size_t, const uint8_t *, size_t, int, const uint8_t *, size_t) -> otls_status
 function otls_client_config_builder_set_security_profile(otls_client_config_builder *, int) -> otls_status
 function otls_client_config_builder_set_shared_trust_store(otls_client_config_builder *, const otls_shared_trust_store *) -> otls_status
 function otls_client_config_builder_set_trust_store(otls_client_config_builder *, const otls_trust_store *) -> otls_status
@@ -137,6 +147,9 @@ function otls_client_connection_new(const otls_client_config *, const char *, ot
 function otls_client_connection_resume(const otls_client_config *, const char *, otls_session *, otls_connection **) -> otls_status
 function otls_connection_close(otls_connection *) -> otls_status
 function otls_connection_export_keying_material(const otls_connection *, const uint8_t *, size_t, const uint8_t *, size_t, size_t, otls_buffer **) -> otls_status
+function otls_connection_exported_authenticator(otls_connection *, const uint8_t *, size_t, const otls_identity *, otls_buffer **) -> otls_status
+function otls_connection_exported_authenticator_request(otls_connection *, const char *, const otls_trust_store *, otls_buffer **) -> otls_status
+function otls_connection_external_psk_identity(const otls_connection *, otls_buffer **) -> otls_status
 function otls_connection_free(otls_connection *) -> void
 function otls_connection_get_info(const otls_connection *, otls_connection_info **) -> otls_status
 function otls_connection_info_alpn_protocol(const otls_connection_info *, otls_buffer **) -> otls_status
@@ -157,6 +170,7 @@ function otls_connection_info_protocol_version(const otls_connection_info *, uin
 function otls_connection_info_security_profile(const otls_connection_info *, int *) -> otls_status
 function otls_connection_is_handshaking(const otls_connection *, int *) -> otls_status
 function otls_connection_key_update(otls_connection *, int) -> otls_status
+function otls_connection_peer_delegated_credential(const otls_connection *, otls_buffer **) -> otls_status
 function otls_connection_peer_has_closed(const otls_connection *, int *) -> otls_status
 function otls_connection_pending_plaintext(const otls_connection *, size_t *) -> otls_status
 function otls_connection_process(otls_connection *) -> otls_status
@@ -166,6 +180,8 @@ function otls_connection_send(otls_connection *, const uint8_t *, size_t) -> otl
 function otls_connection_server_name(const otls_connection *, otls_buffer **) -> otls_status
 function otls_connection_take_session(otls_connection *, otls_session **) -> otls_status
 function otls_connection_take_tls(otls_connection *, otls_buffer **) -> otls_status
+function otls_connection_used_delegated_credential(const otls_connection *, int *) -> otls_status
+function otls_connection_validate_exported_authenticator(otls_connection *, const uint8_t *, size_t, const uint8_t *, size_t, otls_certificate_chain **) -> otls_status
 function otls_connection_wants_write(const otls_connection *, int *) -> otls_status
 function otls_crl_free(otls_crl *) -> void
 function otls_crl_from_der(const uint8_t *, size_t, otls_crl **) -> otls_status
@@ -193,10 +209,12 @@ function otls_decapsulation_key_from_protected(const uint8_t *, size_t, const ui
 function otls_decapsulation_key_generate(int, otls_decapsulation_key **) -> otls_status
 function otls_decapsulation_key_generate_with(int, otls_decapsulation_key **) -> otls_status
 function otls_decapsulation_key_to_protected(const otls_decapsulation_key *, const uint8_t *, size_t, otls_buffer **) -> otls_status
+function otls_delegated_credential_issue(const otls_identity *, const otls_public_key *, int, uint32_t, otls_buffer **) -> otls_status
 function otls_dtls_client_connection_new(const otls_client_config *, const char *, otls_dtls_connection **) -> otls_status
 function otls_dtls_client_connection_new_hardened_dtls12(const otls_client_config *, const char *, otls_dtls_connection **) -> otls_status
 function otls_dtls_client_connection_resume(const otls_client_config *, const char *, otls_session *, otls_dtls_connection **) -> otls_status
 function otls_dtls_connection_close(otls_dtls_connection *) -> otls_status
+function otls_dtls_connection_connection_id_negotiated(const otls_dtls_connection *, int *) -> otls_status
 function otls_dtls_connection_export_keying_material(const otls_dtls_connection *, const uint8_t *, size_t, const uint8_t *, size_t, size_t, otls_buffer **) -> otls_status
 function otls_dtls_connection_free(otls_dtls_connection *) -> void
 function otls_dtls_connection_get_info(const otls_dtls_connection *, otls_connection_info **) -> otls_status
@@ -205,14 +223,24 @@ function otls_dtls_connection_is_closed(const otls_dtls_connection *, int *) -> 
 function otls_dtls_connection_is_established(const otls_dtls_connection *, int *) -> otls_status
 function otls_dtls_connection_is_handshaking(const otls_dtls_connection *, int *) -> otls_status
 function otls_dtls_connection_key_update(otls_dtls_connection *, int) -> otls_status
+function otls_dtls_connection_last_datagram_is_newest(const otls_dtls_connection *, int *) -> otls_status
+function otls_dtls_connection_local_connection_id(const otls_dtls_connection *, size_t, otls_buffer **) -> otls_status
+function otls_dtls_connection_local_connection_id_count(const otls_dtls_connection *, size_t *) -> otls_status
 function otls_dtls_connection_next_timeout(const otls_dtls_connection *, uint64_t *, int *) -> otls_status
+function otls_dtls_connection_peer_connection_id(const otls_dtls_connection *, otls_buffer **) -> otls_status
 function otls_dtls_connection_peer_has_closed(const otls_dtls_connection *, int *) -> otls_status
 function otls_dtls_connection_read_datagram(otls_dtls_connection *, uint64_t, const uint8_t *, size_t) -> otls_status
 function otls_dtls_connection_recv(otls_dtls_connection *, otls_buffer **) -> otls_status
+function otls_dtls_connection_request_connection_ids(otls_dtls_connection *, size_t) -> otls_status
 function otls_dtls_connection_send(otls_dtls_connection *, const uint8_t *, size_t) -> otls_status
+function otls_dtls_connection_send_new_connection_ids(otls_dtls_connection *, size_t, int) -> otls_status
 function otls_dtls_connection_server_name(const otls_dtls_connection *, otls_buffer **) -> otls_status
+function otls_dtls_connection_spare_peer_connection_ids(const otls_dtls_connection *, size_t *) -> otls_status
+function otls_dtls_connection_take_connection_id_request(otls_dtls_connection *, size_t *) -> otls_status
 function otls_dtls_connection_take_datagram(otls_dtls_connection *, uint64_t, otls_buffer **) -> otls_status
 function otls_dtls_connection_take_session(otls_dtls_connection *, otls_session **) -> otls_status
+function otls_dtls_connection_use_spare_connection_id(otls_dtls_connection *, int *) -> otls_status
+function otls_dtls_datagram_connection_id(const uint8_t *, size_t, size_t, otls_buffer **) -> otls_status
 function otls_dtls_server_connection_new(const otls_server_config *, otls_dtls_connection **) -> otls_status
 function otls_dtls_server_connection_new_for_peer(const otls_server_config *, const char *, otls_dtls_connection **) -> otls_status
 function otls_encapsulation_key_algorithm(const otls_encapsulation_key *, int *) -> otls_status
@@ -221,6 +249,8 @@ function otls_encapsulation_key_free(otls_encapsulation_key *) -> void
 function otls_encapsulation_key_from_bytes(int, const uint8_t *, size_t, otls_encapsulation_key **) -> otls_status
 function otls_encapsulation_key_to_bytes(const otls_encapsulation_key *, otls_buffer **) -> otls_status
 function otls_envelope_kind(const uint8_t *, size_t, int *) -> otls_status
+function otls_exported_authenticator_context(const uint8_t *, size_t, otls_buffer **) -> otls_status
+function otls_exported_authenticator_request_server_name(const uint8_t *, size_t, otls_buffer **) -> otls_status
 function otls_identity_free(otls_identity *) -> void
 function otls_identity_from_key_pair(const otls_certificate_chain *, const otls_key_pair *, otls_identity **) -> otls_status
 function otls_identity_from_pem(const uint8_t *, size_t, const uint8_t *, size_t, otls_identity **) -> otls_status
@@ -229,6 +259,7 @@ function otls_identity_from_pkcs12(const uint8_t *, size_t, const uint8_t *, siz
 function otls_identity_sign(const otls_identity *, const uint8_t *, size_t, otls_buffer **) -> otls_status
 function otls_identity_to_encrypted_pkcs8_pem(const otls_identity *, const uint8_t *, size_t, otls_buffer **) -> otls_status
 function otls_identity_to_pkcs12(const otls_identity *, const uint8_t *, size_t, otls_buffer **) -> otls_status
+function otls_identity_with_delegated_credential(const otls_identity *, const uint8_t *, size_t, const otls_key_pair *, otls_identity **) -> otls_status
 function otls_kem_algorithm_name(int, otls_buffer **) -> otls_status
 function otls_key_exchange_group_name(uint16_t, otls_buffer **) -> otls_status
 function otls_key_pair_free(otls_key_pair *) -> void
@@ -289,13 +320,17 @@ function otls_sealing_key_id(const otls_sealing_key *, otls_buffer **) -> otls_s
 function otls_sealing_key_open(const otls_sealing_key *, const uint8_t *, size_t, const uint8_t *, size_t, otls_buffer **) -> otls_status
 function otls_sealing_key_seal(const otls_sealing_key *, const uint8_t *, size_t, const uint8_t *, size_t, otls_buffer **) -> otls_status
 function otls_sealing_key_to_protected(const otls_sealing_key *, const uint8_t *, size_t, otls_buffer **) -> otls_status
+function otls_server_config_builder_accept_client_delegated_credentials(otls_server_config_builder *) -> otls_status
 function otls_server_config_builder_add_alpn(otls_server_config_builder *, const uint8_t *, size_t) -> otls_status
+function otls_server_config_builder_add_imported_psk(otls_server_config_builder *, const uint8_t *, size_t, const uint8_t *, size_t, int, const uint8_t *, size_t) -> otls_status
 function otls_server_config_builder_build(const otls_server_config_builder *, otls_server_config **) -> otls_status
+function otls_server_config_builder_enable_experimental_composite_signatures(otls_server_config_builder *) -> otls_status
 function otls_server_config_builder_free(otls_server_config_builder *) -> void
 function otls_server_config_builder_new(const otls_identity *, otls_server_config_builder **) -> otls_status
 function otls_server_config_builder_set_audit_hook(otls_server_config_builder *, otls_audit_callback, void *, otls_audit_user_free) -> otls_status
 function otls_server_config_builder_set_client_auth(otls_server_config_builder *, int, const otls_trust_store *) -> otls_status
 function otls_server_config_builder_set_client_auth_shared(otls_server_config_builder *, int, const otls_shared_trust_store *) -> otls_status
+function otls_server_config_builder_set_dtls_connection_ids(otls_server_config_builder *, size_t) -> otls_status
 function otls_server_config_builder_set_dtls_max_datagram_size(otls_server_config_builder *, size_t) -> otls_status
 function otls_server_config_builder_set_dtls_retransmission_timeout(otls_server_config_builder *, uint32_t, uint32_t) -> otls_status
 function otls_server_config_builder_set_early_data(otls_server_config_builder *, uint32_t) -> otls_status
@@ -370,16 +405,20 @@ symbol otls_certificate_to_der@@OPENTLS_0 func
 symbol otls_certificate_to_pem@@OPENTLS_0 func
 symbol otls_certificate_verify@@OPENTLS_0 func
 symbol otls_cipher_suite_name@@OPENTLS_0 func
+symbol otls_client_config_builder_accept_delegated_credentials@@OPENTLS_0 func
 symbol otls_client_config_builder_add_alpn@@OPENTLS_0 func
 symbol otls_client_config_builder_build@@OPENTLS_0 func
 symbol otls_client_config_builder_enable_early_data@@OPENTLS_0 func
+symbol otls_client_config_builder_enable_experimental_composite_signatures@@OPENTLS_0 func
 symbol otls_client_config_builder_free@@OPENTLS_0 func
 symbol otls_client_config_builder_new@@OPENTLS_0 func
 symbol otls_client_config_builder_request_ocsp_stapling@@OPENTLS_0 func
 symbol otls_client_config_builder_set_audit_hook@@OPENTLS_0 func
+symbol otls_client_config_builder_set_dtls_connection_ids@@OPENTLS_0 func
 symbol otls_client_config_builder_set_dtls_max_datagram_size@@OPENTLS_0 func
 symbol otls_client_config_builder_set_dtls_retransmission_timeout@@OPENTLS_0 func
 symbol otls_client_config_builder_set_identity@@OPENTLS_0 func
+symbol otls_client_config_builder_set_imported_psk@@OPENTLS_0 func
 symbol otls_client_config_builder_set_security_profile@@OPENTLS_0 func
 symbol otls_client_config_builder_set_shared_trust_store@@OPENTLS_0 func
 symbol otls_client_config_builder_set_trust_store@@OPENTLS_0 func
@@ -389,6 +428,9 @@ symbol otls_client_connection_new@@OPENTLS_0 func
 symbol otls_client_connection_resume@@OPENTLS_0 func
 symbol otls_connection_close@@OPENTLS_0 func
 symbol otls_connection_export_keying_material@@OPENTLS_0 func
+symbol otls_connection_exported_authenticator@@OPENTLS_0 func
+symbol otls_connection_exported_authenticator_request@@OPENTLS_0 func
+symbol otls_connection_external_psk_identity@@OPENTLS_0 func
 symbol otls_connection_free@@OPENTLS_0 func
 symbol otls_connection_get_info@@OPENTLS_0 func
 symbol otls_connection_info_alpn_protocol@@OPENTLS_0 func
@@ -409,6 +451,7 @@ symbol otls_connection_info_protocol_version@@OPENTLS_0 func
 symbol otls_connection_info_security_profile@@OPENTLS_0 func
 symbol otls_connection_is_handshaking@@OPENTLS_0 func
 symbol otls_connection_key_update@@OPENTLS_0 func
+symbol otls_connection_peer_delegated_credential@@OPENTLS_0 func
 symbol otls_connection_peer_has_closed@@OPENTLS_0 func
 symbol otls_connection_pending_plaintext@@OPENTLS_0 func
 symbol otls_connection_process@@OPENTLS_0 func
@@ -418,6 +461,8 @@ symbol otls_connection_send@@OPENTLS_0 func
 symbol otls_connection_server_name@@OPENTLS_0 func
 symbol otls_connection_take_session@@OPENTLS_0 func
 symbol otls_connection_take_tls@@OPENTLS_0 func
+symbol otls_connection_used_delegated_credential@@OPENTLS_0 func
+symbol otls_connection_validate_exported_authenticator@@OPENTLS_0 func
 symbol otls_connection_wants_write@@OPENTLS_0 func
 symbol otls_crl_free@@OPENTLS_0 func
 symbol otls_crl_from_der@@OPENTLS_0 func
@@ -445,10 +490,12 @@ symbol otls_decapsulation_key_from_protected@@OPENTLS_0 func
 symbol otls_decapsulation_key_generate@@OPENTLS_0 func
 symbol otls_decapsulation_key_generate_with@@OPENTLS_0 func
 symbol otls_decapsulation_key_to_protected@@OPENTLS_0 func
+symbol otls_delegated_credential_issue@@OPENTLS_0 func
 symbol otls_dtls_client_connection_new@@OPENTLS_0 func
 symbol otls_dtls_client_connection_new_hardened_dtls12@@OPENTLS_0 func
 symbol otls_dtls_client_connection_resume@@OPENTLS_0 func
 symbol otls_dtls_connection_close@@OPENTLS_0 func
+symbol otls_dtls_connection_connection_id_negotiated@@OPENTLS_0 func
 symbol otls_dtls_connection_export_keying_material@@OPENTLS_0 func
 symbol otls_dtls_connection_free@@OPENTLS_0 func
 symbol otls_dtls_connection_get_info@@OPENTLS_0 func
@@ -457,14 +504,24 @@ symbol otls_dtls_connection_is_closed@@OPENTLS_0 func
 symbol otls_dtls_connection_is_established@@OPENTLS_0 func
 symbol otls_dtls_connection_is_handshaking@@OPENTLS_0 func
 symbol otls_dtls_connection_key_update@@OPENTLS_0 func
+symbol otls_dtls_connection_last_datagram_is_newest@@OPENTLS_0 func
+symbol otls_dtls_connection_local_connection_id@@OPENTLS_0 func
+symbol otls_dtls_connection_local_connection_id_count@@OPENTLS_0 func
 symbol otls_dtls_connection_next_timeout@@OPENTLS_0 func
+symbol otls_dtls_connection_peer_connection_id@@OPENTLS_0 func
 symbol otls_dtls_connection_peer_has_closed@@OPENTLS_0 func
 symbol otls_dtls_connection_read_datagram@@OPENTLS_0 func
 symbol otls_dtls_connection_recv@@OPENTLS_0 func
+symbol otls_dtls_connection_request_connection_ids@@OPENTLS_0 func
 symbol otls_dtls_connection_send@@OPENTLS_0 func
+symbol otls_dtls_connection_send_new_connection_ids@@OPENTLS_0 func
 symbol otls_dtls_connection_server_name@@OPENTLS_0 func
+symbol otls_dtls_connection_spare_peer_connection_ids@@OPENTLS_0 func
+symbol otls_dtls_connection_take_connection_id_request@@OPENTLS_0 func
 symbol otls_dtls_connection_take_datagram@@OPENTLS_0 func
 symbol otls_dtls_connection_take_session@@OPENTLS_0 func
+symbol otls_dtls_connection_use_spare_connection_id@@OPENTLS_0 func
+symbol otls_dtls_datagram_connection_id@@OPENTLS_0 func
 symbol otls_dtls_server_connection_new@@OPENTLS_0 func
 symbol otls_dtls_server_connection_new_for_peer@@OPENTLS_0 func
 symbol otls_encapsulation_key_algorithm@@OPENTLS_0 func
@@ -473,6 +530,8 @@ symbol otls_encapsulation_key_free@@OPENTLS_0 func
 symbol otls_encapsulation_key_from_bytes@@OPENTLS_0 func
 symbol otls_encapsulation_key_to_bytes@@OPENTLS_0 func
 symbol otls_envelope_kind@@OPENTLS_0 func
+symbol otls_exported_authenticator_context@@OPENTLS_0 func
+symbol otls_exported_authenticator_request_server_name@@OPENTLS_0 func
 symbol otls_identity_free@@OPENTLS_0 func
 symbol otls_identity_from_key_pair@@OPENTLS_0 func
 symbol otls_identity_from_pem@@OPENTLS_0 func
@@ -481,6 +540,7 @@ symbol otls_identity_from_pkcs12@@OPENTLS_0 func
 symbol otls_identity_sign@@OPENTLS_0 func
 symbol otls_identity_to_encrypted_pkcs8_pem@@OPENTLS_0 func
 symbol otls_identity_to_pkcs12@@OPENTLS_0 func
+symbol otls_identity_with_delegated_credential@@OPENTLS_0 func
 symbol otls_kem_algorithm_name@@OPENTLS_0 func
 symbol otls_key_exchange_group_name@@OPENTLS_0 func
 symbol otls_key_pair_free@@OPENTLS_0 func
@@ -541,13 +601,17 @@ symbol otls_sealing_key_id@@OPENTLS_0 func
 symbol otls_sealing_key_open@@OPENTLS_0 func
 symbol otls_sealing_key_seal@@OPENTLS_0 func
 symbol otls_sealing_key_to_protected@@OPENTLS_0 func
+symbol otls_server_config_builder_accept_client_delegated_credentials@@OPENTLS_0 func
 symbol otls_server_config_builder_add_alpn@@OPENTLS_0 func
+symbol otls_server_config_builder_add_imported_psk@@OPENTLS_0 func
 symbol otls_server_config_builder_build@@OPENTLS_0 func
+symbol otls_server_config_builder_enable_experimental_composite_signatures@@OPENTLS_0 func
 symbol otls_server_config_builder_free@@OPENTLS_0 func
 symbol otls_server_config_builder_new@@OPENTLS_0 func
 symbol otls_server_config_builder_set_audit_hook@@OPENTLS_0 func
 symbol otls_server_config_builder_set_client_auth@@OPENTLS_0 func
 symbol otls_server_config_builder_set_client_auth_shared@@OPENTLS_0 func
+symbol otls_server_config_builder_set_dtls_connection_ids@@OPENTLS_0 func
 symbol otls_server_config_builder_set_dtls_max_datagram_size@@OPENTLS_0 func
 symbol otls_server_config_builder_set_dtls_retransmission_timeout@@OPENTLS_0 func
 symbol otls_server_config_builder_set_early_data@@OPENTLS_0 func

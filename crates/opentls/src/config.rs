@@ -249,7 +249,13 @@ pub struct ClientConfigBuilder {
     /// Audit hook.
     audit: HookSlot,
     /// DTLS settings.
-    dtls: DtlsSettings,
+    pub(crate) dtls: DtlsSettings,
+    /// Imported external PSK offered (RFC 9258).
+    pub(crate) imported_psk: Option<crate::ImportedPsk>,
+    /// Accept server delegated credentials (RFC 9345).
+    pub(crate) delegated_credentials: bool,
+    /// Offer the experimental composite ML-DSA schemes.
+    pub(crate) composite: bool,
 }
 
 /// Raw-key verifier over `keys`, delegating X.509 chains to `x509`.
@@ -513,6 +519,17 @@ impl ClientConfigBuilder {
         if let Some(p) = &self.ct {
             c = c.with_ct_policy(p.to_core());
         }
+        if let Some(schemes) = crate::delegated::handshake_schemes(self.composite) {
+            c = c.with_signature_schemes(&schemes).map_err(config_error)?;
+        }
+        if self.delegated_credentials {
+            c = c
+                .with_delegated_credentials(&crate::delegated::credential_schemes(self.composite))
+                .map_err(config_error)?;
+        }
+        if let Some(psk) = &self.imported_psk {
+            c = c.with_imported_psk((*psk.inner).clone());
+        }
         Ok(ClientConfig {
             inner: Arc::new(c),
             anchors,
@@ -666,6 +683,9 @@ impl ServerConfig {
             profile: SecurityProfile::Standard,
             audit: HookSlot::default(),
             dtls: DtlsSettings::default(),
+            imported_psks: Vec::new(),
+            client_delegated_credentials: false,
+            composite: false,
         }
     }
 
@@ -711,7 +731,13 @@ pub struct ServerConfigBuilder {
     /// Audit hook.
     audit: HookSlot,
     /// DTLS settings.
-    dtls: DtlsSettings,
+    pub(crate) dtls: DtlsSettings,
+    /// Imported external PSKs accepted (RFC 9258).
+    pub(crate) imported_psks: Vec<crate::ImportedPsk>,
+    /// Accept client delegated credentials (RFC 9345).
+    pub(crate) client_delegated_credentials: bool,
+    /// Request the experimental composite ML-DSA schemes from clients.
+    pub(crate) composite: bool,
 }
 
 impl ServerConfigBuilder {
@@ -915,6 +941,27 @@ impl ServerConfigBuilder {
             c = c
                 .with_shared_ech_keys(self.ech_keys.iter().map(|k| Arc::clone(&k.inner)).collect());
         }
+        if let Some(schemes) = crate::delegated::handshake_schemes(self.composite) {
+            c = c
+                .with_client_signature_schemes(&schemes)
+                .map_err(config_error)?;
+        }
+        if self.client_delegated_credentials {
+            c = c
+                .with_client_delegated_credentials(&crate::delegated::credential_schemes(
+                    self.composite,
+                ))
+                .map_err(config_error)?;
+        }
+        if !self.imported_psks.is_empty() {
+            let store = self
+                .imported_psks
+                .iter()
+                .fold(tls_proto::psk::ImportedPskStore::new(), |store, psk| {
+                    store.with_importer((*psk.inner).clone())
+                });
+            c = c.with_external_psks(Arc::new(store));
+        }
         Ok(ServerConfig {
             inner: Arc::new(c),
             profile: self.profile,
@@ -993,7 +1040,7 @@ impl ResolvesServerCert for SniCerts {
 }
 
 /// DER subject names of the anchors.
-fn anchor_subjects(anchors: &TrustStore) -> Result<Vec<Vec<u8>>> {
+pub(crate) fn anchor_subjects(anchors: &TrustStore) -> Result<Vec<Vec<u8>>> {
     anchors
         .store()
         .certificates()

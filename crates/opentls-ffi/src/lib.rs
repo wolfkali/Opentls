@@ -29,7 +29,9 @@
 //! - [`settings`], DTLS and early data configuration settings;
 //! - [`extras`], exporters, key updates, DTLS server bound to a peer
 //!   address, QUIC transport parameters responder, verified chain end
-//!   entity and anchor.
+//!   entity and anchor;
+//! - [`tls_ext`], Exported Authenticators, PSK importer, Delegated
+//!   Credentials, DTLS connection IDs, experimental composite signatures.
 //!
 //! ## `unsafe`
 //!
@@ -65,3 +67,4 @@ pub mod seal;
 pub mod session;
 pub mod settings;
 pub mod stream;
+pub mod tls_ext;
