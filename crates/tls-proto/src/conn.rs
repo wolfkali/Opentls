@@ -1589,6 +1589,9 @@ pub(crate) struct Negotiated {
     pub(crate) peer_signature: Option<crate::sigs::SignatureScheme>,
     /// Scheme of our signature (`CertificateVerify`, `ServerKeyExchange`).
     pub(crate) local_signature: Option<crate::sigs::SignatureScheme>,
+    /// Exported authenticators (RFC 9261): contexts and `ClientHello`
+    /// schemes.
+    pub(crate) exported_auth: crate::exported_auth::EaState,
 }
 
 #[cfg(test)]

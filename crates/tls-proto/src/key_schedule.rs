@@ -190,6 +190,19 @@ pub enum Stage {
     Master,
 }
 
+/// Origin of a PSK, which selects its binder label (RFC 8446 §7.1,
+/// RFC 9258 §5.2): the label separates the kinds, so a key can never
+/// be accepted as another kind than the one it was offered as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PskKind {
+    /// Resumption PSK from a ticket (`res binder`).
+    Resumption,
+    /// External PSK used as is (`ext binder`).
+    External,
+    /// External PSK imported per RFC 9258 (`imp binder`).
+    Imported,
+}
+
 /// Key schedule of a TLS 1.3 connection.
 #[derive(Debug)]
 pub struct KeySchedule {
@@ -293,11 +306,25 @@ impl KeySchedule {
     ///
     /// `internal_error` outside the Early stage.
     pub fn binder_key(&self, external: bool) -> Result<Secret, Error> {
-        self.expect(Stage::Early)?;
-        self.secret.derive_empty(if external {
-            b"ext binder"
+        self.binder_key_for(if external {
+            PskKind::External
         } else {
-            b"res binder"
+            PskKind::Resumption
+        })
+    }
+
+    /// PSK binder key for a PSK of kind `kind` (RFC 8446 §7.1; `imp
+    /// binder` for a PSK imported per RFC 9258 §5.2).
+    ///
+    /// # Errors
+    ///
+    /// `internal_error` outside the Early stage.
+    pub fn binder_key_for(&self, kind: PskKind) -> Result<Secret, Error> {
+        self.expect(Stage::Early)?;
+        self.secret.derive_empty(match kind {
+            PskKind::Resumption => b"res binder",
+            PskKind::External => b"ext binder",
+            PskKind::Imported => b"imp binder",
         })
     }
 
@@ -444,6 +471,30 @@ pub fn resumption_psk(resumption_master: &Secret, ticket_nonce: &[u8]) -> Result
         ticket_nonce,
         resumption_master.alg.output_len(),
     )?))
+}
+
+/// PSK importer (RFC 9258 §5.1): `epskx = HKDF-Extract(0, epsk)`, then
+/// `ipskx = HKDF-Expand-Label(epskx, "derived psk", identity_hash, len)`,
+/// both with the EPSK's hash function `alg` (not the target KDF's).
+/// `dtls` selects the label prefix of the target protocol (`"dtls13"`
+/// for DTLS 1.3, RFC 9258 §5.1 and RFC 9147 §5.9; `"tls13 "` otherwise).
+///
+/// # Errors
+///
+/// [`Error::InvalidConfig`] for a hash function other than SHA-256 /
+/// SHA-384; `crypto-core` error.
+pub(crate) fn import_psk(
+    alg: DigestAlgorithm,
+    epsk: &[u8],
+    identity_hash: &[u8],
+    len: usize,
+    dtls: bool,
+) -> Result<SecretBytes, Error> {
+    check_alg(alg)?;
+    let prefix = if dtls { DTLS13_PREFIX } else { PREFIX };
+    // Empty salt = HashLen zeros (RFC 5869 §2.2), the "0" of RFC 9258.
+    let epskx = extract(alg, &[], Some(epsk), prefix)?;
+    epskx.expand_label(b"derived psk", identity_hash, len)
 }
 
 /// Keying material exporter (RFC 8446 §7.5):

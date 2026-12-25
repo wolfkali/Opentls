@@ -781,7 +781,7 @@ impl ServerConnection {
             .identities
             .iter()
             .take(MAX_PSK_TRIED)
-            .find_map(|(id, _)| store.find(id))
+            .find_map(|(id, _)| store.find_for(id, self.core.is_dtls()))
             .map(|p| p.hash())
     }
 
@@ -1030,6 +1030,11 @@ impl ServerConnection {
             (None, None)
         };
         let rpk = server_type == Some(CertificateType::RawPublicKey);
+        // Kept for spontaneous exported authenticators (RFC 9261 §5.2).
+        self.info
+            .exported_auth
+            .client_hello_schemes
+            .clone_from(&schemes);
         // Certificate and scheme (full handshake only).
         let certified = match resumed {
             Some(_) => None,
@@ -1481,7 +1486,7 @@ impl ServerConnection {
             let Some(state) = ticket else {
                 // External PSK: known identity, same hash function.
                 let Some(psk) = store
-                    .and_then(|s| s.find(identity))
+                    .and_then(|s| s.find_for(identity, self.core.is_dtls()))
                     .filter(|p| p.hash() == alg)
                 else {
                     continue;
@@ -1497,7 +1502,7 @@ impl ServerConnection {
                     Some(psk.secret.expose_secret()),
                     self.core.is_dtls(),
                 )?;
-                check_finished(&ks.binder_key(true)?, &th, binder).map_err(|_| {
+                check_finished(&ks.binder_key_for(psk.kind())?, &th, binder).map_err(|_| {
                     Error::protocol(AlertDescription::DecryptError, "invalid PSK binder")
                 })?;
                 let index = u16::try_from(i).map_err(|_| Error::internal("indice PSK"))?;

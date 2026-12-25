@@ -35,6 +35,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "tls-ea-psk-import"
+path = "fuzz_targets/tls_ea_psk_import.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "tls-session"
 path = "fuzz_targets/tls_session.rs"
 test = false

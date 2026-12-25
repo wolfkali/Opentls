@@ -136,8 +136,9 @@ pub(crate) struct WaitServerHello {
     pub(crate) retry_suite: Option<CipherSuite>,
     /// Session offered for resumption.
     pub(crate) offer: Option<Box<StoredSession>>,
-    /// Offered external PSK (after the ticket, if any).
-    pub(crate) ext_psk: Option<Arc<crate::psk::ExternalPsk>>,
+    /// Offered external PSKs, after the ticket if any: the PSK used as is,
+    /// then the imported ones (RFC 9258), in offer order.
+    pub(crate) ext_psk: Vec<Arc<crate::psk::ExternalPsk>>,
     /// Early data offered: suite and ALPN of the session.
     early: Option<(CipherSuite, Option<Vec<u8>>)>,
     /// ECH in progress.
@@ -572,11 +573,7 @@ impl ClientConnection {
             transcript: Transcript::new(),
             retry_suite: None,
             offer,
-            ext_psk: conn
-                .config
-                .external_psk
-                .clone()
-                .filter(|_| conn.config.versions.contains(&ProtocolVersion::Tls13)),
+            ext_psk: external_psks(&conn.config, conn.core.is_dtls())?,
             early: None,
             ech: None,
             dtls_cookie: None,
@@ -1071,7 +1068,7 @@ impl ClientConnection {
                     .transcript
                     .hash_with(p.hash, msg.get(..cut).unwrap_or_default())?;
                 let ks = KeySchedule::for_mode(p.hash, Some(p.secret), self.core.is_dtls())?;
-                let binder = finished_verify_data(&ks.binder_key(p.external)?, &th)?;
+                let binder = finished_verify_data(&ks.binder_key_for(p.kind)?, &th)?;
                 let n = p.hash.output_len();
                 msg.get_mut(at + 1..at + 1 + n)
                     .ok_or(Error::internal("ClientHello"))?
@@ -1193,7 +1190,7 @@ impl ClientConnection {
         if let Some(st) = w.ech.take() {
             self.ech_decide(&mut w, *st, suite, msg)?;
         }
-        if w.ext_psk.is_some()
+        if !w.ext_psk.is_empty()
             || w.offer
                 .as_ref()
                 .is_some_and(|o| o.suite.version() == ProtocolVersion::Tls13)
@@ -1207,7 +1204,7 @@ impl ClientConnection {
             sh.extensions
                 .check_only(&[typ::KEY_SHARE, typ::SUPPORTED_VERSIONS])?;
         }
-        // Offered identities: the ticket (0) then the external PSK.
+        // Offered identities: the ticket (0) then the external PSKs.
         let ticket_offered = w
             .offer
             .as_ref()
@@ -1221,8 +1218,17 @@ impl ClientConnection {
                     }
                     (Some(offer), None)
                 }
-                (i, t) if usize::from(i) == usize::from(t) && w.ext_psk.is_some() => {
-                    let psk = w.ext_psk.take().ok_or(Error::internal("PSK offer"))?;
+                (i, t)
+                    if usize::from(i)
+                        .checked_sub(usize::from(t))
+                        .is_some_and(|k| k < w.ext_psk.len()) =>
+                {
+                    let psk = usize::from(i)
+                        .checked_sub(usize::from(t))
+                        .and_then(|k| w.ext_psk.get(k))
+                        .cloned()
+                        .ok_or(Error::internal("PSK offer"))?;
+                    w.ext_psk.clear();
                     if psk.hash() != suite.hash() {
                         return Err(Error::illegal("suite incompatible with the offered PSK"));
                     }
@@ -1362,9 +1368,7 @@ impl ClientConnection {
             None if cookie.is_some() => core::mem::take(&mut w.shares),
             None => return Err(Error::illegal("HelloRetryRequest with no effect")),
         };
-        if w.ext_psk.as_ref().is_some_and(|p| p.hash() != suite.hash()) {
-            w.ext_psk = None;
-        }
+        w.ext_psk.retain(|p| p.hash() == suite.hash());
         if w.offer.as_ref().is_some_and(|o| {
             o.suite.version() == ProtocolVersion::Tls13 && o.suite.hash() != suite.hash()
         }) {
@@ -1905,8 +1909,8 @@ struct OfferedPsk<'a> {
     hash: crypto_core::digest::DigestAlgorithm,
     /// PSK.
     secret: &'a [u8],
-    /// External PSK (`ext binder` binder)?
-    external: bool,
+    /// Kind of PSK (binder label `res`, `ext` or `imp binder`).
+    kind: crate::key_schedule::PskKind,
 }
 
 /// Identities to offer: the TLS 1.3 ticket, then the external PSK; none
@@ -1926,19 +1930,53 @@ fn offered_psks(wait: &WaitServerHello, outer: bool, now: u64) -> Vec<OfferedPsk
             age: o.obfuscated_age(now),
             hash: o.suite.hash(),
             secret: o.secret.expose_secret(),
-            external: false,
+            kind: crate::key_schedule::PskKind::Resumption,
         });
     }
-    if let Some(p) = &wait.ext_psk {
+    for p in &wait.ext_psk {
         v.push(OfferedPsk {
             identity: p.identity(),
             age: 0,
             hash: p.hash(),
             secret: p.secret.expose_secret(),
-            external: true,
+            kind: p.kind(),
         });
     }
     v
+}
+
+/// External PSKs to offer (TLS 1.3 configured): the one used as is, then
+/// the imported ones (RFC 9258 §5.1: one per target KDF whose hash
+/// function has an offered TLS 1.3 suite), for TLS 1.3 or DTLS 1.3
+/// (`dtls`).
+///
+/// # Errors
+///
+/// `crypto-core` error during the import.
+fn external_psks(
+    config: &ClientConfig,
+    dtls: bool,
+) -> Result<Vec<Arc<crate::psk::ExternalPsk>>, Error> {
+    let mut v = Vec::new();
+    if !config.versions.contains(&ProtocolVersion::Tls13) {
+        return Ok(v);
+    }
+    if let Some(p) = &config.external_psk {
+        v.push(Arc::clone(p));
+    }
+    if let Some(imp) = &config.imported_psk {
+        let protocol = crate::psk::TargetProtocol::for_dtls(dtls);
+        for kdf in imp.target_kdfs() {
+            let offered = config
+                .suites
+                .iter()
+                .any(|s| s.version() == ProtocolVersion::Tls13 && s.hash() == kdf.hash());
+            if offered {
+                v.push(Arc::new(imp.import(protocol, *kdf)?));
+            }
+        }
+    }
+    Ok(v)
 }
 
 /// DTLS: SNI to send for `server_name` (valid DNS name; neither IP address
