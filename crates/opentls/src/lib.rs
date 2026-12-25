@@ -125,6 +125,8 @@ mod dtls;
 mod dtls_cid;
 mod envelope;
 mod error;
+#[doc(hidden)]
+pub mod experimental;
 mod exported_auth;
 mod info;
 mod kem;

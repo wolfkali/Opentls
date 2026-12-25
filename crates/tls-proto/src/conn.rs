@@ -1664,6 +1664,19 @@ pub(crate) struct Negotiated {
     pub(crate) peer_dc: Option<Vec<u8>>,
     /// Did we sign the handshake with a delegated credential (RFC 9345)?
     pub(crate) local_dc: bool,
+    /// Experimental: server's `AvailableTrustAnchorList` (client side,
+    /// draft-ietf-tls-trust-anchor-ids-08 §5.6).
+    pub(crate) peer_trust_anchors: Vec<Vec<u8>>,
+    /// Experimental: the certificate path matched the peer's
+    /// `trust_anchors` (client: signalled by the server; server: selected
+    /// by it).
+    pub(crate) trust_anchor_matched: bool,
+    /// Experimental: the peer's certificate is a Merkle Tree certificate
+    /// verified through a Merkle Tree CA (client side).
+    pub(crate) peer_mtc: bool,
+    /// Experimental: trust anchor ID of the candidate path we sent
+    /// (server side).
+    pub(crate) local_trust_anchor: Option<Vec<u8>>,
 }
 
 #[cfg(test)]

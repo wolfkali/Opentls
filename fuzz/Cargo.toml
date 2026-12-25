@@ -375,6 +375,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "tls-trust-anchors"
+path = "fuzz_targets/tls_trust_anchors.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "x509-mtc"
 path = "fuzz_targets/x509_mtc.rs"
 test = false

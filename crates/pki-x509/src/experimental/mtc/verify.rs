@@ -13,7 +13,10 @@
 //! Trusted subtrees are only added through
 //! [`MtcTrustAnchor::trust_subtree`], which requires a checkpoint whose
 //! cosignatures satisfy the policy ([`MtcTrustAnchor::verify_checkpoint`])
-//! and a valid subtree consistency proof against it (§7.4). A relying party
+//! and a valid subtree consistency proof against it (§7.4); a cosigner may
+//! also vouch for that checkpoint by signing a larger checkpoint linked to
+//! it by a Merkle consistency proof
+//! ([`MtcTrustAnchor::verify_reference_checkpoint`]). A relying party
 //! that trusts an update service to have done those checks can use
 //! [`MtcTrustAnchor::trust_subtree_unchecked`].
 
@@ -86,6 +89,23 @@ pub struct CheckpointSignature {
     pub timestamp: u64,
     /// Signature.
     pub signature: Vec<u8>,
+}
+
+/// A cosigned checkpoint of the same log, at least as large as a reference
+/// checkpoint, with the Merkle consistency proof between the two
+/// (RFC 9162 §2.1.4, which equals the subtree consistency proof of
+/// `[0, reference size)`, draft-09 §4.4.1): the second way of §7.4 for a
+/// cosigner to vouch for the reference checkpoint.
+#[derive(Clone, Copy, Debug)]
+pub struct ExtendingCheckpoint<'a> {
+    /// Tree size (at least the reference checkpoint's).
+    pub tree_size: u64,
+    /// Root hash.
+    pub root_hash: Hash,
+    /// Cosignatures on this checkpoint.
+    pub signatures: &'a [CheckpointSignature],
+    /// Consistency proof from the reference checkpoint to this one.
+    pub consistency_proof: &'a [u8],
 }
 
 /// A checkpoint whose cosignatures satisfied the policy; only
@@ -368,26 +388,62 @@ impl MtcTrustAnchor {
         root_hash: &Hash,
         signatures: &[CheckpointSignature],
     ) -> Result<VerifiedCheckpoint, Error> {
-        if tree_size > MAX_INDEX || signatures.len() > super::proof::MAX_COSIGNATURES {
+        self.verify_reference_checkpoint(log_number, tree_size, root_hash, signatures, &[])
+    }
+
+    /// Verifies a reference checkpoint (`[0, tree_size)` of log
+    /// `log_number` with root `root_hash`) as §7.4 allows: each cosigner
+    /// counts toward the policy if it signed the reference checkpoint
+    /// itself (`signatures`) or signed one of the `extending` checkpoints
+    /// whose consistency proof from the reference verifies. A cosigner
+    /// counts once; unknown cosigners, invalid signatures and extending
+    /// checkpoints whose proof does not verify are ignored; the policy
+    /// decides.
+    ///
+    /// # Errors
+    ///
+    /// [`MtcError::Untrusted`] (policy not satisfied); [`MtcError::Malformed`]
+    /// (tree size above 2^48 - 1, more than
+    /// [`super::proof::MAX_COSIGNATURES`] signatures or extending
+    /// checkpoints, or in one extending checkpoint); invalid log number.
+    pub fn verify_reference_checkpoint(
+        &self,
+        log_number: u16,
+        tree_size: u64,
+        root_hash: &Hash,
+        signatures: &[CheckpointSignature],
+        extending: &[ExtendingCheckpoint<'_>],
+    ) -> Result<VerifiedCheckpoint, Error> {
+        let max = super::proof::MAX_COSIGNATURES;
+        if tree_size > MAX_INDEX
+            || signatures.len() > max
+            || extending.len() > max
+            || extending
+                .iter()
+                .any(|x| x.tree_size > MAX_INDEX || x.signatures.len() > max)
+        {
             return Err(MtcError::Malformed.into());
         }
         let log_id = self.ca.id.log_id(log_number)?;
-        let subtree = Subtree {
-            start: 0,
-            end: tree_size,
-            hash: *root_hash,
-        };
         let mut valid: Vec<TrustAnchorId> = Vec::new();
-        for s in signatures {
-            if valid.contains(&s.cosigner_id) {
+        self.collect_valid(&log_id, tree_size, root_hash, signatures, &mut valid);
+        for x in extending {
+            // The proof links the reference to `x`; a proof that does not
+            // verify gives `x` no weight (ignored like a bad signature).
+            if x.tree_size < tree_size
+                || verify_consistency_proof(
+                    x.tree_size,
+                    0,
+                    tree_size,
+                    x.consistency_proof,
+                    root_hash,
+                    &x.root_hash,
+                )
+                .is_err()
+            {
                 continue;
             }
-            if let Some(c) = self.cosigner(&s.cosigner_id)
-                && c.verify(s.timestamp, &log_id, &subtree, &s.signature)
-                    .is_ok()
-            {
-                valid.push(s.cosigner_id.clone());
-            }
+            self.collect_valid(&log_id, x.tree_size, &x.root_hash, x.signatures, &mut valid);
         }
         if !self.satisfied(&valid) {
             return Err(MtcError::Untrusted.into());
@@ -397,6 +453,34 @@ impl MtcTrustAnchor {
             tree_size,
             root_hash: *root_hash,
         })
+    }
+
+    /// Adds to `valid` the known cosigners not yet in it whose signature on
+    /// checkpoint `[0, tree_size)` with root `root_hash` verifies.
+    fn collect_valid(
+        &self,
+        log_id: &TrustAnchorId,
+        tree_size: u64,
+        root_hash: &Hash,
+        signatures: &[CheckpointSignature],
+        valid: &mut Vec<TrustAnchorId>,
+    ) {
+        let subtree = Subtree {
+            start: 0,
+            end: tree_size,
+            hash: *root_hash,
+        };
+        for s in signatures {
+            if valid.contains(&s.cosigner_id) {
+                continue;
+            }
+            if let Some(c) = self.cosigner(&s.cosigner_id)
+                && c.verify(s.timestamp, log_id, &subtree, &s.signature)
+                    .is_ok()
+            {
+                valid.push(s.cosigner_id.clone());
+            }
+        }
     }
 
     /// Adds `subtree` of the checkpoint's log as trusted after checking its

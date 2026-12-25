@@ -256,6 +256,8 @@ pub struct ClientConfigBuilder {
     pub(crate) delegated_credentials: bool,
     /// Offer the experimental composite ML-DSA schemes.
     pub(crate) composite: bool,
+    /// Experimental Merkle Tree trust (module `experimental`).
+    pub(crate) experimental_mtc: Option<tls_proto::trust_anchors::MtcClientTrust>,
 }
 
 /// Raw-key verifier over `keys`, delegating X.509 chains to `x509`.
@@ -530,6 +532,7 @@ impl ClientConfigBuilder {
         if let Some(psk) = &self.imported_psk {
             c = c.with_imported_psk((*psk.inner).clone());
         }
+        c = crate::experimental::apply_client(c, self.experimental_mtc);
         Ok(ClientConfig {
             inner: Arc::new(c),
             anchors,
@@ -686,6 +689,7 @@ impl ServerConfig {
             imported_psks: Vec::new(),
             client_delegated_credentials: false,
             composite: false,
+            experimental_trust_anchors: Vec::new(),
         }
     }
 
@@ -738,6 +742,8 @@ pub struct ServerConfigBuilder {
     pub(crate) client_delegated_credentials: bool,
     /// Request the experimental composite ML-DSA schemes from clients.
     pub(crate) composite: bool,
+    /// Experimental trust anchor candidates (module `experimental`).
+    pub(crate) experimental_trust_anchors: Vec<tls_proto::trust_anchors::TrustAnchorCandidate>,
 }
 
 impl ServerConfigBuilder {
@@ -962,6 +968,7 @@ impl ServerConfigBuilder {
                 });
             c = c.with_external_psks(Arc::new(store));
         }
+        c = crate::experimental::apply_server(c, self.experimental_trust_anchors)?;
         Ok(ServerConfig {
             inner: Arc::new(c),
             profile: self.profile,

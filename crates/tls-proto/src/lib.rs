@@ -50,6 +50,9 @@
 //! - [`sigs`]: accepted signature schemes.
 //! - [`rpk`]: raw public keys (RFC 7250, TLS 1.3).
 //! - [`delegated_credential`]: delegated credentials (RFC 9345, TLS 1.3).
+//! - `trust_anchors` (hidden, experimental): trust anchor IDs and Merkle
+//!   Tree certificates in TLS 1.3 (`draft-ietf-tls-trust-anchor-ids-08`,
+//!   `draft-ietf-plants-merkle-tree-certs-09` §8), off by default.
 //! - [`kx`]: key exchange groups, classical and hybrid.
 //! - [`key_schedule`], [`transcript`]: TLS 1.3 key schedule and
 //!   transcript digest.
@@ -105,6 +108,8 @@ pub(crate) mod test_common;
 pub mod ticket;
 mod tls12;
 pub mod transcript;
+#[doc(hidden)]
+pub mod trust_anchors;
 pub mod verify;
 
 pub use conn::{ConnectionState, EarlyDataStatus};

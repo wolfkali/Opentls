@@ -273,6 +273,10 @@ pub struct ClientConfig {
     /// `dc_cert_verify_algorithm` (RFC 9345 §4.1.1, `delegated_credential`
     /// extension); `None`: extension not sent, credentials refused.
     pub(crate) dc_schemes: Option<Vec<SignatureScheme>>,
+    /// Experimental: Merkle Tree CAs and requested trust anchor IDs
+    /// (module [`crate::trust_anchors`]); `None`: extension not sent, MTC
+    /// certificates go to the X.509 verifier (and fail there).
+    pub(crate) mtc: Option<Arc<crate::trust_anchors::MtcClientTrust>>,
 }
 
 /// Client-side ECH.
@@ -327,6 +331,7 @@ impl ClientConfig {
             server_cert_types: None,
             client_cert_types: None,
             dc_schemes: None,
+            mtc: None,
         }
     }
 
@@ -688,6 +693,20 @@ impl ClientConfig {
         self.dc_schemes = Some(check_dc_schemes(schemes)?);
         Ok(self)
     }
+
+    /// **Experimental** (no semver promise, module
+    /// [`crate::trust_anchors`]): sends the `trust_anchors` extension
+    /// (`draft-ietf-tls-trust-anchor-ids-08`, TLS 1.3 only) with
+    /// `trust`'s requested IDs and verifies Merkle Tree end-entity
+    /// certificates through its CAs (`draft-ietf-plants-merkle-tree-certs-09`
+    /// §7.2); other certificates still go to the X.509 verifier. Off by
+    /// default.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_mtc_trust(mut self, trust: crate::trust_anchors::MtcClientTrust) -> Self {
+        self.mtc = Some(Arc::new(trust));
+        self
+    }
 }
 
 /// Checks a list of accepted `dc_cert_verify_algorithm` schemes (RFC 9345
@@ -826,6 +845,10 @@ pub struct ServerConfig {
     /// (`client_certificate_type`, RFC 7250); `None`: extension ignored,
     /// X.509 only.
     pub(crate) client_cert_types: Option<Vec<CertificateType>>,
+    /// Experimental: certification paths selected by the client's trust
+    /// anchor IDs (module [`crate::trust_anchors`]); `None`: extension
+    /// ignored.
+    pub(crate) trust_anchor_candidates: Option<Arc<[crate::trust_anchors::TrustAnchorCandidate]>>,
 }
 
 impl core::fmt::Debug for ServerConfig {
@@ -876,7 +899,31 @@ impl ServerConfig {
             tls12_tickets: true,
             server_cert_types: None,
             client_cert_types: None,
+            trust_anchor_candidates: None,
         }
+    }
+
+    /// **Experimental** (no semver promise, module
+    /// [`crate::trust_anchors`]): certification paths taking part in trust
+    /// anchor negotiation (`draft-ietf-tls-trust-anchor-ids-08`, TLS 1.3
+    /// only), in preference order — typically landmark-relative then
+    /// standalone Merkle Tree certificates. A client whose `trust_anchors`
+    /// matches one gets it; otherwise the resolver's certificate is sent
+    /// (X.509 fallback). Off by default (extension ignored).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`] for an empty list.
+    #[doc(hidden)]
+    pub fn with_trust_anchor_candidates(
+        mut self,
+        candidates: Vec<crate::trust_anchors::TrustAnchorCandidate>,
+    ) -> Result<Self, Error> {
+        if candidates.is_empty() {
+            return Err(Error::InvalidConfig("no trust anchor candidate"));
+        }
+        self.trust_anchor_candidates = Some(candidates.into());
+        Ok(self)
     }
 
     /// Certificate types the server can present, by preference
