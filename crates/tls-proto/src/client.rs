@@ -745,6 +745,34 @@ impl ClientConnection {
         self.ech_status
     }
 
+    /// **Experimental** (module [`crate::trust_anchors`]): trust anchor IDs
+    /// for which the server has a certification path, in its preference
+    /// order (`trust_anchors` in its `EncryptedExtensions`,
+    /// `draft-ietf-tls-trust-anchor-ids-08` §5.6). After a failed or
+    /// untrusted handshake, a client may retry once, requesting only one of
+    /// these IDs that it trusts. Empty when not received.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn server_trust_anchors(&self) -> &[Vec<u8>] {
+        &self.info.peer_trust_anchors
+    }
+
+    /// **Experimental**: did the server signal that its path matched our
+    /// `trust_anchors` request (§5.5)?
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn trust_anchor_matched(&self) -> bool {
+        self.info.trust_anchor_matched
+    }
+
+    /// **Experimental**: was the server's certificate a Merkle Tree
+    /// certificate verified through a configured Merkle Tree CA?
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn peer_is_merkle_tree_certificate(&self) -> bool {
+        self.info.peer_mtc
+    }
+
     /// `ECHConfigList` returned by the server that refused ECH (to pass
     /// to `ClientConfig::with_ech` for a new connection).
     #[must_use]
@@ -944,6 +972,14 @@ impl ClientConnection {
             let dc: Vec<u16> = dc.iter().map(|s| s.to_u16()).collect();
             e.push_with(typ::DELEGATED_CREDENTIAL, |w| {
                 ext::write_u16_list(w, LenPrefix::U16, &dc)
+            })?;
+        }
+        // trust_anchors (experimental, draft-ietf-tls-trust-anchor-ids-08
+        // §5.1): TLS 1.3, opt-in, in the ClientHelloInner only with ECH.
+        if let Some(m) = self.config.mtc.as_ref().filter(|_| tls13 && !outer) {
+            let ids = m.requested();
+            e.push_with(crate::trust_anchors::TRUST_ANCHORS_EXT, |w| {
+                crate::trust_anchors::write_list(w, &ids)
             })?;
         }
         if let Some(q) = self.core.quic.as_ref().filter(|q| !q.dtls) {
@@ -1560,7 +1596,17 @@ impl ClientConnection {
         if own_mfl.is_some() {
             allowed.push(typ::MAX_FRAGMENT_LENGTH);
         }
+        if self.config.mtc.is_some() {
+            allowed.push(crate::trust_anchors::TRUST_ANCHORS_EXT);
+        }
         ee.extensions.check_only(&allowed)?;
+        if let Some(d) = ee.extensions.get(crate::trust_anchors::TRUST_ANCHORS_EXT) {
+            // §5.6: the server's available IDs, kept for recovery.
+            self.info.peer_trust_anchors = crate::trust_anchors::parse_available(d)?
+                .into_iter()
+                .map(<[u8]>::to_vec)
+                .collect();
+        }
         if let (Some(d), Some(offered)) = (
             ee.extensions.get(typ::SERVER_CERTIFICATE_TYPE),
             &self.config.server_cert_types,
@@ -1709,6 +1755,12 @@ impl ClientConnection {
             });
         }
         let ocsp = self.stapled_ocsp(leaf)?;
+        if let Some(d) = leaf.extensions.get(crate::trust_anchors::TRUST_ANCHORS_EXT) {
+            // §5.1: empty in the first CertificateEntry; §5.5: the path
+            // matched our request.
+            ext::expect_empty(d)?;
+            self.info.trust_anchor_matched = true;
+        }
         if let Some(d) = leaf.extensions.get(typ::SIGNED_CERTIFICATE_TIMESTAMP) {
             crate::ct::keep_list(&mut self.info, d)?;
         }
@@ -1716,6 +1768,27 @@ impl ClientConnection {
             e.extensions.check_only(&[])?;
         }
         crate::verify::check_must_staple(leaf.cert, self.config.request_ocsp, ocsp.is_some())?;
+        if let Some(m) = &self.config.mtc
+            && crate::trust_anchors::is_mtc_certificate(leaf.cert)
+        {
+            // Experimental: Merkle Tree certificate (draft-09 §7.2), issued
+            // directly by the CA, so the path is the end entity alone.
+            if !rest.is_empty() {
+                return Err(Error::illegal(
+                    "Merkle Tree certificate with extra certificates",
+                ));
+            }
+            if dc.is_some() {
+                return Err(Error::illegal(
+                    "delegated credential with a Merkle Tree certificate",
+                ));
+            }
+            m.verify_server(leaf.cert, &self.server_name, (self.config.clock)() / 1000)?;
+            self.info.peer_certs = vec![leaf.cert.to_vec()];
+            self.info.peer_mtc = true;
+            h.transcript.add(msg)?;
+            return Ok(State::CertificateVerify(h));
+        }
         let intermediates: Vec<&[u8]> = rest.iter().map(|e| e.cert).collect();
         let step = self.config.verifier.verify_server_cert(
             leaf.cert,
@@ -1763,6 +1836,9 @@ impl ClientConnection {
         }
         if self.config.request_scts {
             allowed.push(typ::SIGNED_CERTIFICATE_TIMESTAMP);
+        }
+        if self.config.mtc.is_some() {
+            allowed.push(crate::trust_anchors::TRUST_ANCHORS_EXT);
         }
         leaf.extensions.check_only(&allowed)?;
         let Some(d) = leaf.extensions.get(typ::STATUS_REQUEST) else {

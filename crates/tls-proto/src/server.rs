@@ -557,6 +557,15 @@ impl ServerConnection {
         Ok(())
     }
 
+    /// **Experimental** (module [`crate::trust_anchors`]): trust anchor ID
+    /// of the candidate path sent because it matched the client's
+    /// `trust_anchors` (`None`: resolver certificate, X.509 fallback).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn selected_trust_anchor(&self) -> Option<&[u8]> {
+        self.info.local_trust_anchor.as_deref()
+    }
+
     /// Name requested by the client (SNI).
     #[must_use]
     pub fn server_name(&self) -> Option<&str> {
@@ -1038,14 +1047,36 @@ impl ServerConnection {
             .exported_auth
             .client_hello_schemes
             .clone_from(&schemes);
+        // Experimental trust anchor negotiation
+        // (draft-ietf-tls-trust-anchor-ids-08 §5.3 to §5.6): only when
+        // configured, X.509 negotiated, full handshake.
+        let ta_candidates = self.config.trust_anchor_candidates.clone();
+        let ta = match (
+            &ta_candidates,
+            e.get(crate::trust_anchors::TRUST_ANCHORS_EXT),
+        ) {
+            (Some(c), Some(d)) if resumed.is_none() && !rpk => {
+                let requested = crate::trust_anchors::parse_requested(d)?;
+                Some(crate::trust_anchors::select(c, &requested, &schemes))
+            }
+            _ => None,
+        };
+        let (ta_chosen, ta_available) = ta.unwrap_or_default();
         // Certificate and scheme (full handshake only).
         let certified = match resumed {
             Some(_) => None,
             None => {
-                let c = self
-                    .config
-                    .resolver
-                    .resolve_checked(self.server_name.as_deref(), &schemes)?;
+                let c = match ta_chosen {
+                    Some(t) => {
+                        self.info.trust_anchor_matched = true;
+                        self.info.local_trust_anchor = Some(t.id().as_bytes().to_vec());
+                        Arc::clone(t.certified())
+                    }
+                    None => self
+                        .config
+                        .resolver
+                        .resolve_checked(self.server_name.as_deref(), &schemes)?,
+                };
                 if !rpk && !c.has_certificate() {
                     // Raw key alone and X.509 negotiated (OpenSSL: no
                     // suitable signature algorithm).
@@ -1317,6 +1348,11 @@ impl ServerConnection {
             })?;
             self.info.client_cert_type = t;
         }
+        if !ta_available.is_empty() {
+            ee.push_with(crate::trust_anchors::TRUST_ANCHORS_EXT, |w| {
+                crate::trust_anchors::write_list(w, &ta_available)
+            })?;
+        }
         let mut m = Vec::new();
         EncryptedExtensions { extensions: ee }.encode(&mut m)?;
         self.send_and_add(&mut transcript, &m)?;
@@ -1396,6 +1432,10 @@ impl ServerConnection {
                             w.bytes(list);
                             Ok(())
                         })?;
+                    }
+                    if i == 0 && self.info.trust_anchor_matched {
+                        // §5.5: the path matches the client's request.
+                        x.push_empty(crate::trust_anchors::TRUST_ANCHORS_EXT)?;
                     }
                     if i == 0
                         && let Some((dc, _)) = &dc_used

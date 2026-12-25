@@ -1,0 +1,399 @@
+//! **Experimental** (decisions.md §1.35, no semver promise): TLS trust
+//! anchor IDs (`draft-ietf-tls-trust-anchor-ids-08`) and Merkle Tree
+//! certificates in TLS 1.3 (`draft-ietf-plants-merkle-tree-certs-09` §8).
+//!
+//! Off by default on both sides; nothing here runs unless the application
+//! calls [`crate::config::ClientConfig::with_mtc_trust`] or
+//! [`crate::config::ServerConfig::with_trust_anchor_candidates`].
+//!
+//! ## Code point
+//!
+//! `trust_anchors` = **51764** (`0xCA34`), the value printed in
+//! `draft-ietf-tls-trust-anchor-ids-08` §5.1 and §12.1 (TLS 1.3, in
+//! `ClientHello`, `EncryptedExtensions`, `CertificateRequest` and
+//! `Certificate`). It may change until RFC publication.
+//!
+//! ## Server (authenticating party)
+//!
+//! [`TrustAnchorCandidate`]s are certification paths with a trust anchor
+//! ID and trust anchor group patterns (§5.3): typically a landmark-relative
+//! MTC certificate (ID `{caID 1 N L}`, pattern `caID.2.N.{L-}`) then the
+//! standalone one (ID `caID`, pattern `caID.2.{0-}.{0-}`), in server
+//! preference order. When the `ClientHello` carries `trust_anchors`, the
+//! first candidate that matches it (§5.3) and has a signature scheme the
+//! client accepts is sent, with an empty `trust_anchors` extension in its
+//! first `CertificateEntry` (§5.5); the IDs of every usable candidate go in
+//! the `EncryptedExtensions` (§5.6, recovery). No match, or no extension:
+//! the ordinary certificate resolver is used (X.509 fallback, §5.4).
+//!
+//! ## Client (relying party)
+//!
+//! [`MtcClientTrust`] holds [`MtcTrustAnchor`]s and the requested IDs sent
+//! in the `ClientHello` (the CA IDs by default; landmark groups
+//! `{caID 2 N L}` once landmarks are trusted, MTC draft-09 §8.2.1). An end
+//! entity whose signature algorithm is `id-alg-mtcProof` is verified by
+//! the anchor whose CA ID is its issuer (§7.2) instead of X.509 path
+//! building; validity dates, `extendedKeyUsage` (`serverAuth` when present)
+//! and the server name (RFC 9525, `subjectAltName` only) are then checked;
+//! `CertificateVerify` uses the subject key as usual. Every other
+//! certificate goes to the configured X.509 verifier. The server's
+//! `EncryptedExtensions` list is exposed for the recovery of §5.6
+//! ([`crate::client::ClientConnection::server_trust_anchors`]); the retry
+//! itself (a new connection requesting one ID) is the application's.
+//!
+//! Alerts: issuer not among the anchors → `unknown_ca`; proof, cosignatures
+//! or trusted subtree that do not verify (tampered inclusion proof, unknown
+//! landmark) → `bad_certificate`; revoked range → `certificate_revoked`;
+//! dates → `certificate_expired`; name → `bad_certificate`; usage →
+//! `unsupported_certificate`.
+//!
+//! Not done: `trust_anchors` in `CertificateRequest` (client certificates
+//! selected by trust anchor ID), MTC client certificates, the strict-path
+//! option for X.509 chains (§5.5 lets a relying party keep path building).
+//!
+//! Validation: this module's tests (codec), `tests/mtc_tls.rs` (handshakes).
+
+use std::sync::Arc;
+
+use pki_x509::experimental::mtc::tai::{TrustAnchorId, TrustAnchorIdPattern, pattern_contains};
+use pki_x509::experimental::mtc::verify::MtcTrustAnchor;
+use pki_x509::experimental::mtc::{ID_ALG_MTC_PROOF, MtcError};
+
+use crate::Error;
+use crate::alert::AlertDescription;
+use crate::codec::{LenPrefix, Reader, Writer};
+use crate::error::CertificateError;
+use crate::sign::CertifiedKey;
+
+/// `trust_anchors` extension type (`draft-ietf-tls-trust-anchor-ids-08`
+/// §5.1, §12.1).
+pub const TRUST_ANCHORS_EXT: u16 = 51764;
+
+/// Largest `TrustAnchorID` (§4: `opaque TrustAnchorID<1..32>`).
+pub const MAX_ID_LEN: usize = 32;
+
+/// Largest number of requested IDs a client is configured with (its list
+/// must fit the 2^16 - 1 bytes of the extension).
+pub const MAX_REQUESTED: usize = 1024;
+
+/// Reads `TrustAnchorID list<min..2^16-1>`: each ID 1 to 32 bytes, no
+/// trailing data. IDs are opaque here (§5.3.1 matching is defined on
+/// arbitrary bytes).
+fn parse_list(data: &[u8], min: usize) -> Result<Vec<&[u8]>, Error> {
+    let mut r = Reader::new(data);
+    let mut list = r.sub(LenPrefix::U16, min, 0xffff)?;
+    r.finish()?;
+    let mut out = Vec::new();
+    while !list.is_empty() {
+        out.push(list.bytes(LenPrefix::U8, 1, MAX_ID_LEN)?);
+    }
+    Ok(out)
+}
+
+/// `RequestedTrustAnchorList` of a `ClientHello` or `CertificateRequest`
+/// (may be empty).
+///
+/// # Errors
+///
+/// `decode_error` for a malformed list.
+pub fn parse_requested(data: &[u8]) -> Result<Vec<&[u8]>, Error> {
+    parse_list(data, 0)
+}
+
+/// `AvailableTrustAnchorList` of an `EncryptedExtensions` (non-empty).
+///
+/// # Errors
+///
+/// `decode_error` for a malformed or empty list.
+pub fn parse_available(data: &[u8]) -> Result<Vec<&[u8]>, Error> {
+    let list = parse_list(data, 1)?;
+    if list.is_empty() {
+        return Err(Error::decode("empty AvailableTrustAnchorList"));
+    }
+    Ok(list)
+}
+
+/// Writes a `TrustAnchorID` list.
+///
+/// # Errors
+///
+/// An ID outside 1 to 32 bytes, or a list over 2^16 - 1 bytes.
+pub fn write_list(w: &mut Writer<'_>, ids: &[&[u8]]) -> Result<(), Error> {
+    w.nested(LenPrefix::U16, |w| {
+        for id in ids {
+            if id.is_empty() || id.len() > MAX_ID_LEN {
+                return Err(Error::internal("trust anchor ID length"));
+            }
+            w.vec(LenPrefix::U8, id)?;
+        }
+        Ok(())
+    })
+}
+
+/// A certification path that takes part in trust anchor negotiation
+/// (§5.3): the certified key, the trust anchor ID of its issuer and the
+/// trust anchor group patterns containing it.
+#[derive(Clone, Debug)]
+pub struct TrustAnchorCandidate {
+    /// Path and key.
+    certified: Arc<CertifiedKey>,
+    /// Trust anchor ID of the issuing CA (or landmark).
+    id: TrustAnchorId,
+    /// Groups containing the issuer.
+    patterns: Vec<TrustAnchorIdPattern>,
+}
+
+impl TrustAnchorCandidate {
+    /// Candidate `certified` (end entity first) issued under `id`.
+    #[must_use]
+    pub const fn new(certified: Arc<CertifiedKey>, id: TrustAnchorId) -> Self {
+        Self {
+            certified,
+            id,
+            patterns: Vec::new(),
+        }
+    }
+
+    /// Adds a trust anchor group pattern (§5.3.1).
+    #[must_use]
+    pub fn with_pattern(mut self, pattern: TrustAnchorIdPattern) -> Self {
+        self.patterns.push(pattern);
+        self
+    }
+
+    /// Trust anchor ID.
+    #[must_use]
+    pub const fn id(&self) -> &TrustAnchorId {
+        &self.id
+    }
+
+    /// Certified key.
+    #[must_use]
+    pub const fn certified(&self) -> &Arc<CertifiedKey> {
+        &self.certified
+    }
+
+    /// Does the candidate match the requested IDs (§5.3): one of them is
+    /// its ID or is contained in one of its patterns?
+    #[must_use]
+    pub fn matches(&self, requested: &[&[u8]]) -> bool {
+        requested.iter().any(|r| {
+            *r == self.id.as_bytes()
+                || self
+                    .patterns
+                    .iter()
+                    .any(|p| pattern_contains(p.as_bytes(), r))
+        })
+    }
+}
+
+/// Client trust in Merkle Tree CAs and the IDs it requests.
+#[derive(Clone, Debug, Default)]
+pub struct MtcClientTrust {
+    /// Configured CAs.
+    anchors: Vec<MtcTrustAnchor>,
+    /// Requested IDs (binary); `None`: the CA IDs.
+    requested: Option<Vec<TrustAnchorId>>,
+}
+
+impl MtcClientTrust {
+    /// No CA, requested list derived from the CAs.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            anchors: Vec::new(),
+            requested: None,
+        }
+    }
+
+    /// Adds a Merkle Tree CA (its trusted subtrees accept landmark-relative
+    /// certificates).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`]: a CA with the same ID is already
+    /// configured, or too many CAs.
+    pub fn with_anchor(mut self, anchor: MtcTrustAnchor) -> Result<Self, Error> {
+        if self.anchors.iter().any(|a| a.ca_id() == anchor.ca_id())
+            || self.anchors.len() >= MAX_REQUESTED
+        {
+            return Err(Error::InvalidConfig("Merkle Tree CA already configured"));
+        }
+        self.anchors.push(anchor);
+        Ok(self)
+    }
+
+    /// Replaces the requested IDs (CA IDs, landmark groups such as
+    /// [`TrustAnchorId::landmark_group_id`], other groups). An empty list
+    /// sends an empty extension (§5.1 allows it).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`] for more than [`MAX_REQUESTED`] IDs.
+    pub fn with_requested(mut self, ids: Vec<TrustAnchorId>) -> Result<Self, Error> {
+        if ids.len() > MAX_REQUESTED {
+            return Err(Error::InvalidConfig("too many requested trust anchor IDs"));
+        }
+        self.requested = Some(ids);
+        Ok(self)
+    }
+
+    /// IDs sent in the `ClientHello`.
+    #[must_use]
+    pub fn requested(&self) -> Vec<&[u8]> {
+        match &self.requested {
+            Some(ids) => ids.iter().map(TrustAnchorId::as_bytes).collect(),
+            None => self.anchors.iter().map(|a| a.ca_id().as_bytes()).collect(),
+        }
+    }
+
+    /// Configured CAs.
+    #[must_use]
+    pub fn anchors(&self) -> &[MtcTrustAnchor] {
+        &self.anchors
+    }
+
+    /// Verifies the server's MTC end entity `der` for `server_name` at
+    /// `now` (seconds since 1970): §7.2 signature verification by the CA
+    /// named in the issuer, then dates, `serverAuth` and the name.
+    ///
+    /// # Errors
+    ///
+    /// Error carrying the alert (module documentation).
+    pub(crate) fn verify_server(
+        &self,
+        der: &[u8],
+        server_name: &str,
+        now: u64,
+    ) -> Result<(), Error> {
+        let bad = |reason| {
+            Error::certificate(
+                AlertDescription::BadCertificate,
+                CertificateError::Invalid,
+                reason,
+            )
+        };
+        let cert = pki_x509::Certificate::parse(der).map_err(|_| bad("unreadable certificate"))?;
+        let issuer = TrustAnchorId::from_name(&cert.issuer).map_err(|_| {
+            Error::certificate(
+                AlertDescription::UnknownCa,
+                CertificateError::UnknownIssuer,
+                "Merkle Tree certificate issuer is not a trust anchor ID",
+            )
+        })?;
+        let anchor =
+            self.anchors
+                .iter()
+                .find(|a| *a.ca_id() == issuer)
+                .ok_or(Error::certificate(
+                    AlertDescription::UnknownCa,
+                    CertificateError::UnknownIssuer,
+                    "unknown Merkle Tree CA",
+                ))?;
+        anchor.verify_certificate(der).map_err(|e| match e {
+            pki_x509::Error::Mtc(MtcError::Revoked) => Error::certificate(
+                AlertDescription::CertificateRevoked,
+                CertificateError::Revoked,
+                "Merkle Tree certificate in a revoked range",
+            ),
+            _ => bad("Merkle Tree certificate proof does not verify"),
+        })?;
+        let now = i64::try_from(now).unwrap_or(i64::MAX);
+        if now < cert.not_before.unix() || now > cert.not_after.unix() {
+            return Err(Error::certificate(
+                AlertDescription::CertificateExpired,
+                CertificateError::Expired,
+                "certificate expired or not yet valid",
+            ));
+        }
+        let eku = cert
+            .ext_key_usage()
+            .map_err(|_| bad("malformed extendedKeyUsage"))?;
+        if let Some(list) = eku
+            && !list
+                .iter()
+                .any(|o| *o == pki_x509::extension::oids::SERVER_AUTH)
+        {
+            return Err(Error::certificate(
+                AlertDescription::UnsupportedCertificate,
+                CertificateError::BadUsage,
+                "unsuitable certificate usage",
+            ));
+        }
+        if cert.unsupported_critical_extensions().next().is_some() {
+            return Err(bad("unsupported critical extension"));
+        }
+        let matched = match pki_x509::hostname::parse_ip(server_name.as_bytes()) {
+            Some(ip) => pki_x509::hostname::check_ip(&cert, &ip),
+            None => pki_x509::hostname::check_dns(&cert, server_name.as_bytes(), 0).is_some(),
+        };
+        if !matched {
+            return Err(Error::certificate(
+                AlertDescription::BadCertificate,
+                CertificateError::NameMismatch,
+                "the certificate does not match the server name",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Is `der` a Merkle Tree certificate (signature algorithm
+/// `id-alg-mtcProof`, MTC draft-09 §6.2)?
+pub(crate) fn is_mtc_certificate(der: &[u8]) -> bool {
+    pki_x509::Certificate::parse(der).is_ok_and(|c| c.signature_algorithm.oid == ID_ALG_MTC_PROOF)
+}
+
+/// Server choice (§5.4, §5.6): the first candidate matching `requested`
+/// with a scheme in `schemes`, and the IDs of every candidate with such a
+/// scheme (preference order, without duplicates).
+pub(crate) fn select<'c>(
+    candidates: &'c [TrustAnchorCandidate],
+    requested: &[&[u8]],
+    schemes: &[crate::sigs::SignatureScheme],
+) -> (Option<&'c TrustAnchorCandidate>, Vec<&'c [u8]>) {
+    let mut chosen = None;
+    let mut available: Vec<&[u8]> = Vec::new();
+    for c in candidates {
+        if c.certified.choose_scheme(schemes).is_none() || !c.certified.has_certificate() {
+            continue;
+        }
+        if chosen.is_none() && c.matches(requested) {
+            chosen = Some(c);
+        }
+        let id = c.id.as_bytes();
+        if !available.contains(&id) {
+            available.push(id);
+        }
+    }
+    (chosen, available)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists() {
+        let ids: [&[u8]; 2] = [&[0x81, 0xfd, 0x59, 0x01], &[0x2a]];
+        let mut buf = Vec::new();
+        write_list(&mut Writer::new(&mut buf), &ids).unwrap();
+        assert_eq!(buf, [0, 7, 4, 0x81, 0xfd, 0x59, 0x01, 1, 0x2a]);
+        assert_eq!(parse_requested(&buf).unwrap(), ids);
+        assert_eq!(parse_available(&buf).unwrap(), ids);
+        // Empty: allowed in a request, not in EncryptedExtensions.
+        assert!(parse_requested(&[0, 0]).unwrap().is_empty());
+        assert!(parse_available(&[0, 0]).is_err());
+        // Zero-length ID, ID over 32 bytes, truncation, trailing data.
+        assert!(parse_requested(&[0, 1, 0]).is_err());
+        let mut long = vec![0, 34, 33];
+        long.extend([1u8; 33]);
+        assert!(parse_requested(&long).is_err());
+        assert!(parse_requested(&[0, 3, 4, 1, 2]).is_err());
+        assert!(parse_requested(&[0, 2, 1, 1, 0]).is_err());
+        assert!(parse_requested(&[]).is_err());
+        let bad: [&[u8]; 1] = [&[]];
+        assert!(write_list(&mut Writer::new(&mut Vec::new()), &bad).is_err());
+    }
+}

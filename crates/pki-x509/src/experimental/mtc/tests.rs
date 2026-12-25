@@ -620,12 +620,9 @@ fn unhex(s: &str) -> Vec<u8> {
 #[test]
 fn trust_anchor_id_patterns() {
     // draft-ietf-tls-trust-anchor-ids-08 §5.3.1 example and Appendix B.
-    let p = TrustAnchorIdPattern::from_ranges(&[
-        (32473, Some(32473)),
-        (123, Some(456)),
-        (789, None),
-    ])
-    .unwrap();
+    let p =
+        TrustAnchorIdPattern::from_ranges(&[(32473, Some(32473)), (123, Some(456)), (789, None)])
+            .unwrap();
     assert_eq!(p.as_bytes(), unhex("81fd5981fd597b8348861580"));
     let inside = [
         "81fd597b8615",
@@ -674,7 +671,10 @@ fn trust_anchor_id_patterns() {
         ("00", "8042"),
     ] {
         assert!(!pattern_contains(&unhex(pat), &unhex(id)), "{pat}");
-        assert!(TrustAnchorIdPattern::from_bytes(&unhex(pat)).is_err(), "{pat}");
+        assert!(
+            TrustAnchorIdPattern::from_bytes(&unhex(pat)).is_err(),
+            "{pat}"
+        );
     }
     assert!(TrustAnchorIdPattern::from_ranges(&[(5, Some(4))]).is_err());
     assert!(TrustAnchorIdPattern::from_ranges(&[]).is_err());
@@ -728,7 +728,10 @@ fn reference_checkpoint_through_consistency_proof() {
         timestamp: 1_796_083_401,
         signature: w_sig.signature,
     };
-    let link = ca.tree().consistency_proof(0, reference.end, later.end).unwrap();
+    let link = ca
+        .tree()
+        .consistency_proof(0, reference.end, later.end)
+        .unwrap();
     let ext = |proof: &'static [u8], sigs: &'static [CheckpointSignature]| ExtendingCheckpoint {
         tree_size: later.end,
         root_hash: later.hash,
@@ -741,8 +744,13 @@ fn reference_checkpoint_through_consistency_proof() {
     // The CA signature alone does not meet the quorum.
     assert_eq!(
         kind(
-            rp.verify_checkpoint(1, reference.end, &reference.hash, std::slice::from_ref(&ca_sig))
-                .unwrap_err()
+            rp.verify_checkpoint(
+                1,
+                reference.end,
+                &reference.hash,
+                std::slice::from_ref(&ca_sig)
+            )
+            .unwrap_err()
         ),
         MtcError::Untrusted
     );
@@ -796,8 +804,14 @@ fn reference_checkpoint_through_consistency_proof() {
     );
     // The witness alone (CA signature required): refused.
     assert!(
-        rp.verify_reference_checkpoint(1, reference.end, &reference.hash, &[], &[ext(link, w_sigs)])
-            .is_err()
+        rp.verify_reference_checkpoint(
+            1,
+            reference.end,
+            &reference.hash,
+            &[],
+            &[ext(link, w_sigs)]
+        )
+        .is_err()
     );
     // Same size: empty proof, the extending checkpoint is the reference.
     let same = ExtendingCheckpoint {
