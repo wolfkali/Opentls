@@ -31,6 +31,11 @@
 //! - [`dane`]: DANE TLSA records (RFC 6698, RFC 7671) supplied by the
 //!   application, applied by [`verify`] (decisions.md §1.32).
 //! - [`punycode`]: A-label decoding (RFC 3492).
+//! - `experimental` (hidden, no semver promise, decisions.md §1.35): IETF
+//!   drafts pinned to a cited revision, used only when called explicitly:
+//!   Merkle Tree Certificates (`draft-ietf-plants-merkle-tree-certs-09`)
+//!   and chameleon / paired certificates
+//!   (`draft-bonnell-lamps-chameleon-certs-07`).
 //! - [`display`]: C API text output (`X509_print_ex`, `X509_NAME_print_ex`,
 //!   `X509_NAME_hash_ex`…), identical to OpenSSL.
 //!
@@ -57,6 +62,8 @@ pub mod ct;
 pub mod dane;
 pub mod display;
 mod error;
+#[doc(hidden)]
+pub mod experimental;
 pub mod extension;
 pub mod general_name;
 pub mod hostname;

@@ -1,0 +1,31 @@
+Chameleon (paired) certificate examples (experimental, decisions.md §1.35).
+
+Copied verbatim (PEM blocks, page headers removed) from
+draft-bonnell-lamps-chameleon-certs-07 Appendix B,
+https://www.ietf.org/archive/id/draft-bonnell-lamps-chameleon-certs-07.txt
+(fetched 2026-12-25). Public example certificates, no private keys.
+
+  b11-ec-p521-root.pem            B.1.1 EC P-521 root certificate
+  b12-mldsa65-root-base.pem       B.1.2 ML-DSA-65 root certificate (base,
+                                  delta = B.1.1). As published, its subject
+                                  is "C=XX, O=Hanako, OU=Yamada", not the
+                                  root name: an error of the draft's example,
+                                  kept as is (the DCD rebuilds B.1.1 exactly
+                                  and the ML-DSA-65 signature verifies)
+  b21-mldsa65-ee.pem              B.2.1 ML-DSA-65 signing end-entity certificate
+  b22-ec-ee-base.pem              B.2.2 EC signing end-entity certificate
+                                  (base, delta = B.2.1)
+  b31-ec-signing-ee.pem           B.3.1 EC signing end-entity certificate
+  b32-ec-dual-use-ee-base.pem     B.3.2 EC dual use end-entity certificate
+                                  (base, delta = B.3.1)
+
+SHA-256:
+  a1dd0aecb7911c828afb22189d882b7c87c5b7750694ca6fc00ecce168c9767e  b11-ec-p521-root.pem
+  082cd25f770ab3145aeeab08fbf7f34965e1c53b347bf1635bd77de045944888  b12-mldsa65-root-base.pem
+  016d2355496e53915ec69a04cbfb91d38b205ee906fbaf25f2b6a1e2fc4eee13  b21-mldsa65-ee.pem
+  2f42d2afe46ee41d4b3869c9b0b96cbf76531a6fe9fba7e98407985eb11ba0b2  b22-ec-ee-base.pem
+  dd5d6c91073842e988afb6ed1fda685ef5e49cf560283af49a066301e961c106  b31-ec-signing-ee.pem
+  1ff62cb92a01508849efc20fdcde5b2124518e2cb956e29e55cea9d7dff794ca  b32-ec-dual-use-ee-base.pem
+
+The EC signatures (P-521 root) cannot be verified by OpenTLS: P-521 is
+removed (CLAUDE.md §0.2); the reconstruction is checked byte for byte.

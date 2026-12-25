@@ -67,6 +67,29 @@ Module `ct`, no network access (no log list download, no inclusion proof).
 - **Policy** (`CtPolicy::evaluate`): "at least N valid SCTs from distinct logs" over the three sources (malformed sources contribute nothing); off unless configured.
 - Validation: `src/ct/tests.rs` (wire round trip and strictness, every status, RSA log, refused log keys, embedded precertificate SCTs, OCSP SCTs and policy, log list files), fuzz target `ct_sct_list`, C ABI differential test `libssl_ct.c`.
 
+## 4 ter. Experimental drafts (decisions.md §1.35) — 2026-12-25
+
+Module `experimental` (`#[doc(hidden)]`, no semver promise, reached only by explicit calls: path validation does not know these formats). Each part is pinned to the revision cited below and changes with it until an RFC is published. Certificates are read in strict DER: on top of `Certificate::parse`, the explicit v1 version and explicit `critical FALSE` tolerated for OpenSSL compatibility are refused.
+
+**Merkle Tree Certificates** (`experimental::mtc`, `draft-ietf-plants-merkle-tree-certs-09` of 2 December 2026; trust anchor IDs per `draft-ietf-tls-trust-anchor-ids-08`). SHA-256 trees only (`id-pe-mtcCertificationAuthority-SHA256`, the only type the draft defines); code points as printed in the draft: `id-alg-mtcProof` `1.3.6.1.5.5.7.6.67`, `id-pe-mtcCertificationAuthority-SHA256` `1.3.6.1.5.5.7.1.38`, `id-rdna-trustAnchorID` `1.3.6.1.5.5.7.25.3`.
+
+- `tree`: subtree validity (§4.1, no overflow up to 2^64 - 1), inclusion proof evaluation (§4.3.2), consistency proof verification (§4.4.3), covering subtrees (§4.5.1); `MerkleTree` (CA side) keeps every complete node, so subtree hashes and proofs cost `O(log n)`. Proofs ≤ 128 hashes, whole number of hashes.
+- `tai`: trust anchor IDs (binary ≤ 32 bytes, minimal arcs within `u64`, ASCII, distinguished name with a single `RELATIVE-OID` attribute), log IDs `{caID 0 N}`, landmark IDs `{caID 1 N L}`, `oid/1.3.6.1.4.1.` origins.
+- `entry`: `MTCLogEntry` (≤ 65,535 bytes, entry extensions strictly ascending) and `TBSCertificateLogEntry` derived from a `TBSCertificate` by the same code on the CA and relying-party sides (§7.2 step 7).
+- `proof`: `MTCProof` (cosignatures strictly ordered by ID — shorter first, then lexicographic —, ≤ 64, no trailing data) and `CosignedSubtree` (`subtree/v1\n\0` label; non-zero timestamp only with `start = 0`).
+- `landmark`: landmark sequences (§6.4.1 rules), landmark subtrees, landmark lookup for an entry, active landmarks.
+- `verify`: `MtcTrustAnchor` from a CA certificate (§5.5: critical MTC extension, `keyCertSign`, `cA`, serial bounds in [2^48, 2^64 - 1] → revoked ranges) or explicitly; cosigner policy (CA cosignature required by default, quorum of additional cosigners; a policy that requires no signature is refused); `verify_checkpoint` + `trust_subtree` (subtree consistency proof against a checkpoint whose cosignatures satisfy the policy, §7.4; bounded list); `verify_certificate` = §7.2 steps 1–12 (unknown cosigners and invalid signatures ignored, the policy decides). It replaces only the signature check: dates, names and usages stay with the caller.
+- `issue`: `MtcCa` (one in-memory issuance log): `add` (TBS with serial `log_number << 48 | index` and `id-alg-mtcProof`, entry appended; no entry extension, none being defined, §5.4), `checkpoint` (CA cosignature on the checkpoint and on the subtrees covering new entries), `add_cosignature`, `standalone_certificate`, `allocate_landmark`, `landmark_certificate`, `ca_extension`.
+- Not done: TLS integration (§8, trust anchor IDs in the handshake), log / landmark serving and cosigner request protocols, persistence; the alternative of §7.4 that links checkpoints by a Merkle consistency proof between two checkpoints.
+- Validation: `src/experimental/mtc/tests.rs` (standalone and landmark-relative round trips, witness quorum, CA certificate, tampered subject / serial / cosignature, revoked serial, wrong CA, malformed proofs and entries, landmark rules); `tests/mtc_draft09.rs` (Appendix C.1 accumulated vectors for subtree hashes, inclusion and consistency proofs with the draft's truncation / extension / bit-flip checks, covering subtrees; C.2.1 and C.2.4; C.2.2 / C.2.3 large proofs from `tests/data/mtc`); fuzz target `x509-mtc`.
+
+**Chameleon certificates** (`experimental::chameleon`, `draft-bonnell-lamps-chameleon-certs-07`, expired 21 April 2026, the latest revision; DCD OID `2.16.840.1.114027.80.6.1`, the draft's temporary arc).
+
+- `DeltaCertificateDescriptor::parse` / `encode`; `reconstruct_delta` (§4.3): optional fields equal to the base refused (MUST be absent), same key refused, descriptor extensions must exist in the base, differ from it, not be the DCD and follow the base order; the rebuilt certificate must parse in strict DER.
+- `issue_base` (§4.2): DCD computed from an issued delta certificate and a `CertBuilder` with the same extension types in the same order (no unique identifiers, v3 only), appended non-critical, signed, then rebuilt and compared byte for byte; `descriptor_for`; `verify_paired` (both signatures; path validation still required, §6).
+- Not done: the §5 CSR attributes (`deltaCertificateRequest`, `deltaCertificateRequestSignature`).
+- Validation: module tests (issuance with one and two CAs, refusals); `tests/chameleon_draft07.rs` (Appendix B: B.1.2 → B.1.1, B.2.2 → B.2.1, B.3.2 → B.3.1 rebuilt byte-exact; ML-DSA-65 signatures of B.1.2 and the rebuilt B.2.1 verified — the P-521 ones cannot be, P-521 being removed; descriptor round trips and rule violations); fuzz target `x509-chameleon`.
+
 ---
 
 ## 5. `display` module & tests
