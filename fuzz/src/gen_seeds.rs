@@ -110,6 +110,7 @@ fn main() {
     envelopes(root);
     hbs(root);
     composites(root);
+    fndsa(root);
     println!("corpus written to {}", root.display());
 }
 
@@ -323,6 +324,26 @@ fn revocation_and_pkcs12(root: &Path, ca: &pki::Ca) {
 }
 
 /// opentls-envelope: one envelope of each kind (docs/specs/envelope.md).
+/// crypto-pubkey: valid FN-DSA keys (arms 11 and 12) and a well-formed
+/// signature over another message than the target's (it must be refused).
+fn fndsa(root: &Path) {
+    use crypto_core::pqc::{FnDsaParams, FnDsaPrivateKey};
+    for (i, (p, n)) in [(FnDsaParams::FnDsa512, 512), (FnDsaParams::FnDsa1024, 1024)]
+        .into_iter()
+        .enumerate()
+    {
+        let k = FnDsaPrivateKey::from_seed(p, &[i as u8; 48]);
+        let mut v = vec![11u8, i as u8];
+        v.extend_from_slice(k.public_key().as_bytes());
+        v.push(0);
+        v.extend_from_slice(&k.sign(b"another message").unwrap());
+        write(root, "crypto-pubkey", &format!("fndsa-pk-{n}"), &v);
+        let mut v = vec![12u8, i as u8];
+        v.extend_from_slice(k.to_bytes().expose_secret());
+        write(root, "crypto-pubkey", &format!("fndsa-sk-{n}"), &v);
+    }
+}
+
 fn envelopes(root: &Path) {
     use opentls::{KeyPair, PasswordHash, SealingKey, SecurityProfile, Signer};
     let key = SealingKey::generate().unwrap();

@@ -3,7 +3,7 @@
 # |t| = 4.5), in release, on a machine as quiet as possible.
 #   1. harness controls: positive (early exit detected) and A/A;
 #   2. internal probes (`ct_probes` modules): steps on ML-KEM and ML-DSA
-#      secrets, RSA-OAEP decoding on chosen encoded messages (failure
+#      secrets, FN-DSA sampler / FFT arithmetic / ffSampling / signing, RSA-OAEP decoding on chosen encoded messages (failure
 #      causes, plaintext length), P-256 inversion (`ec::modinv`), retried
 #      up to twice before failing;
 #   3. public API (`examples/ct_audit.rs`), section by section (including

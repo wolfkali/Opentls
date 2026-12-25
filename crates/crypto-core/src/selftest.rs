@@ -105,11 +105,14 @@ pub enum Family {
     /// ML-DSA-44 + Ed25519 composite signature (RFC 10073): signing and
     /// verification.
     Composite,
+    /// FN-DSA-512 (Falcon round 3): deterministic key generation, signing
+    /// and verification.
+    FnDsa,
 }
 
 impl Family {
     /// All families, in [`run_all`] order.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Digest,
         Self::Hmac,
         Self::Kdf,
@@ -128,6 +131,7 @@ impl Family {
         Self::Hpke,
         Self::Tls12Prf,
         Self::Composite,
+        Self::FnDsa,
     ];
 }
 
@@ -321,6 +325,7 @@ fn kat(family: Family) -> Result<(), Error> {
         Family::Hpke => kat_hpke(),
         Family::Tls12Prf => kat_digest().and_then(|()| kat_tls12_prf()),
         Family::Composite => kat_composite(),
+        Family::FnDsa => kat_fndsa(),
     }
 }
 
@@ -788,6 +793,32 @@ fn kat_composite() -> Result<(), Error> {
         *x ^= 1;
     }
     if k.public_key().verify(MSG, b"ctx", &sig).is_ok() {
+        return Err(Error::SelfTestFailed);
+    }
+    Ok(())
+}
+
+/// FN-DSA-512: key from a fixed seed, deterministic signature (fixed salt
+/// and sampler seed), verification, then refusal of a corrupted signature.
+fn kat_fndsa() -> Result<(), Error> {
+    use crate::pqc::{FnDsaParams, FnDsaPrivateKey};
+    let k = FnDsaPrivateKey::from_seed(FnDsaParams::FnDsa512, &seq::<48>(0));
+    expect_sha256(
+        k.public_key().as_bytes(),
+        "9cdd6a6a5de47ccc6e7433b511bcd14337e1836abf91eda94eca53607ce61626",
+    )?;
+    let mut sig = k
+        .sign_with(MSG, &seq::<40>(1), &seq::<48>(2))
+        .ok_or(Error::SelfTestFailed)?;
+    expect_sha256(
+        &sig,
+        "e960654a310089f61f099de78a3241082b1663524916e332668a0468f07862ef",
+    )?;
+    k.public_key().verify(MSG, &sig)?;
+    if let Some(x) = sig.get_mut(50) {
+        *x ^= 1;
+    }
+    if k.public_key().verify(MSG, &sig).is_ok() {
         return Err(Error::SelfTestFailed);
     }
     Ok(())
