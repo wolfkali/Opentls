@@ -45,10 +45,11 @@ Legend: ✅ done · 🟡 partial · ❌ not done · ⛔ refused by design
 | DANE / TLSA (RFC 6698, RFC 7671) | ✅ |
 | Certificate Transparency (RFC 6962) | ✅ without network I/O (§1.32) |
 | `max_fragment_length` (RFC 6066) | ✅ not in DTLS |
-| Composite ML-DSA signatures (RFC 10073) | 🟡 `crypto-core`, PKCS#8 / SPKI, X.509 (certificates, CSRs, chains, OCSP) and CLI done; TLS 1.3 to do (wave B); no C ABI (OpenSSL 4.0 has no composites) (§1.15, §1.35) |
+| Composite ML-DSA signatures (RFC 10073) | ✅ `crypto-core`, PKCS#8 / SPKI, X.509 (certificates, CSRs, chains, OCSP), CLI and TLS 1.3 (experimental, off by default: draft-ietf-tls-composite-mldsa-00 code points still TBD, private-use `0xFE01`–`0xFE10` meanwhile, `docs/specs/tls-proto.md` §1.4); not yet in `opentls` (wave D); no C ABI (OpenSSL 4.0 has no composites) (§1.15, §1.35) |
 | Certificate compression (RFC 8879) | ❌ excluded for now |
 | TLS 1.3 revision (RFC 9846) | ✅ reviewed against RFC 8446 (32 items, `docs/specs/tls-proto.md` §1.1 ter); DTLS 1.3 labels now `"dtls13"` |
-| Exported Authenticators (RFC 9261), PSK Importer (RFC 9258), DTLS Connection ID (RFC 9146), Delegated Credentials (RFC 9345) | ❌ need a new API |
+| Delegated Credentials (RFC 9345) | ✅ TLS 1.3, server and client credentials, `tls-proto` core (`docs/specs/tls-proto.md` §1.4); not yet in `opentls` (wave D); no C ABI (OpenSSL 4.0 has none) (§1.35) |
+| Exported Authenticators (RFC 9261), PSK Importer (RFC 9258), DTLS Connection ID (RFC 9146) | ❌ need a new API |
 | LMS / HSS (RFC 8554, RFC 9858), XMSS / XMSS^MT (RFC 8391), SP 800-208 sets | ✅ verification only (§1.35): `crypto-core` `pqc::hbs`, SPKI and certificates (RFC 9802) in `formats-store` / `pki-x509`; no signing, stateful private keys refused; not in the C ABI (OpenSSL 4.0.4 has no LMS) nor yet in `opentls` (wave D) |
 | HQC, Classic McEliece | ❌ deferred (§1.27) |
 | FN-DSA / Falcon (FIPS 206) | 🟡 `crypto-core` only: Falcon round 3 (v1.2), byte-exact with the round-3 KATs; FIPS 206 not published, differences unverified; no X.509 / PKCS#8 / TLS / CLI / C ABI (OIDs TBD) |
