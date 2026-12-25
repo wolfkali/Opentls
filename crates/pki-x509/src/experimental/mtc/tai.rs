@@ -216,6 +216,57 @@ impl TrustAnchorId {
         self.child(&[1, u64::from(log_number), landmark])
     }
 
+    /// ID of landmark group `landmark` of log `log_number`: `{caID
+    /// landmarkGroups(2) N L}` (MTC draft-09 §8.2.1). It contains the CA ID
+    /// (every standalone certificate) and the landmark IDs `{caID 1 N M}`
+    /// for `M` in `0..=L`; a relying party whose latest trusted landmark in
+    /// log `N` is `L` advertises it in TLS.
+    ///
+    /// # Errors
+    ///
+    /// As [`TrustAnchorId::log_id`].
+    pub fn landmark_group_id(&self, log_number: u16, landmark: u64) -> Result<Self, MtcError> {
+        if log_number == 0 {
+            return Err(MtcError::Malformed);
+        }
+        self.child(&[2, u64::from(log_number), landmark])
+    }
+
+    /// Trust anchor group pattern of a standalone certificate of this CA,
+    /// `caID.2.{0-}.{0-}` (MTC draft-09 §8.2.1): every landmark group of
+    /// the CA contains the CA ID.
+    ///
+    /// # Errors
+    ///
+    /// As [`TrustAnchorIdPattern::from_ranges`].
+    pub fn standalone_group_pattern(&self) -> Result<TrustAnchorIdPattern, MtcError> {
+        let mut ranges: Vec<(u64, Option<u64>)> = self.arcs().map(|a| (a, Some(a))).collect();
+        ranges.extend([(2, Some(2)), (0, None), (0, None)]);
+        TrustAnchorIdPattern::from_ranges(&ranges)
+    }
+
+    /// Trust anchor group pattern of a landmark-relative certificate of log
+    /// `log_number` built on landmark `landmark`, `caID.2.N.{L-}` (MTC
+    /// draft-09 §8.2.1): landmark groups `L` and later contain it.
+    ///
+    /// # Errors
+    ///
+    /// [`MtcError::Malformed`] for log number zero; as
+    /// [`TrustAnchorIdPattern::from_ranges`].
+    pub fn landmark_group_pattern(
+        &self,
+        log_number: u16,
+        landmark: u64,
+    ) -> Result<TrustAnchorIdPattern, MtcError> {
+        if log_number == 0 {
+            return Err(MtcError::Malformed);
+        }
+        let n = u64::from(log_number);
+        let mut ranges: Vec<(u64, Option<u64>)> = self.arcs().map(|a| (a, Some(a))).collect();
+        ranges.extend([(2, Some(2)), (n, Some(n)), (landmark, None)]);
+        TrustAnchorIdPattern::from_ranges(&ranges)
+    }
+
     /// `cosigner_name` / `log_origin` of a `CosignedSubtree` (MTC draft-09
     /// §5.3.1): `oid/1.3.6.1.4.1.` followed by the ASCII representation.
     #[must_use]
@@ -266,5 +317,138 @@ impl TrustAnchorId {
         let name = Name::read(&mut r).map_err(|_| MtcError::InvalidTrustAnchorId)?;
         r.finish().map_err(|_| MtcError::InvalidTrustAnchorId)?;
         Self::from_name(&name)
+    }
+}
+
+/// Largest trust anchor ID pattern kept (bytes): a 32-byte ID has at most
+/// 32 components, two bounds of at most 10 bytes each for `u64` values.
+pub const MAX_PATTERN_LEN: usize = 1024;
+
+/// A trust anchor ID pattern (`draft-ietf-tls-trust-anchor-ids-08`
+/// §5.3.1): a sequence of `(min, max)` component bounds, `max` possibly
+/// infinite, kept in its byte representation (each bound in minimal
+/// base 128, infinity as the single byte `0x80`). It names the trust
+/// anchor groups that contain a certification path's issuer.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct TrustAnchorIdPattern(Vec<u8>);
+
+impl fmt::Debug for TrustAnchorIdPattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TrustAnchorIdPattern(")?;
+        for b in &self.0 {
+            write!(f, "{b:02x}")?;
+        }
+        f.write_str(")")
+    }
+}
+
+/// Removes one encoded base-128 integer from `input` (§5.3.1): fails on
+/// empty input, a non-minimal leading `0x80`, or a truncated value.
+fn take_base128<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
+    if input.first() == Some(&0x80) {
+        return None;
+    }
+    let end = input.iter().position(|b| b & 0x80 == 0)?;
+    let (head, rest) = input.split_at_checked(end.checked_add(1)?)?;
+    *input = rest;
+    Some(head)
+}
+
+/// Orders two encoded base-128 integers (§5.3.1): by length, then
+/// lexicographically (minimal encodings preserve the numeric order).
+fn cmp_base128(a: &[u8], b: &[u8]) -> core::cmp::Ordering {
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+/// Does `pattern` contain the trust anchor ID `id`, both in their byte
+/// representations? The procedure of `draft-ietf-tls-trust-anchor-ids-08`
+/// §5.3.1, defined for arbitrary byte strings: an invalid ID or pattern
+/// never matches. Components are compared in their encoded form, so they
+/// may exceed `u64`.
+#[must_use]
+pub fn pattern_contains(pattern: &[u8], id: &[u8]) -> bool {
+    let mut id = id;
+    let mut pattern = pattern;
+    while !id.is_empty() {
+        let Some(v) = take_base128(&mut id) else {
+            return false;
+        };
+        let Some(min) = take_base128(&mut pattern) else {
+            return false;
+        };
+        if cmp_base128(v, min).is_lt() {
+            return false;
+        }
+        if let Some(rest) = pattern.strip_prefix(&[0x80]) {
+            pattern = rest;
+            continue;
+        }
+        let Some(max) = take_base128(&mut pattern) else {
+            return false;
+        };
+        if cmp_base128(max, v).is_lt() {
+            return false;
+        }
+    }
+    pattern.is_empty()
+}
+
+impl TrustAnchorIdPattern {
+    /// From the byte representation: whole `(min, max)` pairs, minimal
+    /// encodings, `min` never infinite, at most [`MAX_PATTERN_LEN`] bytes.
+    /// Components larger than `u64` are accepted (the matching compares
+    /// encodings).
+    ///
+    /// # Errors
+    ///
+    /// [`MtcError::InvalidTrustAnchorId`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, MtcError> {
+        if bytes.is_empty() || bytes.len() > MAX_PATTERN_LEN {
+            return Err(MtcError::InvalidTrustAnchorId);
+        }
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            take_base128(&mut rest).ok_or(MtcError::InvalidTrustAnchorId)?;
+            if let Some(r) = rest.strip_prefix(&[0x80]) {
+                rest = r;
+            } else {
+                take_base128(&mut rest).ok_or(MtcError::InvalidTrustAnchorId)?;
+            }
+        }
+        Ok(Self(bytes.to_vec()))
+    }
+
+    /// From `(min, max)` component bounds, `None` meaning infinity.
+    ///
+    /// # Errors
+    ///
+    /// [`MtcError::InvalidTrustAnchorId`]: no component, `max < min`, too
+    /// long.
+    pub fn from_ranges(ranges: &[(u64, Option<u64>)]) -> Result<Self, MtcError> {
+        if ranges.is_empty() {
+            return Err(MtcError::InvalidTrustAnchorId);
+        }
+        let mut out = Vec::new();
+        for &(min, max) in ranges {
+            push_arc(&mut out, min);
+            match max {
+                Some(m) if m < min => return Err(MtcError::InvalidTrustAnchorId),
+                Some(m) => push_arc(&mut out, m),
+                None => out.push(0x80),
+            }
+        }
+        Self::from_bytes(&out)
+    }
+
+    /// Byte representation.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Does the pattern contain the ID whose byte representation is `id`?
+    #[must_use]
+    pub fn contains(&self, id: &[u8]) -> bool {
+        pattern_contains(&self.0, id)
     }
 }

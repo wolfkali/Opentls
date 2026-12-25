@@ -14,9 +14,12 @@ use super::entry::{self, EntryExtension, LogEntry};
 use super::issue::{MtcCa, PendingCertificate, TbsTemplate};
 use super::landmark::{Landmark, LandmarkSequence};
 use super::proof::{Cosignature, CosignerKey, MtcProof, cosign};
-use super::tai::TrustAnchorId;
+use super::tai::{TrustAnchorId, TrustAnchorIdPattern, pattern_contains};
 use super::tree::Subtree;
-use super::verify::{Authentication, CosignerPolicy, MtcTrustAnchor, RevokedRange};
+use super::verify::{
+    Authentication, CheckpointSignature, CosignerPolicy, ExtendingCheckpoint, MtcTrustAnchor,
+    RevokedRange,
+};
 use super::{MAX_INDEX, MtcError};
 use crate::issue::CertBuilder;
 use crate::ocsp::OwnedExtension;
@@ -604,4 +607,217 @@ fn issuance_bounds() {
     t.spki = vec![0x30, 0x00];
     assert!(ca.add(&t).is_err());
     assert_eq!(MAX_INDEX, (1 << 48) - 1);
+}
+
+/// Hex string to bytes.
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn trust_anchor_id_patterns() {
+    // draft-ietf-tls-trust-anchor-ids-08 §5.3.1 example and Appendix B.
+    let p = TrustAnchorIdPattern::from_ranges(&[
+        (32473, Some(32473)),
+        (123, Some(456)),
+        (789, None),
+    ])
+    .unwrap();
+    assert_eq!(p.as_bytes(), unhex("81fd5981fd597b8348861580"));
+    let inside = [
+        "81fd597b8615",
+        "81fd59822c8704",
+        "81fd598348868d1f",
+        "81fd59834881ffffffffffffffff7f",
+        "81fd59834882808080808080808000",
+    ];
+    for id in inside {
+        assert!(p.contains(&unhex(id)), "{id}");
+    }
+    let outside = [
+        "81fd597b",
+        "81fd597b861500",
+        "81fd5a7b8615",
+        "81fd5983748615",
+        "81fd597b853c",
+        "8081fd597b8615",
+        "81fd597b8695",
+    ];
+    for id in outside {
+        assert!(!p.contains(&unhex(id)), "{id}");
+    }
+    // Components above 2^64.
+    let big = unhex("81fd5981fd598280808080808080800182808080808080808003");
+    let big_p = TrustAnchorIdPattern::from_bytes(&big).unwrap();
+    for id in [
+        "81fd5982808080808080808001",
+        "81fd5982808080808080808002",
+        "81fd5982808080808080808003",
+    ] {
+        assert!(big_p.contains(&unhex(id)), "{id}");
+    }
+    for id in [
+        "81fd5902",
+        "81fd5982808080808080808000",
+        "81fd5982808080808080808004",
+    ] {
+        assert!(!big_p.contains(&unhex(id)), "{id}");
+    }
+    // B.1: invalid patterns never match and are refused by `from_bytes`.
+    for (id, pat) in [
+        ("81fd59", "81fd59"),
+        ("81fd59", "81fd"),
+        ("81fd59", "81fd5981ffff"),
+        ("00", "8042"),
+    ] {
+        assert!(!pattern_contains(&unhex(pat), &unhex(id)), "{pat}");
+        assert!(TrustAnchorIdPattern::from_bytes(&unhex(pat)).is_err(), "{pat}");
+    }
+    assert!(TrustAnchorIdPattern::from_ranges(&[(5, Some(4))]).is_err());
+    assert!(TrustAnchorIdPattern::from_ranges(&[]).is_err());
+
+    // MTC draft-09 §8.2.1 example: CA 32473.100, landmark 42 of log 8.
+    let ca = TrustAnchorId::from_dotted("32473.100").unwrap();
+    let group = ca.landmark_group_id(8, 42).unwrap();
+    assert_eq!(group.to_string(), "32473.100.2.8.42");
+    let standalone = ca.standalone_group_pattern().unwrap();
+    let landmark = ca.landmark_group_pattern(8, 42).unwrap();
+    assert!(standalone.contains(group.as_bytes()));
+    assert!(landmark.contains(group.as_bytes()));
+    let older = ca.landmark_group_id(8, 41).unwrap();
+    assert!(standalone.contains(older.as_bytes()));
+    assert!(!landmark.contains(older.as_bytes()));
+    let other_log = ca.landmark_group_id(9, 50).unwrap();
+    assert!(!landmark.contains(other_log.as_bytes()));
+    assert!(!standalone.contains(ca.as_bytes()));
+    assert!(ca.landmark_group_id(0, 1).is_err());
+    assert!(ca.landmark_group_pattern(0, 1).is_err());
+}
+
+#[test]
+fn reference_checkpoint_through_consistency_proof() {
+    // draft-09 §7.4: a witness that only cosigned a later checkpoint vouches
+    // for the reference checkpoint through a Merkle consistency proof.
+    let mut ca = ca();
+    let (wk, wa) = ed25519();
+    let witness_id = TrustAnchorId::from_dotted("44363.5").unwrap();
+    let mut rp = rp(&ca);
+    rp.add_cosigner(CosignerKey {
+        id: witness_id.clone(),
+        key: wk.public_key(),
+        algorithm: wa,
+    })
+    .unwrap();
+    rp.set_policy(CosignerPolicy {
+        require_ca: true,
+        quorum: 1,
+    })
+    .unwrap();
+
+    let p = issue(&mut ca, 5);
+    assert_eq!(ca.allocate_landmark(1_796_700_000).unwrap(), Some(1));
+    let (reference, ca_sig) = ca.checkpoint(1_796_083_300).unwrap();
+    issue(&mut ca, 6);
+    let (later, _) = ca.checkpoint(1_796_083_400).unwrap();
+    let w_sig = cosign(&witness_id, &wk, &wa, 1_796_083_401, ca.log_id(), &later).unwrap();
+    let w_sig = CheckpointSignature {
+        cosigner_id: w_sig.cosigner_id,
+        timestamp: 1_796_083_401,
+        signature: w_sig.signature,
+    };
+    let link = ca.tree().consistency_proof(0, reference.end, later.end).unwrap();
+    let ext = |proof: &'static [u8], sigs: &'static [CheckpointSignature]| ExtendingCheckpoint {
+        tree_size: later.end,
+        root_hash: later.hash,
+        signatures: sigs,
+        consistency_proof: proof,
+    };
+    let link: &'static [u8] = Box::leak(link.into_boxed_slice());
+    let w_sigs: &'static [CheckpointSignature] = Box::leak(vec![w_sig].into_boxed_slice());
+
+    // The CA signature alone does not meet the quorum.
+    assert_eq!(
+        kind(
+            rp.verify_checkpoint(1, reference.end, &reference.hash, std::slice::from_ref(&ca_sig))
+                .unwrap_err()
+        ),
+        MtcError::Untrusted
+    );
+    let cp = rp
+        .verify_reference_checkpoint(
+            1,
+            reference.end,
+            &reference.hash,
+            std::slice::from_ref(&ca_sig),
+            &[ext(link, w_sigs)],
+        )
+        .unwrap();
+    assert_eq!(cp.tree_size(), reference.end);
+    // The landmark subtrees are then trusted against the reference.
+    for (s, e) in ca.landmarks().subtrees(1).unwrap() {
+        if s == e {
+            continue;
+        }
+        let st = ca.tree().subtree(s, e).unwrap();
+        let proof = ca.tree().consistency_proof(s, e, reference.end).unwrap();
+        rp.trust_subtree(&cp, st, &proof).unwrap();
+    }
+    let cert = ca.landmark_certificate(&p[0]).unwrap();
+    assert_eq!(
+        rp.verify_certificate(cert.der()).unwrap().authentication,
+        Authentication::TrustedSubtree
+    );
+
+    // Tampered link, a link to a smaller checkpoint, a wrong reference root:
+    // the witness does not count.
+    let mut bad = link.to_vec();
+    bad[0] ^= 1;
+    let bad: &'static [u8] = Box::leak(bad.into_boxed_slice());
+    let sig = std::slice::from_ref(&ca_sig);
+    assert!(
+        rp.verify_reference_checkpoint(1, reference.end, &reference.hash, sig, &[ext(bad, w_sigs)])
+            .is_err()
+    );
+    let smaller = ExtendingCheckpoint {
+        tree_size: reference.end - 1,
+        ..ext(link, w_sigs)
+    };
+    assert!(
+        rp.verify_reference_checkpoint(1, reference.end, &reference.hash, sig, &[smaller])
+            .is_err()
+    );
+    let wrong_root = [0u8; 32];
+    assert!(
+        rp.verify_reference_checkpoint(1, reference.end, &wrong_root, &[], &[ext(link, w_sigs)])
+            .is_err()
+    );
+    // The witness alone (CA signature required): refused.
+    assert!(
+        rp.verify_reference_checkpoint(1, reference.end, &reference.hash, &[], &[ext(link, w_sigs)])
+            .is_err()
+    );
+    // Same size: empty proof, the extending checkpoint is the reference.
+    let same = ExtendingCheckpoint {
+        tree_size: reference.end,
+        root_hash: reference.hash,
+        signatures: w_sigs,
+        consistency_proof: &[],
+    };
+    assert!(
+        rp.verify_reference_checkpoint(1, reference.end, &reference.hash, sig, &[same])
+            .is_err(),
+        "the witness signed the later checkpoint, not the reference"
+    );
+    // Bounds.
+    let many = vec![ext(link, w_sigs); super::proof::MAX_COSIGNATURES + 1];
+    assert_eq!(
+        kind(
+            rp.verify_reference_checkpoint(1, reference.end, &reference.hash, sig, &many)
+                .unwrap_err()
+        ),
+        MtcError::Malformed
+    );
 }
