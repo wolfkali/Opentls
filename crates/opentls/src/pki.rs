@@ -461,7 +461,8 @@ impl Identity {
     ///
     /// Invalid PEM, certificate or key; encrypted key (use
     /// [`Self::from_pem_with_password`]); key not matching the certificate
-    /// or without a TLS signature scheme; prohibited algorithm.
+    /// or without a TLS signature scheme (among them the RSASSA-PKCS1-v1_5
+    /// composite ML-DSA keys, `InvalidInput`); prohibited algorithm.
     pub fn from_pem(chain_pem: &[u8], key_pem: &[u8]) -> Result<Self> {
         Self::assemble(
             chain_from_pem(chain_pem)?,
@@ -821,9 +822,29 @@ impl RawPublicKey {
 /// key, each holding its own copy of the private key (both wiped on
 /// release; the copy goes through protected memory only).
 fn signing_parts(key: PrivateKey) -> Result<(KeyPair, Arc<LocalSigningKey>)> {
+    refuse_pkcs1_v15_composite(&key)?;
     let copy = duplicate(&key)?;
     let signer = LocalSigningKey::new(key).facade()?;
     Ok((KeyPair::from_core(copy)?, Arc::new(signer)))
+}
+
+/// Refuses the RSASSA-PKCS1-v1_5 composite ML-DSA variants (RFC 10073
+/// `.38`, `.42`, `.44`) as TLS identity keys: draft-ietf-tls-composite-mldsa
+/// §5 gives them no `CertificateVerify` scheme (their certificates and
+/// signatures outside TLS stay usable).
+fn refuse_pkcs1_v15_composite(key: &PrivateKey) -> Result<()> {
+    use crypto_core::pqc::CompositeMlDsaParams as P;
+    if let PrivateKey::CompositeMlDsa(k) = key
+        && matches!(
+            k.params(),
+            P::MlDsa44Rsa2048Pkcs15 | P::MlDsa65Rsa3072Pkcs15 | P::MlDsa65Rsa4096Pkcs15
+        )
+    {
+        return Err(Error::invalid(
+            "RSASSA-PKCS1-v1_5 composite ML-DSA keys cannot sign a TLS CertificateVerify",
+        ));
+    }
+    Ok(())
 }
 
 /// Copy of `key` through its PKCS#8 encoding (protected memory).

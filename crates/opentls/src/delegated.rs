@@ -20,13 +20,18 @@
 //! [`ClientConfigBuilder::enable_experimental_composite_signatures`] offers
 //! the twelve composite schemes usable in `CertificateVerify`,
 //! [`ServerConfigBuilder::enable_experimental_composite_signatures`]
-//! requests them from clients. An identity with a composite key signs
-//! with it only when the peer offered the scheme. **Experimental:** the
+//! requests them from clients. An identity with a composite key (built
+//! like any other [`Identity`]) signs with it only when the peer offered
+//! the scheme; otherwise the server falls back to another SNI identity or
+//! fails the handshake (`handshake_failure`), and a client sends no
+//! certificate. The RSASSA-PKCS1-v1_5 composites have no TLS scheme: such
+//! identities are refused (`InvalidInput`). **Experimental:** the
 //! TLS code points are not assigned yet; OpenTLS uses private-use values
 //! (`0xFE01`–`0xFE10`, `docs/specs/tls-proto.md` §1.4) that interoperate
 //! only with OpenTLS, and may change.
 //!
-//! Validation: this module's tests; `tests/tls_extensions.rs`.
+//! Validation: this module's tests; `tests/tls_extensions.rs`,
+//! `tests/composite_identities.rs`.
 
 use crate::config::{ClientConfigBuilder, ServerConfigBuilder};
 use crate::conn::{ClientConnection, ServerConnection};
