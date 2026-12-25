@@ -11,8 +11,10 @@
 //! `opentls_envelope`.
 
 use crate::error::{Error, Result};
+use crate::kem::KemAlgorithm;
 use core::ops::RangeInclusive;
-use crypto_core::pqc::SlhDsaParams;
+use crypto_core::pqc::hbs::{HSS_MAX_SIGNATURE_LEN, XMSS_MAX_SIGNATURE_LEN};
+use crypto_core::pqc::{CompositeMlDsaParams, FnDsaParams, SlhDsaParams};
 
 /// Magic bytes ("OTLS").
 const MAGIC: [u8; 4] = *b"OTLS";
@@ -55,6 +57,9 @@ pub enum EnvelopeKind {
     /// A sealing key protected by a password
     /// ([`SealingKey::to_protected`](crate::SealingKey::to_protected)).
     ProtectedKey,
+    /// A KEM decapsulation key protected by a password
+    /// ([`DecapsulationKey::to_protected`](crate::DecapsulationKey::to_protected)).
+    ProtectedKemKey,
 }
 
 impl EnvelopeKind {
@@ -65,6 +70,7 @@ impl EnvelopeKind {
             Self::Signature => 0x02,
             Self::PasswordHash => 0x03,
             Self::ProtectedKey => 0x04,
+            Self::ProtectedKemKey => 0x05,
         }
     }
 
@@ -75,6 +81,7 @@ impl EnvelopeKind {
             0x02 => Self::Signature,
             0x03 => Self::PasswordHash,
             0x04 => Self::ProtectedKey,
+            0x05 => Self::ProtectedKemKey,
             _ => return None,
         })
     }
@@ -104,14 +111,29 @@ pub(crate) enum Algorithm {
     /// SLH-DSA (FIPS 205, pure, empty context, hedged), one of the twelve
     /// parameter sets.
     SlhDsa(SlhDsaParams),
+    /// FN-DSA (Falcon round 3, padded signatures, hedged), one of the two
+    /// parameter sets.
+    FnDsa(FnDsaParams),
+    /// Composite ML-DSA (RFC 10073, empty context), one of the fifteen
+    /// variants.
+    CompositeMlDsa(CompositeMlDsaParams),
+    /// HSS / LMS (RFC 8554, SP 800-208), verification only.
+    Hss,
+    /// XMSS (RFC 8391, SP 800-208), verification only.
+    Xmss,
+    /// XMSS^MT (RFC 8391, SP 800-208), verification only.
+    XmssMt,
     /// Argon2id password hash.
     Argon2id,
     /// Argon2id-derived key wrapping with AES-256-GCM-SIV.
     Argon2idAes256GcmSiv,
+    /// A KEM decapsulation key of this algorithm, wrapped under an
+    /// Argon2id-derived key with AES-256-GCM-SIV.
+    KemKey(KemAlgorithm),
 }
 
 /// Every algorithm, for lookups.
-const ALGORITHMS: [Algorithm; 23] = [
+const ALGORITHMS: [Algorithm; 59] = [
     Algorithm::Aes256GcmSiv,
     Algorithm::EcdsaP256Sha256,
     Algorithm::EcdsaP384Sha384,
@@ -133,8 +155,44 @@ const ALGORITHMS: [Algorithm; 23] = [
     Algorithm::SlhDsa(SlhDsaParams::Shake192f),
     Algorithm::SlhDsa(SlhDsaParams::Shake256s),
     Algorithm::SlhDsa(SlhDsaParams::Shake256f),
+    Algorithm::FnDsa(FnDsaParams::FnDsa512),
+    Algorithm::FnDsa(FnDsaParams::FnDsa1024),
+    Algorithm::CompositeMlDsa(CompositeMlDsaParams::MlDsa44Rsa2048Pss),
+    Algorithm::CompositeMlDsa(CompositeMlDsaParams::MlDsa44Rsa2048Pkcs15),
+    Algorithm::CompositeMlDsa(CompositeMlDsaParams::MlDsa44Ed25519),
+    Algorithm::CompositeMlDsa(CompositeMlDsaParams::MlDsa44EcdsaP256),
+    Algorithm::CompositeMlDsa(CompositeMlDsaParams::MlDsa65Rsa3072Pss),
+    Algorithm::CompositeMlDsa(CompositeMlDsaParams::MlDsa65Rsa3072Pkcs15),
+    Algorithm::CompositeMlDsa(CompositeMlDsaParams::MlDsa65Rsa4096Pss),
+    Algorithm::CompositeMlDsa(CompositeMlDsaParams::MlDsa65Rsa4096Pkcs15),
+    Algorithm::CompositeMlDsa(CompositeMlDsaParams::MlDsa65EcdsaP256),
+    Algorithm::CompositeMlDsa(CompositeMlDsaParams::MlDsa65EcdsaP384),
+    Algorithm::CompositeMlDsa(CompositeMlDsaParams::MlDsa65Ed25519),
+    Algorithm::CompositeMlDsa(CompositeMlDsaParams::MlDsa87EcdsaP384),
+    Algorithm::CompositeMlDsa(CompositeMlDsaParams::MlDsa87Ed448),
+    Algorithm::CompositeMlDsa(CompositeMlDsaParams::MlDsa87Rsa3072Pss),
+    Algorithm::CompositeMlDsa(CompositeMlDsaParams::MlDsa87Rsa4096Pss),
+    Algorithm::Hss,
+    Algorithm::Xmss,
+    Algorithm::XmssMt,
     Algorithm::Argon2id,
     Algorithm::Argon2idAes256GcmSiv,
+    Algorithm::KemKey(KemAlgorithm::MlKem512),
+    Algorithm::KemKey(KemAlgorithm::MlKem768),
+    Algorithm::KemKey(KemAlgorithm::MlKem1024),
+    Algorithm::KemKey(KemAlgorithm::Hqc1),
+    Algorithm::KemKey(KemAlgorithm::Hqc3),
+    Algorithm::KemKey(KemAlgorithm::Hqc5),
+    Algorithm::KemKey(KemAlgorithm::McEliece348864),
+    Algorithm::KemKey(KemAlgorithm::McEliece348864f),
+    Algorithm::KemKey(KemAlgorithm::McEliece460896),
+    Algorithm::KemKey(KemAlgorithm::McEliece460896f),
+    Algorithm::KemKey(KemAlgorithm::McEliece6688128),
+    Algorithm::KemKey(KemAlgorithm::McEliece6688128f),
+    Algorithm::KemKey(KemAlgorithm::McEliece6960119),
+    Algorithm::KemKey(KemAlgorithm::McEliece6960119f),
+    Algorithm::KemKey(KemAlgorithm::McEliece8192128),
+    Algorithm::KemKey(KemAlgorithm::McEliece8192128f),
 ];
 
 impl Algorithm {
@@ -164,8 +222,37 @@ impl Algorithm {
                 SlhDsaParams::Shake256s => 0x0113,
                 SlhDsaParams::Shake256f => 0x0114,
             },
+            Self::FnDsa(p) => match p {
+                FnDsaParams::FnDsa512 => 0x0115,
+                FnDsaParams::FnDsa1024 => 0x0116,
+            },
+            // RFC 10073 OID order (1.3.6.1.5.5.7.6.37 to .53).
+            Self::CompositeMlDsa(p) => match p {
+                CompositeMlDsaParams::MlDsa44Rsa2048Pss => 0x0117,
+                CompositeMlDsaParams::MlDsa44Rsa2048Pkcs15 => 0x0118,
+                CompositeMlDsaParams::MlDsa44Ed25519 => 0x0119,
+                CompositeMlDsaParams::MlDsa44EcdsaP256 => 0x011A,
+                CompositeMlDsaParams::MlDsa65Rsa3072Pss => 0x011B,
+                CompositeMlDsaParams::MlDsa65Rsa3072Pkcs15 => 0x011C,
+                CompositeMlDsaParams::MlDsa65Rsa4096Pss => 0x011D,
+                CompositeMlDsaParams::MlDsa65Rsa4096Pkcs15 => 0x011E,
+                CompositeMlDsaParams::MlDsa65EcdsaP256 => 0x011F,
+                CompositeMlDsaParams::MlDsa65EcdsaP384 => 0x0120,
+                CompositeMlDsaParams::MlDsa65Ed25519 => 0x0121,
+                CompositeMlDsaParams::MlDsa87EcdsaP384 => 0x0122,
+                CompositeMlDsaParams::MlDsa87Ed448 => 0x0123,
+                CompositeMlDsaParams::MlDsa87Rsa3072Pss => 0x0124,
+                CompositeMlDsaParams::MlDsa87Rsa4096Pss => 0x0125,
+                // A variant added to the core later has no code until it is
+                // registered here; 0 is never parsed.
+                _ => 0,
+            },
+            Self::Hss => 0x0126,
+            Self::Xmss => 0x0127,
+            Self::XmssMt => 0x0128,
             Self::Argon2id => 0x0201,
             Self::Argon2idAes256GcmSiv => 0x0301,
+            Self::KemKey(k) => 0x0500 | k.code(),
         }
     }
 
@@ -175,6 +262,7 @@ impl Algorithm {
             Self::Aes256GcmSiv => EnvelopeKind::Sealed,
             Self::Argon2id => EnvelopeKind::PasswordHash,
             Self::Argon2idAes256GcmSiv => EnvelopeKind::ProtectedKey,
+            Self::KemKey(_) => EnvelopeKind::ProtectedKemKey,
             _ => EnvelopeKind::Signature,
         }
     }
@@ -192,6 +280,12 @@ impl Algorithm {
             Self::RsaPssSha256 => 256..=1024,
             // FIPS 205 table 2: 7856 (128s) to 49,856 (256f) bytes.
             Self::SlhDsa(p) => p.sig_len()..=p.sig_len(),
+            // Padded format: fixed size (666, 1280).
+            Self::FnDsa(p) => p.sig_len()..=p.sig_len(),
+            Self::CompositeMlDsa(p) => composite_signature_len(p),
+            // Parsed strictly by the core; the caps bound the work.
+            Self::Hss => 1..=HSS_MAX_SIGNATURE_LEN,
+            Self::Xmss | Self::XmssMt => 1..=XMSS_MAX_SIGNATURE_LEN,
             _ => 0..=0,
         }
     }
@@ -200,6 +294,26 @@ impl Algorithm {
     fn from_code(code: u16) -> Option<Self> {
         ALGORITHMS.into_iter().find(|a| a.code() == code)
     }
+}
+
+/// Composite ML-DSA signature size: the ML-DSA signature followed by the
+/// classical one (RFC 10073 §4.2): DER ECDSA, raw EdDSA, or RSA of the
+/// modulus size.
+const fn composite_signature_len(p: CompositeMlDsaParams) -> RangeInclusive<usize> {
+    use CompositeMlDsaParams as C;
+    let m = p.mldsa().sig_len();
+    let (min, max) = match p {
+        C::MlDsa44Rsa2048Pss | C::MlDsa44Rsa2048Pkcs15 => (256, 256),
+        C::MlDsa65Rsa3072Pss | C::MlDsa65Rsa3072Pkcs15 | C::MlDsa87Rsa3072Pss => (384, 384),
+        C::MlDsa65Rsa4096Pss | C::MlDsa65Rsa4096Pkcs15 | C::MlDsa87Rsa4096Pss => (512, 512),
+        C::MlDsa44Ed25519 | C::MlDsa65Ed25519 => (64, 64),
+        C::MlDsa87Ed448 => (114, 114),
+        C::MlDsa44EcdsaP256 | C::MlDsa65EcdsaP256 => (8, 72),
+        C::MlDsa65EcdsaP384 | C::MlDsa87EcdsaP384 => (8, 104),
+        // Unregistered variant: no signature fits.
+        _ => return 0..=0,
+    };
+    m + min..=m + max
 }
 
 /// Field bounds of `kind` with `algorithm`, in order.
@@ -220,6 +334,18 @@ fn field_bounds(kind: EnvelopeKind, algorithm: Algorithm) -> Vec<RangeInclusive<
             fixed(NONCE_LEN),
             fixed(SEALING_KEY_LEN + TAG_LEN),
         ],
+        EnvelopeKind::ProtectedKemKey => {
+            let wrapped = match algorithm {
+                Algorithm::KemKey(k) => k.private_key_len() + TAG_LEN,
+                _ => 0,
+            };
+            vec![
+                fixed(ARGON2_PARAMS_LEN),
+                SALT,
+                fixed(NONCE_LEN),
+                fixed(wrapped),
+            ]
+        }
     }
 }
 
@@ -473,7 +599,7 @@ impl Envelope {
     fn check_params(&self) -> Result<()> {
         if matches!(
             self.kind,
-            EnvelopeKind::PasswordHash | EnvelopeKind::ProtectedKey
+            EnvelopeKind::PasswordHash | EnvelopeKind::ProtectedKey | EnvelopeKind::ProtectedKemKey
         ) {
             Argon2Cost::decode(self.field(0).unwrap_or_default())?;
         }
@@ -701,6 +827,98 @@ mod tests {
             // Valid only as a signature.
             refused(&raw(1, 1, code, &[&[1; 8], &[2; 12], &[3; 20]]));
         }
-        refused(&raw(1, 2, 0x0115, &[&[0; 64]]));
+        refused(&raw(1, 2, 0x0129, &[&[0; 64]]));
+    }
+
+    /// Signature codes of decisions.md §1.35 (`envelope.md` §3): FN-DSA
+    /// fixed sizes, composite ML-DSA bounds (ML-DSA signature plus the
+    /// classical one), hash-based caps.
+    #[test]
+    fn pqc_signature_codes_and_bounds() {
+        let ok = |code: u16, len: usize| {
+            let b = raw(1, 2, code, &[&vec![0; len]]);
+            let e = Envelope::from_bytes(&b).unwrap();
+            assert_eq!(e.kind(), EnvelopeKind::Signature);
+            assert_eq!(e.to_bytes(), b);
+        };
+        let no = |code: u16, len: usize| refused(&raw(1, 2, code, &[&vec![0; len]]));
+        // FN-DSA-512 / 1024: exactly 666 / 1280 bytes.
+        for (code, len) in [(0x0115, 666), (0x0116, 1280)] {
+            ok(code, len);
+            no(code, len - 1);
+            no(code, len + 1);
+        }
+        // Composite: (code, min, max).
+        for (code, min, max) in [
+            (0x0117, 2420 + 256, 2420 + 256),
+            (0x0118, 2420 + 256, 2420 + 256),
+            (0x0119, 2420 + 64, 2420 + 64),
+            (0x011A, 2420 + 8, 2420 + 72),
+            (0x011B, 3309 + 384, 3309 + 384),
+            (0x011C, 3309 + 384, 3309 + 384),
+            (0x011D, 3309 + 512, 3309 + 512),
+            (0x011E, 3309 + 512, 3309 + 512),
+            (0x011F, 3309 + 8, 3309 + 72),
+            (0x0120, 3309 + 8, 3309 + 104),
+            (0x0121, 3309 + 64, 3309 + 64),
+            (0x0122, 4627 + 8, 4627 + 104),
+            (0x0123, 4627 + 114, 4627 + 114),
+            (0x0124, 4627 + 384, 4627 + 384),
+            (0x0125, 4627 + 512, 4627 + 512),
+        ] {
+            ok(code, min);
+            ok(code, max);
+            no(code, min - 1);
+            no(code, max + 1);
+        }
+        // Hash-based, verification only: 1 byte to the core's caps.
+        for (code, max) in [
+            (0x0126, HSS_MAX_SIGNATURE_LEN),
+            (0x0127, XMSS_MAX_SIGNATURE_LEN),
+            (0x0128, XMSS_MAX_SIGNATURE_LEN),
+        ] {
+            ok(code, 1);
+            ok(code, max);
+            no(code, 0);
+            no(code, max + 1);
+        }
+    }
+
+    /// Protected KEM keys (kind 0x05, codes 0x0501 to 0x0510): Argon2id
+    /// parameters, salt, nonce, wrapped key of the algorithm's size.
+    #[test]
+    fn protected_kem_key_layout() {
+        let params = Argon2Cost::STANDARD.encode();
+        for (i, &alg) in KemAlgorithm::ALL.iter().enumerate() {
+            let code = 0x0501 + u16::try_from(i).unwrap();
+            assert_eq!(Algorithm::KemKey(alg).code(), code);
+            let wrapped = vec![0; alg.private_key_len() + TAG_LEN];
+            let b = raw(1, 5, code, &[&params, &[1; 16], &[2; 12], &wrapped]);
+            let e = Envelope::from_bytes(&b).unwrap();
+            assert_eq!(e.kind(), EnvelopeKind::ProtectedKemKey);
+            assert_eq!(e.key_id(), None);
+            assert_eq!(e.to_bytes(), b);
+            refused(&raw(
+                1,
+                5,
+                code,
+                &[&params, &[1; 16], &[2; 12], &wrapped[1..]],
+            ));
+            // Valid only with its kind.
+            refused(&raw(1, 4, code, &[&params, &[1; 16], &[2; 12], &wrapped]));
+            refused(&raw(1, 2, code, &[&wrapped]));
+        }
+        // Weak Argon2id parameters, unknown KEM code.
+        let weak = Argon2Cost {
+            memory_kib: 1024,
+            passes: 1,
+            lanes: 1,
+        }
+        .encode();
+        let w = vec![0; KemAlgorithm::Hqc1.private_key_len() + TAG_LEN];
+        refused(&raw(1, 5, 0x0504, &[&weak, &[1; 16], &[2; 12], &w]));
+        refused(&raw(1, 5, 0x0511, &[&params, &[1; 16], &[2; 12], &w]));
+        // A sealed-data algorithm with the KEM kind.
+        refused(&raw(1, 5, 0x0001, &[&params, &[1; 16], &[2; 12], &w]));
     }
 }

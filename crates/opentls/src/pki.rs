@@ -634,7 +634,7 @@ impl Identity {
     pub fn from_key_pair(chain: &[Certificate], key: &KeyPair) -> Result<Self> {
         Self::assemble(
             chain.iter().map(|c| c.der().to_vec()).collect(),
-            duplicate(key.core())?,
+            duplicate(key.core()?)?,
         )
     }
 
@@ -722,7 +722,7 @@ impl Identity {
         };
         let rest: Vec<&[u8]> = rest.iter().map(Vec::as_slice).collect();
         let p12 = formats_store::pkcs12::export(
-            Some(self.key.core()),
+            Some(self.key.core()?),
             Some(end_entity),
             &rest,
             None,

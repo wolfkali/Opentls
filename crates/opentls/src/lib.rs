@@ -80,6 +80,8 @@
 //!   [`PasswordHash`], [`PasswordKdf`], [`Secret`]: signatures, encryption at
 //!   rest and passwords in the self-describing OpenTLS envelope
 //!   (`docs/specs/envelope.md`).
+//! - [`DecapsulationKey`], [`EncapsulationKey`], [`KemAlgorithm`]: key
+//!   encapsulation (ML-KEM, HQC, Classic McEliece) outside TLS.
 //! - [`CtLog`], [`CtPolicy`], [`SignedCertificateTimestamp`]: Certificate
 //!   Transparency (RFC 6962) without network access.
 //! - [`CertificateChain`] (verified for a [`Purpose`] into a
@@ -115,6 +117,7 @@ mod dtls;
 mod envelope;
 mod error;
 mod info;
+mod kem;
 mod keys;
 mod params;
 mod pki;
@@ -140,6 +143,7 @@ pub use dtls::{DtlsClientConnection, DtlsServerConnection};
 pub use envelope::{Envelope, EnvelopeKind};
 pub use error::{CertificateError, Error, ErrorKind, Result};
 pub use info::{AuditHook, ConnectionInfo, PeerIdentity, version};
+pub use kem::{DecapsulationKey, EncapsulationKey, KemAlgorithm};
 pub use keys::{KeyPair, PublicKey};
 pub use params::{
     CertificateType, CipherSuite, KeyExchangeGroup, MaxFragmentLength, ProtocolVersion,

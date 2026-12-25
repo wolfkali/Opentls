@@ -24,6 +24,7 @@ define OTLS_ECH_NOT_OFFERED 0
 define OTLS_ECH_OFFERED 1
 define OTLS_ECH_REJECTED 3
 define OTLS_ENVELOPE_PASSWORD_HASH 3
+define OTLS_ENVELOPE_PROTECTED_KEM_KEY 5
 define OTLS_ENVELOPE_PROTECTED_KEY 4
 define OTLS_ENVELOPE_SEALED 1
 define OTLS_ENVELOPE_SIGNATURE 2
@@ -41,6 +42,22 @@ define OTLS_ERR_NULL_POINTER 1001
 define OTLS_ERR_POLICY 11
 define OTLS_ERR_PROHIBITED 5
 define OTLS_ERR_PROTOCOL 2
+define OTLS_KEM_HQC_1 4
+define OTLS_KEM_HQC_3 5
+define OTLS_KEM_HQC_5 6
+define OTLS_KEM_MCELIECE_348864 7
+define OTLS_KEM_MCELIECE_348864F 8
+define OTLS_KEM_MCELIECE_460896 9
+define OTLS_KEM_MCELIECE_460896F 10
+define OTLS_KEM_MCELIECE_6688128 11
+define OTLS_KEM_MCELIECE_6688128F 12
+define OTLS_KEM_MCELIECE_6960119 13
+define OTLS_KEM_MCELIECE_6960119F 14
+define OTLS_KEM_MCELIECE_8192128 15
+define OTLS_KEM_MCELIECE_8192128F 16
+define OTLS_KEM_ML_KEM_1024 3
+define OTLS_KEM_ML_KEM_512 1
+define OTLS_KEM_ML_KEM_768 2
 define OTLS_LEVEL_HANDSHAKE 1
 define OTLS_LEVEL_INITIAL 0
 define OTLS_LEVEL_ONE_RTT 2
@@ -166,6 +183,16 @@ function otls_csr_builder_new(otls_csr_builder **) -> otls_status
 function otls_csr_builder_set_common_name(otls_csr_builder *, const char *) -> otls_status
 function otls_csr_builder_set_country(otls_csr_builder *, const char *) -> otls_status
 function otls_csr_builder_set_organization(otls_csr_builder *, const char *) -> otls_status
+function otls_decapsulation_key_algorithm(const otls_decapsulation_key *, int *) -> otls_status
+function otls_decapsulation_key_decapsulate(const otls_decapsulation_key *, const uint8_t *, size_t, otls_buffer **) -> otls_status
+function otls_decapsulation_key_encapsulation_key(const otls_decapsulation_key *, otls_encapsulation_key **) -> otls_status
+function otls_decapsulation_key_free(otls_decapsulation_key *) -> void
+function otls_decapsulation_key_from_bytes(int, const uint8_t *, size_t, otls_decapsulation_key **) -> otls_status
+function otls_decapsulation_key_from_pem(const uint8_t *, size_t, const uint8_t *, size_t, otls_decapsulation_key **) -> otls_status
+function otls_decapsulation_key_from_protected(const uint8_t *, size_t, const uint8_t *, size_t, otls_decapsulation_key **) -> otls_status
+function otls_decapsulation_key_generate(int, otls_decapsulation_key **) -> otls_status
+function otls_decapsulation_key_generate_with(int, otls_decapsulation_key **) -> otls_status
+function otls_decapsulation_key_to_protected(const otls_decapsulation_key *, const uint8_t *, size_t, otls_buffer **) -> otls_status
 function otls_dtls_client_connection_new(const otls_client_config *, const char *, otls_dtls_connection **) -> otls_status
 function otls_dtls_client_connection_new_hardened_dtls12(const otls_client_config *, const char *, otls_dtls_connection **) -> otls_status
 function otls_dtls_client_connection_resume(const otls_client_config *, const char *, otls_session *, otls_dtls_connection **) -> otls_status
@@ -188,6 +215,11 @@ function otls_dtls_connection_take_datagram(otls_dtls_connection *, uint64_t, ot
 function otls_dtls_connection_take_session(otls_dtls_connection *, otls_session **) -> otls_status
 function otls_dtls_server_connection_new(const otls_server_config *, otls_dtls_connection **) -> otls_status
 function otls_dtls_server_connection_new_for_peer(const otls_server_config *, const char *, otls_dtls_connection **) -> otls_status
+function otls_encapsulation_key_algorithm(const otls_encapsulation_key *, int *) -> otls_status
+function otls_encapsulation_key_encapsulate(const otls_encapsulation_key *, otls_buffer **, otls_buffer **) -> otls_status
+function otls_encapsulation_key_free(otls_encapsulation_key *) -> void
+function otls_encapsulation_key_from_bytes(int, const uint8_t *, size_t, otls_encapsulation_key **) -> otls_status
+function otls_encapsulation_key_to_bytes(const otls_encapsulation_key *, otls_buffer **) -> otls_status
 function otls_envelope_kind(const uint8_t *, size_t, int *) -> otls_status
 function otls_identity_free(otls_identity *) -> void
 function otls_identity_from_key_pair(const otls_certificate_chain *, const otls_key_pair *, otls_identity **) -> otls_status
@@ -197,11 +229,13 @@ function otls_identity_from_pkcs12(const uint8_t *, size_t, const uint8_t *, siz
 function otls_identity_sign(const otls_identity *, const uint8_t *, size_t, otls_buffer **) -> otls_status
 function otls_identity_to_encrypted_pkcs8_pem(const otls_identity *, const uint8_t *, size_t, otls_buffer **) -> otls_status
 function otls_identity_to_pkcs12(const otls_identity *, const uint8_t *, size_t, otls_buffer **) -> otls_status
+function otls_kem_algorithm_name(int, otls_buffer **) -> otls_status
 function otls_key_exchange_group_name(uint16_t, otls_buffer **) -> otls_status
 function otls_key_pair_free(otls_key_pair *) -> void
 function otls_key_pair_from_encrypted_pkcs8_der(const uint8_t *, size_t, const uint8_t *, size_t, otls_key_pair **) -> otls_status
 function otls_key_pair_from_pem(const uint8_t *, size_t, const uint8_t *, size_t, otls_key_pair **) -> otls_status
 function otls_key_pair_from_pkcs8_der(const uint8_t *, size_t, otls_key_pair **) -> otls_status
+function otls_key_pair_from_raw_private_key(const uint8_t *, size_t, otls_key_pair **) -> otls_status
 function otls_key_pair_generate(int, otls_key_pair **) -> otls_status
 function otls_key_pair_profile(const otls_key_pair *, int *) -> otls_status
 function otls_key_pair_public_key(const otls_key_pair *, otls_public_key **) -> otls_status
@@ -220,9 +254,11 @@ function otls_protocol_version_name(uint16_t, otls_buffer **) -> otls_status
 function otls_public_key_free(otls_public_key *) -> void
 function otls_public_key_from_der(const uint8_t *, size_t, otls_public_key **) -> otls_status
 function otls_public_key_from_pem(const uint8_t *, size_t, otls_public_key **) -> otls_status
+function otls_public_key_from_raw(const uint8_t *, size_t, otls_public_key **) -> otls_status
 function otls_public_key_profile(const otls_public_key *, int *) -> otls_status
 function otls_public_key_to_der(const otls_public_key *, otls_buffer **) -> otls_status
 function otls_public_key_to_pem(const otls_public_key *, otls_buffer **) -> otls_status
+function otls_public_key_to_raw(const otls_public_key *, otls_buffer **) -> otls_status
 function otls_public_key_verify(const otls_public_key *, const uint8_t *, size_t, const uint8_t *, size_t) -> otls_status
 function otls_quic_keys_cipher_suite(const otls_quic_keys *, uint16_t *) -> otls_status
 function otls_quic_keys_free(otls_quic_keys *) -> void
@@ -275,6 +311,8 @@ function otls_session_server_name(const otls_session *, otls_buffer **) -> otls_
 function otls_shared_trust_store_free(otls_shared_trust_store *) -> void
 function otls_shared_trust_store_new(const otls_trust_store *, otls_shared_trust_store **) -> otls_status
 function otls_shared_trust_store_replace(const otls_shared_trust_store *, const otls_trust_store *) -> otls_status
+function otls_signature_from_raw(const otls_public_key *, const uint8_t *, size_t, otls_buffer **) -> otls_status
+function otls_signature_raw_value(const uint8_t *, size_t, otls_buffer **) -> otls_status
 function otls_stream_accept_fd(const otls_server_config *, int, otls_stream **) -> otls_status
 function otls_stream_connect_fd(const otls_client_config *, const char *, int, otls_stream **) -> otls_status
 function otls_stream_connect_fd_resume(const otls_client_config *, const char *, int, otls_session *, otls_stream **) -> otls_status
@@ -397,6 +435,16 @@ symbol otls_csr_builder_new@@OPENTLS_0 func
 symbol otls_csr_builder_set_common_name@@OPENTLS_0 func
 symbol otls_csr_builder_set_country@@OPENTLS_0 func
 symbol otls_csr_builder_set_organization@@OPENTLS_0 func
+symbol otls_decapsulation_key_algorithm@@OPENTLS_0 func
+symbol otls_decapsulation_key_decapsulate@@OPENTLS_0 func
+symbol otls_decapsulation_key_encapsulation_key@@OPENTLS_0 func
+symbol otls_decapsulation_key_free@@OPENTLS_0 func
+symbol otls_decapsulation_key_from_bytes@@OPENTLS_0 func
+symbol otls_decapsulation_key_from_pem@@OPENTLS_0 func
+symbol otls_decapsulation_key_from_protected@@OPENTLS_0 func
+symbol otls_decapsulation_key_generate@@OPENTLS_0 func
+symbol otls_decapsulation_key_generate_with@@OPENTLS_0 func
+symbol otls_decapsulation_key_to_protected@@OPENTLS_0 func
 symbol otls_dtls_client_connection_new@@OPENTLS_0 func
 symbol otls_dtls_client_connection_new_hardened_dtls12@@OPENTLS_0 func
 symbol otls_dtls_client_connection_resume@@OPENTLS_0 func
@@ -419,6 +467,11 @@ symbol otls_dtls_connection_take_datagram@@OPENTLS_0 func
 symbol otls_dtls_connection_take_session@@OPENTLS_0 func
 symbol otls_dtls_server_connection_new@@OPENTLS_0 func
 symbol otls_dtls_server_connection_new_for_peer@@OPENTLS_0 func
+symbol otls_encapsulation_key_algorithm@@OPENTLS_0 func
+symbol otls_encapsulation_key_encapsulate@@OPENTLS_0 func
+symbol otls_encapsulation_key_free@@OPENTLS_0 func
+symbol otls_encapsulation_key_from_bytes@@OPENTLS_0 func
+symbol otls_encapsulation_key_to_bytes@@OPENTLS_0 func
 symbol otls_envelope_kind@@OPENTLS_0 func
 symbol otls_identity_free@@OPENTLS_0 func
 symbol otls_identity_from_key_pair@@OPENTLS_0 func
@@ -428,11 +481,13 @@ symbol otls_identity_from_pkcs12@@OPENTLS_0 func
 symbol otls_identity_sign@@OPENTLS_0 func
 symbol otls_identity_to_encrypted_pkcs8_pem@@OPENTLS_0 func
 symbol otls_identity_to_pkcs12@@OPENTLS_0 func
+symbol otls_kem_algorithm_name@@OPENTLS_0 func
 symbol otls_key_exchange_group_name@@OPENTLS_0 func
 symbol otls_key_pair_free@@OPENTLS_0 func
 symbol otls_key_pair_from_encrypted_pkcs8_der@@OPENTLS_0 func
 symbol otls_key_pair_from_pem@@OPENTLS_0 func
 symbol otls_key_pair_from_pkcs8_der@@OPENTLS_0 func
+symbol otls_key_pair_from_raw_private_key@@OPENTLS_0 func
 symbol otls_key_pair_generate@@OPENTLS_0 func
 symbol otls_key_pair_profile@@OPENTLS_0 func
 symbol otls_key_pair_public_key@@OPENTLS_0 func
@@ -451,9 +506,11 @@ symbol otls_protocol_version_name@@OPENTLS_0 func
 symbol otls_public_key_free@@OPENTLS_0 func
 symbol otls_public_key_from_der@@OPENTLS_0 func
 symbol otls_public_key_from_pem@@OPENTLS_0 func
+symbol otls_public_key_from_raw@@OPENTLS_0 func
 symbol otls_public_key_profile@@OPENTLS_0 func
 symbol otls_public_key_to_der@@OPENTLS_0 func
 symbol otls_public_key_to_pem@@OPENTLS_0 func
+symbol otls_public_key_to_raw@@OPENTLS_0 func
 symbol otls_public_key_verify@@OPENTLS_0 func
 symbol otls_quic_keys_cipher_suite@@OPENTLS_0 func
 symbol otls_quic_keys_free@@OPENTLS_0 func
@@ -506,6 +563,8 @@ symbol otls_session_server_name@@OPENTLS_0 func
 symbol otls_shared_trust_store_free@@OPENTLS_0 func
 symbol otls_shared_trust_store_new@@OPENTLS_0 func
 symbol otls_shared_trust_store_replace@@OPENTLS_0 func
+symbol otls_signature_from_raw@@OPENTLS_0 func
+symbol otls_signature_raw_value@@OPENTLS_0 func
 symbol otls_stream_accept_fd@@OPENTLS_0 func
 symbol otls_stream_connect_fd@@OPENTLS_0 func
 symbol otls_stream_connect_fd_resume@@OPENTLS_0 func
@@ -541,7 +600,9 @@ typedef struct otls_connection otls_connection
 typedef struct otls_connection_info otls_connection_info
 typedef struct otls_crl otls_crl
 typedef struct otls_csr_builder otls_csr_builder
+typedef struct otls_decapsulation_key otls_decapsulation_key
 typedef struct otls_dtls_connection otls_dtls_connection
+typedef struct otls_encapsulation_key otls_encapsulation_key
 typedef struct otls_identity otls_identity
 typedef struct otls_key_pair otls_key_pair
 typedef struct otls_ocsp_response otls_ocsp_response

@@ -36,7 +36,7 @@ pub struct OtlsKeyPair {
 #[derive(Debug, Clone)]
 pub struct OtlsPublicKey {
     /// Public key of the native API.
-    inner: PublicKey,
+    pub(crate) inner: PublicKey,
 }
 
 /// Generates a key pair for `profile` (`OTLS_PROFILE_*`).

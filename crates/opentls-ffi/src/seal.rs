@@ -20,6 +20,7 @@ const fn kind_code(k: EnvelopeKind) -> c_int {
         EnvelopeKind::Signature => 2,
         EnvelopeKind::PasswordHash => 3,
         EnvelopeKind::ProtectedKey => 4,
+        EnvelopeKind::ProtectedKemKey => 5,
         _ => 255,
     }
 }

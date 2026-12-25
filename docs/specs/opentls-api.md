@@ -41,7 +41,7 @@ packages keep carrying the C libraries only.
 - Public enums that may grow are `#[non_exhaustive]`: `ErrorKind`,
   `CertificateError`, `ProtocolVersion`, `ProtocolVersions`, `CipherSuite`,
   `KeyExchangeGroup`, `ClientAuth`, `EarlyDataStatus`, `EchStatus`,
-  `SecurityProfile`, `PeerIdentity`, `EnvelopeKind`.
+  `SecurityProfile`, `PeerIdentity`, `EnvelopeKind`, `KemAlgorithm`.
   `Connection` (client or server) is exhaustive.
 - Builders: setters never fail; `build()` validates everything and reports
   the first problem as `ErrorKind::Config`. New settings are added as new
@@ -208,7 +208,7 @@ trust store loader does not exist in the core; the C ABI's default paths are
 
 As decided in §1.31: a feature that needs a new API (Exported
 Authenticators RFC 9261, Raw Public Keys RFC 7250 (done, §3.4), certificate compression
-RFC 8879, Delegated Credentials RFC 9345, LMS / XMSS, DANE / TLSA without I/O (done, §3.5),
+RFC 8879, Delegated Credentials RFC 9345, LMS / XMSS (verification done, §6.2.2), DANE / TLSA without I/O (done, §3.5),
 Certificate Transparency (done, §3.6), batch APIs, named validation profiles) is promoted
 by its own entry in `decisions.md`, implemented in the core crate that owns
 it, then exposed **first** in `opentls` (new builder method or type, the
@@ -253,6 +253,51 @@ Each item is also exposed through `opentls-ffi` (§7).
 | 16 | `Envelope`, `EnvelopeKind` | `from_bytes`, `to_bytes`, `kind()`, `key_id()`; unknown version / kind / algorithm refused (`InvalidInput`). **Implemented** | `docs/specs/envelope.md` |
 | 17 | `PasswordHash::new(password)` / `verify(password)` / `to_bytes` / `from_bytes` | Argon2id (64 MiB, 3 passes, 4 lanes), random salt, constant-time comparison; wrong password: `Decryption`. **Implemented** | `crypto_core::kdf::argon2` |
 | 18 | `PasswordKdf::new(profile)` (`Default` = `Standard`), `.derive(password, salt) -> Result<SealingKey>` | Argon2id with the profile's parameters (`envelope.md` §6); salt 16 to 1024 bytes. **Implemented** | idem |
+
+#### 6.2.1 Key encapsulation (decisions.md §1.35)
+
+KEMs outside TLS: ML-KEM (FIPS 203), HQC (specification v5.1) and Classic
+McEliece (round-4 specification, the ten non-`pc` sets). HQC and Classic
+McEliece have no TLS group (§1.35) and no standard key container, so this
+block names its algorithm where the bytes need one; requests by intent
+still go through the profile. **Implemented** (`src/kem.rs`).
+
+| Item | Contract | Core mapping |
+| :--- | :--- | :--- |
+| `KemAlgorithm` | `#[non_exhaustive]`: `MlKem512`, `MlKem768`, `MlKem1024`, `Hqc1`, `Hqc3`, `Hqc5`, `McEliece348864`, `McEliece348864f`, `McEliece460896`, `McEliece460896f`, `McEliece6688128`, `McEliece6688128f`, `McEliece6960119`, `McEliece6960119f`, `McEliece8192128`, `McEliece8192128f`; `ALL`, `for_profile(profile)` (ML-KEM-768 for `Standard` and `PostQuantumHybrid`, ML-KEM-1024 for `SovereignPqc`), `name()`, `encapsulation_key_len()`, `ciphertext_len()` | `crypto_core::pqc::{MlKemParams, HqcParams, McElieceParams}` |
+| `DecapsulationKey` | `generate(profile)` (ML-KEM only), `generate_with(algorithm)`, `from_bytes(algorithm, raw)` (expanded FIPS 203 key, HQC seed, McEliece private key; the public key is computed once, recomputed from the private key for McEliece), `from_pem(text, password)` / `from_pkcs8_der` (ML-KEM only), `algorithm()`, `encapsulation_key()`, `decapsulate(ciphertext) -> Secret` (32 bytes; implicit rejection: a well-formed foreign ciphertext gives an unrelated secret; a wrong size is `InvalidInput`), `to_protected(password)` / `from_protected(bytes, password)` (envelope kind `ProtectedKemKey`, Argon2id 64 MiB / 3 / 4 + AES-256-GCM-SIV, `envelope.md` §2, §5; the only export; empty password `InvalidInput`, wrong password or change `Decryption`); cheap clone, redacted `Debug` | `crypto_core::pqc::{MlKemDecapsKey, HqcDecapsKey, McElieceDecapsKey}` |
+| `EncapsulationKey` | `from_bytes(algorithm, raw)`, `to_bytes()`, `algorithm()`, `encapsulate() -> (ciphertext, Secret)`; `Eq` / `Hash` on algorithm and bytes | `crypto_core::pqc::{MlKemEncapsKey, HqcEncapsKey, McElieceEncapsKey}` |
+
+#### 6.2.2 Signature algorithms of decisions.md §1.35
+
+Through the existing `KeyPair`, `PublicKey`, `Signer`, `Verifier`,
+`Signature` items (new envelope codes, `envelope.md` §3). None of these
+algorithms belongs to a security profile (`profile()` is `None`) and
+`KeyPair::generate` never produces them. **Implemented** (`src/keys.rs`,
+`src/sign.rs`; `tests/pqc_signatures.rs`).
+
+- **FN-DSA** (Falcon round 3, FIPS 206 not published, no OID assigned):
+  `KeyPair::from_raw_private_key(bytes)` (Falcon encoding, recognised by
+  its size and header byte), `PublicKey::from_raw(bytes)`,
+  `PublicKey::to_raw()` (`None` for keys with a DER form). Such keys sign
+  and verify (codes `0x0115`, `0x0116`); they have no PKCS#8 / SPKI form, so
+  `to_encrypted_pkcs8_*`, `PublicKey::to_pem`, CSRs and identities refuse
+  them (`InvalidInput`) and `PublicKey::to_der()` is empty. Hedged
+  signing only (random salt).
+- **Composite ML-DSA** (RFC 10073, fifteen variants, codes `0x0117` to
+  `0x0125`, empty context): PKCS#8 keys through the existing `KeyPair`
+  imports and encrypted exports, certificates and chains through the PKI
+  block. Out of every profile until §1.15 promotion (§1.34). TLS
+  identities with composite keys belong to the TLS block (experimental
+  code points).
+- **HSS / LMS, XMSS, XMSS^MT**, verification only: `PublicKey::from_der`
+  / `Certificate::public_key` (RFC 9802 SPKI), `Verifier` (codes `0x0126`
+  to `0x0128`); certificate chains signed with them verify through
+  `CertificateChain::verify`. No private key type exists (§1.35: stateful
+  keys are refused), so signatures come from elsewhere:
+  `Signature::from_raw(&key, value)` wraps a value in an envelope naming
+  the key's algorithm (any algorithm; nothing is verified there), and
+  `Signature::raw_value()` gives it back.
 
 ### 6.3 TLS / DTLS sessions and QUIC-TLS
 
@@ -421,6 +466,14 @@ in this workspace (no Tokio dependency).
   spoofed DTLS 1.2 or 1.3 hello first, then the real client), `for_peer`;
   QUIC-TLS handshake, keys, transport parameters, resumption, 0-RTT accepted
   and rejected (other parameters), responder (echo, refusal, context size).
+- `src/kem.rs`: every KEM algorithm (round trip, raw imports, wrong
+  sizes, implicit rejection), profiles, ML-KEM PKCS#8 import, protected
+  export (wrong password, tampering, relabelled algorithm).
+- `tests/pqc_signatures.rs`: FN-DSA with the official Falcon round-3 KAT
+  keys and signature, composite ML-DSA with the RFC 10073 Appendix E keys
+  and certificates, HSS / XMSS / XMSS^MT with the RFC 9802 example
+  certificates and generated XMSS / XMSS^MT CA chains, each with its
+  refusals.
 - `src/sign.rs`: SLH-DSA "f" sets (sign, verify, wrong data, changed and
   truncated signature, other set refused); "s" sets in an ignored test
   (`cargo test -p opentls --release --lib -- --ignored slh_dsa_small_sets`).

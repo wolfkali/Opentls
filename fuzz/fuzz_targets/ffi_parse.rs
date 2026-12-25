@@ -6,7 +6,9 @@
 //! other parsers of the C ABI: public keys (PEM / DER), unencrypted PKCS#8
 //! key pairs, envelope kind, certificate chains, certificate requests (with
 //! their accessors and signature check), CRLs (DER / PEM) and OCSP
-//! responses. Password-based parsers (encrypted PKCS#8, PKCS#12, password
+//! responses; and the decisions.md §1.35 parsers: FN-DSA raw keys, KEM
+//! keys and ciphertexts of the fast sets (ML-KEM-768, HQC-1), signature
+//! envelope values. Password-based parsers (encrypted PKCS#8, PKCS#12, password
 //! hashes) are left out: their cost parameters come from the input.
 #![no_main]
 
@@ -14,7 +16,7 @@
 mod common;
 
 use libfuzzer_sys::fuzz_target;
-use opentls_ffi::{buffer, chain, keys, pki, seal};
+use opentls_ffi::{buffer, chain, keys, pki, pqc, seal};
 use std::ptr::null_mut;
 
 fuzz_target!(|data: &[u8]| {
@@ -84,6 +86,52 @@ fuzz_target!(|data: &[u8]| {
         keys::otls_key_pair_free(kp);
         let mut kind = 0;
         seal::otls_envelope_kind(data.as_ptr(), data.len(), &mut kind);
+
+        // §1.35: raw FN-DSA keys, KEM keys (sizes fixed by the algorithm),
+        // signature values.
+        let mut kp = null_mut();
+        if pqc::otls_key_pair_from_raw_private_key(data.as_ptr(), data.len(), &mut kp) == 0 {
+            let mut b = null_mut();
+            keys::otls_key_pair_sign(kp, b"m".as_ptr(), 1, &mut b);
+            buffer::otls_buffer_free(b);
+        }
+        keys::otls_key_pair_free(kp);
+        let mut pk = null_mut();
+        if pqc::otls_public_key_from_raw(data.as_ptr(), data.len(), &mut pk) == 0 {
+            let mut b = null_mut();
+            pqc::otls_signature_from_raw(pk, key.as_ptr(), key.len(), &mut b);
+            if !b.is_null() {
+                keys::otls_public_key_verify(
+                    pk,
+                    b"m".as_ptr(),
+                    1,
+                    buffer::otls_buffer_data(b),
+                    buffer::otls_buffer_len(b),
+                );
+            }
+            buffer::otls_buffer_free(b);
+        }
+        keys::otls_public_key_free(pk);
+        for alg in [2, 4] {
+            let mut ek = null_mut();
+            if pqc::otls_encapsulation_key_from_bytes(alg, data.as_ptr(), data.len(), &mut ek) == 0 {
+                let (mut ct, mut ss) = (null_mut(), null_mut());
+                pqc::otls_encapsulation_key_encapsulate(ek, &mut ct, &mut ss);
+                buffer::otls_buffer_free(ct);
+                buffer::otls_buffer_free(ss);
+            }
+            pqc::otls_encapsulation_key_free(ek);
+            let mut dk = null_mut();
+            if pqc::otls_decapsulation_key_from_bytes(alg, data.as_ptr(), data.len(), &mut dk) == 0 {
+                let mut ss = null_mut();
+                pqc::otls_decapsulation_key_decapsulate(dk, key.as_ptr(), key.len(), &mut ss);
+                buffer::otls_buffer_free(ss);
+            }
+            pqc::otls_decapsulation_key_free(dk);
+        }
+        let mut v = null_mut();
+        pqc::otls_signature_raw_value(data.as_ptr(), data.len(), &mut v);
+        buffer::otls_buffer_free(v);
 
         let mut ch = null_mut();
         if chain::otls_certificate_chain_from_pem(data.as_ptr(), data.len(), &mut ch) == 0 {

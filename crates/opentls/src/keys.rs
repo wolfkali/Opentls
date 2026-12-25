@@ -5,6 +5,10 @@
 //!   It leaves the process only encrypted (PBES2 PKCS#8): there is no
 //!   plaintext export.
 //! - [`PublicKey`]: a public key (`SubjectPublicKeyInfo`).
+//! - FN-DSA (Falcon) keys, which have no standard container yet (no OID
+//!   assigned): imported from their raw encoding
+//!   ([`KeyPair::from_raw_private_key`], [`PublicKey::from_raw`]), used to
+//!   sign and verify, never exported in plaintext (decisions.md §1.35).
 //!
 //! The keys are `formats-store` / `crypto-core` structures that wipe their
 //! secrets on release; nothing here prints key material.
@@ -14,7 +18,7 @@
 use crate::error::{Error, Facade, Result};
 use crate::profile::SecurityProfile;
 use crypto_core::ec::EcCurve;
-use crypto_core::pqc::MlDsaParams;
+use crypto_core::pqc::{FnDsaParams, FnDsaPrivateKey, FnDsaPublicKey, MlDsaParams};
 use formats_store::key::{KeySpec, PrivateKey as CorePrivateKey, PublicKey as CorePublicKey};
 use formats_store::pkcs5::Pbes2Params;
 use formats_store::signature::SignatureAlgorithm;
@@ -38,7 +42,17 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct KeyPair {
     /// Private key (`crypto-core` types, wiped on release).
-    key: Arc<CorePrivateKey>,
+    key: Arc<PrivateMaterial>,
+}
+
+/// Private key of a [`KeyPair`]. Always held in an `Arc` (never moved
+/// around by value), so the variants' sizes do not matter.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum PrivateMaterial {
+    /// A key of `formats-store` (PKCS#8 forms).
+    Core(CorePrivateKey),
+    /// FN-DSA (no PKCS#8 form yet).
+    FnDsa(FnDsaPrivateKey),
 }
 
 impl core::fmt::Debug for KeyPair {
@@ -109,6 +123,28 @@ impl KeyPair {
         Self::from_core(CorePrivateKey::from_encrypted_der(der, password).facade()?)
     }
 
+    /// Key from a raw private key encoding, for algorithms that have no
+    /// standard container: today FN-DSA-512 and FN-DSA-1024 (Falcon round
+    /// 3 encoding, recognised by its header byte and size; FIPS 206 assigns
+    /// no OID yet). Such a key signs ([`Signer`](crate::Signer)) but cannot
+    /// be exported, certified nor used in TLS; it belongs to no profile.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for an
+    /// encoding of no supported algorithm or a malformed key.
+    pub fn from_raw_private_key(bytes: &[u8]) -> Result<Self> {
+        let params = [FnDsaParams::FnDsa512, FnDsaParams::FnDsa1024]
+            .into_iter()
+            .find(|p| p.sk_len() == bytes.len())
+            .ok_or_else(|| Error::invalid("unknown raw private key encoding"))?;
+        let key = FnDsaPrivateKey::from_bytes(params, bytes)
+            .map_err(|_| Error::invalid("malformed FN-DSA private key"))?;
+        Ok(Self {
+            key: Arc::new(PrivateMaterial::FnDsa(key)),
+        })
+    }
+
     /// `ENCRYPTED PRIVATE KEY` PEM: PKCS#8 encrypted with PBES2
     /// (PBKDF2-HMAC-SHA-256, 600,000 iterations, AES-256-CBC as
     /// decisions.md §1.10 and §1.12 allow). This is the only way a private
@@ -117,8 +153,9 @@ impl KeyPair {
     /// # Errors
     ///
     /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for an
-    /// empty password; [`ErrorKind::Crypto`](crate::ErrorKind::Crypto) if
-    /// the random generator is unavailable.
+    /// empty password or a key without PKCS#8 form (FN-DSA);
+    /// [`ErrorKind::Crypto`](crate::ErrorKind::Crypto) if the random
+    /// generator is unavailable.
     pub fn to_encrypted_pkcs8_pem(&self, password: &[u8]) -> Result<String> {
         self.encrypted_pem(password, &Pbes2Params::recommended())
     }
@@ -136,39 +173,59 @@ impl KeyPair {
     /// The public key.
     #[must_use]
     pub fn public_key(&self) -> PublicKey {
-        PublicKey::from_core(self.key.public_key())
+        match &*self.key {
+            PrivateMaterial::Core(k) => PublicKey::from_core(k.public_key()),
+            PrivateMaterial::FnDsa(k) => PublicKey::from_fn_dsa(k.public_key().clone()),
+        }
     }
 
     /// The profile whose algorithm this key uses (`None` for keys of other
     /// algorithms, for example imported RSA or Ed25519 keys).
     #[must_use]
     pub fn profile(&self) -> Option<SecurityProfile> {
-        profile_of(&self.key.public_key())
+        match &*self.key {
+            PrivateMaterial::Core(k) => profile_of(&k.public_key()),
+            PrivateMaterial::FnDsa(_) => None,
+        }
     }
 
-    /// Wraps a core key; refuses keys that cannot sign.
+    /// Wraps a core key; refuses keys that cannot sign (and stateful
+    /// hash-based keys, which `formats-store` never yields: §1.35).
     pub(crate) fn from_core(key: CorePrivateKey) -> Result<Self> {
         if SignatureAlgorithm::default_for(&key.public_key()).is_err() {
             return Err(Error::invalid("the key cannot sign"));
         }
-        Ok(Self { key: Arc::new(key) })
+        Ok(Self {
+            key: Arc::new(PrivateMaterial::Core(key)),
+        })
     }
 
-    /// The core key (shared by identities, CSR signing…).
-    pub(crate) fn core(&self) -> &CorePrivateKey {
+    /// The core key (shared by identities, CSR signing…);
+    /// `InvalidInput` for a key without standard form (FN-DSA).
+    pub(crate) fn core(&self) -> Result<&CorePrivateKey> {
+        match &*self.key {
+            PrivateMaterial::Core(k) => Ok(k),
+            PrivateMaterial::FnDsa(_) => Err(Error::invalid(
+                "an FN-DSA key has no PKCS#8 / X.509 form (no OID assigned yet)",
+            )),
+        }
+    }
+
+    /// The private key material (signing).
+    pub(crate) fn material(&self) -> &PrivateMaterial {
         &self.key
     }
 
     /// Encrypted DER with `params`.
     fn encrypted_der(&self, password: &[u8], params: &Pbes2Params) -> Result<Vec<u8>> {
         check_export_password(password)?;
-        self.key.to_encrypted_der(password, params).facade()
+        self.core()?.to_encrypted_der(password, params).facade()
     }
 
     /// Encrypted PEM with `params`.
     pub(crate) fn encrypted_pem(&self, password: &[u8], params: &Pbes2Params) -> Result<String> {
         check_export_password(password)?;
-        let pem = self.key.to_encrypted_pem(password, params).facade()?;
+        let pem = self.core()?.to_encrypted_pem(password, params).facade()?;
         // A PEM block is ASCII; the encrypted key is not a secret.
         String::from_utf8(pem.expose_secret().to_vec())
             .map_err(|_| Error::invalid("PEM encoding is not ASCII"))
@@ -196,7 +253,9 @@ fn profile_of(key: &CorePublicKey) -> Option<SecurityProfile> {
     }
 }
 
-/// A public key (DER `SubjectPublicKeyInfo`, kept in canonical form).
+/// A public key (DER `SubjectPublicKeyInfo`, kept in canonical form), or
+/// the raw encoding of a key that has no `SubjectPublicKeyInfo` yet
+/// (FN-DSA: [`Self::from_raw`], [`Self::to_raw`]).
 ///
 /// ```
 /// use opentls::{KeyPair, PublicKey, SecurityProfile};
@@ -209,10 +268,20 @@ fn profile_of(key: &CorePublicKey) -> Option<SecurityProfile> {
 /// ```
 #[derive(Clone)]
 pub struct PublicKey {
-    /// Canonical DER `SubjectPublicKeyInfo`.
+    /// Canonical DER `SubjectPublicKeyInfo`, or the raw FN-DSA encoding
+    /// (first byte `0x09` / `0x0A`, never a DER `SEQUENCE`): the identity
+    /// compared by `Eq` / `Hash`.
     der: Arc<[u8]>,
     /// Parsed key.
-    key: Arc<CorePublicKey>,
+    key: Arc<PublicMaterial>,
+}
+
+/// Public key of a [`PublicKey`].
+pub(crate) enum PublicMaterial {
+    /// A key of `formats-store` (SubjectPublicKeyInfo).
+    Core(CorePublicKey),
+    /// FN-DSA (no SubjectPublicKeyInfo yet).
+    FnDsa(FnDsaPublicKey),
 }
 
 impl PartialEq for PublicKey {
@@ -260,25 +329,67 @@ impl PublicKey {
         Ok(Self::from_core(CorePublicKey::from_pem(text).facade()?))
     }
 
-    /// Canonical DER `SubjectPublicKeyInfo`.
+    /// FN-DSA public key from its raw encoding (Falcon round 3: header
+    /// byte `0x09` or `0x0A`, then the packed `h`; 897 or 1793 bytes),
+    /// since FIPS 206 assigns no OID yet. It verifies signatures of
+    /// [`KeyPair::from_raw_private_key`] keys.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for an
+    /// encoding of no supported algorithm or a malformed key.
+    pub fn from_raw(bytes: &[u8]) -> Result<Self> {
+        let params = [FnDsaParams::FnDsa512, FnDsaParams::FnDsa1024]
+            .into_iter()
+            .find(|p| p.pk_len() == bytes.len())
+            .ok_or_else(|| Error::invalid("unknown raw public key encoding"))?;
+        let key = FnDsaPublicKey::from_bytes(params, bytes)
+            .map_err(|_| Error::invalid("malformed FN-DSA public key"))?;
+        Ok(Self::from_fn_dsa(key))
+    }
+
+    /// Raw encoding of a key that has no `SubjectPublicKeyInfo` (FN-DSA);
+    /// `None` for the other keys (use [`Self::to_der`]).
+    #[must_use]
+    pub fn to_raw(&self) -> Option<Vec<u8>> {
+        match &*self.key {
+            PublicMaterial::FnDsa(k) => Some(k.as_bytes().to_vec()),
+            PublicMaterial::Core(_) => None,
+        }
+    }
+
+    /// Canonical DER `SubjectPublicKeyInfo`. Empty for a key that has none
+    /// (FN-DSA, see [`Self::to_raw`]).
     #[must_use]
     pub fn to_der(&self) -> Vec<u8> {
-        self.der.to_vec()
+        match &*self.key {
+            PublicMaterial::Core(_) => self.der.to_vec(),
+            PublicMaterial::FnDsa(_) => Vec::new(),
+        }
     }
 
     /// PEM `PUBLIC KEY` block.
     ///
     /// # Errors
     ///
-    /// Encoding error (in practice none).
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for a
+    /// key without `SubjectPublicKeyInfo` (FN-DSA).
     pub fn to_pem(&self) -> Result<String> {
-        self.key.to_pem().facade()
+        match &*self.key {
+            PublicMaterial::Core(k) => k.to_pem().facade(),
+            PublicMaterial::FnDsa(_) => Err(Error::invalid(
+                "an FN-DSA key has no SubjectPublicKeyInfo (no OID assigned yet)",
+            )),
+        }
     }
 
     /// The profile whose algorithm this key uses, when there is one.
     #[must_use]
     pub fn profile(&self) -> Option<SecurityProfile> {
-        profile_of(&self.key)
+        match &*self.key {
+            PublicMaterial::Core(k) => profile_of(k),
+            PublicMaterial::FnDsa(_) => None,
+        }
     }
 
     /// Wraps a core key. Its canonical encoding cannot fail for a key the
@@ -291,12 +402,20 @@ impl PublicKey {
             .unwrap_or_else(|_| Arc::from([]));
         Self {
             der,
-            key: Arc::new(key),
+            key: Arc::new(PublicMaterial::Core(key)),
         }
     }
 
-    /// The core key.
-    pub(crate) fn core(&self) -> &CorePublicKey {
+    /// Wraps an FN-DSA key.
+    fn from_fn_dsa(key: FnDsaPublicKey) -> Self {
+        Self {
+            der: Arc::from(key.as_bytes()),
+            key: Arc::new(PublicMaterial::FnDsa(key)),
+        }
+    }
+
+    /// The key material (verification).
+    pub(crate) fn material(&self) -> &PublicMaterial {
         &self.key
     }
 }

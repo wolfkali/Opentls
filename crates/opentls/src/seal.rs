@@ -33,13 +33,13 @@ use crypto_core::secret::SecretBytes;
 /// Text keyed by the sealing key to obtain its id (`envelope.md` §5).
 const KEY_ID_LABEL: &[u8] = b"OpenTLS sealing key id v1";
 /// Salt size written by this module.
-const SALT_LEN: usize = 16;
+pub(crate) const SALT_LEN: usize = 16;
 /// Bounds of a caller salt for [`PasswordKdf::derive`].
 const KDF_SALT: core::ops::RangeInclusive<usize> = 16..=1024;
 
 /// Translates a `crypto-core` failure: a refused tag is a decryption
 /// failure, a policy refusal stays one, the rest is a primitive failure.
-fn crypto(e: crypto_core::Error) -> Error {
+pub(crate) fn crypto(e: crypto_core::Error) -> Error {
     let kind = match e {
         crypto_core::Error::VerificationFailed => ErrorKind::Decryption,
         crypto_core::Error::Prohibited { .. } => ErrorKind::Prohibited,
@@ -50,12 +50,12 @@ fn crypto(e: crypto_core::Error) -> Error {
 
 /// The error of a failed opening (wrong key, password or AAD, tampering):
 /// one message for every cause.
-fn decryption_failed() -> Error {
+pub(crate) fn decryption_failed() -> Error {
     Error::new(ErrorKind::Decryption, "decryption failed")
 }
 
 /// Random bytes.
-fn random<const N: usize>() -> Result<[u8; N]> {
+pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
     let mut out = [0u8; N];
     crypto_core::rand::bytes(&mut out).map_err(crypto)?;
     Ok(out)
@@ -63,7 +63,7 @@ fn random<const N: usize>() -> Result<[u8; N]> {
 
 /// Argon2id of `password` and `salt` with `cost` (32 bytes, protected
 /// memory).
-fn argon2id(password: &[u8], salt: &[u8], cost: Argon2Cost) -> Result<SecretBytes> {
+pub(crate) fn argon2id(password: &[u8], salt: &[u8], cost: Argon2Cost) -> Result<SecretBytes> {
     let params = Argon2Params {
         iterations: cost.passes,
         memory_kib: cost.memory_kib,
@@ -79,7 +79,7 @@ fn argon2id(password: &[u8], salt: &[u8], cost: Argon2Cost) -> Result<SecretByte
 
 /// Plaintext opened from an envelope, in protected memory wiped on drop.
 /// Its `Debug` shows the length only.
-pub struct Secret(SecretBytes);
+pub struct Secret(pub(crate) SecretBytes);
 
 impl Secret {
     /// The plaintext.
@@ -326,7 +326,7 @@ impl SealingKey {
 
 /// AES-256-GCM-SIV sealing of `plaintext`: ciphertext then tag. The
 /// plaintext is encrypted in protected memory, then copied out encrypted.
-fn seal_aead(key: &[u8], nonce: &[u8], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn seal_aead(key: &[u8], nonce: &[u8], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
     let nonce = <&[u8; NONCE_LEN]>::try_from(nonce).map_err(|_| decryption_failed())?;
     let aead = AesGcmSiv::new(key).map_err(crypto)?;
     let mut buf = SecretBytes::from_slice(plaintext);
@@ -341,7 +341,12 @@ fn seal_aead(key: &[u8], nonce: &[u8], aad: &[u8], plaintext: &[u8]) -> Result<V
 
 /// AES-256-GCM-SIV opening of `sealed` (ciphertext then tag) into
 /// protected memory.
-fn open_aead(key: &[u8], nonce: &[u8], aad: &[u8], sealed: &[u8]) -> Result<SecretBytes> {
+pub(crate) fn open_aead(
+    key: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+    sealed: &[u8],
+) -> Result<SecretBytes> {
     let nonce = <&[u8; NONCE_LEN]>::try_from(nonce).map_err(|_| decryption_failed())?;
     let (ciphertext, tag) = sealed
         .split_last_chunk::<TAG_LEN>()

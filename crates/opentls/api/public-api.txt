@@ -13,6 +13,7 @@
 #[non_exhaustive] pub enum opentls::EncryptionLevel
 #[non_exhaustive] pub enum opentls::EnvelopeKind
 #[non_exhaustive] pub enum opentls::ErrorKind
+#[non_exhaustive] pub enum opentls::KemAlgorithm
 #[non_exhaustive] pub enum opentls::KeyExchangeGroup
 #[non_exhaustive] pub enum opentls::MaxFragmentLength
 #[non_exhaustive] pub enum opentls::PeerIdentity
@@ -69,14 +70,17 @@ impl clone::Clone for opentls::Crl
 impl clone::Clone for opentls::CsrBuilder
 impl clone::Clone for opentls::CtLog
 impl clone::Clone for opentls::CtPolicy
+impl clone::Clone for opentls::DecapsulationKey
 impl clone::Clone for opentls::EarlyDataStatus
 impl clone::Clone for opentls::EchKey
 impl clone::Clone for opentls::EchStatus
+impl clone::Clone for opentls::EncapsulationKey
 impl clone::Clone for opentls::EncryptionLevel
 impl clone::Clone for opentls::Envelope
 impl clone::Clone for opentls::EnvelopeKind
 impl clone::Clone for opentls::ErrorKind
 impl clone::Clone for opentls::Identity
+impl clone::Clone for opentls::KemAlgorithm
 impl clone::Clone for opentls::KeyExchangeGroup
 impl clone::Clone for opentls::KeyPair
 impl clone::Clone for opentls::MaxFragmentLength
@@ -117,10 +121,12 @@ impl cmp::Eq for opentls::Crl
 impl cmp::Eq for opentls::CsrBuilder
 impl cmp::Eq for opentls::EarlyDataStatus
 impl cmp::Eq for opentls::EchStatus
+impl cmp::Eq for opentls::EncapsulationKey
 impl cmp::Eq for opentls::EncryptionLevel
 impl cmp::Eq for opentls::Envelope
 impl cmp::Eq for opentls::EnvelopeKind
 impl cmp::Eq for opentls::ErrorKind
+impl cmp::Eq for opentls::KemAlgorithm
 impl cmp::Eq for opentls::KeyExchangeGroup
 impl cmp::Eq for opentls::MaxFragmentLength
 impl cmp::Eq for opentls::OcspResponse
@@ -157,10 +163,12 @@ impl cmp::PartialEq for opentls::Crl
 impl cmp::PartialEq for opentls::CsrBuilder
 impl cmp::PartialEq for opentls::EarlyDataStatus
 impl cmp::PartialEq for opentls::EchStatus
+impl cmp::PartialEq for opentls::EncapsulationKey
 impl cmp::PartialEq for opentls::EncryptionLevel
 impl cmp::PartialEq for opentls::Envelope
 impl cmp::PartialEq for opentls::EnvelopeKind
 impl cmp::PartialEq for opentls::ErrorKind
+impl cmp::PartialEq for opentls::KemAlgorithm
 impl cmp::PartialEq for opentls::KeyExchangeGroup
 impl cmp::PartialEq for opentls::MaxFragmentLength
 impl cmp::PartialEq for opentls::OcspResponse
@@ -218,17 +226,20 @@ impl fmt::Debug for opentls::Crl
 impl fmt::Debug for opentls::CsrBuilder
 impl fmt::Debug for opentls::CtLog
 impl fmt::Debug for opentls::CtPolicy
+impl fmt::Debug for opentls::DecapsulationKey
 impl fmt::Debug for opentls::DtlsClientConnection
 impl fmt::Debug for opentls::DtlsServerConnection
 impl fmt::Debug for opentls::EarlyDataStatus
 impl fmt::Debug for opentls::EchKey
 impl fmt::Debug for opentls::EchStatus
+impl fmt::Debug for opentls::EncapsulationKey
 impl fmt::Debug for opentls::EncryptionLevel
 impl fmt::Debug for opentls::Envelope
 impl fmt::Debug for opentls::EnvelopeKind
 impl fmt::Debug for opentls::Error
 impl fmt::Debug for opentls::ErrorKind
 impl fmt::Debug for opentls::Identity
+impl fmt::Debug for opentls::KemAlgorithm
 impl fmt::Debug for opentls::KeyExchangeGroup
 impl fmt::Debug for opentls::KeyPair
 impl fmt::Debug for opentls::MaxFragmentLength
@@ -277,10 +288,12 @@ impl hash::Hash for opentls::CertificateType
 impl hash::Hash for opentls::CipherSuite
 impl hash::Hash for opentls::EarlyDataStatus
 impl hash::Hash for opentls::EchStatus
+impl hash::Hash for opentls::EncapsulationKey
 impl hash::Hash for opentls::EncryptionLevel
 impl hash::Hash for opentls::Envelope
 impl hash::Hash for opentls::EnvelopeKind
 impl hash::Hash for opentls::ErrorKind
+impl hash::Hash for opentls::KemAlgorithm
 impl hash::Hash for opentls::KeyExchangeGroup
 impl hash::Hash for opentls::MaxFragmentLength
 impl hash::Hash for opentls::PeerIdentity
@@ -308,6 +321,7 @@ impl marker::Copy for opentls::EchStatus
 impl marker::Copy for opentls::EncryptionLevel
 impl marker::Copy for opentls::EnvelopeKind
 impl marker::Copy for opentls::ErrorKind
+impl marker::Copy for opentls::KemAlgorithm
 impl marker::Copy for opentls::KeyExchangeGroup
 impl marker::Copy for opentls::MaxFragmentLength
 impl marker::Copy for opentls::PasswordKdf
@@ -337,17 +351,20 @@ impl marker::Send for opentls::Crl
 impl marker::Send for opentls::CsrBuilder
 impl marker::Send for opentls::CtLog
 impl marker::Send for opentls::CtPolicy
+impl marker::Send for opentls::DecapsulationKey
 impl marker::Send for opentls::DtlsClientConnection
 impl marker::Send for opentls::DtlsServerConnection
 impl marker::Send for opentls::EarlyDataStatus
 impl marker::Send for opentls::EchKey
 impl marker::Send for opentls::EchStatus
+impl marker::Send for opentls::EncapsulationKey
 impl marker::Send for opentls::EncryptionLevel
 impl marker::Send for opentls::Envelope
 impl marker::Send for opentls::EnvelopeKind
 impl marker::Send for opentls::Error
 impl marker::Send for opentls::ErrorKind
 impl marker::Send for opentls::Identity
+impl marker::Send for opentls::KemAlgorithm
 impl marker::Send for opentls::KeyExchangeGroup
 impl marker::Send for opentls::KeyPair
 impl marker::Send for opentls::MaxFragmentLength
@@ -400,17 +417,20 @@ impl marker::Sync for opentls::Crl
 impl marker::Sync for opentls::CsrBuilder
 impl marker::Sync for opentls::CtLog
 impl marker::Sync for opentls::CtPolicy
+impl marker::Sync for opentls::DecapsulationKey
 impl marker::Sync for opentls::DtlsClientConnection
 impl marker::Sync for opentls::DtlsServerConnection
 impl marker::Sync for opentls::EarlyDataStatus
 impl marker::Sync for opentls::EchKey
 impl marker::Sync for opentls::EchStatus
+impl marker::Sync for opentls::EncapsulationKey
 impl marker::Sync for opentls::EncryptionLevel
 impl marker::Sync for opentls::Envelope
 impl marker::Sync for opentls::EnvelopeKind
 impl marker::Sync for opentls::Error
 impl marker::Sync for opentls::ErrorKind
 impl marker::Sync for opentls::Identity
+impl marker::Sync for opentls::KemAlgorithm
 impl marker::Sync for opentls::KeyExchangeGroup
 impl marker::Sync for opentls::KeyPair
 impl marker::Sync for opentls::MaxFragmentLength
@@ -463,17 +483,20 @@ impl marker::Unpin for opentls::Crl
 impl marker::Unpin for opentls::CsrBuilder
 impl marker::Unpin for opentls::CtLog
 impl marker::Unpin for opentls::CtPolicy
+impl marker::Unpin for opentls::DecapsulationKey
 impl marker::Unpin for opentls::DtlsClientConnection
 impl marker::Unpin for opentls::DtlsServerConnection
 impl marker::Unpin for opentls::EarlyDataStatus
 impl marker::Unpin for opentls::EchKey
 impl marker::Unpin for opentls::EchStatus
+impl marker::Unpin for opentls::EncapsulationKey
 impl marker::Unpin for opentls::EncryptionLevel
 impl marker::Unpin for opentls::Envelope
 impl marker::Unpin for opentls::EnvelopeKind
 impl marker::Unpin for opentls::Error
 impl marker::Unpin for opentls::ErrorKind
 impl marker::Unpin for opentls::Identity
+impl marker::Unpin for opentls::KemAlgorithm
 impl marker::Unpin for opentls::KeyExchangeGroup
 impl marker::Unpin for opentls::KeyPair
 impl marker::Unpin for opentls::MaxFragmentLength
@@ -526,13 +549,16 @@ impl panic::RefUnwindSafe for opentls::Crl
 impl panic::RefUnwindSafe for opentls::CsrBuilder
 impl panic::RefUnwindSafe for opentls::CtLog
 impl panic::RefUnwindSafe for opentls::CtPolicy
+impl panic::RefUnwindSafe for opentls::DecapsulationKey
 impl panic::RefUnwindSafe for opentls::EarlyDataStatus
 impl panic::RefUnwindSafe for opentls::EchKey
 impl panic::RefUnwindSafe for opentls::EchStatus
+impl panic::RefUnwindSafe for opentls::EncapsulationKey
 impl panic::RefUnwindSafe for opentls::EncryptionLevel
 impl panic::RefUnwindSafe for opentls::Envelope
 impl panic::RefUnwindSafe for opentls::EnvelopeKind
 impl panic::RefUnwindSafe for opentls::ErrorKind
+impl panic::RefUnwindSafe for opentls::KemAlgorithm
 impl panic::RefUnwindSafe for opentls::KeyExchangeGroup
 impl panic::RefUnwindSafe for opentls::KeyPair
 impl panic::RefUnwindSafe for opentls::MaxFragmentLength
@@ -576,13 +602,16 @@ impl panic::UnwindSafe for opentls::Crl
 impl panic::UnwindSafe for opentls::CsrBuilder
 impl panic::UnwindSafe for opentls::CtLog
 impl panic::UnwindSafe for opentls::CtPolicy
+impl panic::UnwindSafe for opentls::DecapsulationKey
 impl panic::UnwindSafe for opentls::EarlyDataStatus
 impl panic::UnwindSafe for opentls::EchKey
 impl panic::UnwindSafe for opentls::EchStatus
+impl panic::UnwindSafe for opentls::EncapsulationKey
 impl panic::UnwindSafe for opentls::EncryptionLevel
 impl panic::UnwindSafe for opentls::Envelope
 impl panic::UnwindSafe for opentls::EnvelopeKind
 impl panic::UnwindSafe for opentls::ErrorKind
+impl panic::UnwindSafe for opentls::KemAlgorithm
 impl panic::UnwindSafe for opentls::KeyExchangeGroup
 impl panic::UnwindSafe for opentls::KeyPair
 impl panic::UnwindSafe for opentls::MaxFragmentLength
@@ -668,13 +697,19 @@ pub const fn opentls::ConnectionInfo::peer_identity(&self) -> &opentls::PeerIden
 pub const fn opentls::ConnectionInfo::peer_signature_is_post_quantum(&self) -> bool
 pub const fn opentls::ConnectionInfo::protocol_version(&self) -> option::Option<opentls::ProtocolVersion>
 pub const fn opentls::ConnectionInfo::security_profile(&self) -> opentls::SecurityProfile
+pub const fn opentls::DecapsulationKey::algorithm(&self) -> opentls::KemAlgorithm
 pub const fn opentls::DtlsServerConnection::hello_accepted(&self) -> bool
+pub const fn opentls::EncapsulationKey::algorithm(&self) -> opentls::KemAlgorithm
 pub const fn opentls::Envelope::kind(&self) -> opentls::EnvelopeKind
 pub const fn opentls::Error::alert(&self) -> option::Option<u8>
 pub const fn opentls::Error::certificate_error(&self) -> option::Option<opentls::CertificateError>
 pub const fn opentls::Error::code(&self) -> i32
 pub const fn opentls::Error::kind(&self) -> opentls::ErrorKind
 pub const fn opentls::ErrorKind::code(self) -> i32
+pub const fn opentls::KemAlgorithm::ciphertext_len(self) -> usize
+pub const fn opentls::KemAlgorithm::encapsulation_key_len(self) -> usize
+pub const fn opentls::KemAlgorithm::for_profile(profile: opentls::SecurityProfile) -> Self
+pub const fn opentls::KemAlgorithm::name(self) -> &'static str
 pub const fn opentls::KeyExchangeGroup::code(self) -> u16
 pub const fn opentls::KeyExchangeGroup::from_code(code: u16) -> option::Option<Self>
 pub const fn opentls::KeyExchangeGroup::is_post_quantum(self) -> bool
@@ -703,6 +738,7 @@ pub const fn opentls::TlsaRecord::matching_type(&self) -> opentls::TlsaMatchingT
 pub const fn opentls::TlsaRecord::selector(&self) -> opentls::TlsaSelector
 pub const fn opentls::TlsaRecord::usage(&self) -> opentls::TlsaUsage
 pub const fn opentls::version() -> &'static str
+pub const opentls::KemAlgorithm::ALL: &'static [Self]
 pub const opentls::TrustStore::SYSTEM_BUNDLES: [&'static str; 3]
 pub enum opentls::Connection
 pub fn opentls::AsyncTlsStream<T>::accept(config: &opentls::ServerConfig, transport: T) -> Self where T: opentls::AsyncTransport
@@ -825,6 +861,15 @@ pub fn opentls::CtLog::from_spki_der(name: &str, spki: &[u8]) -> opentls::Result
 pub fn opentls::CtLog::log_id(&self) -> [u8; 32]
 pub fn opentls::CtLog::name(&self) -> &str
 pub fn opentls::CtLog::with_validity(self, not_before: option::Option<time::SystemTime>, not_after: option::Option<time::SystemTime>) -> Self
+pub fn opentls::DecapsulationKey::decapsulate(&self, ciphertext: &[u8]) -> opentls::Result<opentls::Secret>
+pub fn opentls::DecapsulationKey::encapsulation_key(&self) -> opentls::EncapsulationKey
+pub fn opentls::DecapsulationKey::from_bytes(algorithm: opentls::KemAlgorithm, bytes: &[u8]) -> opentls::Result<Self>
+pub fn opentls::DecapsulationKey::from_pem(text: &[u8], password: option::Option<&[u8]>) -> opentls::Result<Self>
+pub fn opentls::DecapsulationKey::from_pkcs8_der(der: &[u8]) -> opentls::Result<Self>
+pub fn opentls::DecapsulationKey::from_protected(bytes: &[u8], password: &[u8]) -> opentls::Result<Self>
+pub fn opentls::DecapsulationKey::generate(profile: opentls::SecurityProfile) -> opentls::Result<Self>
+pub fn opentls::DecapsulationKey::generate_with(algorithm: opentls::KemAlgorithm) -> opentls::Result<Self>
+pub fn opentls::DecapsulationKey::to_protected(&self, password: &[u8]) -> opentls::Result<vec::Vec<u8>>
 pub fn opentls::DtlsClientConnection::alpn_protocol(&self) -> option::Option<&[u8]>
 pub fn opentls::DtlsClientConnection::cipher_suite(&self) -> option::Option<opentls::CipherSuite>
 pub fn opentls::DtlsClientConnection::close(&mut self)
@@ -877,6 +922,9 @@ pub fn opentls::DtlsServerConnection::take_datagrams(&mut self, now: time::Insta
 pub fn opentls::EchKey::config_list(&self) -> opentls::Result<vec::Vec<u8>>
 pub fn opentls::EchKey::from_pem(pem: &[u8]) -> opentls::Result<Self>
 pub fn opentls::EchKey::generate(config_id: u8, public_name: &str) -> opentls::Result<Self>
+pub fn opentls::EncapsulationKey::encapsulate(&self) -> opentls::Result<(vec::Vec<u8>, opentls::Secret)>
+pub fn opentls::EncapsulationKey::from_bytes(algorithm: opentls::KemAlgorithm, bytes: &[u8]) -> opentls::Result<Self>
+pub fn opentls::EncapsulationKey::to_bytes(&self) -> vec::Vec<u8>
 pub fn opentls::Envelope::from_bytes(bytes: &[u8]) -> opentls::Result<Self>
 pub fn opentls::Envelope::key_id(&self) -> option::Option<[u8; 8]>
 pub fn opentls::Envelope::to_bytes(&self) -> vec::Vec<u8>
@@ -899,6 +947,7 @@ pub fn opentls::KeyExchangeGroup::defaults() -> vec::Vec<Self>
 pub fn opentls::KeyPair::from_encrypted_pkcs8_der(der: &[u8], password: &[u8]) -> opentls::Result<Self>
 pub fn opentls::KeyPair::from_pem(text: &[u8], password: option::Option<&[u8]>) -> opentls::Result<Self>
 pub fn opentls::KeyPair::from_pkcs8_der(der: &[u8]) -> opentls::Result<Self>
+pub fn opentls::KeyPair::from_raw_private_key(bytes: &[u8]) -> opentls::Result<Self>
 pub fn opentls::KeyPair::generate(profile: opentls::SecurityProfile) -> opentls::Result<Self>
 pub fn opentls::KeyPair::profile(&self) -> option::Option<opentls::SecurityProfile>
 pub fn opentls::KeyPair::public_key(&self) -> opentls::PublicKey
@@ -914,9 +963,11 @@ pub fn opentls::PasswordKdf::derive(&self, password: &[u8], salt: &[u8]) -> open
 pub fn opentls::PeerIdentity::end_entity(&self) -> option::Option<&opentls::Certificate>
 pub fn opentls::PublicKey::from_der(der: &[u8]) -> opentls::Result<Self>
 pub fn opentls::PublicKey::from_pem(text: &[u8]) -> opentls::Result<Self>
+pub fn opentls::PublicKey::from_raw(bytes: &[u8]) -> opentls::Result<Self>
 pub fn opentls::PublicKey::profile(&self) -> option::Option<opentls::SecurityProfile>
 pub fn opentls::PublicKey::to_der(&self) -> vec::Vec<u8>
 pub fn opentls::PublicKey::to_pem(&self) -> opentls::Result<string::String>
+pub fn opentls::PublicKey::to_raw(&self) -> option::Option<vec::Vec<u8>>
 pub fn opentls::Purpose::server(name: impl convert::Into<string::String>) -> Self
 pub fn opentls::QuicKeys::read_secret(&self) -> option::Option<&[u8]>
 pub fn opentls::QuicKeys::write_secret(&self) -> option::Option<&[u8]>
@@ -1015,6 +1066,8 @@ pub fn opentls::SharedTrustStore::current(&self) -> opentls::TrustStore
 pub fn opentls::SharedTrustStore::new(anchors: opentls::TrustStore) -> Self
 pub fn opentls::SharedTrustStore::replace(&self, anchors: opentls::TrustStore)
 pub fn opentls::Signature::from_bytes(bytes: &[u8]) -> opentls::Result<Self>
+pub fn opentls::Signature::from_raw(key: &opentls::PublicKey, value: &[u8]) -> opentls::Result<Self>
+pub fn opentls::Signature::raw_value(&self) -> &[u8]
 pub fn opentls::Signature::to_bytes(&self) -> vec::Vec<u8>
 pub fn opentls::SignedCertificateTimestamp::log_id(&self) -> &[u8]
 pub fn opentls::SignedCertificateTimestamp::log_name(&self) -> option::Option<&str>
@@ -1093,6 +1146,7 @@ pub opentls::EncryptionLevel::Initial
 pub opentls::EncryptionLevel::OneRtt
 pub opentls::EncryptionLevel::ZeroRtt
 pub opentls::EnvelopeKind::PasswordHash
+pub opentls::EnvelopeKind::ProtectedKemKey
 pub opentls::EnvelopeKind::ProtectedKey
 pub opentls::EnvelopeKind::Sealed
 pub opentls::EnvelopeKind::Signature
@@ -1108,6 +1162,22 @@ pub opentls::ErrorKind::Io
 pub opentls::ErrorKind::Policy
 pub opentls::ErrorKind::Prohibited
 pub opentls::ErrorKind::Protocol
+pub opentls::KemAlgorithm::Hqc1
+pub opentls::KemAlgorithm::Hqc3
+pub opentls::KemAlgorithm::Hqc5
+pub opentls::KemAlgorithm::McEliece348864
+pub opentls::KemAlgorithm::McEliece348864f
+pub opentls::KemAlgorithm::McEliece460896
+pub opentls::KemAlgorithm::McEliece460896f
+pub opentls::KemAlgorithm::McEliece6688128
+pub opentls::KemAlgorithm::McEliece6688128f
+pub opentls::KemAlgorithm::McEliece6960119
+pub opentls::KemAlgorithm::McEliece6960119f
+pub opentls::KemAlgorithm::McEliece8192128
+pub opentls::KemAlgorithm::McEliece8192128f
+pub opentls::KemAlgorithm::MlKem1024
+pub opentls::KemAlgorithm::MlKem512
+pub opentls::KemAlgorithm::MlKem768
 pub opentls::KeyExchangeGroup::MlKem1024
 pub opentls::KeyExchangeGroup::MlKem1024X448
 pub opentls::KeyExchangeGroup::MlKem512
@@ -1188,9 +1258,11 @@ pub struct opentls::Crl { .. }
 pub struct opentls::CsrBuilder { .. }
 pub struct opentls::CtLog { .. }
 pub struct opentls::CtPolicy
+pub struct opentls::DecapsulationKey { .. }
 pub struct opentls::DtlsClientConnection { .. }
 pub struct opentls::DtlsServerConnection { .. }
 pub struct opentls::EchKey { .. }
+pub struct opentls::EncapsulationKey { .. }
 pub struct opentls::Envelope { .. }
 pub struct opentls::Error { .. }
 pub struct opentls::Identity { .. }
