@@ -50,7 +50,7 @@ Legend: ✅ done · 🟡 partial · ❌ not done · ⛔ refused by design
 | TLS 1.3 revision (RFC 9846) | ✅ reviewed against RFC 8446 (32 items, `docs/specs/tls-proto.md` §1.1 ter); DTLS 1.3 labels now `"dtls13"` |
 | Exported Authenticators (RFC 9261), PSK Importer (RFC 9258), DTLS Connection ID (RFC 9146), Delegated Credentials (RFC 9345) | ❌ need a new API |
 | LMS / HSS (RFC 8554, RFC 9858), XMSS / XMSS^MT (RFC 8391), SP 800-208 sets | ✅ verification only (§1.35): `crypto-core` `pqc::hbs`, SPKI and certificates (RFC 9802) in `formats-store` / `pki-x509`; no signing, stateful private keys refused; not in the C ABI (OpenSSL 4.0.4 has no LMS) nor yet in `opentls` (wave D) |
-| HQC, Classic McEliece | ❌ deferred (§1.27) |
+| HQC, Classic McEliece | HQC: 🟡 `crypto-core` only (§1.35): HQC-1/3/5 per spec v5.1 (FIPS 207 not published), byte-exact with the v5.1.1 KATs; no TLS group, no formats / `opentls` / C ABI yet (wave D). Classic McEliece: ❌ deferred (§1.27) |
 | FN-DSA / Falcon (FIPS 206) | 🟡 `crypto-core` only: Falcon round 3 (v1.2), byte-exact with the round-3 KATs; FIPS 206 not published, differences unverified; no X.509 / PKCS#8 / TLS / CLI / C ABI (OIDs TBD) |
 | Merkle Tree Certificates, chameleon certificates | ❌ still drafts |
 

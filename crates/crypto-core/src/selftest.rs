@@ -108,11 +108,14 @@ pub enum Family {
     /// FN-DSA-512 (Falcon round 3): deterministic key generation, signing
     /// and verification.
     FnDsa,
+    /// HQC-1 (specification v5.1): deterministic key generation,
+    /// encapsulation, decapsulation and implicit rejection.
+    Hqc,
 }
 
 impl Family {
     /// All families, in [`run_all`] order.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Digest,
         Self::Hmac,
         Self::Kdf,
@@ -132,6 +135,7 @@ impl Family {
         Self::Tls12Prf,
         Self::Composite,
         Self::FnDsa,
+        Self::Hqc,
     ];
 }
 
@@ -326,6 +330,7 @@ fn kat(family: Family) -> Result<(), Error> {
         Family::Tls12Prf => kat_digest().and_then(|()| kat_tls12_prf()),
         Family::Composite => kat_composite(),
         Family::FnDsa => kat_fndsa(),
+        Family::Hqc => kat_hqc(),
     }
 }
 
@@ -821,6 +826,40 @@ fn kat_fndsa() -> Result<(), Error> {
     if k.public_key().verify(MSG, &sig).is_ok() {
         return Err(Error::SelfTestFailed);
     }
+    Ok(())
+}
+
+/// HQC-1: key from a fixed seed, deterministic encapsulation, decapsulation,
+/// then implicit rejection of a corrupted ciphertext (pseudo-random key
+/// `K̄`, not the encapsulated one).
+fn kat_hqc() -> Result<(), Error> {
+    use crate::pqc::{HqcDecapsKey, HqcParams};
+    let dk = HqcDecapsKey::from_seed(HqcParams::Hqc1, &seq::<32>(0));
+    let ek = dk.encaps_key();
+    expect_sha256(
+        ek.as_bytes(),
+        "a191ff077fd6909c60f84a2795c92b34f0947af46820734092d9917364d9c014",
+    )?;
+    let (mut ct, ss) = ek.encaps_internal(&seq::<16>(32), &seq::<16>(48));
+    expect_sha256(
+        &ct,
+        "9b66d9d2ffaafa8f58c3f9775756a53a54ba85539b543edcbd0c8c228df93176",
+    )?;
+    expect(
+        ss.expose_secret(),
+        "545a961eb7f9840293bb36be3539bca2e619685daa217b10194db34bc3c76ca7",
+    )?;
+    expect(
+        dk.decapsulate(&ct)?.expose_secret(),
+        "545a961eb7f9840293bb36be3539bca2e619685daa217b10194db34bc3c76ca7",
+    )?;
+    if let Some(x) = ct.first_mut() {
+        *x ^= 1;
+    }
+    expect(
+        dk.decapsulate(&ct)?.expose_secret(),
+        "2544b451291135cbe48f5ac478f70fb5c379e5cdc00ecb44b28b5f8df7f5a3d3",
+    )?;
     Ok(())
 }
 
