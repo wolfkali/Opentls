@@ -364,6 +364,10 @@ impl ServerConnection {
                 Ok(())
             })?;
         }
+        // connection_id (RFC 9146 §3): DTLS 1.2, if accepted.
+        if let Some(own) = self.core.answer_client_cid(e.get(typ::CONNECTION_ID))? {
+            x.push_with(typ::CONNECTION_ID, |w| w.vec(LenPrefix::U8, &own))?;
+        }
         let mut sh = Vec::new();
         ServerHello {
             legacy_version: if self.core.is_dtls() {

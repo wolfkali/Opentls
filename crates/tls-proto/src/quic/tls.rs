@@ -139,6 +139,13 @@ pub(crate) struct QuicTls {
     /// DTLS 1.2: receiving protection to enable at the peer's
     /// `ChangeCipherSpec`.
     pub(crate) dtls12_read: Option<crate::record::RecordCipher>,
+    /// DTLS: connection ID we want to receive (RFC 9146 `connection_id`
+    /// extension, decisions.md §1.35); `None`: extension not offered
+    /// (client) or not accepted (server).
+    pub(crate) cid_own: Option<Vec<u8>>,
+    /// DTLS: connection ID the peer wants to receive, once both sides
+    /// sent the extension (CIDs negotiated); `None`: not negotiated.
+    pub(crate) cid_peer: Option<Vec<u8>>,
 }
 
 impl QuicTls {

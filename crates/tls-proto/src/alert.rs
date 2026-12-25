@@ -85,6 +85,8 @@ alerts! {
     DecodeError = 50,
     /// Failure of a cryptographic check (signature, `Finished`).
     DecryptError = 51,
+    /// Too many connection IDs requested (RFC 9147 §9).
+    TooManyCidsRequested = 52,
     /// Refused version.
     ProtocolVersion = 70,
     /// Insufficient security.

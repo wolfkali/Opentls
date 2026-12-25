@@ -58,6 +58,8 @@ pub mod typ {
     pub const POST_HANDSHAKE_AUTH: u16 = 49;
     /// `key_share`.
     pub const KEY_SHARE: u16 = 51;
+    /// `connection_id` (RFC 9146 §3, DTLS only).
+    pub const CONNECTION_ID: u16 = 54;
     /// `renegotiation_info` (RFC 5746: signals only the refusal).
     pub const RENEGOTIATION_INFO: u16 = 0xff01;
 }
@@ -487,6 +489,18 @@ pub fn cookie(data: &[u8]) -> Result<&[u8], Error> {
     Ok(c)
 }
 
+/// `connection_id` (RFC 9146 §3): `opaque cid<0..2^8-1>`.
+///
+/// # Errors
+///
+/// `decode_error` for malformed content.
+pub fn connection_id(data: &[u8]) -> Result<&[u8], Error> {
+    let mut r = Reader::new(data);
+    let cid = r.bytes(LenPrefix::U8, 0, 255)?;
+    r.finish()?;
+    Ok(cid)
+}
+
 /// `record_size_limit` (at least 64, RFC 8449 §4).
 ///
 /// # Errors
@@ -624,6 +638,15 @@ mod tests {
         assert!(d.check_only(&[typ::SUPPORTED_VERSIONS]).is_err());
         let dup = [0, 8, 0, 49, 0, 0, 0, 49, 0, 0];
         assert!(Extensions::decode(&mut Reader::new(&dup)).is_err());
+    }
+
+    #[test]
+    fn connection_id_extension() {
+        assert_eq!(connection_id(&[0]).unwrap(), &[] as &[u8]);
+        assert_eq!(connection_id(&[2, 7, 8]).unwrap(), &[7, 8]);
+        assert!(connection_id(&[]).is_err());
+        assert!(connection_id(&[2, 7]).is_err());
+        assert!(connection_id(&[1, 7, 8]).is_err());
     }
 
     #[test]

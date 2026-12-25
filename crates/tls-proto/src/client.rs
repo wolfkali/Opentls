@@ -90,10 +90,10 @@ mod rfc9846_tests;
 enum Mode {
     /// QUIC, with the local transport parameters.
     Quic(Vec<u8>),
-    /// DTLS 1.3.
-    Dtls,
-    /// Hardened DTLS 1.2.
-    Dtls12,
+    /// DTLS 1.3, with the connection ID to offer (RFC 9146).
+    Dtls(Option<Vec<u8>>),
+    /// Hardened DTLS 1.2, with the connection ID to offer (RFC 9146).
+    Dtls12(Option<Vec<u8>>),
 }
 
 /// Form of a `ClientHello`.
@@ -421,6 +421,17 @@ impl ClientConnection {
         server_name: &str,
         session: Option<StoredSession>,
     ) -> Result<Self, Error> {
+        Self::new_dtls_cid(config, server_name, session, None)
+    }
+
+    /// [`Self::new_dtls`] offering the connection ID `cid` (RFC 9146
+    /// `connection_id` extension, RFC 9147 §9; decisions.md §1.35).
+    pub(crate) fn new_dtls_cid(
+        config: Arc<ClientConfig>,
+        server_name: &str,
+        session: Option<StoredSession>,
+        cid: Option<Vec<u8>>,
+    ) -> Result<Self, Error> {
         if config.versions != [ProtocolVersion::Tls13] {
             return Err(Error::InvalidConfig("DTLS 1.3 requires TLS 1.3 only"));
         }
@@ -428,7 +439,7 @@ impl ClientConnection {
             return Err(Error::InvalidConfig("ECH is not supported in DTLS"));
         }
         let sni = dtls_sni(server_name)?;
-        Self::start_mode(config, server_name, sni, session, Some(Mode::Dtls))
+        Self::start_mode(config, server_name, sni, session, Some(Mode::Dtls(cid)))
     }
 
     /// Hardened DTLS 1.2 connection (RFC 6347, decisions.md §1.18 and §1.20)
@@ -444,6 +455,17 @@ impl ClientConnection {
         server_name: &str,
         session: Option<StoredSession>,
     ) -> Result<Self, Error> {
+        Self::new_dtls12_cid(config, server_name, session, None)
+    }
+
+    /// [`Self::new_dtls12`] offering the connection ID `cid` (RFC 9146;
+    /// decisions.md §1.35).
+    pub(crate) fn new_dtls12_cid(
+        config: Arc<ClientConfig>,
+        server_name: &str,
+        session: Option<StoredSession>,
+        cid: Option<Vec<u8>>,
+    ) -> Result<Self, Error> {
         if config.versions != [ProtocolVersion::Tls12] {
             return Err(Error::InvalidConfig(
                 "DTLS 1.2 requires a TLS 1.2-only configuration (hardened profile)",
@@ -453,7 +475,7 @@ impl ClientConnection {
             return Err(Error::InvalidConfig("ECH is not supported in DTLS"));
         }
         let sni = dtls_sni(server_name)?;
-        Self::start_mode(config, server_name, sni, session, Some(Mode::Dtls12))
+        Self::start_mode(config, server_name, sni, session, Some(Mode::Dtls12(cid)))
     }
 
     /// DTLS 1.2: `HelloVerifyRequest` received (RFC 6347 §4.2.1): new
@@ -547,7 +569,7 @@ impl ClientConnection {
         // QUIC and DTLS 1.3: neither legacy_session_id nor compatibility mode
         // (RFC 9001 §8.4, RFC 9147 §5.3).
         let session_id = match &offer {
-            _ if matches!(mode, Some(Mode::Quic(_) | Mode::Dtls)) => Vec::new(),
+            _ if matches!(mode, Some(Mode::Quic(_) | Mode::Dtls(_))) => Vec::new(),
             // TLS 1.2 session resumed by identifier (RFC 5246 §7.4.1.2).
             Some(o) if o.ticket.is_empty() && !o.session_id.is_empty() => o.session_id.clone(),
             _ => random::<32>()?.to_vec(),
@@ -555,13 +577,15 @@ impl ClientConnection {
         conn.core.quic = mode.map(|m| {
             Box::new(match m {
                 Mode::Quic(p) => crate::quic::tls::QuicTls::new(p),
-                Mode::Dtls => crate::quic::tls::QuicTls {
+                Mode::Dtls(cid) => crate::quic::tls::QuicTls {
                     dtls: true,
+                    cid_own: cid,
                     ..crate::quic::tls::QuicTls::new(Vec::new())
                 },
-                Mode::Dtls12 => crate::quic::tls::QuicTls {
+                Mode::Dtls12(cid) => crate::quic::tls::QuicTls {
                     dtls: true,
                     dtls12: Some(0),
+                    cid_own: cid,
                     ..crate::quic::tls::QuicTls::new(Vec::new())
                 },
             })
@@ -946,6 +970,16 @@ impl ClientConnection {
         if let Some(c) = cookie {
             e.push_with(typ::COOKIE, |w| w.vec(LenPrefix::U16, c))?;
         }
+        // connection_id (RFC 9146 §3, RFC 9147 §9): DTLS only, if configured.
+        if let Some(cid) = self
+            .core
+            .quic
+            .as_ref()
+            .filter(|q| q.dtls)
+            .and_then(|q| q.cid_own.as_deref())
+        {
+            e.push_with(typ::CONNECTION_ID, |w| w.vec(LenPrefix::U8, cid))?;
+        }
         // 0-RTT: first ClientHello only, without ECH, a ticket that
         // allows it (0xffffffff required in QUIC, RFC 9001 §4.6.1) and ALPN
         // offered.
@@ -1190,20 +1224,20 @@ impl ClientConnection {
         if let Some(st) = w.ech.take() {
             self.ech_decide(&mut w, *st, suite, msg)?;
         }
+        let mut allowed = vec![typ::KEY_SHARE, typ::SUPPORTED_VERSIONS];
         if !w.ext_psk.is_empty()
             || w.offer
                 .as_ref()
                 .is_some_and(|o| o.suite.version() == ProtocolVersion::Tls13)
         {
-            sh.extensions.check_only(&[
-                typ::KEY_SHARE,
-                typ::SUPPORTED_VERSIONS,
-                typ::PRE_SHARED_KEY,
-            ])?;
-        } else {
-            sh.extensions
-                .check_only(&[typ::KEY_SHARE, typ::SUPPORTED_VERSIONS])?;
+            allowed.push(typ::PRE_SHARED_KEY);
         }
+        if self.core.offered_cid() {
+            allowed.push(typ::CONNECTION_ID);
+        }
+        sh.extensions.check_only(&allowed)?;
+        self.core
+            .accept_peer_cid(sh.extensions.get(typ::CONNECTION_ID))?;
         // Offered identities: the ticket (0) then the external PSKs.
         let ticket_offered = w
             .offer

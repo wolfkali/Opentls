@@ -1117,6 +1117,13 @@ impl ServerConnection {
                 Ok(())
             })?;
         }
+        // connection_id (RFC 9146 §3, RFC 9147 §9): DTLS, if accepted.
+        if let Some(own) = self
+            .core
+            .answer_client_cid(ch.extensions.get(typ::CONNECTION_ID))?
+        {
+            sh_ext.push_with(typ::CONNECTION_ID, |w| w.vec(LenPrefix::U8, &own))?;
+        }
         let mut rnd = [0u8; 32];
         crypto_core::rand::bytes(&mut rnd)?;
         let ech_inner = self.ech.as_ref().map(|e| e.inner_random);

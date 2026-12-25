@@ -230,7 +230,11 @@ impl ClientConnection {
         if own_mfl.is_some() {
             allowed.push(typ::MAX_FRAGMENT_LENGTH);
         }
+        if self.core.offered_cid() {
+            allowed.push(typ::CONNECTION_ID);
+        }
         e.check_only(&allowed)?;
+        self.core.accept_peer_cid(e.get(typ::CONNECTION_ID))?;
         if let (Some(d), Some(own)) = (e.get(typ::MAX_FRAGMENT_LENGTH), own_mfl) {
             let got = crate::config::check_echoed_max_fragment_length(
                 d,
