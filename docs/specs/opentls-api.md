@@ -268,6 +268,21 @@ a refusal per feature), unit tests of each module.
   values. An identity with a composite key (imported PKCS#8) signs with it
   when the peer offered the scheme; `ConnectionInfo::peer_signature_is_post_quantum`
   counts composite schemes as post-quantum.
+- **Merkle Tree certificates and trust anchor IDs
+  (draft-ietf-plants-merkle-tree-certs-09, draft-ietf-tls-trust-anchor-ids-08),
+  experimental and hidden** (`#[doc(hidden)] opentls::experimental::mtc`,
+  outside the frozen list of §6, no semver promise, not in `opentls-ffi`):
+  `MerkleTreeCa` (from the CA certificate; `trust_landmark_subtree` for
+  subtrees from a trusted update service; `landmark_group_id`),
+  `MerkleTreeTrust` (`with_ca`, `with_requested`) passed to
+  `ClientConfigBuilder::experimental_merkle_tree_trust`;
+  `TrustAnchorCandidate::{standalone, landmark_relative}` passed to
+  `ServerConfigBuilder::experimental_trust_anchor_candidates` (the
+  configuration's identity stays the X.509 fallback); getters
+  `experimental_server_trust_anchors`,
+  `experimental_peer_is_merkle_tree_certificate`,
+  `experimental_selected_trust_anchor`. Validation:
+  `tests/experimental_mtc.rs`.
 
 ## 4. Not exposed yet (existing in the core)
 
