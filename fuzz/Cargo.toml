@@ -345,3 +345,17 @@ path = "fuzz_targets/opentls_envelope.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "x509-mtc"
+path = "fuzz_targets/x509_mtc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "x509-chameleon"
+path = "fuzz_targets/x509_chameleon.rs"
+test = false
+doc = false
+bench = false

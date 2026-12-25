@@ -48,6 +48,13 @@ pub enum Error {
     /// Certificate Transparency log refused (unreadable or forbidden key)
     /// or log list file outside the supported syntax.
     InvalidCtLog,
+    /// Merkle Tree Certificate refused (experimental,
+    /// `draft-ietf-plants-merkle-tree-certs-09`, decisions.md §1.35).
+    Mtc(crate::experimental::mtc::MtcError),
+    /// Delta certificate descriptor or paired certificate refused
+    /// (experimental, `draft-bonnell-lamps-chameleon-certs-07`,
+    /// decisions.md §1.35).
+    DeltaCertificate(crate::experimental::chameleon::DeltaError),
 }
 
 impl From<formats_store::Error> for Error {
@@ -84,6 +91,8 @@ impl fmt::Display for Error {
             Self::InvalidSerialNumber => f.write_str("invalid serial number"),
             Self::InvalidSct => f.write_str("invalid signed certificate timestamp"),
             Self::InvalidCtLog => f.write_str("invalid Certificate Transparency log"),
+            Self::Mtc(e) => write!(f, "Merkle Tree Certificate refused: {e}"),
+            Self::DeltaCertificate(e) => write!(f, "delta certificate refused: {e}"),
         }
     }
 }

@@ -51,8 +51,8 @@ Legend: ✅ done · 🟡 partial · ❌ not done · ⛔ refused by design
 | Exported Authenticators (RFC 9261), PSK Importer (RFC 9258), DTLS Connection ID (RFC 9146), Delegated Credentials (RFC 9345) | ❌ need a new API |
 | LMS / HSS (RFC 8554, RFC 9858), XMSS / XMSS^MT (RFC 8391), SP 800-208 sets | ✅ verification only (§1.35): `crypto-core` `pqc::hbs`, SPKI and certificates (RFC 9802) in `formats-store` / `pki-x509`; no signing, stateful private keys refused; not in the C ABI (OpenSSL 4.0.4 has no LMS) nor yet in `opentls` (wave D) |
 | HQC, Classic McEliece | ❌ deferred (§1.27) |
-| FN-DSA / Falcon (FIPS 206) | 🟡 `crypto-core` only: Falcon round 3 (v1.2), byte-exact with the round-3 KATs; FIPS 206 not published, differences unverified; no X.509 / PKCS#8 / TLS / CLI / C ABI (OIDs TBD) |
-| Merkle Tree Certificates, chameleon certificates | ❌ still drafts |
+| FN-DSA / Falcon (FIPS 206) | 🟡 `crypto-core` only: Falcon round 3 (v1.2), byte-exact with the round-3 KATs; FIPS 206 not published, differences unverified; no X.509 / PKCS#8 / TLS / CLI / C ABI: OIDs still TBD (`draft-ietf-lamps-fn-dsa-certificates-00`, the latest revision, checked 2026-12-25; no NIST CSOR assignment found), none invented |
+| Merkle Tree Certificates, chameleon certificates | 🟡 experimental (§1.35, `pki_x509::experimental`, hidden, no semver promise): MTC per `draft-ietf-plants-merkle-tree-certs-09` (subtrees, inclusion / consistency proofs, issuance log, cosignatures, landmarks, certificate issuance and relying-party verification; all Appendix C vectors pass); chameleon per `draft-bonnell-lamps-chameleon-certs-07` (DCD parsing, delta rebuild byte-exact with the Appendix B examples, base issuance, verification; CSR attributes not done); no TLS integration, not in `opentls` / C ABI (wave D) |
 
 ## 4. Target applications
 
