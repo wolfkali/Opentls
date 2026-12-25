@@ -253,8 +253,8 @@ fn composite_identities_sign_verify_and_chain() {
         store.add(&cert).unwrap();
         let chain = CertificateChain::new(vec![cert.clone()]).unwrap();
         chain.verify(&store, &Purpose::Any, Some(at())).unwrap();
-        // (TLS identities with composite keys belong to the TLS block:
-        // experimental code points, decisions.md §1.35.)
+        // (TLS identities with composite keys: experimental code points,
+        // decisions.md §1.35, `tests/composite_identities.rs`.)
     }
     // The fifteen variants take the fifteen codes 0x0117 to 0x0125.
     codes.sort_unstable();
