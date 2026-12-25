@@ -154,7 +154,8 @@ impl ConnectionInfo {
     }
 
     /// Did the peer sign the handshake with a post-quantum scheme (ML-DSA,
-    /// SLH-DSA)? False when it did not sign (resumption, or a client that
+    /// SLH-DSA, or an experimental composite ML-DSA scheme, whose ML-DSA
+    /// half is post-quantum)? False when it did not sign (resumption, or a client that
     /// was not asked for a certificate).
     #[must_use]
     pub const fn peer_signature_is_post_quantum(&self) -> bool {
@@ -172,6 +173,7 @@ pub(crate) const fn post_quantum_signature(s: Option<SignatureScheme>) -> bool {
                 | SignatureScheme::MlDsa65
                 | SignatureScheme::MlDsa87
                 | SignatureScheme::SlhDsa(_)
+                | SignatureScheme::CompositeMlDsa(_)
         )
     )
 }
@@ -291,6 +293,11 @@ mod tests {
         assert!(post_quantum_signature(Some(SignatureScheme::SlhDsa(
             crypto_core::pqc::SlhDsaParams::Sha2_128s
         ))));
+        assert!(post_quantum_signature(Some(
+            SignatureScheme::CompositeMlDsa(
+                crypto_core::pqc::CompositeMlDsaParams::MlDsa65EcdsaP256
+            )
+        )));
         assert!(!post_quantum_signature(Some(
             SignatureScheme::EcdsaP256Sha256
         )));

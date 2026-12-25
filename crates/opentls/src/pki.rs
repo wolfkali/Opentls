@@ -739,6 +739,15 @@ impl Identity {
         &self.key
     }
 
+    /// The same identity with the TLS stack's chain and key replaced by
+    /// `certified` (same end-entity key: delegated credentials, SCTs).
+    pub(crate) fn with_certified(&self, certified: CertifiedKey) -> Self {
+        Self {
+            certified: Arc::new(certified),
+            key: self.key.clone(),
+        }
+    }
+
     /// The certificate chain, end entity first.
     #[must_use]
     pub fn certificates(&self) -> Vec<Certificate> {
@@ -818,7 +827,7 @@ fn signing_parts(key: PrivateKey) -> Result<(KeyPair, Arc<LocalSigningKey>)> {
 }
 
 /// Copy of `key` through its PKCS#8 encoding (protected memory).
-fn duplicate(key: &PrivateKey) -> Result<PrivateKey> {
+pub(crate) fn duplicate(key: &PrivateKey) -> Result<PrivateKey> {
     let der = key.to_der().facade()?;
     PrivateKey::from_der(der.expose_secret()).facade()
 }
