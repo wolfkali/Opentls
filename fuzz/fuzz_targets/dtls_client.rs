@@ -41,6 +41,8 @@ fuzz_target!(|data: &[u8]| {
         } else {
             DtlsVersion::Dtls13
         },
+        // Connection ID (RFC 9146 / RFC 9147 §9) on bit 2.
+        connection_id: (sel & 4 == 4).then(|| vec![0x5a; 4]),
         ..DtlsConfig::default()
     };
     let mut now = Instant::now();

@@ -202,6 +202,59 @@ impl Core {
         self.quic.as_ref().is_some_and(|q| q.dtls12.is_some())
     }
 
+    /// DTLS: did we offer (client) or are we ready to accept (server) the
+    /// `connection_id` extension (RFC 9146 §3)?
+    pub(crate) fn offered_cid(&self) -> bool {
+        self.quic
+            .as_ref()
+            .is_some_and(|q| q.dtls && q.cid_own.is_some())
+    }
+
+    /// DTLS: the peer's `connection_id` extension `data` (if present);
+    /// CIDs are negotiated when we offered ours. Client: only called after
+    /// `check_only` has refused an extension we did not offer.
+    ///
+    /// # Errors
+    ///
+    /// `decode_error` for a malformed extension.
+    pub(crate) fn accept_peer_cid(&mut self, data: Option<&[u8]>) -> Result<(), Error> {
+        let Some(d) = data else {
+            return Ok(());
+        };
+        let cid = crate::handshake::ext::connection_id(d)?;
+        if let Some(q) = self.quic.as_mut().filter(|q| q.dtls && q.cid_own.is_some()) {
+            q.cid_peer = Some(cid.to_vec());
+        }
+        Ok(())
+    }
+
+    /// DTLS server: the client's `connection_id` extension `data`, if
+    /// present and if we accept CIDs; returns our own CID to echo in the
+    /// `ServerHello` (RFC 9146 §3), `None` if the extension is not answered.
+    ///
+    /// # Errors
+    ///
+    /// `decode_error` for a malformed extension.
+    pub(crate) fn answer_client_cid(
+        &mut self,
+        data: Option<&[u8]>,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let Some(d) = data else {
+            return Ok(None);
+        };
+        let cid = crate::handshake::ext::connection_id(d)?;
+        match self.quic.as_mut().filter(|q| q.dtls) {
+            Some(q) => match q.cid_own.clone() {
+                Some(own) => {
+                    q.cid_peer = Some(cid.to_vec());
+                    Ok(Some(own))
+                }
+                None => Ok(None),
+            },
+            None => Ok(None),
+        }
+    }
+
     /// DTLS 1.2: transcript numbering.
     pub(crate) fn dtls12_seq(&self) -> Option<crate::tls12::DtlsSeq> {
         self.quic

@@ -66,6 +66,9 @@ pub struct RecordCipher {
 /// Size of the explicit part of the AES-GCM nonce in TLS 1.2.
 const EXPLICIT_NONCE_LEN: usize = 8;
 
+/// `tls12_cid` content type (RFC 9146 §4).
+pub(crate) const TLS12_CID: u8 = 25;
+
 impl core::fmt::Debug for RecordCipher {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
@@ -425,11 +428,68 @@ impl RecordCipher {
         typ: u8,
         payload: &[u8],
     ) -> Result<Vec<u8>, Error> {
+        let aad = Self::dtls12_aad(seq, typ, payload.len())?;
+        self.seal_dtls12_aad(seq, &aad, payload)
+    }
+
+    /// DTLS 1.2 associated data of a record carrying the connection ID
+    /// `cid` (RFC 9146 §5.3): `seq_num_placeholder` (8 × 0xff) ‖
+    /// `tls12_cid` ‖ `cid_length` ‖ `tls12_cid` ‖ version ‖ epoch ‖
+    /// sequence number ‖ `cid` ‖ length of the `DTLSInnerPlaintext`.
+    pub(crate) fn dtls12_cid_aad(seq: u64, cid: &[u8], len: usize) -> Result<Vec<u8>, Error> {
+        let cid_len = u8::try_from(cid.len()).map_err(|_| Error::internal("CID length"))?;
+        let len = u16::try_from(len)
+            .ok()
+            .filter(|&l| usize::from(l) <= MAX_PLAINTEXT_LEN)
+            .ok_or(Error::internal("DTLSInnerPlaintext length"))?;
+        let mut aad = Vec::with_capacity(23 + cid.len());
+        aad.extend_from_slice(&[0xff; 8]);
+        aad.extend_from_slice(&[TLS12_CID, cid_len, TLS12_CID]);
+        aad.extend_from_slice(&0xfefd_u16.to_be_bytes());
+        aad.extend_from_slice(&seq.to_be_bytes());
+        aad.extend_from_slice(cid);
+        aad.extend_from_slice(&len.to_be_bytes());
+        Ok(aad)
+    }
+
+    /// DTLS 1.2 with a connection ID (RFC 9146 §4, §5.3): protects the
+    /// serialised `DTLSInnerPlaintext` `inner` under the number `seq`
+    /// (epoch ‖ number); returns the record body.
+    ///
+    /// # Errors
+    ///
+    /// Content too long, exhausted key, TLS 1.3 protection.
+    pub(crate) fn seal_dtls12_cid(
+        &mut self,
+        seq: u64,
+        cid: &[u8],
+        inner: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        let aad = Self::dtls12_cid_aad(seq, cid, inner.len())?;
+        self.seal_dtls12_aad(seq, &aad, inner)
+    }
+
+    /// DTLS 1.2 with a connection ID: verifies and decrypts `body`;
+    /// returns the `DTLSInnerPlaintext` (RFC 9146 §5.3).
+    ///
+    /// # Errors
+    ///
+    /// `bad_record_mac` if the record does not authenticate.
+    pub(crate) fn open_dtls12_cid(
+        &mut self,
+        seq: u64,
+        cid: &[u8],
+        body: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        self.open_dtls12_aad(seq, body, |n| Self::dtls12_cid_aad(seq, cid, n))
+    }
+
+    /// DTLS 1.2 sealing with the associated data `aad`.
+    fn seal_dtls12_aad(&mut self, seq: u64, aad: &[u8], payload: &[u8]) -> Result<Vec<u8>, Error> {
         if !self.tls12 || payload.len() > MAX_PLAINTEXT_LEN {
             return Err(Error::internal("protection DTLS 1.2"));
         }
         let nonce = self.dtls12_nonce(seq)?;
-        let aad = Self::dtls12_aad(seq, typ, payload.len())?;
         let mut out = Vec::with_capacity(EXPLICIT_NONCE_LEN + payload.len() + TAG_LEN);
         let explicit = if self.explicit_nonce() {
             out.extend_from_slice(&seq.to_be_bytes());
@@ -440,7 +500,7 @@ impl RecordCipher {
         out.extend_from_slice(payload);
         let tag = self.seal_in_place(
             &nonce,
-            &aad,
+            aad,
             out.get_mut(explicit..).ok_or(Error::internal("tampon"))?,
         )?;
         out.extend_from_slice(&tag);
@@ -455,6 +515,19 @@ impl RecordCipher {
     ///
     /// `bad_record_mac` if the record does not authenticate.
     pub(crate) fn open_dtls12(&mut self, seq: u64, typ: u8, body: &[u8]) -> Result<Vec<u8>, Error> {
+        self.open_dtls12_aad(seq, body, |n| {
+            Self::dtls12_aad(seq, typ, n).map(|a| a.to_vec())
+        })
+    }
+
+    /// DTLS 1.2 opening; `aad` builds the associated data from the
+    /// plaintext length.
+    fn open_dtls12_aad(
+        &mut self,
+        seq: u64,
+        body: &[u8],
+        aad: impl FnOnce(usize) -> Result<Vec<u8>, Error>,
+    ) -> Result<Vec<u8>, Error> {
         let explicit = if self.explicit_nonce() {
             EXPLICIT_NONCE_LEN
         } else {
@@ -476,7 +549,7 @@ impl RecordCipher {
                 .ok_or(Error::internal("nonce"))?
                 .copy_from_slice(body.get(..explicit).unwrap_or_default());
         }
-        let aad = Self::dtls12_aad(seq, typ, ct_len)?;
+        let aad = aad(ct_len)?;
         let mut ct = body
             .get(explicit..explicit + ct_len)
             .unwrap_or_default()
@@ -690,6 +763,45 @@ mod tests {
             .is_err()
         );
         assert!(out.is_empty());
+    }
+
+    /// RFC 9146 §5.3: associated data of a `tls12_cid` record, byte by
+    /// byte, and an AES-GCM record recomputed independently with it.
+    #[test]
+    fn dtls12_cid_additional_data() {
+        let seq = (1u64 << 48) | 5;
+        let cid = [0xaa, 0xbb];
+        let aad = RecordCipher::dtls12_cid_aad(seq, &cid, 10).unwrap();
+        let mut want = vec![0xff; 8];
+        want.extend_from_slice(&[
+            25, 2, 25, 0xfe, 0xfd, 0, 1, 0, 0, 0, 0, 0, 5, 0xaa, 0xbb, 0, 10,
+        ]);
+        assert_eq!(aad, want);
+
+        let key = [0x11; 16];
+        let salt = [0x22; 4];
+        let mut w = RecordCipher::tls12(AeadAlgorithm::Aes128Gcm, &key, &salt).unwrap();
+        let mut r = RecordCipher::tls12(AeadAlgorithm::Aes128Gcm, &key, &salt).unwrap();
+        // DTLSInnerPlaintext: content ‖ real type (application data).
+        let inner = b"datagram\x17";
+        let body = w.seal_dtls12_cid(seq, &cid, inner).unwrap();
+        // Independent computation: nonce salt ‖ epoch ‖ number, explicit part
+        // on the wire, the RFC 9146 associated data.
+        let gcm = crypto_core::aead::AesGcm::new(crypto_core::cipher::Aes::new(&key).unwrap());
+        let mut nonce = [0u8; 12];
+        nonce[..4].copy_from_slice(&salt);
+        nonce[4..].copy_from_slice(&seq.to_be_bytes());
+        let aad = RecordCipher::dtls12_cid_aad(seq, &cid, inner.len()).unwrap();
+        let mut ct = inner.to_vec();
+        let tag = gcm.seal_in_place(&nonce, &aad, &mut ct).unwrap();
+        let mut expect = seq.to_be_bytes().to_vec();
+        expect.extend_from_slice(&ct);
+        expect.extend_from_slice(&tag);
+        assert_eq!(body, expect);
+        // Another CID, or the ordinary associated data: refused.
+        assert!(r.open_dtls12_cid(seq, &[0xaa, 0xbc], &body).is_err());
+        assert!(r.open_dtls12(seq, 23, &body).is_err());
+        assert_eq!(r.open_dtls12_cid(seq, &cid, &body).unwrap(), inner);
     }
 
     #[test]

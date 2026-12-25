@@ -58,8 +58,29 @@
 //!   ([`DtlsConnection::send`], [`DtlsConnection::recv_datagram`]), no
 //!   reliability (UDP).
 //!
+//! - Connection IDs (RFC 9146 for DTLS 1.2, RFC 9147 §9 for DTLS 1.3;
+//!   decisions.md §1.35), opt-in through [`DtlsConfig::connection_id`]:
+//!   `connection_id` extension (54) in the `ClientHello` and the
+//!   `ServerHello`; each side announces the CID it wants to *receive*
+//!   (empty: "send me none, I can send yours"). Once negotiated, every
+//!   protected record sent to a peer that asked for a non-empty CID
+//!   carries it: DTLS 1.2 `tls12_cid` (25) records with the CID after
+//!   the sequence number, `DTLSInnerPlaintext` (real type inside) and
+//!   the RFC 9146 §5.3 associated data (`seq_num_placeholder`…);
+//!   DTLS 1.3 unified header with the C bit, CID covered by the
+//!   associated data. A record whose CID presence does not match the
+//!   negotiation, or whose CID is not one of ours, is ignored. DTLS 1.3
+//!   post-handshake `NewConnectionId` (`cid_immediate` / `cid_spare`)
+//!   and `RequestConnectionId`, acknowledged like `KeyUpdate`, with
+//!   bounded CID lists. [`datagram_connection_id`] lets a server route
+//!   datagrams by CID instead of by address; the connection itself never
+//!   looks at addresses, so a peer address change does not break it
+//!   ([`DtlsConnection::last_datagram_is_newest`]: RFC 9146 §6 "newer"
+//!   condition for updating the address the application sends to).
+//!
 //! Validation: `tests/dtls.rs` (handshake, losses, reordering,
-//! *cookie*, resumption, replay, tampered records).
+//! *cookie*, resumption, replay, tampered records) and
+//! `tests/dtls_cid.rs` (connection IDs).
 
 use crate::Error;
 use crate::alert::{Alert, AlertDescription};
@@ -190,6 +211,34 @@ pub fn client_hello_start(datagram: &[u8]) -> Option<(u16, [u8; 32])> {
     Some((message_seq, random))
 }
 
+/// Connection ID carried by the first record of `datagram`, for a
+/// receiver whose own CIDs are `cid_len` bytes long (RFC 9146 §3: the
+/// length is not on the wire, the receiver chooses it): DTLS 1.2
+/// `tls12_cid` record (content type 25, CID after the 48-bit sequence
+/// number) or DTLS 1.3 unified header with the C bit (CID right after
+/// the first byte). `None` for a record without CID (plaintext
+/// `ClientHello`, ordinary record), a truncated datagram or `cid_len`
+/// zero. Lets a server route datagrams to their connection by CID instead
+/// of by address, so that a peer whose address changes (NAT rebinding)
+/// keeps its connection.
+#[must_use]
+pub fn datagram_connection_id(datagram: &[u8], cid_len: usize) -> Option<&[u8]> {
+    if cid_len == 0 {
+        return None;
+    }
+    let first = *datagram.first()?;
+    let start: usize = if first == CT_TLS12_CID {
+        // type, version, epoch, 48-bit number, then the CID.
+        11
+    } else if first & 0xf0 == 0x30 {
+        // Unified header 001C…, C set.
+        1
+    } else {
+        return None;
+    };
+    datagram.get(start..start.checked_add(cid_len)?)
+}
+
 /// Version DTLS 1.2 (champ `legacy_record_version`).
 pub const DTLS12_WIRE: u16 = 0xfefd;
 
@@ -206,6 +255,22 @@ const HELLO_VERIFY_REQUEST: u8 = 3;
 const MAX_HELLO_VERIFY: u8 = 3;
 /// Alert content type.
 const CT_ALERT: u8 = 21;
+/// `tls12_cid` content type (RFC 9146 §4).
+const CT_TLS12_CID: u8 = 25;
+/// `request_connection_id` handshake message (RFC 9147 §9).
+const REQUEST_CONNECTION_ID: u8 = 9;
+/// `new_connection_id` handshake message (RFC 9147 §9).
+const NEW_CONNECTION_ID: u8 = 10;
+/// Own CIDs accepted on receipt (the configured one and those announced
+/// by `NewConnectionId`); the oldest is forgotten beyond.
+const MAX_OWN_CIDS: usize = 16;
+/// Spare CIDs of the peer kept (RFC 9147 §9: extra ones may be dropped).
+const MAX_SPARE_CIDS: usize = 8;
+/// CIDs in one `NewConnectionId` we send.
+const MAX_NEW_CIDS: usize = 8;
+/// `RequestConnectionId` messages accepted per connection; beyond,
+/// `too_many_cids_requested` (RFC 9147 §9).
+const MAX_CID_REQUESTS: u32 = 16;
 /// Handshake content type.
 const CT_HANDSHAKE: u8 = 22;
 /// Application data content type.
@@ -274,6 +339,23 @@ pub struct DtlsConfig {
     /// the connection (the `HelloVerifyRequest` and the next
     /// `ClientHello` must reach the same object).
     pub cookie_key: Option<Arc<DtlsCookieKey>>,
+    /// Connection ID this endpoint wants to *receive* (RFC 9146, RFC 9147
+    /// §9; decisions.md §1.35), 0 to 255 bytes; `None` (default): the
+    /// `connection_id` extension is neither offered nor accepted. An
+    /// empty CID means "I do not need one, but I can send yours". Every
+    /// CID later announced with [`DtlsConnection::send_new_connection_ids`]
+    /// must have the same length, so that the receiver (and
+    /// [`datagram_connection_id`]) can find it in a record.
+    pub connection_id: Option<Vec<u8>>,
+}
+
+/// Usage of the CIDs of a `NewConnectionId` message (RFC 9147 §9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CidUsage {
+    /// One of the new CIDs must be used at once (the first one).
+    Immediate,
+    /// Spare CIDs, to use later (for example on a new path).
+    Spare,
 }
 
 /// Server-wide DTLS 1.2 *cookie* key (HMAC-SHA-256), wiped on release,
@@ -312,6 +394,7 @@ impl Default for DtlsConfig {
             handshake_timeout: Duration::from_secs(60),
             cookie: true,
             cookie_key: None,
+            connection_id: None,
         }
     }
 }
@@ -642,6 +725,36 @@ pub struct DtlsConnection {
     ku_reply: bool,
     /// Integrity limit of a receive key reached (RFC 9147 §4.5.3).
     integrity_exceeded: bool,
+    /// Connection ID state (RFC 9146, RFC 9147 §9).
+    cid: CidState,
+    /// Newest protected record authenticated so far `(epoch, number)`.
+    rx_newest: Option<(u16, u64)>,
+    /// The last datagram passed to `recv` carried a protected record newer
+    /// than every earlier one (RFC 9146 §6).
+    last_newest: bool,
+}
+
+/// Connection ID state (RFC 9146, RFC 9147 §9).
+#[derive(Debug, Default)]
+struct CidState {
+    /// CIDs negotiated (both `connection_id` extensions exchanged).
+    negotiated: bool,
+    /// Own CIDs accepted in received records (all of the configured
+    /// length; empty list: records carry no CID).
+    rx: Vec<Vec<u8>>,
+    /// CID put in the records we send (empty: none).
+    tx: Vec<u8>,
+    /// Spare CIDs announced by the peer, in order.
+    spare: VecDeque<Vec<u8>>,
+    /// CIDs requested by the peer and not yet served.
+    requested: Option<u8>,
+    /// `RequestConnectionId` messages received.
+    requests_received: u32,
+    /// Our `RequestConnectionId` awaits a `NewConnectionId`.
+    request_outstanding: bool,
+    /// Own CID of the last authenticated record (never forgotten: the
+    /// peer is using it).
+    last_rx: Option<Vec<u8>>,
 }
 
 /// Current application traffic secrets in both directions.
@@ -721,6 +834,54 @@ impl DtlsConnection {
             ku_in_flight: false,
             ku_reply: false,
             integrity_exceeded: false,
+            cid: CidState::default(),
+            rx_newest: None,
+            last_newest: false,
+        }
+    }
+
+    /// Length of the CIDs expected in received protected records
+    /// (0: none).
+    fn rx_cid_len(&self) -> usize {
+        self.cid.rx.first().map_or(0, Vec::len)
+    }
+
+    /// Server: hands the configured CID to the TLS side (answer to the
+    /// client's `connection_id` extension).
+    fn offer_cid(&mut self) {
+        let cid = self.config.connection_id.clone();
+        if let Some(q) = tls!(&mut self.tls, t => t.core.quic.as_deref_mut()) {
+            q.cid_own = cid;
+        }
+    }
+
+    /// Picks up the CIDs negotiated by the handshake, once.
+    fn sync_cid(&mut self) {
+        if self.cid.negotiated {
+            return;
+        }
+        let peer = tls!(&self.tls, t => t.core.quic.as_ref().and_then(|q| q.cid_peer.clone()));
+        if let Some(peer) = peer {
+            self.cid.negotiated = true;
+            self.cid.tx = peer;
+            self.cid.rx = self
+                .config
+                .connection_id
+                .clone()
+                .filter(|c| !c.is_empty())
+                .into_iter()
+                .collect();
+        }
+    }
+
+    /// Size added to a payload by the protection of one record at the
+    /// application epoch.
+    fn record_overhead(&self) -> usize {
+        let cid = self.cid.tx.len();
+        if self.v12 {
+            PLAIN_HEADER + 8 + TAG + if cid > 0 { cid + 1 } else { 0 }
+        } else {
+            UNIFIED_HEADER + cid + 1 + TAG
         }
     }
 
@@ -744,10 +905,11 @@ impl DtlsConnection {
     ) -> Result<Self, Error> {
         check_mtu(&dtls)?;
         let v12 = dtls.version == DtlsVersion::Dtls12;
+        let cid = dtls.connection_id.clone();
         let tls = if v12 {
-            ClientConnection::new_dtls12(config, server_name, session)?
+            ClientConnection::new_dtls12_cid(config, server_name, session, cid)?
         } else {
-            ClientConnection::new_dtls(config, server_name, session)?
+            ClientConnection::new_dtls_cid(config, server_name, session, cid)?
         };
         let mut c = Self::common(Tls::Client(Box::new(tls)), dtls, now);
         c.v12 = v12;
@@ -774,6 +936,7 @@ impl DtlsConnection {
             let mut c = Self::common(Tls::Server(Box::new(tls)), dtls, now);
             c.v12 = true;
             c.server12 = Some(config);
+            c.offer_cid();
             match c.config.cookie_key.as_deref() {
                 Some(k) => c.cookie_key = k.0.duplicate(),
                 None => crypto_core::rand::bytes(c.cookie_key.expose_secret_mut())?,
@@ -781,7 +944,9 @@ impl DtlsConnection {
             return Ok(c);
         }
         let tls = ServerConnection::new_dtls(config, dtls.cookie)?;
-        Ok(Self::common(Tls::Server(Box::new(tls)), dtls, now))
+        let mut c = Self::common(Tls::Server(Box::new(tls)), dtls, now);
+        c.offer_cid();
+        Ok(c)
     }
 
     /// DTLS 1.2 server: binds the *cookie* to `context` (the peer's
@@ -1000,7 +1165,7 @@ impl DtlsConnection {
         if self.state != DtlsState::Established {
             return Err(Error::InvalidConfig("DTLS: connection not established"));
         }
-        if data.len() + UNIFIED_HEADER + 1 + TAG > self.config.mtu {
+        if data.len() + self.record_overhead() > self.config.mtu {
             return Err(Error::InvalidConfig("DTLS: data too large for the MTU"));
         }
         let mut out = Vec::new();
@@ -1023,11 +1188,32 @@ impl DtlsConnection {
     /// Can a `KeyUpdate` be sent (DTLS 1.3 established, no message
     /// awaiting an ACK)?
     fn key_update_possible(&self) -> bool {
-        !self.v12
-            && self.state == DtlsState::Established
+        self.post_handshake_possible()
             && !self.ku_in_flight
-            && self.flight.iter().all(|m| m.acked)
             && self.app_secrets.as_ref().is_some_and(|a| a.tx.is_some())
+    }
+
+    /// Can a post-handshake message (`KeyUpdate`, `NewConnectionId`,
+    /// `RequestConnectionId`) be sent: DTLS 1.3 established, previous
+    /// message acknowledged (one in flight at most, RFC 9147 §5.8.4)?
+    fn post_handshake_possible(&self) -> bool {
+        !self.v12 && self.state == DtlsState::Established && self.flight.iter().all(|m| m.acked)
+    }
+
+    /// Queues the post-handshake message `msg` (TLS header included) as
+    /// a one-message flight, sent at the current epoch.
+    fn send_post_handshake(&mut self, msg: Vec<u8>) {
+        self.clear_flight();
+        self.flight.push(OutMessage {
+            epoch: self.tx_epoch,
+            seq: self.next_send_seq,
+            msg,
+            records: Vec::new(),
+            acked: false,
+            ccs: false,
+        });
+        self.next_send_seq = self.next_send_seq.wrapping_add(1);
+        self.flight_pending = true;
     }
 
     /// Sends a `KeyUpdate` (RFC 9147 §8); `request_peer` asks the peer
@@ -1048,17 +1234,7 @@ impl DtlsConnection {
         if self.tx_epoch >= u16::MAX - 1 {
             return Err(Error::InvalidConfig("KeyUpdate: epochs exhausted"));
         }
-        self.clear_flight();
-        self.flight.push(OutMessage {
-            epoch: self.tx_epoch,
-            seq: self.next_send_seq,
-            msg: vec![KEY_UPDATE, 0, 0, 1, u8::from(request_peer)],
-            records: Vec::new(),
-            acked: false,
-            ccs: false,
-        });
-        self.next_send_seq = self.next_send_seq.wrapping_add(1);
-        self.flight_pending = true;
+        self.send_post_handshake(vec![KEY_UPDATE, 0, 0, 1, u8::from(request_peer)]);
         self.ku_in_flight = true;
         Ok(())
     }
@@ -1124,6 +1300,226 @@ impl DtlsConnection {
         Ok(())
     }
 
+    // ----- Connection IDs (RFC 9146, RFC 9147 §9) -----
+
+    /// Were connection IDs negotiated (both sides sent the
+    /// `connection_id` extension)?
+    #[must_use]
+    pub const fn connection_id_negotiated(&self) -> bool {
+        self.cid.negotiated
+    }
+
+    /// CID put in the records we send (the one the peer asked for, or
+    /// the last one it announced); `None` if CIDs were not negotiated,
+    /// empty if the peer wants none.
+    #[must_use]
+    pub fn peer_connection_id(&self) -> Option<&[u8]> {
+        self.cid.negotiated.then_some(self.cid.tx.as_slice())
+    }
+
+    /// Own CIDs accepted in received records (the configured one, then
+    /// those announced by [`Self::send_new_connection_ids`], at most 16:
+    /// the oldest are forgotten, except the one of the last authenticated
+    /// record);
+    /// empty if CIDs were not negotiated or ours is empty. The
+    /// application registers them in its routing table
+    /// ([`datagram_connection_id`]).
+    #[must_use]
+    pub fn local_connection_ids(&self) -> &[Vec<u8>] {
+        &self.cid.rx
+    }
+
+    /// Spare CIDs announced by the peer and not used yet.
+    #[must_use]
+    pub fn spare_peer_connection_ids(&self) -> usize {
+        self.cid.spare.len()
+    }
+
+    /// Switches the CID we send to the next spare one announced by the
+    /// peer (RFC 9147 §9: a new CID for a new path, so that the paths
+    /// cannot be linked); `false` if there is none left.
+    pub fn use_spare_connection_id(&mut self) -> bool {
+        match self.cid.spare.pop_front() {
+            Some(c) => {
+                self.cid.tx = c;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Number of CIDs requested by the peer (`RequestConnectionId`) and
+    /// not yet served; reading it clears the request. Answer with
+    /// [`Self::send_new_connection_ids`] ([`CidUsage::Spare`]).
+    pub fn take_connection_id_request(&mut self) -> Option<u8> {
+        self.cid.requested.take()
+    }
+
+    /// DTLS 1.3: announces new CIDs to receive (`NewConnectionId`, RFC
+    /// 9147 §9), each as long as the configured one; they are accepted
+    /// on receipt at once (the oldest own CIDs are forgotten beyond 16).
+    /// With [`CidUsage::Immediate`], the peer switches to the first one.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`]: DTLS 1.2 (no CID update in RFC 9146),
+    /// CIDs not negotiated or ours empty, no CID or more than 8, CID of
+    /// another length, previous post-handshake message not acknowledged.
+    pub fn send_new_connection_ids(
+        &mut self,
+        cids: &[&[u8]],
+        usage: CidUsage,
+    ) -> Result<(), Error> {
+        let len = self.rx_cid_len();
+        if !self.cid.negotiated || len == 0 {
+            return Err(Error::InvalidConfig(
+                "NewConnectionId: no non-empty CID negotiated for receiving",
+            ));
+        }
+        if cids.is_empty() || cids.len() > MAX_NEW_CIDS || cids.iter().any(|c| c.len() != len) {
+            return Err(Error::InvalidConfig(
+                "NewConnectionId: 1 to 8 CIDs of the configured length",
+            ));
+        }
+        if !self.post_handshake_possible() {
+            return Err(Error::InvalidConfig(
+                "NewConnectionId: DTLS 1.3 established with no message awaiting an ACK",
+            ));
+        }
+        let mut body = Vec::new();
+        crate::codec::Writer::new(&mut body).nested(crate::codec::LenPrefix::U16, |w| {
+            for c in cids {
+                w.vec(crate::codec::LenPrefix::U8, c)?;
+            }
+            Ok(())
+        })?;
+        body.push(match usage {
+            CidUsage::Immediate => 0,
+            CidUsage::Spare => 1,
+        });
+        let n = u32::try_from(body.len()).map_err(|_| Error::internal("NewConnectionId"))?;
+        let mut msg = vec![NEW_CONNECTION_ID];
+        msg.extend_from_slice(n.to_be_bytes().get(1..).unwrap_or_default());
+        msg.extend_from_slice(&body);
+        for c in cids {
+            if !self.cid.rx.iter().any(|o| o.as_slice() == *c) {
+                self.cid.rx.push(c.to_vec());
+            }
+        }
+        // Oldest forgotten first, except the one the peer is using.
+        while self.cid.rx.len() > MAX_OWN_CIDS {
+            let Some(i) = self
+                .cid
+                .rx
+                .iter()
+                .position(|c| self.cid.last_rx.as_ref() != Some(c))
+            else {
+                break;
+            };
+            self.cid.rx.remove(i);
+        }
+        self.send_post_handshake(msg);
+        Ok(())
+    }
+
+    /// DTLS 1.3: asks the peer for `num` spare CIDs (`RequestConnectionId`,
+    /// RFC 9147 §9).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`]: DTLS 1.2, CIDs not negotiated or the CID
+    /// we send empty, previous request not answered by a
+    /// `NewConnectionId`, previous post-handshake message not
+    /// acknowledged.
+    pub fn request_connection_ids(&mut self, num: u8) -> Result<(), Error> {
+        if !self.cid.negotiated || self.cid.tx.is_empty() || self.cid.request_outstanding {
+            return Err(Error::InvalidConfig(
+                "RequestConnectionId: no non-empty CID sent, or a request is pending",
+            ));
+        }
+        if !self.post_handshake_possible() {
+            return Err(Error::InvalidConfig(
+                "RequestConnectionId: DTLS 1.3 established with no message awaiting an ACK",
+            ));
+        }
+        self.send_post_handshake(vec![REQUEST_CONNECTION_ID, 0, 0, 1, num]);
+        self.cid.request_outstanding = true;
+        Ok(())
+    }
+
+    /// Did the last datagram passed to [`Self::recv`] carry an
+    /// authenticated protected record newer (epoch, then number) than every
+    /// one received before? RFC 9146 §6: only such a datagram may make the
+    /// application move the peer's address to its source address (after
+    /// checking that the new address answers); reordered or replayed
+    /// datagrams never qualify.
+    #[must_use]
+    pub const fn last_datagram_is_newest(&self) -> bool {
+        self.last_newest
+    }
+
+    /// `NewConnectionId` received (RFC 9147 §9).
+    fn new_connection_id_received(&mut self, epoch: u16, body: &[u8]) -> Result<(), Error> {
+        // Only a peer that receives a non-empty CID (ours to send) may
+        // announce new ones.
+        if self.state != DtlsState::Established
+            || epoch < 3
+            || !self.cid.negotiated
+            || self.cid.tx.is_empty()
+        {
+            return Err(Error::unexpected("unexpected NewConnectionId"));
+        }
+        let mut r = crate::codec::Reader::new(body);
+        let mut list = r.sub(crate::codec::LenPrefix::U16, 0, 0xffff)?;
+        let usage = r.u8()?;
+        r.finish()?;
+        let mut cids = Vec::new();
+        while !list.is_empty() {
+            let c = list.bytes(crate::codec::LenPrefix::U8, 1, 255)?;
+            if cids.len() < MAX_SPARE_CIDS + 1 {
+                cids.push(c.to_vec());
+            }
+        }
+        match usage {
+            0 => {
+                let mut it = cids.into_iter();
+                self.cid.tx = it
+                    .next()
+                    .ok_or(Error::illegal("NewConnectionId: cid_immediate without CID"))?;
+                self.cid.spare.extend(it);
+            }
+            1 => self.cid.spare.extend(cids),
+            _ => return Err(Error::illegal("NewConnectionId: unknown usage")),
+        }
+        self.cid.spare.truncate(MAX_SPARE_CIDS);
+        self.cid.request_outstanding = false;
+        Ok(())
+    }
+
+    /// `RequestConnectionId` received (RFC 9147 §9).
+    fn request_connection_id_received(&mut self, epoch: u16, body: &[u8]) -> Result<(), Error> {
+        // The peer must be sending us a non-empty CID.
+        if self.state != DtlsState::Established
+            || epoch < 3
+            || !self.cid.negotiated
+            || self.cid.rx.is_empty()
+        {
+            return Err(Error::unexpected("unexpected RequestConnectionId"));
+        }
+        let [num] = body else {
+            return Err(Error::decode("RequestConnectionId: length"));
+        };
+        self.cid.requests_received += 1;
+        if self.cid.requests_received > MAX_CID_REQUESTS {
+            return Err(Error::protocol(
+                AlertDescription::TooManyCidsRequested,
+                "too many RequestConnectionId messages",
+            ));
+        }
+        self.cid.requested = Some(*num);
+        Ok(())
+    }
+
     /// Next received application datagram.
     pub fn recv_datagram(&mut self) -> Option<Vec<u8>> {
         self.app_in.pop_front()
@@ -1145,6 +1541,7 @@ impl DtlsConnection {
         }
         let mut at = 0;
         let mut handshake = false;
+        self.last_newest = false;
         while at < datagram.len() {
             let rest = datagram.get(at..).unwrap_or_default();
             let Some((used, rec)) = self.open_record(rest) else {
@@ -1187,24 +1584,47 @@ impl DtlsConnection {
     #[allow(clippy::type_complexity)]
     fn open_record(&mut self, buf: &[u8]) -> Option<(usize, Option<(u8, u16, u64, Vec<u8>)>)> {
         let first = *buf.first()?;
+        if first == CT_TLS12_CID && self.v12 {
+            return self.open_tls12_cid(buf);
+        }
         if first & 0xe0 == 0x20 {
-            // Unified header.
-            if first & 0x10 != 0 {
-                return None; // CID not negotiated
+            // Unified header 001CSLEE; the CID (if any) has the length of
+            // ours (RFC 9147 §4, RFC 9146 §3).
+            let cid_len = self.rx_cid_len();
+            let has_cid = first & 0x10 != 0;
+            if has_cid && cid_len == 0 {
+                // CID not negotiated (or ours empty): its length is
+                // unknown, the rest of the datagram is unreadable.
+                return None;
             }
+            let cid_len = if has_cid { cid_len } else { 0 };
             let long_seq = first & 0x08 != 0;
             let has_len = first & 0x04 != 0;
             let ee = u16::from(first & 3);
             let seq_len = if long_seq { 2 } else { 1 };
-            let hdr_len = 1 + seq_len + if has_len { 2 } else { 0 };
+            let seq_at = 1 + cid_len;
+            let hdr_len = seq_at + seq_len + if has_len { 2 } else { 0 };
             let body_len = if has_len {
-                let l = buf.get(1 + seq_len..3 + seq_len)?;
+                let l = buf.get(seq_at + seq_len..seq_at + seq_len + 2)?;
                 usize::from(u16::from_be_bytes([*l.first()?, *l.get(1)?]))
             } else {
                 buf.len().checked_sub(hdr_len)?
             };
             let total = hdr_len.checked_add(body_len)?;
             let rec = buf.get(..total)?;
+            // A record without our CID while one is expected, or with a CID
+            // that is not ours: ignored (RFC 9146 §3, RFC 9147 §9).
+            let expected = self.rx_cid_len() > 0;
+            if has_cid != expected
+                || (has_cid
+                    && !self
+                        .cid
+                        .rx
+                        .iter()
+                        .any(|c| Some(c.as_slice()) == rec.get(1..seq_at)))
+            {
+                return Some((total, None));
+            }
             // Epoch: the most recent receiving one whose 2 bits
             // match (2 or 3).
             let epoch = self.rx.keys().rev().copied().find(|e| e & 3 == ee);
@@ -1220,14 +1640,14 @@ impl DtlsConnection {
             let mask = k.sn.mask(&sample);
             let mut header = rec.get(..hdr_len)?.to_vec();
             let low = if long_seq {
-                let a = header.get(1).copied()? ^ mask[0];
-                let b = header.get(2).copied()? ^ mask[1];
-                *header.get_mut(1)? = a;
-                *header.get_mut(2)? = b;
+                let a = header.get(seq_at).copied()? ^ mask[0];
+                let b = header.get(seq_at + 1).copied()? ^ mask[1];
+                *header.get_mut(seq_at)? = a;
+                *header.get_mut(seq_at + 1)? = b;
                 u16::from_be_bytes([a, b])
             } else {
-                let a = header.get(1).copied()? ^ mask[0];
-                *header.get_mut(1)? = a;
+                let a = header.get(seq_at).copied()? ^ mask[0];
+                *header.get_mut(seq_at)? = a;
                 u16::from(a)
             };
             let seq = if long_seq {
@@ -1251,6 +1671,10 @@ impl DtlsConnection {
                 return Some((total, None));
             };
             mark(&mut k.window, seq);
+            if has_cid {
+                self.cid.last_rx = rec.get(1..seq_at).map(<[u8]>::to_vec);
+            }
+            self.note_newest(epoch, seq);
             payload.truncate(n);
             // DTLSInnerPlaintext: type = last non-zero byte.
             let t = payload.iter().rposition(|&b| b != 0)?;
@@ -1270,6 +1694,11 @@ impl DtlsConnection {
         let total = PLAIN_HEADER.checked_add(len)?;
         let body = buf.get(PLAIN_HEADER..total)?;
         if self.v12 && epoch == 1 {
+            // A non-empty CID is expected: records without it are invalid
+            // (RFC 9146 §3).
+            if self.rx_cid_len() > 0 {
+                return Some((total, None));
+            }
             let Some(rx) = self.rx12.as_mut() else {
                 return Some((total, None));
             };
@@ -1280,6 +1709,7 @@ impl DtlsConnection {
                 return Some((total, None));
             };
             mark(&mut self.rx12_window, seq);
+            self.note_newest(1, seq);
             return Some((total, Some((typ, 1, seq, plain))));
         }
         let allowed = if self.v12 {
@@ -1303,6 +1733,63 @@ impl DtlsConnection {
         }
         mark(&mut self.plain_window, seq);
         Some((total, Some((typ, 0, seq, body.to_vec()))))
+    }
+
+    /// DTLS 1.2 `tls12_cid` record (RFC 9146 §4) at the start of `buf`
+    /// (same result as [`Self::open_record`]).
+    #[allow(clippy::type_complexity)]
+    fn open_tls12_cid(&mut self, buf: &[u8]) -> Option<(usize, Option<(u8, u16, u64, Vec<u8>)>)> {
+        let cid_len = self.rx_cid_len();
+        if cid_len == 0 {
+            // CID not negotiated: length unknown, rest unreadable.
+            return None;
+        }
+        // type, version, epoch, 48-bit number, CID, length.
+        let hdr_len = PLAIN_HEADER + cid_len;
+        let h = buf.get(..hdr_len)?;
+        let epoch = u16::from_be_bytes([*h.get(3)?, *h.get(4)?]);
+        let seq = h
+            .get(5..11)?
+            .iter()
+            .fold(0u64, |a, b| (a << 8) | u64::from(*b));
+        let cid = h.get(11..11 + cid_len)?;
+        let len = usize::from(u16::from_be_bytes([
+            *h.get(11 + cid_len)?,
+            *h.get(12 + cid_len)?,
+        ]));
+        let total = hdr_len.checked_add(len)?;
+        let body = buf.get(hdr_len..total)?;
+        if epoch != 1 || !self.cid.rx.iter().any(|c| c.as_slice() == cid) {
+            return Some((total, None));
+        }
+        let Some(rx) = self.rx12.as_mut() else {
+            return Some((total, None));
+        };
+        if replayed(self.rx12_window, seq) {
+            return Some((total, None));
+        }
+        let Ok(mut inner) = rx.open_dtls12_cid((1 << 48) | seq, cid, body) else {
+            return Some((total, None));
+        };
+        // DTLSInnerPlaintext: real type = last non-zero byte.
+        let Some(t) = inner.iter().rposition(|&b| b != 0) else {
+            return Some((total, None));
+        };
+        let typ = *inner.get(t)?;
+        inner.truncate(t);
+        mark(&mut self.rx12_window, seq);
+        self.cid.last_rx = Some(cid.to_vec());
+        self.note_newest(1, seq);
+        Some((total, Some((typ, 1, seq, inner))))
+    }
+
+    /// Records the authentication of the protected record `(epoch, seq)`
+    /// for [`Self::last_datagram_is_newest`].
+    fn note_newest(&mut self, epoch: u16, seq: u64) {
+        if self.rx_newest.is_none_or(|n| (epoch, seq) > n) {
+            self.rx_newest = Some((epoch, seq));
+            self.last_newest = true;
+        }
     }
 
     /// Does the peer already protect its records (receive keys of
@@ -1480,6 +1967,16 @@ impl DtlsConnection {
                 self.key_update_received(r.epoch, &r.body)?;
                 continue;
             }
+            if !self.v12 && r.typ == NEW_CONNECTION_ID {
+                self.next_recv_seq = self.next_recv_seq.wrapping_add(1);
+                self.new_connection_id_received(r.epoch, &r.body)?;
+                continue;
+            }
+            if !self.v12 && r.typ == REQUEST_CONNECTION_ID {
+                self.next_recv_seq = self.next_recv_seq.wrapping_add(1);
+                self.request_connection_id_received(r.epoch, &r.body)?;
+                continue;
+            }
             let level = match (r.epoch, self.v12) {
                 (0, _) => Level::Initial,
                 (1, true) => Level::OneRtt,
@@ -1586,6 +2083,7 @@ impl DtlsConnection {
             return Ok(());
         };
         self.tls = Tls::Server(Box::new(ServerConnection::new_dtls12(cfg, mseq)?));
+        self.offer_cid();
         self.next_recv_seq = mseq.wrapping_add(1);
         self.next_send_seq = mseq;
         self.plain_next = self.plain_next.max(rec_seq + 1);
@@ -1647,6 +2145,7 @@ impl DtlsConnection {
         loop {
             // Secrets before messages: a message follows the installation of
             // its sending keys.
+            self.sync_cid();
             while let Some(k) = tls!(&mut self.tls, t => t.quic_next_key()) {
                 self.install(k)?;
             }
@@ -1712,6 +2211,7 @@ impl DtlsConnection {
         if let Some(a) = tls!(&self.tls, t => t.quic_alert()) {
             self.alert_pending.get_or_insert(a);
         }
+        self.sync_cid();
         Ok(())
     }
 
@@ -1876,10 +2376,9 @@ impl DtlsConnection {
             }
             let (epoch, mseq, msg) = (m.epoch, m.seq, m.msg.clone());
             let body = msg.get(4..).unwrap_or_default();
-            let overhead = match (epoch, self.v12) {
-                (0, _) => PLAIN_HEADER + HS_HEADER,
-                (_, true) => PLAIN_HEADER + HS_HEADER + 8 + TAG,
-                _ => UNIFIED_HEADER + HS_HEADER + 1 + TAG,
+            let overhead = match epoch {
+                0 => PLAIN_HEADER + HS_HEADER,
+                _ => self.record_overhead() + HS_HEADER,
             };
             let mut records = Vec::new();
             let mut off = 0;
@@ -1967,12 +2466,23 @@ impl DtlsConnection {
                 .tx12
                 .as_mut()
                 .ok_or(Error::internal("DTLS 1.2 sending keys"))?;
-            let body = c.seal_dtls12((1 << 48) | seq, typ, content)?;
+            let cid = self.cid.tx.as_slice();
+            let body = if cid.is_empty() {
+                c.seal_dtls12((1 << 48) | seq, typ, content)?
+            } else {
+                // DTLSInnerPlaintext: content ‖ real type, no padding (RFC
+                // 9146 §4).
+                let mut inner = Vec::with_capacity(content.len() + 1);
+                inner.extend_from_slice(content);
+                inner.push(typ);
+                c.seal_dtls12_cid((1 << 48) | seq, cid, &inner)?
+            };
             let len = u16::try_from(body.len()).map_err(|_| Error::internal("record"))?;
-            out.push(typ);
+            out.push(if cid.is_empty() { typ } else { CT_TLS12_CID });
             out.extend_from_slice(&DTLS12_WIRE.to_be_bytes());
             out.extend_from_slice(&1u16.to_be_bytes());
             out.extend_from_slice(seq.to_be_bytes().get(2..).unwrap_or_default());
+            out.extend_from_slice(cid);
             out.extend_from_slice(&len.to_be_bytes());
             out.extend_from_slice(&body);
             self.tx12_next += 1;
@@ -1996,14 +2506,28 @@ impl DtlsConnection {
         let [s0, s1] = u16::try_from(seq & 0xffff).unwrap_or(0).to_be_bytes();
         let [l0, l1] = len.to_be_bytes();
         let ee = u8::try_from(epoch & 3).unwrap_or(0);
-        let header = [0x2c | ee, s0, s1, l0, l1];
+        // Unified header 001CSLEE (RFC 9147 §4): C set when a CID is sent,
+        // the CID right after the first byte; all covered by the
+        // associated data (before number encryption).
+        let cid = self.cid.tx.as_slice();
+        let c_bit = if cid.is_empty() { 0 } else { 0x10 };
+        let mut header = Vec::with_capacity(UNIFIED_HEADER + cid.len());
+        header.push(0x2c | c_bit | ee);
+        header.extend_from_slice(cid);
+        header.extend_from_slice(&[s0, s1, l0, l1]);
         let tag = k.packet.seal(seq, &header, &mut inner)?;
         inner.extend_from_slice(&tag);
         let sample = <[u8; 16]>::try_from(inner.get(..16).unwrap_or_default())
             .map_err(|_| Error::internal("DTLS sample"))?;
         let mask = k.sn.mask(&sample);
         k.next += 1;
-        out.extend_from_slice(&[header[0], s0 ^ mask[0], s1 ^ mask[1], l0, l1]);
+        let at = 1 + cid.len();
+        if let Some(sn) = header.get_mut(at..at + 2) {
+            for (b, m) in sn.iter_mut().zip(mask) {
+                *b ^= m;
+            }
+        }
+        out.extend_from_slice(&header);
         out.extend_from_slice(&inner);
         Ok(())
     }
@@ -2013,6 +2537,13 @@ impl DtlsConnection {
 fn check_mtu(c: &DtlsConfig) -> Result<(), Error> {
     if c.mtu < 256 {
         return Err(Error::InvalidConfig("DTLS: MTU below 256 bytes"));
+    }
+    if let Some(cid) = &c.connection_id
+        && (cid.len() > 255 || c.mtu < 256 + cid.len())
+    {
+        return Err(Error::InvalidConfig(
+            "DTLS: connection ID over 255 bytes or MTU too small for it",
+        ));
     }
     Ok(())
 }
