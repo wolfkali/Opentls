@@ -111,6 +111,7 @@ fn main() {
     hbs(root);
     composites(root);
     fndsa(root);
+    hqc(root);
     println!("corpus written to {}", root.display());
 }
 
@@ -341,6 +342,25 @@ fn fndsa(root: &Path) {
         let mut v = vec![12u8, i as u8];
         v.extend_from_slice(k.to_bytes().expose_secret());
         write(root, "crypto-pubkey", &format!("fndsa-sk-{n}"), &v);
+    }
+}
+
+/// crypto-hqc: a valid encapsulation key (mode 0) and a valid ciphertext
+/// under its seed (mode 1) for each parameter set.
+fn hqc(root: &Path) {
+    use crypto_core::pqc::{HqcDecapsKey, HqcParams};
+    for (i, p) in [HqcParams::Hqc1, HqcParams::Hqc3, HqcParams::Hqc5].into_iter().enumerate() {
+        let seed = [i as u8 + 1; 32];
+        let dk = HqcDecapsKey::from_seed(p, &seed);
+        let ek = dk.encaps_key();
+        let mut v = vec![i as u8, 0];
+        v.extend_from_slice(ek.as_bytes());
+        write(root, "crypto-hqc", &format!("ek-{}", p.name()), &v);
+        let (ct, _) = ek.encapsulate().unwrap();
+        let mut v = vec![i as u8, 1];
+        v.extend_from_slice(&seed);
+        v.extend_from_slice(&ct);
+        write(root, "crypto-hqc", &format!("ct-{}", p.name()), &v);
     }
 }
 

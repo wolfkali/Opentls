@@ -90,6 +90,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "crypto-hqc"
+path = "fuzz_targets/crypto_hqc.rs"
+test = false
+doc = false
+bench = false
+
 # Initial corpus (real in-memory exchanges): not a fuzz target.
 
 [[bin]]
