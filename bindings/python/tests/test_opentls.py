@@ -641,5 +641,81 @@ class SessionsAndExporters(unittest.TestCase):
         self.assertEqual(v.anchor.to_der(), v.certificates[-1].to_der())
 
 
+# Vectors of the source tree (the tests run from its root).
+SRC = os.environ.get("OPENTLS_SOURCE_DIR", os.getcwd())
+
+
+def src_read(*parts):
+    with open(os.path.join(SRC, *parts), "rb") as f:
+        return f.read()
+
+
+class PostQuantumAdditions(unittest.TestCase):
+    """Key encapsulation, FN-DSA raw keys, hash-based signatures verified
+    only (decisions.md §1.35)."""
+
+    def test_kem_round_trips(self):
+        for alg in (opentls.KEM_ML_KEM_768, opentls.KEM_HQC_1,
+                    opentls.KEM_MCELIECE_348864F):
+            dk = opentls.DecapsulationKey.generate(algorithm=alg)
+            self.assertEqual(dk.algorithm, alg)
+            ek = dk.encapsulation_key()
+            ct, ss = ek.encapsulate()
+            self.assertEqual(len(ss), 32)
+            self.assertEqual(dk.decapsulate(ct), ss)
+            ek2 = opentls.EncapsulationKey.from_bytes(alg, ek.to_bytes())
+            ct2, ss2 = ek2.encapsulate()
+            self.assertEqual(dk.decapsulate(ct2), ss2)
+            with self.assertRaises(opentls.OpenTLSError) as e:
+                dk.decapsulate(ct[:-1])
+            self.assertEqual(e.exception.status, opentls.ERR_INVALID_INPUT)
+            prot = dk.to_protected(b"pw")
+            self.assertEqual(opentls.envelope_kind(prot),
+                             opentls.ENVELOPE_PROTECTED_KEM_KEY)
+            back = opentls.DecapsulationKey.from_protected(prot, b"pw")
+            self.assertEqual(back.decapsulate(ct), ss)
+            with self.assertRaises(opentls.OpenTLSError) as e:
+                opentls.DecapsulationKey.from_protected(prot, b"px")
+            self.assertEqual(e.exception.status, opentls.ERR_DECRYPTION)
+        self.assertEqual(opentls.DecapsulationKey.generate(
+            opentls.PROFILE_SOVEREIGN_PQC).algorithm, opentls.KEM_ML_KEM_1024)
+        self.assertEqual(opentls.kem_algorithm_name(opentls.KEM_HQC_5), "HQC-5")
+        with self.assertRaises(opentls.OpenTLSError):
+            opentls.DecapsulationKey.generate(algorithm=99)
+
+    def test_fn_dsa_raw_keys(self):
+        text = src_read("crates", "crypto-core", "tests", "data", "fndsa",
+                        "falcon512-KAT-subset.rsp").decode()
+        block = text.split("count = 0", 1)[1]
+        field = {k: bytes.fromhex(v) for k, v in
+                 (line.split(" = ") for line in block.splitlines()
+                  if line.startswith(("pk = ", "sk = ")))}
+        key = opentls.KeyPair.from_raw_private_key(field["sk"])
+        self.assertEqual(key.profile, opentls.PROFILE_UNKNOWN)
+        pub = opentls.PublicKey.from_raw(field["pk"])
+        self.assertEqual(key.public_key().to_raw(), field["pk"])
+        sig = key.sign(b"firmware")
+        pub.verify(b"firmware", sig)
+        value = opentls.signature_raw_value(sig)
+        self.assertEqual(len(value), 666)
+        self.assertEqual(opentls.signature_from_raw(pub, value), sig)
+        with self.assertRaises(opentls.OpenTLSError) as e:
+            pub.verify(b"other", sig)
+        self.assertEqual(e.exception.status, opentls.ERR_BAD_SIGNATURE)
+        with self.assertRaises(opentls.OpenTLSError) as e:
+            key.to_encrypted_pkcs8_pem(b"pw")
+        self.assertEqual(e.exception.status, opentls.ERR_INVALID_INPUT)
+        self.assertIsNone(opentls.KeyPair.generate().public_key().to_raw())
+
+    def test_hash_based_chain(self):
+        hbs = ("crates", "pki-x509", "tests", "data", "hbs")
+        s = opentls.TrustStore()
+        s.add_pem(src_read(*hbs, "xmss-ca.pem"))
+        chain = opentls.CertificateChain.from_pem(src_read(*hbs, "xmss-leaf.pem"))
+        v = chain.verify(s, opentls.PURPOSE_SERVER, "leaf.example",
+                         at=1_800_000_000)
+        self.assertEqual(len(v.certificates), 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

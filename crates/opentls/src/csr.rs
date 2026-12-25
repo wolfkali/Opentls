@@ -122,7 +122,7 @@ impl CsrBuilder {
     /// invalid attributes or names, or a request without subject nor name;
     /// [`ErrorKind::Crypto`](crate::ErrorKind::Crypto) if signing fails.
     pub fn build(&self, key: &KeyPair) -> Result<CertificateRequest> {
-        self.build_with_key(key.core())
+        self.build_with_key(key.core()?)
     }
 
     /// Signs the request with `key` (core key).

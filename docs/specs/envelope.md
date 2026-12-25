@@ -2,7 +2,8 @@
 
 The OpenTLS envelope is the binary format of the high-level `opentls` API
 for data at rest (`decisions.md` §1.34, `opentls-api.md` §6.2): sealed data,
-detached signatures, password hashes and password-protected sealing keys.
+detached signatures, password hashes, password-protected sealing keys and
+password-protected KEM private keys.
 It is self-describing (the algorithm travels with the data), compact, and
 strict: one byte string has exactly one meaning, anything unknown is
 refused. It is new to OpenTLS and has no external equivalent; it is
@@ -43,6 +44,7 @@ fixed size.
 | signature | `0x02` | signature (bounds of the algorithm, §3) |
 | password hash | `0x03` | Argon2id parameters (12), salt (16 to 64), hash (32) |
 | protected key | `0x04` | Argon2id parameters (12), salt (16 to 64), key id (8), nonce (12), wrapped key and tag (48) |
+| protected KEM key | `0x05` | Argon2id parameters (12), salt (16 to 64), nonce (12), wrapped private key and tag (size of the algorithm's raw private key + 16, §3) |
 
 Argon2id parameters (12 bytes): memory in KiB (u32), passes (u32), lanes
 (u32). Accepted on reading and writing: memory 19,456 to 1,048,576 KiB
@@ -79,8 +81,44 @@ Maximum size of an envelope: 2³⁰ + 64 bytes (sealed data of 1 GiB).
 | `0x0112` | signature | SLH-DSA-SHAKE-192f (idem) | 35664 |
 | `0x0113` | signature | SLH-DSA-SHAKE-256s (idem) | 29792 |
 | `0x0114` | signature | SLH-DSA-SHAKE-256f (idem) | 49856 |
+| `0x0115` | signature | FN-DSA-512 (Falcon round 3, padded signature: header `0x39`, 40-byte salt, compressed `s₂`, zero padding; hedged) | 666 |
+| `0x0116` | signature | FN-DSA-1024 (idem, header `0x3A`) | 1280 |
+| `0x0117` | signature | composite `id-MLDSA44-RSA2048-PSS-SHA256` (RFC 10073, empty context; ML-DSA signature then classical signature) | 2420 + 256 |
+| `0x0118` | signature | composite `id-MLDSA44-RSA2048-PKCS15-SHA256` | 2420 + 256 |
+| `0x0119` | signature | composite `id-MLDSA44-Ed25519-SHA512` | 2420 + 64 |
+| `0x011A` | signature | composite `id-MLDSA44-ECDSA-P256-SHA256` (DER `Ecdsa-Sig-Value` component) | 2420 + 8 to 2420 + 72 |
+| `0x011B` | signature | composite `id-MLDSA65-RSA3072-PSS-SHA512` | 3309 + 384 |
+| `0x011C` | signature | composite `id-MLDSA65-RSA3072-PKCS15-SHA512` | 3309 + 384 |
+| `0x011D` | signature | composite `id-MLDSA65-RSA4096-PSS-SHA512` | 3309 + 512 |
+| `0x011E` | signature | composite `id-MLDSA65-RSA4096-PKCS15-SHA512` | 3309 + 512 |
+| `0x011F` | signature | composite `id-MLDSA65-ECDSA-P256-SHA512` | 3309 + 8 to 3309 + 72 |
+| `0x0120` | signature | composite `id-MLDSA65-ECDSA-P384-SHA512` | 3309 + 8 to 3309 + 104 |
+| `0x0121` | signature | composite `id-MLDSA65-Ed25519-SHA512` | 3309 + 64 |
+| `0x0122` | signature | composite `id-MLDSA87-ECDSA-P384-SHA512` | 4627 + 8 to 4627 + 104 |
+| `0x0123` | signature | composite `id-MLDSA87-Ed448-SHAKE256` | 4627 + 114 |
+| `0x0124` | signature | composite `id-MLDSA87-RSA3072-PSS-SHA512` | 4627 + 384 |
+| `0x0125` | signature | composite `id-MLDSA87-RSA4096-PSS-SHA512` | 4627 + 512 |
+| `0x0126` | signature | HSS / LMS (RFC 8554, RFC 9858; SP 800-208 sets), verification only | 1 to `HSS_MAX_SIGNATURE_LEN` (`crypto-core`) |
+| `0x0127` | signature | XMSS (RFC 8391; SP 800-208 sets), verification only | 1 to `XMSS_MAX_SIGNATURE_LEN` |
+| `0x0128` | signature | XMSS^MT (idem), verification only | 1 to `XMSS_MAX_SIGNATURE_LEN` |
 | `0x0201` | password hash | Argon2id (RFC 9106) | as §2 |
 | `0x0301` | protected key | Argon2id, then AES-256-GCM-SIV | as §2 |
+| `0x0501` | protected KEM key | ML-KEM-512 key (expanded FIPS 203 `dk`, 1632 bytes), Argon2id then AES-256-GCM-SIV | as §2 |
+| `0x0502` | protected KEM key | ML-KEM-768 (2400) | as §2 |
+| `0x0503` | protected KEM key | ML-KEM-1024 (3168) | as §2 |
+| `0x0504` | protected KEM key | HQC-1 (32-byte seed, HQC v5.1) | as §2 |
+| `0x0505` | protected KEM key | HQC-3 (32) | as §2 |
+| `0x0506` | protected KEM key | HQC-5 (32) | as §2 |
+| `0x0507` | protected KEM key | Classic McEliece `mceliece348864` (private key of the round-4 specification) | as §2 |
+| `0x0508` | protected KEM key | `mceliece348864f` | as §2 |
+| `0x0509` | protected KEM key | `mceliece460896` | as §2 |
+| `0x050A` | protected KEM key | `mceliece460896f` | as §2 |
+| `0x050B` | protected KEM key | `mceliece6688128` | as §2 |
+| `0x050C` | protected KEM key | `mceliece6688128f` | as §2 |
+| `0x050D` | protected KEM key | `mceliece6960119` | as §2 |
+| `0x050E` | protected KEM key | `mceliece6960119f` | as §2 |
+| `0x050F` | protected KEM key | `mceliece8192128` | as §2 |
+| `0x0510` | protected KEM key | `mceliece8192128f` | as §2 |
 
 A code is valid only with its kind. New algorithms receive new codes;
 a code is never reused nor redefined.
@@ -90,6 +128,15 @@ signature algorithms of `Signer` / `Verifier` only: a key pair is imported
 (PKCS#8 / SPKI), none of them belongs to a security profile, so
 `KeyPair::generate` never produces one. Their signature lengths are fixed
 by FIPS 205 Table 2.
+
+Codes `0x0115` to `0x0128` were added by decisions.md §1.35 (wave D):
+FN-DSA keys are imported raw (no OID assigned yet), composite ML-DSA keys
+are imported PKCS#8, and none of them belongs to a security profile
+(§1.34). HSS, XMSS and XMSS^MT keys exist only as public keys (no
+signing, §1.35): an envelope with codes `0x0126` to `0x0128` is built from
+a signature made elsewhere (`Signature::from_raw`) and checked by
+`Verifier`. The low byte of a protected-KEM-key code is the `OTLS_KEM_*`
+value of the C ABI.
 
 ## 4. Parsing rules
 
@@ -132,6 +179,14 @@ the same bytes.
   with AES-256-GCM-SIV (random nonce). The associated data is everything
   before the wrapped-key field. After decryption the key id is recomputed
   and must match the envelope's (`ErrorKind::Decryption` otherwise).
+- **Protected KEM key**: as a protected key, without key id: a 32-byte
+  wrapping key derived by Argon2id from the password and a random 16-byte
+  salt seals the algorithm's raw private key with AES-256-GCM-SIV (random
+  nonce); the associated data is everything before the wrapped-key field
+  (so the algorithm code is authenticated). After decryption the raw key
+  is imported as by `DecapsulationKey::from_bytes` (ML-KEM hash check,
+  McEliece public key recomputed); a failure there is also
+  `ErrorKind::Decryption`.
 - **Cost of untrusted envelopes**: password-hash and protected-key
   envelopes carry their own Argon2id parameters, so verifying one costs
   what it demands, up to the §2 maximum (1 GiB of memory, 16 passes, before
@@ -167,7 +222,15 @@ are refused by a verifier of another set; the six "s" sets in an ignored
 test, `cargo test -p opentls --release --lib -- --ignored
 slh_dsa_small_sets`), `envelope.rs` (registry codes and SLH-DSA lengths, layout and each
 refusal of §4: magic, version, kind, algorithm, kind / algorithm mismatch,
-length, Argon2id parameters, salt, truncation, trailing bytes). Fuzz target
+length, Argon2id parameters, salt, truncation, trailing bytes; the bounds of
+codes `0x0115` to `0x0128` and the layout of every `0x05xx` code), `kem.rs`
+(protected KEM keys: round trip, wrong password, tampering, relabelled
+algorithm), `tests/pqc_signatures.rs` (FN-DSA: the first official Falcon
+round-3 KAT signature of each set, converted to the padded format, verifies
+inside a `0x0115` / `0x0116` envelope; composite: the RFC 10073 Appendix E
+keys sign under the fifteen codes; HSS / XMSS / XMSS^MT: the RFC 9802
+example certificates' own signatures verify inside `0x0126` to `0x0128`
+envelopes). Fuzz target
 `opentls-envelope` (`fuzz/fuzz_targets/opentls_envelope.rs`, seeds from
 `gen-seeds`): parsing never panics, every accepted input re-encodes to
 itself, and the typed readers agree with the generic parser on the kind.

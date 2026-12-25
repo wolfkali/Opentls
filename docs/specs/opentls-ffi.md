@@ -143,10 +143,40 @@ wrong key, AAD or altered envelope: `OTLS_ERR_DECRYPTION`), `to_protected`
 / `from_protected` (Argon2id under a password, the only export),
 `otls_password_kdf_derive(profile, password, salt ≥ 16 bytes)`.
 `otls_envelope_kind` (`OTLS_ENVELOPE_SEALED` 1, `SIGNATURE` 2,
-`PASSWORD_HASH` 3, `PROTECTED_KEY` 4) for stored bytes.
+`PASSWORD_HASH` 3, `PROTECTED_KEY` 4, `PROTECTED_KEM_KEY` 5) for stored
+bytes.
 `otls_password_hash` (random salt, envelope bytes to store) and
 `otls_password_verify` (`OTLS_OK` or `OTLS_ERR_DECRYPTION`, constant-time
 comparison).
+
+### 6.2.1 Key encapsulation, raw and external signatures (decisions.md §1.35)
+
+Backed by `opentls-api.md` §6.2.1 and §6.2.2 (`src/pqc.rs`).
+
+- `OTLS_KEM_*` (1 `ML_KEM_512` to 16 `MCELIECE_8192128F`, in
+  `KemAlgorithm::ALL` order; also the low byte of the protected-KEM-key
+  envelope code), `otls_kem_algorithm_name`.
+- `otls_decapsulation_key`: `generate(profile)` (ML-KEM-768 / 1024),
+  `generate_with(algorithm)`, `from_bytes(algorithm, raw)`, `from_pem`
+  (ML-KEM PKCS#8, `password` NULL for an unencrypted key),
+  `to_protected` / `from_protected` (password envelope, the only export;
+  `OTLS_ERR_DECRYPTION` for a wrong password), `algorithm`,
+  `encapsulation_key`, `decapsulate` (32-byte secret buffer, wiped on
+  free), `free`.
+- `otls_encapsulation_key`: `from_bytes(algorithm, raw)`, `to_bytes`,
+  `algorithm`, `encapsulate(key, &ciphertext, &secret)` (both outputs
+  checked for NULL first; on failure neither is written), `free`.
+- FN-DSA: `otls_key_pair_from_raw_private_key`, `otls_public_key_from_raw`,
+  `otls_public_key_to_raw` (`*out` NULL for keys with a DER form); signing
+  and verification use `otls_key_pair_sign` / `otls_public_key_verify`;
+  exports are refused (`OTLS_ERR_INVALID_INPUT`).
+- `otls_signature_from_raw(key, value)`: envelope bytes around a signature
+  made outside OpenTLS (for HSS / XMSS / XMSS^MT keys, which only verify),
+  for `otls_public_key_verify` / `otls_certificate_verify`;
+  `otls_signature_raw_value` gives the value of envelope bytes.
+- Composite ML-DSA keys and hash-based certificates need no new function
+  (`otls_key_pair_from_pem`, `otls_certificate_public_key`,
+  `otls_certificate_chain_verify`).
 
 ### 6.3 PKI and validation (API block 4)
 
@@ -358,7 +388,7 @@ end of the handshake, it holds what is known so far. Names of the codes:
 | Handle | Rule |
 | :--- | :--- |
 | `otls_session` | one thread at a time; may move between threads |
-| `otls_client_config`, `otls_server_config`, `otls_certificate`, `otls_identity`, `otls_connection_info`, `otls_key_pair`, `otls_public_key`, `otls_sealing_key`, `otls_certificate_chain`, `otls_verified_chain`, `otls_certificate_request`, `otls_crl`, `otls_ocsp_response`, `otls_quic_keys` | immutable: any number of threads at once |
+| `otls_client_config`, `otls_server_config`, `otls_certificate`, `otls_identity`, `otls_connection_info`, `otls_key_pair`, `otls_public_key`, `otls_sealing_key`, `otls_decapsulation_key`, `otls_encapsulation_key`, `otls_certificate_chain`, `otls_verified_chain`, `otls_certificate_request`, `otls_crl`, `otls_ocsp_response`, `otls_quic_keys` | immutable: any number of threads at once |
 | `otls_shared_trust_store` | any number of threads, `replace` included |
 | `otls_trust_store` | concurrent reads; `otls_trust_store_add_*` needs exclusive access |
 | builders, `otls_connection`, `otls_stream`, `otls_dtls_connection`, `otls_quic_tls`, `otls_buffer` | one thread at a time; may move between threads |
@@ -424,7 +454,13 @@ exposed.
   settings out of range and 600-byte datagrams, `new_for_peer` with bad
   addresses and garbage before the hello, QUIC 0-RTT accepted and rejected,
   the responder (answer, refusal with 0x12f, NULL callback, oversized
-  context), verified chain end entity and anchor (`test_sessions.c`). The test PKI adds a CRL
+  context), verified chain end entity and anchor (`test_sessions.c`); key
+  encapsulation for ML-KEM, HQC and Classic McEliece (profiles, raw keys,
+  protected export, wrong password, tampering, unknown values, NULL
+  outputs), FN-DSA raw keys from the official Falcon KAT, composite
+  ML-DSA keys and certificates of RFC 10073, RFC 9802 certificates and an
+  XMSS CA chain verified only (`test_pqc.c`, vectors read from the source
+  tree). The test PKI adds a CRL
   revoking the client certificate and an OCSP response for the server.
 - Python tests (`bindings/python/tests/test_opentls.py`, `python3 -I`):
   the same scenarios through the `ctypes` binding.
@@ -457,7 +493,9 @@ are in §16.
 - Fuzzing: `fuzz/fuzz_targets/ffi_parse.rs` (PEM / DER certificate and its
   accessors, trust store bundle, identity with and without password, public
   keys, PKCS#8 key pairs, envelope kind, chains, certificate requests, CRLs,
-  OCSP responses, through the C entry points, panics turned into aborts).
+  OCSP responses, FN-DSA raw keys, ML-KEM-768 / HQC-1 raw keys and
+  ciphertexts, signature envelope values, through the C entry points,
+  panics turned into aborts).
   Password-based parsers are left out (their cost comes from the input).
 
 ## 15. Python binding
@@ -473,7 +511,9 @@ handles are freed when the Python object is collected or by `close()` /
 `PublicKey`, `SealingKey`, `CertificateChain`, `VerifiedChain`,
 `CsrBuilder`, `CertificateRequest`, `Crl`, `OcspResponse`,
 `DtlsClientConnection`, `DtlsServerConnection`, `QuicTlsClient`,
-`QuicTlsServer`, `QuicKeys`, `Session`, and the functions `envelope_kind`,
+`QuicTlsServer`, `QuicKeys`, `Session`, `DecapsulationKey`,
+`EncapsulationKey` (with `KEM_*`), and the functions `envelope_kind`,
+`kem_algorithm_name`, `signature_from_raw`, `signature_raw_value`,
 `password_hash`, `password_verify`, `revocation_check`,
 `protocol_version_name`, `cipher_suite_name`, `key_exchange_group_name`.
 `audit_hook=` on `ClientConfig` / `ServerConfig` takes a Python callable
@@ -497,7 +537,8 @@ DTLS connections; `session=` on `ClientConnection`,
 `QuicTlsServer(config, responder=callable, zero_rtt_context=...)` (the
 callable gets the client parameters and returns the server's, or None to
 refuse; an exception refuses); `VerifiedChain.end_entity` / `anchor`;
-`LEVEL_ZERO_RTT`.
+`LEVEL_ZERO_RTT`; `KeyPair.from_raw_private_key`, `PublicKey.from_raw` /
+`to_raw` (FN-DSA).
 Secrets returned to Python (opened plaintext, QUIC secrets) are `bytes`
 copies: the library wipes its own buffer, Python cannot wipe `bytes`. The library is found through
 `$OPENTLS_LIBRARY`, then the packaged layout

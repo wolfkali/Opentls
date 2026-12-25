@@ -19,6 +19,8 @@
 //! - [`stream`], blocking stream over a caller-owned file descriptor;
 //! - [`keys`], key pairs, public keys, signatures;
 //! - [`seal`], sealing keys, envelopes, password hashes and KDF;
+//! - [`pqc`], key encapsulation (ML-KEM, HQC, Classic McEliece), FN-DSA
+//!   raw keys, signatures made elsewhere (decisions.md §1.35);
 //! - [`chain`], chain verification, certificate requests, CRL, OCSP,
 //!   revocation;
 //! - [`dtls`], I/O-free DTLS connections;
@@ -57,6 +59,7 @@ pub mod ffi;
 pub mod info;
 pub mod keys;
 pub mod pki;
+pub mod pqc;
 pub mod quic;
 pub mod seal;
 pub mod session;

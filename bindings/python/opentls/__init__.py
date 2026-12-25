@@ -38,7 +38,9 @@ __all__ = [
     "Crl", "OcspResponse", "revocation_check", "RevocationResult",
     "DtlsClientConnection", "DtlsServerConnection", "QuicTlsClient",
     "QuicTlsServer", "QuicKeys", "protocol_version_name", "cipher_suite_name",
-    "key_exchange_group_name", "Session",
+    "key_exchange_group_name", "Session", "DecapsulationKey",
+    "EncapsulationKey", "kem_algorithm_name", "signature_from_raw",
+    "signature_raw_value",
 ]
 
 # Status codes (otls_status): opentls::Error::code(), then C ABI codes.
@@ -89,6 +91,25 @@ ENVELOPE_SEALED = 1
 ENVELOPE_SIGNATURE = 2
 ENVELOPE_PASSWORD_HASH = 3
 ENVELOPE_PROTECTED_KEY = 4
+ENVELOPE_PROTECTED_KEM_KEY = 5
+
+# Key encapsulation algorithms (OTLS_KEM_*).
+KEM_ML_KEM_512 = 1
+KEM_ML_KEM_768 = 2
+KEM_ML_KEM_1024 = 3
+KEM_HQC_1 = 4
+KEM_HQC_3 = 5
+KEM_HQC_5 = 6
+KEM_MCELIECE_348864 = 7
+KEM_MCELIECE_348864F = 8
+KEM_MCELIECE_460896 = 9
+KEM_MCELIECE_460896F = 10
+KEM_MCELIECE_6688128 = 11
+KEM_MCELIECE_6688128F = 12
+KEM_MCELIECE_6960119 = 13
+KEM_MCELIECE_6960119F = 14
+KEM_MCELIECE_8192128 = 15
+KEM_MCELIECE_8192128F = 16
 
 PURPOSE_SERVER = 1
 PURPOSE_CLIENT = 2
@@ -185,7 +206,7 @@ for _t in ("certificate", "certificate_chain", "certificate_request",
            "identity", "key_pair", "ocsp_response", "public_key", "quic_keys",
            "quic_tls", "sealing_key", "server_config", "server_config_builder",
            "session", "shared_trust_store", "stream", "trust_store",
-           "verified_chain"):
+           "verified_chain", "decapsulation_key", "encapsulation_key"):
     setattr(_H, _t, type("otls_" + _t, (_HandlePointer,), {}))
 
 _SIGS = {
@@ -452,6 +473,31 @@ _SIGS.update({
     "otls_quic_tls_server_new_with_responder": (_I, [_H.server_config, _B, _S, _TP_CB, _P, _PP]),
     "otls_verified_chain_end_entity": (_I, [_H.verified_chain, _PP]),
     "otls_verified_chain_anchor": (_I, [_H.verified_chain, _PP]),
+})
+
+_SIGS.update({
+    # key encapsulation, raw keys, external signatures (decisions.md §1.35)
+    "otls_kem_algorithm_name": (_I, [_I, _PP]),
+    "otls_decapsulation_key_generate": (_I, [_I, _PP]),
+    "otls_decapsulation_key_generate_with": (_I, [_I, _PP]),
+    "otls_decapsulation_key_from_bytes": (_I, [_I, _B, _S, _PP]),
+    "otls_decapsulation_key_from_pem": (_I, [_B, _S, _B, _S, _PP]),
+    "otls_decapsulation_key_to_protected": (_I, [_H.decapsulation_key, _B, _S, _PP]),
+    "otls_decapsulation_key_from_protected": (_I, [_B, _S, _B, _S, _PP]),
+    "otls_decapsulation_key_algorithm": (_I, [_H.decapsulation_key, _IP]),
+    "otls_decapsulation_key_encapsulation_key": (_I, [_H.decapsulation_key, _PP]),
+    "otls_decapsulation_key_decapsulate": (_I, [_H.decapsulation_key, _B, _S, _PP]),
+    "otls_decapsulation_key_free": (None, [_H.decapsulation_key]),
+    "otls_encapsulation_key_from_bytes": (_I, [_I, _B, _S, _PP]),
+    "otls_encapsulation_key_to_bytes": (_I, [_H.encapsulation_key, _PP]),
+    "otls_encapsulation_key_algorithm": (_I, [_H.encapsulation_key, _IP]),
+    "otls_encapsulation_key_encapsulate": (_I, [_H.encapsulation_key, _PP, _PP]),
+    "otls_encapsulation_key_free": (None, [_H.encapsulation_key]),
+    "otls_key_pair_from_raw_private_key": (_I, [_B, _S, _PP]),
+    "otls_public_key_from_raw": (_I, [_B, _S, _PP]),
+    "otls_public_key_to_raw": (_I, [_H.public_key, _PP]),
+    "otls_signature_from_raw": (_I, [_H.public_key, _B, _S, _PP]),
+    "otls_signature_raw_value": (_I, [_B, _S, _PP]),
 })
 
 for _name, (_res, _args) in _SIGS.items():
@@ -1129,6 +1175,15 @@ class PublicKey(_Handle):
         """Raises OpenTLSError (ERR_BAD_SIGNATURE) unless valid."""
         _check(_lib.otls_public_key_verify(self._h, *_bytes(data), *_bytes(signature)))
 
+    @classmethod
+    def from_raw(cls, data):
+        """FN-DSA public key from its raw encoding (no OID assigned yet)."""
+        return cls(_new(_lib.otls_public_key_from_raw, *_bytes(data)))
+
+    def to_raw(self):
+        """Raw encoding of an FN-DSA key, None for keys with a DER form."""
+        return _opt_buffer_call(_lib.otls_public_key_to_raw, self._h)
+
 
 class KeyPair(_Handle):
     """Signing key pair of a security profile (exported only encrypted)."""
@@ -1171,6 +1226,103 @@ class KeyPair(_Handle):
     def sign(self, data):
         """Signature envelope bytes."""
         return _buffer_call(_lib.otls_key_pair_sign, self._h, *_bytes(data))
+
+    @classmethod
+    def from_raw_private_key(cls, data):
+        """FN-DSA key from its raw encoding: signs, cannot be exported."""
+        return cls(_new(_lib.otls_key_pair_from_raw_private_key, *_bytes(data)))
+
+
+def signature_from_raw(public_key, value):
+    """Signature envelope for `public_key` around a value made outside
+    OpenTLS (for example an HSS / XMSS signature), for PublicKey.verify."""
+    return _buffer_call(_lib.otls_signature_from_raw, public_key._h, *_bytes(value))
+
+
+def signature_raw_value(signature):
+    """The value inside signature envelope bytes."""
+    return _buffer_call(_lib.otls_signature_raw_value, *_bytes(signature))
+
+
+# --------------------------------------------------- key encapsulation
+
+def kem_algorithm_name(algorithm):
+    return _buffer_call(_lib.otls_kem_algorithm_name, algorithm).decode()
+
+
+class EncapsulationKey(_Handle):
+    """KEM public key (raw bytes in and out)."""
+
+    _free = _lib.otls_encapsulation_key_free
+
+    @classmethod
+    def from_bytes(cls, algorithm, data):
+        return cls(_new(_lib.otls_encapsulation_key_from_bytes, algorithm,
+                        *_bytes(data)))
+
+    def to_bytes(self):
+        return _buffer_call(_lib.otls_encapsulation_key_to_bytes, self._h)
+
+    @property
+    def algorithm(self):
+        """KEM_* value."""
+        return _get(_lib.otls_encapsulation_key_algorithm, self._h, ctypes.c_int)
+
+    def encapsulate(self):
+        """(ciphertext, shared secret). The secret is a bytes copy: the
+        library wipes its own, Python cannot wipe bytes."""
+        ct, ss = ctypes.c_void_p(), ctypes.c_void_p()
+        _check(_lib.otls_encapsulation_key_encapsulate(self._h, ctypes.byref(ct),
+                                                       ctypes.byref(ss)))
+        return _take_buffer(ct), _take_buffer(ss)
+
+
+class DecapsulationKey(_Handle):
+    """KEM private key: ML-KEM for a profile, or an explicit KEM_*
+    algorithm (HQC, Classic McEliece). Exported only protected by a
+    password."""
+
+    _free = _lib.otls_decapsulation_key_free
+
+    @classmethod
+    def generate(cls, profile=PROFILE_STANDARD, algorithm=None):
+        if algorithm is not None:
+            return cls(_new(_lib.otls_decapsulation_key_generate_with, algorithm))
+        return cls(_new(_lib.otls_decapsulation_key_generate, profile))
+
+    @classmethod
+    def from_bytes(cls, algorithm, data):
+        return cls(_new(_lib.otls_decapsulation_key_from_bytes, algorithm,
+                        *_bytes(data)))
+
+    @classmethod
+    def from_pem(cls, pem, password=None):
+        """ML-KEM PKCS#8 PEM."""
+        pw, n = _bytes(password) if password is not None else (None, 0)
+        return cls(_new(_lib.otls_decapsulation_key_from_pem, *_bytes(pem), pw, n))
+
+    @classmethod
+    def from_protected(cls, data, password):
+        return cls(_new(_lib.otls_decapsulation_key_from_protected, *_bytes(data),
+                        *_bytes(password)))
+
+    def to_protected(self, password):
+        return _buffer_call(_lib.otls_decapsulation_key_to_protected, self._h,
+                            *_bytes(password))
+
+    @property
+    def algorithm(self):
+        """KEM_* value."""
+        return _get(_lib.otls_decapsulation_key_algorithm, self._h, ctypes.c_int)
+
+    def encapsulation_key(self):
+        return EncapsulationKey(_new(_lib.otls_decapsulation_key_encapsulation_key,
+                                     self._h))
+
+    def decapsulate(self, ciphertext):
+        """Shared secret (bytes copy)."""
+        return _buffer_call(_lib.otls_decapsulation_key_decapsulate, self._h,
+                            *_bytes(ciphertext))
 
 
 # --------------------------------------------------- encryption at rest

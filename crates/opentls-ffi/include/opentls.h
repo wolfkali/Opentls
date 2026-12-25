@@ -561,6 +561,7 @@ otls_status otls_identity_sign(const otls_identity *identity,
 #define OTLS_ENVELOPE_SIGNATURE 2
 #define OTLS_ENVELOPE_PASSWORD_HASH 3
 #define OTLS_ENVELOPE_PROTECTED_KEY 4
+#define OTLS_ENVELOPE_PROTECTED_KEM_KEY 5
 
 typedef struct otls_sealing_key otls_sealing_key;
 
@@ -615,6 +616,114 @@ otls_status otls_password_hash(const uint8_t *password, size_t password_len,
 otls_status otls_password_verify(const uint8_t *hash, size_t hash_len,
                                  const uint8_t *password,
                                  size_t password_len);
+
+/* ------------------- key encapsulation, raw and external signatures */
+
+/*
+ * Key encapsulation outside TLS (decisions.md §1.35). A decapsulation key
+ * is generated for a profile (ML-KEM) or for an explicit OTLS_KEM_*
+ * algorithm (HQC and Classic McEliece belong to no profile and have no
+ * TLS group). Keys are imported and exported as raw bytes; a
+ * decapsulation key leaves the library only protected by a password.
+ */
+#define OTLS_KEM_ML_KEM_512 1
+#define OTLS_KEM_ML_KEM_768 2
+#define OTLS_KEM_ML_KEM_1024 3
+#define OTLS_KEM_HQC_1 4
+#define OTLS_KEM_HQC_3 5
+#define OTLS_KEM_HQC_5 6
+#define OTLS_KEM_MCELIECE_348864 7
+#define OTLS_KEM_MCELIECE_348864F 8
+#define OTLS_KEM_MCELIECE_460896 9
+#define OTLS_KEM_MCELIECE_460896F 10
+#define OTLS_KEM_MCELIECE_6688128 11
+#define OTLS_KEM_MCELIECE_6688128F 12
+#define OTLS_KEM_MCELIECE_6960119 13
+#define OTLS_KEM_MCELIECE_6960119F 14
+#define OTLS_KEM_MCELIECE_8192128 15
+#define OTLS_KEM_MCELIECE_8192128F 16
+
+typedef struct otls_decapsulation_key otls_decapsulation_key;
+typedef struct otls_encapsulation_key otls_encapsulation_key;
+
+/** "ML-KEM-768", "HQC-1", "mceliece348864"...; unknown value refused. */
+otls_status otls_kem_algorithm_name(int algorithm, otls_buffer **out);
+/** ML-KEM-768 (STANDARD, POST_QUANTUM_HYBRID), ML-KEM-1024 (SOVEREIGN). */
+otls_status otls_decapsulation_key_generate(int profile,
+                                            otls_decapsulation_key **out);
+/** Key of an OTLS_KEM_* algorithm (Classic McEliece: up to seconds). */
+otls_status otls_decapsulation_key_generate_with(
+    int algorithm, otls_decapsulation_key **out);
+/** Raw private key: expanded FIPS 203 key, HQC seed, McEliece key. */
+otls_status otls_decapsulation_key_from_bytes(int algorithm,
+                                              const uint8_t *bytes,
+                                              size_t len,
+                                              otls_decapsulation_key **out);
+/** ML-KEM PKCS#8 PEM; `password` NULL for an unencrypted key. */
+otls_status otls_decapsulation_key_from_pem(const uint8_t *pem, size_t len,
+                                            const uint8_t *password,
+                                            size_t password_len,
+                                            otls_decapsulation_key **out);
+/** Key protected by `password` (Argon2id envelope): the only export. */
+otls_status otls_decapsulation_key_to_protected(
+    const otls_decapsulation_key *key, const uint8_t *password,
+    size_t password_len, otls_buffer **out);
+/** Wrong password or changed bytes: OTLS_ERR_DECRYPTION. */
+otls_status otls_decapsulation_key_from_protected(
+    const uint8_t *bytes, size_t len, const uint8_t *password,
+    size_t password_len, otls_decapsulation_key **out);
+otls_status otls_decapsulation_key_algorithm(const otls_decapsulation_key *key,
+                                             int *out);
+otls_status otls_decapsulation_key_encapsulation_key(
+    const otls_decapsulation_key *key, otls_encapsulation_key **out);
+/**
+ * 32-byte shared secret (wiped by otls_buffer_free). A well-formed
+ * ciphertext not made for this key gives an unrelated secret, not an error.
+ */
+otls_status otls_decapsulation_key_decapsulate(
+    const otls_decapsulation_key *key, const uint8_t *ciphertext, size_t len,
+    otls_buffer **out);
+void otls_decapsulation_key_free(otls_decapsulation_key *key);
+
+otls_status otls_encapsulation_key_from_bytes(int algorithm,
+                                              const uint8_t *bytes,
+                                              size_t len,
+                                              otls_encapsulation_key **out);
+otls_status otls_encapsulation_key_to_bytes(const otls_encapsulation_key *key,
+                                            otls_buffer **out);
+otls_status otls_encapsulation_key_algorithm(const otls_encapsulation_key *key,
+                                             int *out);
+/** `*ciphertext` to send, `*secret` (32 bytes, wiped when freed). */
+otls_status otls_encapsulation_key_encapsulate(
+    const otls_encapsulation_key *key, otls_buffer **ciphertext,
+    otls_buffer **secret);
+void otls_encapsulation_key_free(otls_encapsulation_key *key);
+
+/**
+ * Raw private key of an algorithm without standard container (FN-DSA-512
+ * / 1024, Falcon round 3 encoding): it signs, belongs to no profile and
+ * cannot be exported nor certified (OTLS_ERR_INVALID_INPUT).
+ */
+otls_status otls_key_pair_from_raw_private_key(const uint8_t *bytes,
+                                               size_t len,
+                                               otls_key_pair **out);
+/** FN-DSA public key from its raw encoding. */
+otls_status otls_public_key_from_raw(const uint8_t *bytes, size_t len,
+                                     otls_public_key **out);
+/** Raw encoding of an FN-DSA key; `*out` NULL for keys with a DER form. */
+otls_status otls_public_key_to_raw(const otls_public_key *key,
+                                   otls_buffer **out);
+/**
+ * Signature envelope for `key` around a value made outside OpenTLS (for
+ * example an HSS, XMSS or XMSS^MT signature, which OpenTLS only verifies),
+ * to pass to otls_public_key_verify. Nothing is verified here.
+ */
+otls_status otls_signature_from_raw(const otls_public_key *key,
+                                    const uint8_t *value, size_t len,
+                                    otls_buffer **out);
+/** The value inside a signature envelope. */
+otls_status otls_signature_raw_value(const uint8_t *signature, size_t len,
+                                     otls_buffer **out);
 
 /* ------------------------------------------------- PKI and validation */
 

@@ -8,18 +8,25 @@
 //! key: ECDSA P-256 / P-384 (deterministic nonces, RFC 6979), Ed25519,
 //! Ed448, ML-DSA-44 / 65 / 87 (hedged), RSASSA-PSS with SHA-256 and the
 //! twelve SLH-DSA parameter sets of FIPS 205 (hedged; imported keys only,
-//! no [`SecurityProfile`](crate::SecurityProfile) generates them). The
-//! signatures themselves are `formats-store`'s.
+//! no [`SecurityProfile`](crate::SecurityProfile) generates them), FN-DSA
+//! (Falcon round 3, raw keys), the fifteen composite ML-DSA variants of
+//! RFC 10073 (imported PKCS#8 keys, empty context) and, for verification
+//! only, HSS / LMS, XMSS and XMSS^MT (RFC 8554, RFC 8391; no private key
+//! exists, signatures made elsewhere enter through
+//! [`Signature::from_raw`]). The signatures themselves are
+//! `formats-store`'s and `crypto-core`'s.
 //!
-//! Validation: this module's tests (vectors, round trips, every refusal).
+//! Validation: this module's tests (vectors, round trips, every refusal);
+//! `tests/pqc_signatures.rs` (FN-DSA KAT, RFC 10073 and RFC 9802
+//! certificates).
 
 use crate::envelope::{Algorithm, Envelope, EnvelopeKind};
 use crate::error::{Error, Facade, Result};
-use crate::keys::{KeyPair, PublicKey};
+use crate::keys::{KeyPair, PrivateMaterial, PublicKey, PublicMaterial};
 use crate::pki::{Certificate, Identity};
 use crypto_core::digest::DigestAlgorithm;
 use crypto_core::ec::EcCurve;
-use crypto_core::pqc::MlDsaParams;
+use crypto_core::pqc::{FnDsaParams, MlDsaParams};
 use formats_store::key::PublicKey as CorePublicKey;
 use formats_store::signature::{PssParams, SignatureAlgorithm};
 
@@ -89,6 +96,42 @@ impl Signature {
         self.envelope.to_bytes()
     }
 
+    /// Wraps a signature `value` made elsewhere (outside OpenTLS) for
+    /// `key` into an envelope naming the key's algorithm, so that
+    /// [`Verifier::verify`] can check it: the algorithm's own encoding
+    /// (DER `Ecdsa-Sig-Value` for ECDSA, raw bytes otherwise; RFC 8554 /
+    /// RFC 8391 signatures for HSS, XMSS, XMSS^MT keys, which OpenTLS never
+    /// signs with). Nothing is verified here.
+    ///
+    /// ```
+    /// use opentls::{KeyPair, SecurityProfile, Signature, Signer, Verifier};
+    ///
+    /// let key = KeyPair::generate(SecurityProfile::Standard)?;
+    /// let value = key.sign(b"m")?.raw_value().to_vec();
+    /// let public = key.public_key();
+    /// public.verify(b"m", &Signature::from_raw(&public, &value)?)?;
+    /// # Ok::<(), opentls::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for a key
+    /// without envelope signature algorithm or a value outside the
+    /// algorithm's size bounds (`envelope.md` §3).
+    pub fn from_raw(key: &PublicKey, value: &[u8]) -> Result<Self> {
+        let alg = envelope_algorithm(key.material())?;
+        Ok(Self {
+            envelope: Envelope::new(EnvelopeKind::Signature, alg, vec![value.to_vec()])?,
+        })
+    }
+
+    /// The signature value (DER `Ecdsa-Sig-Value`, or the algorithm's raw
+    /// signature), for a verifier outside OpenTLS.
+    #[must_use]
+    pub fn raw_value(&self) -> &[u8] {
+        self.value()
+    }
+
     /// The signature value (DER `Ecdsa-Sig-Value`, or the algorithm's raw
     /// signature).
     fn value(&self) -> &[u8] {
@@ -144,6 +187,13 @@ fn algorithm_for(key: &CorePublicKey) -> Result<(Algorithm, SignatureAlgorithm)>
             Algorithm::RsaPssSha256,
             SignatureAlgorithm::RsaPss(PssParams::for_digest(DigestAlgorithm::Sha256)),
         ),
+        CorePublicKey::CompositeMlDsa(k) => (
+            Algorithm::CompositeMlDsa(k.params()),
+            SignatureAlgorithm::CompositeMlDsa(k.params()),
+        ),
+        CorePublicKey::Hss(_) => (Algorithm::Hss, SignatureAlgorithm::Hss),
+        CorePublicKey::Xmss(_) => (Algorithm::Xmss, SignatureAlgorithm::Xmss),
+        CorePublicKey::XmssMt(_) => (Algorithm::XmssMt, SignatureAlgorithm::XmssMt),
         _ => {
             return Err(Error::invalid(
                 "no envelope signature algorithm for this key",
@@ -152,10 +202,42 @@ fn algorithm_for(key: &CorePublicKey) -> Result<(Algorithm, SignatureAlgorithm)>
     })
 }
 
+/// Envelope algorithm of an FN-DSA key.
+const fn fn_dsa_algorithm(params: FnDsaParams) -> Algorithm {
+    Algorithm::FnDsa(params)
+}
+
+/// Envelope algorithm of any public key.
+fn envelope_algorithm(key: &PublicMaterial) -> Result<Algorithm> {
+    match key {
+        PublicMaterial::Core(k) => Ok(algorithm_for(k)?.0),
+        PublicMaterial::FnDsa(k) => Ok(fn_dsa_algorithm(k.params())),
+    }
+}
+
+/// FN-DSA verification failure: a wrong signature.
+fn fn_dsa_error(e: crypto_core::Error) -> Error {
+    match e {
+        crypto_core::Error::VerificationFailed => Error::new(
+            crate::ErrorKind::BadSignature,
+            "signature verification failed",
+        ),
+        other => Error::new(crate::ErrorKind::Crypto, other.to_string()),
+    }
+}
+
 impl Signer for KeyPair {
     fn sign(&self, data: &[u8]) -> Result<Signature> {
-        let (alg, core) = algorithm_for(&self.core().public_key())?;
-        let value = self.core().sign_rfc6979(&core, data).facade()?;
+        let (alg, value) = match self.material() {
+            PrivateMaterial::Core(k) => {
+                let (alg, core) = algorithm_for(&k.public_key())?;
+                (alg, k.sign_rfc6979(&core, data).facade()?)
+            }
+            PrivateMaterial::FnDsa(k) => (
+                fn_dsa_algorithm(k.params()),
+                k.sign(data).map_err(fn_dsa_error)?,
+            ),
+        };
         Ok(Signature {
             envelope: Envelope::new(EnvelopeKind::Signature, alg, vec![value])?,
         })
@@ -169,26 +251,31 @@ impl Signer for Identity {
 }
 
 /// Verifies `signature` over `data` with `key`.
-fn verify_with(key: &CorePublicKey, data: &[u8], signature: &Signature) -> Result<()> {
-    let (alg, core) = algorithm_for(key)?;
-    if signature.envelope.algorithm() != alg {
+fn verify_with(key: &PublicMaterial, data: &[u8], signature: &Signature) -> Result<()> {
+    if signature.envelope.algorithm() != envelope_algorithm(key)? {
         return Err(Error::new(
             crate::ErrorKind::BadSignature,
             "the signature algorithm does not match the key",
         ));
     }
-    key.verify(&core, data, signature.value()).facade()
+    match key {
+        PublicMaterial::Core(k) => {
+            let (_, core) = algorithm_for(k)?;
+            k.verify(&core, data, signature.value()).facade()
+        }
+        PublicMaterial::FnDsa(k) => k.verify(data, signature.value()).map_err(fn_dsa_error),
+    }
 }
 
 impl Verifier for PublicKey {
     fn verify(&self, data: &[u8], signature: &Signature) -> Result<()> {
-        verify_with(self.core(), data, signature)
+        verify_with(self.material(), data, signature)
     }
 }
 
 impl Verifier for Certificate {
     fn verify(&self, data: &[u8], signature: &Signature) -> Result<()> {
-        verify_with(self.public_key()?.core(), data, signature)
+        verify_with(self.public_key()?.material(), data, signature)
     }
 }
 
