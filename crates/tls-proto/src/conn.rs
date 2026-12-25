@@ -1261,6 +1261,21 @@ macro_rules! connection_api {
                 self.info.local_signature
             }
 
+            /// The peer's delegated credential (encoded `DelegatedCredential`,
+            /// RFC 9345), when it presented one that was validated and whose
+            /// key verified its `CertificateVerify`.
+            #[must_use]
+            pub fn peer_delegated_credential(&self) -> Option<&[u8]> {
+                self.info.peer_dc.as_deref()
+            }
+
+            /// Did our `CertificateVerify` use a delegated credential
+            /// (RFC 9345)?
+            #[must_use]
+            pub const fn used_delegated_credential(&self) -> bool {
+                self.info.local_dc
+            }
+
             /// Identity of the selected external PSK (module [`crate::psk`]):
             /// the handshake took place without a certificate.
             #[must_use]
@@ -1645,6 +1660,10 @@ pub(crate) struct Negotiated {
     /// Exported authenticators (RFC 9261): contexts and `ClientHello`
     /// schemes.
     pub(crate) exported_auth: crate::exported_auth::EaState,
+    /// Validated delegated credential of the peer (encoded, RFC 9345).
+    pub(crate) peer_dc: Option<Vec<u8>>,
+    /// Did we sign the handshake with a delegated credential (RFC 9345)?
+    pub(crate) local_dc: bool,
 }
 
 #[cfg(test)]

@@ -49,6 +49,7 @@
 //! - [`handshake`]: handshake messages and extensions.
 //! - [`sigs`]: accepted signature schemes.
 //! - [`rpk`]: raw public keys (RFC 7250, TLS 1.3).
+//! - [`delegated_credential`]: delegated credentials (RFC 9345, TLS 1.3).
 //! - [`kx`]: key exchange groups, classical and hybrid.
 //! - [`key_schedule`], [`transcript`]: TLS 1.3 key schedule and
 //!   transcript digest.
@@ -69,6 +70,7 @@ pub mod codec;
 pub mod config;
 mod conn;
 mod ct;
+pub mod delegated_credential;
 pub mod dtls;
 pub mod ech;
 mod error;

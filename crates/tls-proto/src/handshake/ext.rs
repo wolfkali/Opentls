@@ -40,6 +40,8 @@ pub mod typ {
     pub const EXTENDED_MASTER_SECRET: u16 = 23;
     /// `record_size_limit` (RFC 8449).
     pub const RECORD_SIZE_LIMIT: u16 = 28;
+    /// `delegated_credential` (RFC 9345 §4.1.1).
+    pub const DELEGATED_CREDENTIAL: u16 = 34;
     /// `session_ticket` (TLS 1.2, RFC 5077).
     pub const SESSION_TICKET: u16 = 35;
     /// `pre_shared_key`.

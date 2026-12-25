@@ -212,6 +212,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "tls_delegated_credential"
+path = "fuzz_targets/tls_delegated_credential.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "ct_sct_list"
 path = "fuzz_targets/ct_sct_list.rs"
 test = false
