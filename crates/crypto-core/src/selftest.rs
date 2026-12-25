@@ -108,11 +108,14 @@ pub enum Family {
     /// FN-DSA-512 (Falcon round 3): deterministic key generation, signing
     /// and verification.
     FnDsa,
+    /// Classic McEliece mceliece348864: deterministic key generation,
+    /// encapsulation, decapsulation and implicit rejection.
+    McEliece,
 }
 
 impl Family {
     /// All families, in [`run_all`] order.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Digest,
         Self::Hmac,
         Self::Kdf,
@@ -132,6 +135,7 @@ impl Family {
         Self::Tls12Prf,
         Self::Composite,
         Self::FnDsa,
+        Self::McEliece,
     ];
 }
 
@@ -326,6 +330,7 @@ fn kat(family: Family) -> Result<(), Error> {
         Family::Tls12Prf => kat_digest().and_then(|()| kat_tls12_prf()),
         Family::Composite => kat_composite(),
         Family::FnDsa => kat_fndsa(),
+        Family::McEliece => kat_mceliece(),
     }
 }
 
@@ -819,6 +824,49 @@ fn kat_fndsa() -> Result<(), Error> {
         *x ^= 1;
     }
     if k.public_key().verify(MSG, &sig).is_ok() {
+        return Err(Error::SelfTestFailed);
+    }
+    Ok(())
+}
+
+/// mceliece348864: key from a fixed seed, encapsulation with fixed
+/// randomness, decapsulation, then implicit rejection of a corrupted
+/// ciphertext (`SHAKE256(0 ‖ s ‖ C)`, a different session key, no error).
+fn kat_mceliece() -> Result<(), Error> {
+    use crate::pqc::{McElieceDecapsKey, McElieceParams};
+    let k = McElieceDecapsKey::from_seed(McElieceParams::McEliece348864, &seq::<32>(0))?;
+    expect_sha256(
+        k.to_bytes().expose_secret(),
+        "34c38d4a2954389fb368987493674d44f85ff1c700c8222af9b59db2873f3bd1",
+    )?;
+    let pk = k.encaps_key()?;
+    expect_sha256(
+        pk.as_bytes(),
+        "52d1018e40b88ec7180985a2c9c91f5e9aa96446f175503ad605b3a4901a6a3b",
+    )?;
+    let mut ctr = 0u8;
+    let (mut ct, ss) = pk.encaps_with(&mut |b: &mut [u8]| {
+        for x in b.iter_mut() {
+            *x = ctr;
+            ctr = ctr.wrapping_add(0x3b);
+        }
+        Ok(())
+    })?;
+    let mut both = ct.clone();
+    both.extend_from_slice(ss.expose_secret());
+    expect_sha256(
+        &both,
+        "0430c949570741a9a3a70b08f67a3296a856d4644551f2a4ad4ca9ecc74ebff3",
+    )?;
+    let back = k.decaps_inner(&ct)?;
+    if !crate::ct::eq(back.expose_secret(), ss.expose_secret()) {
+        return Err(Error::SelfTestFailed);
+    }
+    if let Some(x) = ct.get_mut(5) {
+        *x ^= 1;
+    }
+    let rej = k.decaps_inner(&ct)?;
+    if crate::ct::eq(rej.expose_secret(), ss.expose_secret()) {
         return Err(Error::SelfTestFailed);
     }
     Ok(())

@@ -2,7 +2,9 @@
 //! ML-DSA (FIPS 204), SLH-DSA (FIPS 205), hybrid classical +
 //! ML-KEM KEMs (`X25519MLKEM768`…) and composite ML-DSA +
 //! classical signatures (RFC 10073, decisions.md §1.15) and FN-DSA
-//! (Falcon round 3 pending FIPS 206, decisions.md §1.35).
+//! (Falcon round 3 pending FIPS 206, decisions.md §1.35), and the Classic
+//! McEliece KEM (round-4 specification, not a NIST standard, decisions.md
+//! §1.35; validated by its module's KAT tests and `tests/pqc_mceliece.rs`).
 //!
 //! Validation: see `tests/pqc_mlkem.rs`, `tests/pqc_mldsa.rs`,
 //! `tests/pqc_slhdsa.rs`, `tests/pqc_hybrid.rs` (against OpenSSL 4.0) and
@@ -14,11 +16,13 @@
 pub mod composite;
 pub mod fndsa;
 pub mod hybrid;
+pub mod mceliece;
 pub mod mlkem;
 
 pub use composite::{CompositeMlDsaParams, CompositeMlDsaPrivateKey, CompositeMlDsaPublicKey};
 pub use fndsa::{FnDsaParams, FnDsaPrivateKey, FnDsaPublicKey};
 pub use hybrid::{HybridDecapsKey, HybridEncapsKey, HybridKemParams};
+pub use mceliece::{McElieceDecapsKey, McElieceEncapsKey, McElieceParams};
 
 pub use mlkem::{MlKemDecapsKey, MlKemEncapsKey, MlKemParams};
 pub mod mldsa;

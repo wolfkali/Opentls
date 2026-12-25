@@ -42,6 +42,7 @@ This document lists the OpenTLS algorithms, primitives and formats **to keep**: 
 - `RSASSA-PKCS1-v1_5` signatures (RFC 8017 §8.2) with SHA-256/384/512 or SHA3-256/384/512, keys **≥ 2048 bits**: X.509, CLI and C ABI, and as a component of the RFC 10073 composites in `crypto-core`; refused in TLS handshakes; added on 2026-12-18 (`decisions.md` §1.25). RSAES-PKCS1-v1_5 encryption stays forbidden.
 - `ML-KEM-512/768/1024` (FIPS 203), `ML-DSA-44/65/87` (FIPS 204), `SLH-DSA` (FIPS 205, all 12 SHA2/SHAKE parameter sets).
 - `FN-DSA-512/1024` (`decisions.md` §1.35): Falcon round 3 (specification v1.2) until FIPS 206 is published; `crypto-core` only (no OIDs yet).
+- Classic McEliece KEM (`decisions.md` §1.35): `mceliece348864`, `460896`, `6688128`, `6960119`, `8192128` and their `f` variants, per the round-4 specification (2022-10-23; not a NIST standard); `crypto-core` only, no TLS group.
 - Classical + ML-KEM hybrids (TLS 1.3 groups, RFC 10024):
   - `X25519MLKEM768` (X25519 + ML-KEM-768), preferred hybrid;
   - `SecP256r1MLKEM768` (P-256 + ML-KEM-768);
