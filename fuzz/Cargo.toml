@@ -97,6 +97,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "crypto-mceliece"
+path = "fuzz_targets/crypto_mceliece.rs"
+test = false
+doc = false
+bench = false
+
 # Initial corpus (real in-memory exchanges): not a fuzz target.
 
 [[bin]]

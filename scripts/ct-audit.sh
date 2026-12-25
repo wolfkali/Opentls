@@ -4,7 +4,9 @@
 #   1. harness controls: positive (early exit detected) and A/A;
 #   2. internal probes (`ct_probes` modules): steps on ML-KEM and ML-DSA
 #      secrets, FN-DSA sampler / FFT arithmetic / ffSampling / signing,
-#      HQC sparse product / sampling / decoding / decapsulation, RSA-OAEP decoding on chosen encoded messages (failure
+#      HQC sparse product / sampling / decoding / decapsulation,
+#      Classic McEliece decapsulation (valid / rejected) / encoding /
+#      control bits / key generation, RSA-OAEP decoding on chosen encoded messages (failure
 #      causes, plaintext length), P-256 inversion (`ec::modinv`), retried
 #      up to twice before failing;
 #   3. public API (`examples/ct_audit.rs`), section by section (including
