@@ -236,6 +236,9 @@ pub struct ClientConfig {
     pub(crate) ech: Option<EchMode>,
     /// Offered external PSK (TLS 1.3, none by default).
     pub(crate) external_psk: Option<Arc<crate::psk::ExternalPsk>>,
+    /// External PSK imported per RFC 9258 (TLS 1.3 / DTLS 1.3, none by
+    /// default).
+    pub(crate) imported_psk: Option<Arc<crate::psk::ImporterPsk>>,
     /// Advertised `record_size_limit` (RFC 8449, none by default).
     pub(crate) record_size_limit: Option<u16>,
     /// Requested `max_fragment_length` (RFC 6066 §4, none by default).
@@ -299,6 +302,7 @@ impl ClientConfig {
             early_data: false,
             ech: None,
             external_psk: None,
+            imported_psk: None,
             record_size_limit: None,
             max_fragment_length: None,
             observer: None,
@@ -402,6 +406,18 @@ impl ClientConfig {
     #[must_use]
     pub fn with_external_psk(mut self, psk: crate::psk::ExternalPsk) -> Self {
         self.external_psk = Some(Arc::new(psk));
+        self
+    }
+
+    /// Offers the external PSK `importer` through the RFC 9258 importer
+    /// (module [`crate::psk`]): one imported PSK per target KDF whose hash
+    /// function has an offered TLS 1.3 suite, for the connection's
+    /// protocol (TLS 1.3 or DTLS 1.3), after the ticket and the external
+    /// PSK used as is, if any. Same rules as [`Self::with_external_psk`]
+    /// (`psk_dhe_ke`, no 0-RTT; certificate verified if not selected).
+    #[must_use]
+    pub fn with_imported_psk(mut self, importer: crate::psk::ImporterPsk) -> Self {
+        self.imported_psk = Some(Arc::new(importer));
         self
     }
 
