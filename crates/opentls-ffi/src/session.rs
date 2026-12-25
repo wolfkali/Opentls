@@ -296,7 +296,7 @@ pub unsafe extern "C" fn otls_dtls_client_connection_resume(
         let origin = Instant::now();
         let c = DtlsClientConnection::resume(&config.inner, name, spend(s)?, origin)?;
         // SAFETY: `out` writable for one pointer (contract).
-        unsafe { out.set_handle(wrap(DtlsSide::Client(c), origin)) };
+        unsafe { out.set_handle(wrap(DtlsSide::Client(Box::new(c)), origin)) };
         Ok(())
     })
 }

@@ -982,6 +982,152 @@ otls_status otls_verified_chain_end_entity(const otls_verified_chain *chain,
 otls_status otls_verified_chain_anchor(const otls_verified_chain *chain,
                                        otls_certificate **out);
 
+/* ------------------- TLS extensions with their own API (section 1.35) */
+
+/*
+ * Exported Authenticators (RFC 9261), on an established TLS 1.3
+ * connection (OTLS_ERR_INVALID_INPUT before the end of the handshake or
+ * in TLS 1.2). The bytes travel in the application protocol. A failure
+ * never affects the connection.
+ */
+/** New request. Client: `server_name` (NULL: none) is the host name the
+ *  server should prove, `authorities` NULL. Server: `authorities` (NULL:
+ *  none) names a trust store's subjects, `server_name` NULL. */
+otls_status otls_connection_exported_authenticator_request(
+    otls_connection *c, const char *server_name,
+    const otls_trust_store *authorities, otls_buffer **out);
+/** Authenticator for `identity` (NULL: decline) answering `request`; a
+ *  server may pass `request` NULL (length 0) for a spontaneous one, which
+ *  needs an identity. */
+otls_status otls_connection_exported_authenticator(
+    otls_connection *c, const uint8_t *request, size_t request_len,
+    const otls_identity *identity, otls_buffer **out);
+/** Validates the peer's authenticator for our `request` (client: NULL for
+ *  a spontaneous server authenticator). `*out`: the presented chain, NOT
+ *  verified yet (use otls_certificate_chain_verify for the expected
+ *  identity), or NULL if the peer declined. Invalid, replayed or foreign
+ *  authenticator: OTLS_ERR_PROTOCOL. */
+otls_status otls_connection_validate_exported_authenticator(
+    otls_connection *c, const uint8_t *request, size_t request_len,
+    const uint8_t *authenticator, size_t authenticator_len,
+    otls_certificate_chain **out);
+/** Host name named by a request, or `*out` NULL. */
+otls_status otls_exported_authenticator_request_server_name(
+    const uint8_t *request, size_t request_len, otls_buffer **out);
+/** certificate_request_context of an authenticator (to find its request),
+ *  or `*out` NULL for an empty (declining) one. */
+otls_status otls_exported_authenticator_context(const uint8_t *authenticator,
+                                                size_t authenticator_len,
+                                                otls_buffer **out);
+
+/*
+ * External PSK importer (RFC 9258), TLS 1.3 and DTLS 1.3: identity 1 to
+ * 1024 bytes, key 16 to 256 bytes (copied, wiped with the last
+ * configuration), optional context (NULL: none; at most 1024 bytes, sent
+ * in clear). The certificate is still used when the server does not select
+ * the PSK.
+ */
+#define OTLS_PSK_HASH_SHA256 1
+#define OTLS_PSK_HASH_SHA384 2
+/** Offered PSK (replaces any previous one). */
+otls_status otls_client_config_builder_set_imported_psk(
+    otls_client_config_builder *b, const uint8_t *identity,
+    size_t identity_len, const uint8_t *key, size_t key_len, int hash,
+    const uint8_t *context, size_t context_len);
+/** Accepted PSK (one call per PSK). */
+otls_status otls_server_config_builder_add_imported_psk(
+    otls_server_config_builder *b, const uint8_t *identity,
+    size_t identity_len, const uint8_t *key, size_t key_len, int hash,
+    const uint8_t *context, size_t context_len);
+/** External identity of the PSK that authenticated the handshake, or
+ *  `*out` NULL. */
+otls_status otls_connection_external_psk_identity(const otls_connection *c,
+                                                  otls_buffer **out);
+
+/*
+ * Delegated Credentials (RFC 9345), TLS 1.3: the certificate must carry
+ * the DelegationUsage extension; credentials last at most 7 days.
+ */
+#define OTLS_DELEGATION_SERVER 1
+#define OTLS_DELEGATION_CLIENT 2
+otls_status otls_client_config_builder_accept_delegated_credentials(
+    otls_client_config_builder *b);
+otls_status otls_server_config_builder_accept_client_delegated_credentials(
+    otls_server_config_builder *b);
+/** Encoded credential for `credential_key`, signed by `identity`'s
+ *  certificate key, valid from now for `lifetime_seconds` (OTLS_DELEGATION_*
+ *  `role`). Refusals: OTLS_ERR_INVALID_INPUT. */
+otls_status otls_delegated_credential_issue(const otls_identity *identity,
+                                            const otls_public_key *credential_key,
+                                            int role, uint32_t lifetime_seconds,
+                                            otls_buffer **out);
+/** New identity holding `credential` and its private key `key`. */
+otls_status otls_identity_with_delegated_credential(
+    const otls_identity *identity, const uint8_t *credential,
+    size_t credential_len, const otls_key_pair *key, otls_identity **out);
+/** The peer's verified credential (encoded), or `*out` NULL. */
+otls_status otls_connection_peer_delegated_credential(const otls_connection *c,
+                                                      otls_buffer **out);
+/** `*out` = 1 if this side signed with its credential's key. */
+otls_status otls_connection_used_delegated_credential(const otls_connection *c,
+                                                      int *out);
+
+/*
+ * EXPERIMENTAL composite ML-DSA signature schemes in TLS 1.3 (RFC 10073
+ * keys): private-use code points understood only by OpenTLS, subject to
+ * change. Off by default.
+ */
+otls_status otls_client_config_builder_enable_experimental_composite_signatures(
+    otls_client_config_builder *b);
+otls_status otls_server_config_builder_enable_experimental_composite_signatures(
+    otls_server_config_builder *b);
+
+/*
+ * DTLS connection IDs (RFC 9146, RFC 9147 section 9): each connection
+ * picks random IDs of `length` bytes (0 to 255) for the records it
+ * receives; used when both sides enable them. The length and a datagram
+ * size of at least 256 + length are checked by *_build.
+ */
+#define OTLS_CONNECTION_ID_IMMEDIATE 0
+#define OTLS_CONNECTION_ID_SPARE 1
+otls_status otls_client_config_builder_set_dtls_connection_ids(
+    otls_client_config_builder *b, size_t length);
+otls_status otls_server_config_builder_set_dtls_connection_ids(
+    otls_server_config_builder *b, size_t length);
+otls_status otls_dtls_connection_connection_id_negotiated(
+    const otls_dtls_connection *c, int *out);
+/** ID put in the records sent (possibly empty), or `*out` NULL. */
+otls_status otls_dtls_connection_peer_connection_id(
+    const otls_dtls_connection *c, otls_buffer **out);
+/** This side's IDs (routing table keys): count, then each by index. */
+otls_status otls_dtls_connection_local_connection_id_count(
+    const otls_dtls_connection *c, size_t *out);
+otls_status otls_dtls_connection_local_connection_id(
+    const otls_dtls_connection *c, size_t index, otls_buffer **out);
+otls_status otls_dtls_connection_spare_peer_connection_ids(
+    const otls_dtls_connection *c, size_t *out);
+/** Switch to the peer's next spare ID (new path); `*out` 0 if none. */
+otls_status otls_dtls_connection_use_spare_connection_id(
+    otls_dtls_connection *c, int *out);
+/** IDs requested by the peer and not served (0: none); clears it. */
+otls_status otls_dtls_connection_take_connection_id_request(
+    otls_dtls_connection *c, size_t *out);
+/** DTLS 1.3: announce `count` (1 to 8) new IDs (OTLS_CONNECTION_ID_*). */
+otls_status otls_dtls_connection_send_new_connection_ids(
+    otls_dtls_connection *c, size_t count, int usage);
+/** DTLS 1.3: ask the peer for `count` (at most 255) spare IDs. */
+otls_status otls_dtls_connection_request_connection_ids(
+    otls_dtls_connection *c, size_t count);
+/** `*out` = 1 if the last datagram read was newer than all earlier ones:
+ *  only then may the peer's address move (RFC 9146 section 6). */
+otls_status otls_dtls_connection_last_datagram_is_newest(
+    const otls_dtls_connection *c, int *out);
+/** ID of the first record of `datagram` for IDs of `cid_length` bytes
+ *  (routing), or `*out` NULL. */
+otls_status otls_dtls_datagram_connection_id(const uint8_t *datagram,
+                                             size_t len, size_t cid_length,
+                                             otls_buffer **out);
+
 #ifdef __cplusplus
 }
 #endif

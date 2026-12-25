@@ -9,7 +9,12 @@
 //! `password.txt`), `client.pem`, `client.key`, `crl.der` (CRL of the CA
 //! revoking the client certificate, reason keyCompromise) and
 //! `ocsp-server.der` (OCSP response of the CA: the server certificate is
-//! good).
+//! good). For the TLS extensions of decisions.md §1.35: `other.pem` /
+//! `other.key` (server certificate for `other.example`, exported
+//! authenticators), `server-dc.pem` / `server-dc.key` and `client-dc.pem` /
+//! `client-dc.key` (certificates allowing delegated credentials:
+//! `DelegationUsage` extension), `server-composite.pem` /
+//! `server-composite.key` (composite ML-DSA-65 + ECDSA P-256 key).
 //!
 //! Usage: `cargo run -p opentls-ffi --example gen_test_pki -- DIR`
 
@@ -102,7 +107,19 @@ fn issue(
     eku: &str,
     serial: u8,
 ) -> Res<(X509, PrivateKey)> {
-    let key = p256().ctx()?;
+    issue_with(ca, cn, san, eku, serial, p256().ctx()?, &[])
+}
+
+/// As [`issue`], for `key`, with the `extra` extensions.
+fn issue_with(
+    ca: &(X509, PrivateKey),
+    cn: &str,
+    san: &str,
+    eku: &str,
+    serial: u8,
+    key: PrivateKey,
+    extra: &[(&str, &str)],
+) -> Res<(X509, PrivateKey)> {
     let now = Time::now().ctx()?.unix();
     let issuer = ca.0.cert().ctx()?.subject.raw.to_vec();
     let mut b = CertBuilder {
@@ -122,7 +139,10 @@ fn issue(
             ("extendedKeyUsage", eku),
             ("subjectAltName", san),
             ("authorityKeyIdentifier", "keyid"),
-        ]),
+        ])
+        .into_iter()
+        .chain(entries(extra))
+        .collect::<Vec<_>>(),
         Issuer::Ca(&ca.0),
     )
     .ctx()?;
@@ -241,5 +261,49 @@ fn main() -> Res<()> {
     write(dir, "client.key", client.1.to_pem().ctx()?.expose_secret()).ctx()?;
     write(dir, "crl.der", &crl(&root, 3)?)?;
     write(dir, "ocsp-server.der", &ocsp_good(&root, &server.0)?)?;
+    // TLS extensions (decisions.md §1.35).
+    let delegation = [("1.3.6.1.4.1.44363.44", "DER:0500")];
+    let entities = [
+        (
+            "other",
+            "DNS:other.example",
+            "serverAuth",
+            p256().ctx()?,
+            &[][..],
+        ),
+        (
+            "server-dc",
+            "DNS:server.example",
+            "serverAuth",
+            p256().ctx()?,
+            &delegation[..],
+        ),
+        (
+            "client-dc",
+            "DNS:client.example",
+            "clientAuth",
+            p256().ctx()?,
+            &delegation[..],
+        ),
+        (
+            "server-composite",
+            "DNS:server.example",
+            "serverAuth",
+            PrivateKey::generate(formats_store::key::KeySpec::CompositeMlDsa(
+                crypto_core::pqc::CompositeMlDsaParams::MlDsa65EcdsaP256,
+            ))
+            .ctx()?,
+            &[][..],
+        ),
+    ];
+    for (serial, (name, san, eku, key, extra)) in (10u8..).zip(entities) {
+        let (cert, key) = issue_with(&root, name, san, eku, serial, key, extra)?;
+        write(dir, &format!("{name}.pem"), cert.to_pem().ctx()?.as_bytes())?;
+        write(
+            dir,
+            &format!("{name}.key"),
+            key.to_pem().ctx()?.expose_secret(),
+        )?;
+    }
     Ok(())
 }

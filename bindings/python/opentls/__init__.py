@@ -26,7 +26,7 @@ Example::
 import ctypes
 import itertools
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Sequence, Tuple
 
 __all__ = [
@@ -38,7 +38,9 @@ __all__ = [
     "Crl", "OcspResponse", "revocation_check", "RevocationResult",
     "DtlsClientConnection", "DtlsServerConnection", "QuicTlsClient",
     "QuicTlsServer", "QuicKeys", "protocol_version_name", "cipher_suite_name",
-    "key_exchange_group_name", "Session",
+    "key_exchange_group_name", "Session", "ImportedPsk",
+    "delegated_credential_issue", "exported_authenticator_context",
+    "exported_authenticator_request_server_name", "dtls_datagram_connection_id",
 ]
 
 # Status codes (otls_status): opentls::Error::code(), then C ABI codes.
@@ -122,6 +124,14 @@ ECH_GREASE = 4
 PEER_NONE = 0
 PEER_CERTIFICATES = 1
 PEER_RAW_PUBLIC_KEY = 2
+
+# TLS extensions with their own API (decisions.md §1.35)
+PSK_HASH_SHA256 = 1
+PSK_HASH_SHA384 = 2
+DELEGATION_SERVER = 1
+DELEGATION_CLIENT = 2
+CONNECTION_ID_IMMEDIATE = 0
+CONNECTION_ID_SPARE = 1
 
 
 def _load():
@@ -454,6 +464,39 @@ _SIGS.update({
     "otls_verified_chain_anchor": (_I, [_H.verified_chain, _PP]),
 })
 
+_SIGS.update({
+    # TLS extensions with their own API (decisions.md §1.35)
+    "otls_connection_exported_authenticator_request": (_I, [_H.connection, _B, _H.trust_store, _PP]),
+    "otls_connection_exported_authenticator": (_I, [_H.connection, _B, _S, _H.identity, _PP]),
+    "otls_connection_validate_exported_authenticator": (_I, [_H.connection, _B, _S, _B, _S, _PP]),
+    "otls_exported_authenticator_request_server_name": (_I, [_B, _S, _PP]),
+    "otls_exported_authenticator_context": (_I, [_B, _S, _PP]),
+    "otls_client_config_builder_set_imported_psk": (_I, [_H.client_config_builder, _B, _S, _B, _S, _I, _B, _S]),
+    "otls_server_config_builder_add_imported_psk": (_I, [_H.server_config_builder, _B, _S, _B, _S, _I, _B, _S]),
+    "otls_connection_external_psk_identity": (_I, [_H.connection, _PP]),
+    "otls_client_config_builder_accept_delegated_credentials": (_I, [_H.client_config_builder]),
+    "otls_server_config_builder_accept_client_delegated_credentials": (_I, [_H.server_config_builder]),
+    "otls_delegated_credential_issue": (_I, [_H.identity, _H.public_key, _I, _U32, _PP]),
+    "otls_identity_with_delegated_credential": (_I, [_H.identity, _B, _S, _H.key_pair, _PP]),
+    "otls_connection_peer_delegated_credential": (_I, [_H.connection, _PP]),
+    "otls_connection_used_delegated_credential": (_I, [_H.connection, _IP]),
+    "otls_client_config_builder_enable_experimental_composite_signatures": (_I, [_H.client_config_builder]),
+    "otls_server_config_builder_enable_experimental_composite_signatures": (_I, [_H.server_config_builder]),
+    "otls_client_config_builder_set_dtls_connection_ids": (_I, [_H.client_config_builder, _S]),
+    "otls_server_config_builder_set_dtls_connection_ids": (_I, [_H.server_config_builder, _S]),
+    "otls_dtls_connection_connection_id_negotiated": (_I, [_H.dtls_connection, _IP]),
+    "otls_dtls_connection_peer_connection_id": (_I, [_H.dtls_connection, _PP]),
+    "otls_dtls_connection_local_connection_id_count": (_I, [_H.dtls_connection, _SP]),
+    "otls_dtls_connection_local_connection_id": (_I, [_H.dtls_connection, _S, _PP]),
+    "otls_dtls_connection_spare_peer_connection_ids": (_I, [_H.dtls_connection, _SP]),
+    "otls_dtls_connection_use_spare_connection_id": (_I, [_H.dtls_connection, _IP]),
+    "otls_dtls_connection_take_connection_id_request": (_I, [_H.dtls_connection, _SP]),
+    "otls_dtls_connection_send_new_connection_ids": (_I, [_H.dtls_connection, _S, _I]),
+    "otls_dtls_connection_request_connection_ids": (_I, [_H.dtls_connection, _S]),
+    "otls_dtls_connection_last_datagram_is_newest": (_I, [_H.dtls_connection, _IP]),
+    "otls_dtls_datagram_connection_id": (_I, [_B, _S, _S, _PP]),
+})
+
 for _name, (_res, _args) in _SIGS.items():
     _f = getattr(_lib, _name)
     _f.restype = _res
@@ -754,6 +797,30 @@ class Identity(_Handle):
         """Signature envelope bytes."""
         return _buffer_call(_lib.otls_identity_sign, self._h, *_bytes(data))
 
+    def with_delegated_credential(self, credential, key: "KeyPair"):
+        """New identity holding the delegated credential `credential` (bytes
+        from delegated_credential_issue) and its private key (RFC 9345)."""
+        return Identity(_new(_lib.otls_identity_with_delegated_credential, self._h,
+                             *_bytes(credential), key._h))
+
+
+@dataclass(frozen=True)
+class ImportedPsk:
+    """External PSK offered or accepted through the PSK importer (RFC 9258):
+    `identity` 1 to 1024 bytes, `key` 16 to 256 bytes, `hash`
+    PSK_HASH_SHA256 / PSK_HASH_SHA384, optional `context` (sent in clear).
+    The library copies the key and wipes its copy; this Python object keeps
+    an immutable copy that Python cannot wipe."""
+
+    identity: bytes
+    key: bytes = field(repr=False)
+    hash: int = PSK_HASH_SHA256
+    context: Optional[bytes] = None
+
+    def _args(self):
+        ctx = (None, 0) if self.context is None else _bytes(self.context)
+        return (*_bytes(self.identity), *_bytes(self.key), self.hash, *ctx)
+
 
 class ClientConfig(_Handle):
     """Client configuration (immutable, shareable)."""
@@ -766,13 +833,22 @@ class ClientConfig(_Handle):
                  audit_hook: Optional[Callable[["ConnectionInfo"], None]] = None,
                  dtls_max_datagram_size: Optional[int] = None,
                  dtls_retransmission_timeout: Optional[Tuple[int, int]] = None,
-                 early_data: bool = False):
+                 early_data: bool = False,
+                 imported_psk: Optional[ImportedPsk] = None,
+                 accept_delegated_credentials: bool = False,
+                 experimental_composite_signatures: bool = False,
+                 dtls_connection_ids: Optional[int] = None):
         """`trust_store`: a TrustStore (copied) or a SharedTrustStore
         (hot-reloadable). `audit_hook(info)` is called once per completed
         handshake, possibly from another thread; its exceptions are
         printed and ignored. `dtls_max_datagram_size` (256 to 16384) and
         `dtls_retransmission_timeout` ((initial_ms, max_ms)) are checked by
-        the build (ERR_CONFIG). `early_data`: offer 0-RTT on resumption."""
+        the build (ERR_CONFIG). `early_data`: offer 0-RTT on resumption.
+        `imported_psk`: external PSK offered (RFC 9258);
+        `accept_delegated_credentials` (RFC 9345);
+        `experimental_composite_signatures`: offer the composite ML-DSA
+        schemes (private-use code points, OpenTLS only);
+        `dtls_connection_ids`: connection ID length (0 to 255, RFC 9146)."""
         b = _H.client_config_builder(_new(_lib.otls_client_config_builder_new))
         try:
             if isinstance(trust_store, SharedTrustStore):
@@ -797,6 +873,16 @@ class ClientConfig(_Handle):
                     b, *dtls_retransmission_timeout))
             if early_data:
                 _check(_lib.otls_client_config_builder_enable_early_data(b))
+            if imported_psk is not None:
+                _check(_lib.otls_client_config_builder_set_imported_psk(
+                    b, *imported_psk._args()))
+            if accept_delegated_credentials:
+                _check(_lib.otls_client_config_builder_accept_delegated_credentials(b))
+            if experimental_composite_signatures:
+                _check(_lib.otls_client_config_builder_enable_experimental_composite_signatures(b))
+            if dtls_connection_ids is not None:
+                _check(_lib.otls_client_config_builder_set_dtls_connection_ids(
+                    b, dtls_connection_ids))
             super().__init__(_new(_lib.otls_client_config_builder_build, b))
         finally:
             _lib.otls_client_config_builder_free(b)
@@ -815,10 +901,18 @@ class ServerConfig(_Handle):
                  audit_hook: Optional[Callable[["ConnectionInfo"], None]] = None,
                  dtls_max_datagram_size: Optional[int] = None,
                  dtls_retransmission_timeout: Optional[Tuple[int, int]] = None,
-                 early_data: Optional[int] = None):
+                 early_data: Optional[int] = None,
+                 imported_psks: Sequence[ImportedPsk] = (),
+                 accept_client_delegated_credentials: bool = False,
+                 experimental_composite_signatures: bool = False,
+                 dtls_connection_ids: Optional[int] = None):
         """`client_auth`: (CLIENT_AUTH_*, TrustStore or SharedTrustStore).
         `audit_hook`, DTLS settings: as for ClientConfig. `early_data`:
-        maximum 0-RTT bytes accepted per resumed connection."""
+        maximum 0-RTT bytes accepted per resumed connection.
+        `imported_psks`: external PSKs accepted (RFC 9258);
+        `accept_client_delegated_credentials` (RFC 9345);
+        `experimental_composite_signatures`: request them from clients;
+        `dtls_connection_ids`: as for ClientConfig."""
         b = _H.server_config_builder(_new(_lib.otls_server_config_builder_new, identity._h))
         try:
             _set_audit_hook(_lib.otls_server_config_builder_set_audit_hook, b, audit_hook)
@@ -842,6 +936,15 @@ class ServerConfig(_Handle):
                     b, *dtls_retransmission_timeout))
             if early_data is not None:
                 _check(_lib.otls_server_config_builder_set_early_data(b, early_data))
+            for psk in imported_psks:
+                _check(_lib.otls_server_config_builder_add_imported_psk(b, *psk._args()))
+            if accept_client_delegated_credentials:
+                _check(_lib.otls_server_config_builder_accept_client_delegated_credentials(b))
+            if experimental_composite_signatures:
+                _check(_lib.otls_server_config_builder_enable_experimental_composite_signatures(b))
+            if dtls_connection_ids is not None:
+                _check(_lib.otls_server_config_builder_set_dtls_connection_ids(
+                    b, dtls_connection_ids))
             super().__init__(_new(_lib.otls_server_config_builder_build, b))
         finally:
             _lib.otls_server_config_builder_free(b)
@@ -1009,6 +1112,53 @@ class _Connection(_Handle):
     def take_session(self):
         """Oldest session received and not taken yet (client), or None."""
         return _take_session(_lib.otls_connection_take_session, self._h)
+
+    # TLS extensions with their own API (decisions.md §1.35)
+
+    @property
+    def external_psk_identity(self):
+        """External identity of the imported PSK that authenticated the
+        handshake, or None."""
+        return _opt_buffer_call(_lib.otls_connection_external_psk_identity, self._h)
+
+    @property
+    def peer_delegated_credential(self):
+        """The peer's verified delegated credential (bytes), or None."""
+        return _opt_buffer_call(_lib.otls_connection_peer_delegated_credential, self._h)
+
+    @property
+    def used_delegated_credential(self):
+        """Did this side sign with its delegated credential's key?"""
+        return bool(_get(_lib.otls_connection_used_delegated_credential, self._h,
+                         ctypes.c_int))
+
+    def exported_authenticator_request(self, server_name: Optional[str] = None,
+                                       authorities: Optional[TrustStore] = None):
+        """Exported authenticator request (RFC 9261): a client may name the
+        host the server should prove, a server the authorities of a store."""
+        name = _cstr(server_name) if server_name is not None else None
+        store = authorities._h if authorities is not None else None
+        return _buffer_call(_lib.otls_connection_exported_authenticator_request,
+                            self._h, name, store)
+
+    def exported_authenticator(self, request=None, identity: Optional[Identity] = None):
+        """Authenticator for `identity` (None: decline) answering `request`
+        (server: None for a spontaneous one)."""
+        req = (None, 0) if request is None else _bytes(request)
+        ident = identity._h if identity is not None else None
+        return _buffer_call(_lib.otls_connection_exported_authenticator, self._h,
+                            *req, ident)
+
+    def validate_exported_authenticator(self, authenticator, request=None):
+        """Validates the peer's authenticator for our `request` (client:
+        None for a spontaneous one): the presented CertificateChain, NOT
+        verified yet (call its verify() for the identity expected), or None
+        when the peer declined."""
+        req = (None, 0) if request is None else _bytes(request)
+        out = ctypes.c_void_p()
+        _check(_lib.otls_connection_validate_exported_authenticator(
+            self._h, *req, *_bytes(authenticator), ctypes.byref(out)))
+        return CertificateChain(out.value) if out.value else None
 
 
 class ClientConnection(_Connection):
@@ -1481,6 +1631,53 @@ class _Dtls(_Handle):
         """Oldest session received and not taken yet (client), or None."""
         return _take_session(_lib.otls_dtls_connection_take_session, self._h)
 
+    # Connection IDs (RFC 9146, RFC 9147 §9)
+
+    @property
+    def connection_id_negotiated(self):
+        return self._flag("connection_id_negotiated")
+
+    @property
+    def last_datagram_is_newest(self):
+        """Only then may the peer's address move (RFC 9146 §6)."""
+        return self._flag("last_datagram_is_newest")
+
+    @property
+    def peer_connection_id(self):
+        """ID put in the records sent (possibly b''), or None."""
+        return _opt_buffer_call(_lib.otls_dtls_connection_peer_connection_id, self._h)
+
+    @property
+    def local_connection_ids(self):
+        """This side's IDs (routing table keys)."""
+        n = _get(_lib.otls_dtls_connection_local_connection_id_count, self._h,
+                 ctypes.c_size_t)
+        return [_buffer_call(_lib.otls_dtls_connection_local_connection_id, self._h, i)
+                for i in range(n)]
+
+    @property
+    def spare_peer_connection_ids(self):
+        return _get(_lib.otls_dtls_connection_spare_peer_connection_ids, self._h,
+                    ctypes.c_size_t)
+
+    def use_spare_connection_id(self):
+        """Switches to the peer's next spare ID; False if none is left."""
+        return bool(_get(_lib.otls_dtls_connection_use_spare_connection_id, self._h,
+                         ctypes.c_int))
+
+    def take_connection_id_request(self):
+        """IDs requested by the peer and not served (0: none)."""
+        return _get(_lib.otls_dtls_connection_take_connection_id_request, self._h,
+                    ctypes.c_size_t)
+
+    def send_new_connection_ids(self, count, usage=CONNECTION_ID_SPARE):
+        """DTLS 1.3: announces `count` new IDs (then take the datagrams)."""
+        _check(_lib.otls_dtls_connection_send_new_connection_ids(self._h, count, usage))
+
+    def request_connection_ids(self, count):
+        """DTLS 1.3: asks the peer for `count` spare IDs."""
+        _check(_lib.otls_dtls_connection_request_connection_ids(self._h, count))
+
 
 class DtlsClientConnection(_Dtls):
     def __init__(self, config: ClientConfig, server_name: str, hardened_dtls12=False,
@@ -1647,3 +1844,33 @@ class QuicTlsServer(_Quic):
     @property
     def server_name(self):
         return _buffer_call(_lib.otls_quic_tls_server_name, self._h).decode()
+
+
+# ------------------------------- TLS extensions (decisions.md §1.35)
+
+def exported_authenticator_request_server_name(request):
+    """Host name named by an exported authenticator request, or None."""
+    return _opt_buffer_call(_lib.otls_exported_authenticator_request_server_name,
+                            *_bytes(request))
+
+
+def exported_authenticator_context(authenticator):
+    """certificate_request_context of an authenticator (to find its
+    request), or None for an empty (declining) one."""
+    return _opt_buffer_call(_lib.otls_exported_authenticator_context,
+                            *_bytes(authenticator))
+
+
+def delegated_credential_issue(identity: Identity, credential_key: "PublicKey",
+                               role=DELEGATION_SERVER, lifetime_seconds=3600):
+    """Delegated credential (RFC 9345, bytes) for `credential_key`, signed by
+    `identity`'s certificate key (which needs the DelegationUsage
+    extension), valid from now for at most 7 days."""
+    return _buffer_call(_lib.otls_delegated_credential_issue, identity._h,
+                        credential_key._h, role, lifetime_seconds)
+
+
+def dtls_datagram_connection_id(datagram, cid_length):
+    """Connection ID of the first record of `datagram` (routing), or None."""
+    return _opt_buffer_call(_lib.otls_dtls_datagram_connection_id, *_bytes(datagram),
+                            cid_length)

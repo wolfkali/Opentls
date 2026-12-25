@@ -641,5 +641,120 @@ class SessionsAndExporters(unittest.TestCase):
         self.assertEqual(v.anchor.to_der(), v.certificates[-1].to_der())
 
 
+
+def identity(name):
+    return opentls.Identity.from_pem(read(name + ".pem"), read(name + ".key"))
+
+
+def connected(client_config, server_config):
+    c = opentls.ClientConnection(client_config, "server.example")
+    s = opentls.ServerConnection(server_config)
+    pump(c, s)
+    return c, s
+
+
+class TlsExtensions(unittest.TestCase):
+    """Exported Authenticators, PSK importer, Delegated Credentials,
+    composite schemes, DTLS connection IDs (decisions.md §1.35)."""
+
+    def test_exported_authenticators(self):
+        c, s = connected(opentls.ClientConfig(store()),
+                         opentls.ServerConfig(server_identity()))
+        req = c.exported_authenticator_request("other.example")
+        self.assertEqual(opentls.exported_authenticator_request_server_name(req),
+                         b"other.example")
+        auth = s.exported_authenticator(req, identity("other"))
+        self.assertEqual(len(opentls.exported_authenticator_context(auth)), 32)
+        chain = c.validate_exported_authenticator(auth, req)
+        chain.verify(store(), opentls.PURPOSE_SERVER, "other.example")
+        with self.assertRaises(opentls.OpenTLSError) as e:
+            c.validate_exported_authenticator(auth, req)  # replay
+        self.assertEqual(e.exception.status, opentls.ERR_PROTOCOL)
+        # Server asks; the client declines.
+        req = s.exported_authenticator_request(authorities=store())
+        empty = c.exported_authenticator(req, None)
+        self.assertIsNone(opentls.exported_authenticator_context(empty))
+        self.assertIsNone(s.validate_exported_authenticator(empty, req))
+        with self.assertRaises(opentls.OpenTLSError):
+            c.exported_authenticator_request(authorities=store())
+
+    def test_imported_psk(self):
+        psk = opentls.ImportedPsk(b"device-17", b"\x42" * 32, context=b"v1")
+        self.assertNotIn("42", repr(psk))
+        c, s = connected(opentls.ClientConfig(store(), imported_psk=psk),
+                         opentls.ServerConfig(server_identity(), imported_psks=[psk]))
+        self.assertEqual(c.external_psk_identity, b"device-17")
+        self.assertEqual(s.external_psk_identity, b"device-17")
+        other = opentls.ImportedPsk(b"device-17", b"\x42" * 32, context=b"v2")
+        c, s = connected(opentls.ClientConfig(store(), imported_psk=other),
+                         opentls.ServerConfig(server_identity(), imported_psks=[psk]))
+        self.assertIsNone(c.external_psk_identity)
+        self.assertFalse(c.is_handshaking)
+        with self.assertRaises(opentls.OpenTLSError) as e:
+            opentls.ClientConfig(store(), imported_psk=opentls.ImportedPsk(b"x", b"short"))
+        self.assertEqual(e.exception.status, opentls.ERR_INVALID_INPUT)
+
+    def test_delegated_credentials(self):
+        base = identity("server-dc")
+        key = opentls.KeyPair.generate()
+        dc = opentls.delegated_credential_issue(base, key.public_key(),
+                                                opentls.DELEGATION_SERVER, 3600)
+        served = base.with_delegated_credential(dc, key)
+        c, s = connected(opentls.ClientConfig(store(), accept_delegated_credentials=True),
+                         opentls.ServerConfig(served))
+        self.assertEqual(c.peer_delegated_credential, dc)
+        self.assertTrue(s.used_delegated_credential)
+        c, s = connected(opentls.ClientConfig(store()), opentls.ServerConfig(served))
+        self.assertIsNone(c.peer_delegated_credential)
+        self.assertFalse(s.used_delegated_credential)
+        with self.assertRaises(opentls.OpenTLSError) as e:
+            opentls.delegated_credential_issue(server_identity(), key.public_key())
+        self.assertEqual(e.exception.status, opentls.ERR_INVALID_INPUT)
+        with self.assertRaises(opentls.OpenTLSError):
+            base.with_delegated_credential(dc, opentls.KeyPair.generate())
+
+    def test_composite_signatures(self):
+        sc = opentls.ServerConfig(identity("server-composite"))
+        c, _ = connected(opentls.ClientConfig(store(),
+                                              experimental_composite_signatures=True), sc)
+        self.assertTrue(c.info().peer_signature_is_post_quantum)
+        c = opentls.ClientConnection(opentls.ClientConfig(store()), "server.example")
+        s = opentls.ServerConnection(sc)
+        with self.assertRaises(opentls.OpenTLSError):
+            pump(c, s)
+
+    def test_dtls_connection_ids(self):
+        cc = opentls.ClientConfig(store(), dtls_connection_ids=4)
+        sc = opentls.ServerConfig(server_identity(), dtls_connection_ids=8)
+        c = opentls.DtlsClientConnection(cc, "server.example")
+        s = opentls.DtlsServerConnection(sc)
+        dtls_run(c, s)
+        self.assertTrue(c.connection_id_negotiated and s.connection_id_negotiated)
+        [sid] = s.local_connection_ids
+        self.assertEqual(c.peer_connection_id, sid)
+        c.send(b"ping")
+        [d] = c.take_datagrams(0)
+        self.assertEqual(opentls.dtls_datagram_connection_id(d, 8), sid)
+        s.read_datagram(0, d)
+        self.assertTrue(s.last_datagram_is_newest)
+        self.assertEqual(s.recv(), b"ping")
+        s.send_new_connection_ids(2)
+        dtls_run(c, s)
+        self.assertEqual(c.spare_peer_connection_ids, 2)
+        self.assertTrue(c.use_spare_connection_id())
+        c.request_connection_ids(3)
+        dtls_run(c, s)
+        self.assertEqual(s.take_connection_id_request(), 3)
+        with self.assertRaises(opentls.OpenTLSError) as e:
+            opentls.ClientConfig(store(), dtls_connection_ids=256)
+        self.assertEqual(e.exception.status, opentls.ERR_CONFIG)
+        # Only one side: not negotiated.
+        c = opentls.DtlsClientConnection(cc, "server.example")
+        s = opentls.DtlsServerConnection(opentls.ServerConfig(server_identity()))
+        dtls_run(c, s)
+        self.assertFalse(c.connection_id_negotiated)
+        self.assertIsNone(c.peer_connection_id)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

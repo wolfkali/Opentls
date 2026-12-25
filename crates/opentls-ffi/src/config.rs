@@ -188,6 +188,9 @@ pub struct OtlsServerConfigBuilder {
     pub(crate) inner: opentls::ServerConfigBuilder,
     /// ALPN protocols, in preference order.
     alpn: Vec<Vec<u8>>,
+    /// Imported external PSKs accepted (RFC 9258), one per
+    /// `otls_server_config_builder_add_imported_psk` call.
+    pub(crate) imported_psks: Vec<opentls::ImportedPsk>,
 }
 
 /// Opaque `otls_server_config`: immutable, shareable between threads and
@@ -504,6 +507,7 @@ pub unsafe extern "C" fn otls_server_config_builder_new(
             out.set_handle(OtlsServerConfigBuilder {
                 inner,
                 alpn: Vec::new(),
+                imported_psks: Vec::new(),
             });
         }
         Ok(())
@@ -720,6 +724,9 @@ pub unsafe extern "C" fn otls_server_config_builder_build(
         let mut inner = b.inner.clone();
         if !b.alpn.is_empty() {
             inner = inner.alpn_protocols(&b.alpn);
+        }
+        if !b.imported_psks.is_empty() {
+            inner = inner.imported_psks(b.imported_psks.iter().cloned());
         }
         let inner = inner.build()?;
         // SAFETY: `out` writable for one pointer (contract).
