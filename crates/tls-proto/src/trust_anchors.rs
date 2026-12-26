@@ -38,8 +38,7 @@
 //! `CertificateVerify` uses the subject key as usual. Every other
 //! certificate goes to the configured X.509 verifier. The server's
 //! `EncryptedExtensions` list is exposed for the recovery of §5.6
-//! ([`crate::client::ClientConnection::server_trust_anchors`]); the retry
-//! itself (a new connection requesting one ID) is the application's.
+//! ([`crate::client::ClientConnection::server_trust_anchors`]).
 //!
 //! Alerts: issuer not among the anchors → `unknown_ca`; proof, cosignatures
 //! or trusted subtree that do not verify (tampered inclusion proof, unknown
@@ -62,9 +61,47 @@
 //! extension: ordinary client certificate selection. There is no
 //! `AvailableTrustAnchorList` in this direction (no message carries one).
 //!
-//! Not done: `trust_anchors` in post-handshake `CertificateRequest`s
-//! and in Exported Authenticator requests, the strict-path option for
-//! X.509 chains (§5.5 lets a relying party keep path building).
+//! ## After the handshake
+//!
+//! The same settings apply to post-handshake `CertificateRequest`s (the
+//! server's request carries its requested IDs, the client selects and
+//! marks a candidate, the server verifies a Merkle Tree client certificate
+//! through its CAs) and to Exported Authenticators (RFC 9261): requests
+//! carry the requested IDs of the requester's settings;
+//! `trust_anchor_exported_authenticator` selects and marks a configured
+//! candidate; [`crate::exported_auth::ValidatedAuthenticator`] reports the
+//! mark and `verify_authenticator_trust_anchors` verifies a Merkle Tree
+//! end entity (or runs the strict path check on a marked X.509 chain).
+//!
+//! ## Strict certification paths (§5.5)
+//!
+//! Opt-in ([`MtcClientTrust::with_strict_paths`]): when the peer marks its
+//! X.509 path as matching, its `certificate_list` must be complete and
+//! ordered — each certificate signed by the next (canonical issuer and
+//! subject names equal), no extraneous certificate — and its last
+//! certificate signed by an X.509 anchor named with
+//! [`MtcClientTrust::with_x509_anchor`] whose ID we requested; then the
+//! configured X.509 verifier still runs (dates, usages, name, revocation).
+//! Failures: `bad_certificate` (`Invalid`) for a broken path, `unknown_ca`
+//! (`UnknownIssuer`) for another anchor. Unmarked paths keep path building.
+//!
+//! ## Recovery (§5.6)
+//!
+//! [`MtcClientTrust::retry`] and
+//! [`crate::client::ClientConnection::trust_anchor_retry`] /
+//! `trust_anchor_retry_config`: after a failed connection or an untrusted
+//! certificate, settings requesting exactly the first ID of the server's
+//! list that the client trusts (a configured Merkle Tree CA or X.509
+//! anchor, or a landmark ID covered by a requested landmark group), never
+//! the IDs of a Merkle Tree CA whose certificate was refused for another
+//! reason (the CA ID and its landmark IDs; only the landmark IDs when a
+//! landmark-relative certificate's subtree is not held). At most one retry:
+//! settings built by `retry` refuse another. The new connection, and so the
+//! network, stay the application's.
+//!
+//! Timestamped landmark groups (MTC draft-09 §8.2.2) need nothing more
+//! here: their IDs are requested IDs and their patterns candidate patterns
+//! (`pki_x509::experimental::mtc::tai::TimestampedLandmarkGroups`).
 //!
 //! Validation: this module's tests (codec), `tests/mtc_tls.rs` (handshakes).
 
