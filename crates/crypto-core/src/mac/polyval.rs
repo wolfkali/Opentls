@@ -270,6 +270,12 @@ mod tests {
                 imps.push(ClmulImpl::Vpclmul512);
             }
         }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if std::arch::is_aarch64_feature_detected!("aes")
+            && std::arch::is_aarch64_feature_detected!("pmull")
+        {
+            imps.push(ClmulImpl::Pmull);
+        }
         let mut st = 0x2545_f491_4f6c_dd1du64;
         let mut rnd = || {
             st ^= st << 13;

@@ -1084,7 +1084,7 @@ impl<E: Copy + Default> Ge<E> {
 
     /// `k·P` in **variable time** (width-5 NAF): `k` and `P` public. Test
     /// reference for [`Self::straus_vartime`].
-    #[cfg(test)]
+    #[cfg(all(test, target_arch = "x86_64"))]
     fn mul_vartime<A: Arith<E = E>>(&self, k: &[u64], f: A, d2: &E) -> Self {
         let mut odd = [*self; 8];
         let p2 = self.double(f);
@@ -1510,6 +1510,7 @@ mod tests {
     /// portable formulas: `ENC(k·B)` (AVX2 table lookup included),
     /// `ENC([k](−A) + [S]B)` and the X25519 `u`, for random and extreme scalars
     /// (0, 1, `2²⁵⁵ − 1`, `L − 1`).
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn edwards64_matches_portable() {
         use super::{Arith, Ge, L, Port, consts, lift_ge, mul_base};
@@ -1570,6 +1571,7 @@ mod tests {
     /// 4-lane Edwards formulas (AVX-512 IFMA) against the portable arithmetic:
     /// `k·B` (encoding and X25519 `u`) and Straus, random and extreme scalars,
     /// various starting points (without IFMA: nothing to compare).
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn edwards_ifma_matches_portable() {
         use super::{Arith, L, Port, consts, mul_base, mul_base_ifma, straus_ifma};

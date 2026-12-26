@@ -228,6 +228,7 @@ const NEG_ZETAS: [(u32, u32); 256] = {
 
 /// `−ζ mod q` only (vector inverse NTT).
 #[allow(clippy::indexing_slicing)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) const NEG_Z: [u32; 256] = {
     let mut z = [0u32; 256];
     let mut i = 0;
@@ -240,6 +241,7 @@ pub(crate) const NEG_Z: [u32; 256] = {
 
 /// `⌊(−ζ mod q)·2³²/q⌋` only (vector inverse NTT).
 #[allow(clippy::indexing_slicing)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) const NEG_ZS: [u32; 256] = {
     let mut z = [0u32; 256];
     let mut i = 0;
