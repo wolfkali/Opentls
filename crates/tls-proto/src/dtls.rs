@@ -37,6 +37,13 @@
 //!   alerts and ACKs are ignored (§4.5.2).
 //!   Epochs: 0 (plaintext), 2 (handshake), 3 then 4, 5… (data,
 //!   one per `KeyUpdate`); no 0-RTT (epoch 1).
+//!   Records of a datagram are processed in order (§4.1): handshake
+//!   messages already received are handed to TLS before a protected
+//!   record, so the keys a `ServerHello` or a client `Finished` installs
+//!   open the records that follow it in the same datagram. During the
+//!   handshake, protected records of an epoch whose keys are not yet
+//!   installed (datagrams reordered) are kept, at most 32 records and
+//!   64 KiB, and retried once new receiving keys are installed (§4.2.1).
 //! - `KeyUpdate` (§8): [`DtlsConnection::key_update`] sends it at the current
 //!   epoch; it must be acknowledged, and sending moves to the next
 //!   epoch (`traffic upd`) only on its ACK; only one in progress. Received:
@@ -296,6 +303,14 @@ const HS_HEADER: usize = 12;
 const TAG: usize = 16;
 /// Maximum number of early handshake messages kept.
 const MAX_FUTURE_MESSAGES: usize = 16;
+/// Maximum number of protected records kept, during the handshake, until
+/// the keys of their epoch are installed (RFC 9147 §4.2.1).
+const MAX_FUTURE_RECORDS: usize = 32;
+/// Maximum total size of those records.
+const MAX_FUTURE_BYTES: usize = 64 * 1024;
+/// Maximum number of passes over the kept records in one `recv` (each
+/// pass follows the installation of new receiving keys).
+const MAX_FUTURE_PASSES: usize = 4;
 /// Longest accepted handshake message.
 const MAX_MESSAGE: usize = 64 * 1024;
 /// Largest number of received application datagrams not yet read.
@@ -741,6 +756,15 @@ pub struct DtlsConnection {
     /// The last datagram passed to `recv` carried a protected record newer
     /// than every earlier one (RFC 9146 §6).
     last_newest: bool,
+    /// Protected records received during the handshake before the keys
+    /// of their epoch (RFC 9147 §4.2.1), with the receiving-key generation
+    /// they were last tried under; bounded by [`MAX_FUTURE_RECORDS`] and
+    /// [`MAX_FUTURE_BYTES`].
+    future: Vec<(u32, Vec<u8>)>,
+    /// Total size of `future`.
+    future_bytes: usize,
+    /// Receiving-key generation: incremented at each installation.
+    rx_gen: u32,
 }
 
 /// Connection ID state (RFC 9146, RFC 9147 §9).
@@ -846,6 +870,9 @@ impl DtlsConnection {
             cid: CidState::default(),
             rx_newest: None,
             last_newest: false,
+            future: Vec::new(),
+            future_bytes: 0,
+            rx_gen: 0,
         }
     }
 
@@ -1688,11 +1715,93 @@ impl DtlsConnection {
         if self.state == DtlsState::Closed {
             return;
         }
-        let mut at = 0;
         let mut handshake = false;
         self.last_newest = false;
+        if !self.recv_records(now, datagram, &mut handshake) {
+            return;
+        }
+        for _ in 0..MAX_FUTURE_PASSES {
+            if handshake {
+                handshake = false;
+                if let Err(e) = self.drive_tls(now) {
+                    self.fail(e);
+                    return;
+                }
+            }
+            // Records kept for lack of keys: retried once new receiving
+            // keys are installed (RFC 9147 §4.2.1).
+            let current = self.rx_gen;
+            if !self.future.iter().any(|(g, _)| *g != current) {
+                break;
+            }
+            let kept = core::mem::take(&mut self.future);
+            self.future_bytes = 0;
+            for (g, rec) in kept {
+                if g == current {
+                    self.keep_future(&rec);
+                } else if !self.recv_records(now, &rec, &mut handshake) {
+                    return;
+                }
+            }
+        }
+        if handshake && let Err(e) = self.drive_tls(now) {
+            self.fail(e);
+            return;
+        }
+        if self.state != DtlsState::Handshake {
+            self.future.clear();
+            self.future_bytes = 0;
+        }
+        if let Err(e) = self.reply_key_update() {
+            self.fail(e);
+        }
+    }
+
+    /// Keeps a protected record received during the handshake before the
+    /// keys of its epoch, within the [`MAX_FUTURE_RECORDS`] and
+    /// [`MAX_FUTURE_BYTES`] bounds (beyond them: dropped, the peer's
+    /// retransmission recovers it).
+    fn keep_future(&mut self, rec: &[u8]) {
+        if self.state != DtlsState::Handshake
+            || self.future.len() >= MAX_FUTURE_RECORDS
+            || self.future_bytes.saturating_add(rec.len()) > MAX_FUTURE_BYTES
+        {
+            return;
+        }
+        self.future_bytes += rec.len();
+        self.future.push((self.rx_gen, rec.to_vec()));
+    }
+
+    /// Is the record at the start of `buf` protected (unified header,
+    /// DTLS 1.2 `tls12_cid` or epoch other than 0)?
+    fn is_protected(&self, buf: &[u8]) -> bool {
+        match buf.first() {
+            Some(&f) if f & 0xe0 == 0x20 => true,
+            Some(&CT_TLS12_CID) if self.v12 => true,
+            Some(_) => buf.get(3..5).is_some_and(|e| e != [0, 0]),
+            None => false,
+        }
+    }
+
+    /// Processes the records of `datagram` in order; `handshake` is set
+    /// while handshake data awaits TLS processing. `false`: the
+    /// connection failed or closed.
+    fn recv_records(&mut self, now: Instant, datagram: &[u8], handshake: &mut bool) -> bool {
+        let mut at = 0;
         while at < datagram.len() {
             let rest = datagram.get(at..).unwrap_or_default();
+            // Records within a datagram are processed in order (RFC 9147
+            // §4.1): the handshake messages already received (a
+            // `ServerHello`, a client `Finished`) are processed before a
+            // protected record, so that the keys they install are there
+            // to open it.
+            if *handshake && self.is_protected(rest) {
+                *handshake = false;
+                if let Err(e) = self.drive_tls(now) {
+                    self.fail(e);
+                    return false;
+                }
+            }
             let Some((used, rec)) = self.open_record(rest) else {
                 break;
             };
@@ -1702,7 +1811,7 @@ impl DtlsConnection {
                     AlertDescription::BadRecordMac,
                     "DTLS integrity limit reached (RFC 9147 §4.5.3)",
                 ));
-                return;
+                return false;
             }
             if let Some((typ, epoch, seq, payload)) = rec {
                 let (_, max_recv, unprotected) = self.record_limits();
@@ -1719,28 +1828,22 @@ impl DtlsConnection {
                             "record larger than the negotiated max_fragment_length \
                              or record_size_limit",
                         ));
-                        return;
+                        return false;
                     }
                 }
                 match self.handle_record(now, typ, epoch, seq, &payload) {
-                    Ok(h) => handshake |= h,
+                    Ok(h) => *handshake |= h,
                     Err(e) => {
                         self.fail(e);
-                        return;
+                        return false;
                     }
                 }
             }
             if self.state == DtlsState::Closed {
-                return;
+                return false;
             }
         }
-        if handshake && let Err(e) = self.drive_tls(now) {
-            self.fail(e);
-            return;
-        }
-        if let Err(e) = self.reply_key_update() {
-            self.fail(e);
-        }
+        true
     }
 
     /// Splits and unprotects the record at the start of `buf`: size
@@ -1795,6 +1898,9 @@ impl DtlsConnection {
             // match (2 or 3).
             let epoch = self.rx.keys().rev().copied().find(|e| e & 3 == ee);
             let Some(epoch) = epoch else {
+                // Epoch whose keys are not installed yet: kept for later
+                // during the handshake (§4.2.1).
+                self.keep_future(rec);
                 return Some((total, None));
             };
             let ct = rec.get(hdr_len..)?;
@@ -1866,6 +1972,8 @@ impl DtlsConnection {
                 return Some((total, None));
             }
             let Some(rx) = self.rx12.as_mut() else {
+                // Before the peer's `ChangeCipherSpec`: kept for later.
+                self.keep_future(buf.get(..total)?);
                 return Some((total, None));
             };
             if replayed(self.rx12_window, seq) {
@@ -1929,6 +2037,7 @@ impl DtlsConnection {
             return Some((total, None));
         }
         let Some(rx) = self.rx12.as_mut() else {
+            self.keep_future(buf.get(..total)?);
             return Some((total, None));
         };
         if replayed(self.rx12_window, seq) {
@@ -1997,6 +2106,7 @@ impl DtlsConnection {
                 if let Ok(c) = c {
                     self.rx12 = Some(c);
                     self.rx12_window = None;
+                    self.rx_gen = self.rx_gen.wrapping_add(1);
                 }
                 Ok(false)
             }
@@ -2407,6 +2517,7 @@ impl DtlsConnection {
             self.tx_epoch = epoch;
         } else {
             self.rx.insert(epoch, keys);
+            self.rx_gen = self.rx_gen.wrapping_add(1);
             // Old receiving epochs forgotten once the next one
             // is used (§4.2.1): we keep the last two.
             while self.rx.len() > 2 {
@@ -2867,5 +2978,58 @@ mod tests {
         assert_eq!(rx.max_send_size(), 512);
         assert!(rx.send(&[0; 513]).is_err());
         rx.send(&[0; 512]).unwrap();
+    }
+
+    /// Protected records received during the handshake before their keys
+    /// are kept within bounds: never more than `MAX_FUTURE_RECORDS`
+    /// records nor `MAX_FUTURE_BYTES` bytes, and none once established.
+    #[test]
+    fn future_epoch_records_are_bounded() {
+        let verifier = Arc::new(crate::verify::WebPkiVerifier::new(
+            pki_x509::verify::TrustStore::new(),
+        ));
+        let cfg = Arc::new(ClientConfig::new(verifier));
+        let now = Instant::now();
+        let dtls = DtlsConfig {
+            mtu: 9000,
+            ..DtlsConfig::default()
+        };
+        let mut c = DtlsConnection::client(cfg, "peer.example", dtls, None, now).unwrap();
+        // Unified header 0x2e: 16-bit number, length, epoch bits 2.
+        let record = |len: usize| {
+            let mut r = vec![0x2e, 0, 0];
+            r.extend_from_slice(&u16::try_from(len).unwrap().to_be_bytes());
+            r.extend(core::iter::repeat_n(0xaa, len));
+            r
+        };
+        let small: Vec<u8> = (0..8).flat_map(|_| record(40)).collect();
+        for _ in 0..10 {
+            c.recv(now, &small);
+        }
+        assert_eq!(c.future.len(), MAX_FUTURE_RECORDS);
+        assert_eq!(c.state(), DtlsState::Handshake);
+        let mut c2 = {
+            let verifier = Arc::new(crate::verify::WebPkiVerifier::new(
+                pki_x509::verify::TrustStore::new(),
+            ));
+            let cfg = Arc::new(ClientConfig::new(verifier));
+            let dtls = DtlsConfig {
+                mtu: 9000,
+                ..DtlsConfig::default()
+            };
+            DtlsConnection::client(cfg, "peer.example", dtls, None, now).unwrap()
+        };
+        let big = record(8000);
+        for _ in 0..20 {
+            c2.recv(now, &big);
+        }
+        assert!(c2.future_bytes <= MAX_FUTURE_BYTES);
+        assert_eq!(c2.future.len(), MAX_FUTURE_BYTES / big.len());
+        // Established: nothing is kept any more.
+        c2.future.clear();
+        c2.future_bytes = 0;
+        c2.state = DtlsState::Established;
+        c2.recv(now, &big);
+        assert!(c2.future.is_empty());
     }
 }
