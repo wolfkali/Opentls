@@ -115,6 +115,7 @@
 #![deny(missing_docs)]
 
 mod chain;
+mod composite;
 mod config;
 mod conn;
 mod csr;
@@ -143,6 +144,7 @@ mod stream;
 pub mod verify;
 
 pub use chain::{CertificateChain, Purpose, SubjectAltName};
+pub use composite::CompositeAlgorithm;
 pub use config::{
     ClientAuth, ClientConfig, ClientConfigBuilder, EchKey, ServerConfig, ServerConfigBuilder,
 };
