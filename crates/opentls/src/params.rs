@@ -2,7 +2,7 @@
 //! certificate types.
 //!
 //! The façade's own enums, mapped one to one onto `tls-proto`'s (decisions.md
-//! §1.31: no core type in public signatures). They list only what the core
+//! §1.38: no core type in public signatures). They list only what the core
 //! negotiates: forbidden versions and algorithms (CLAUDE.md §0.2) have no
 //! variant at all.
 //!

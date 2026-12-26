@@ -1,6 +1,6 @@
 # opentls
 
-Native Rust API of OpenTLS (`docs/specs/decisions.md` §1.31): TLS 1.3 clients
+Native Rust API of OpenTLS (`docs/specs/decisions.md` §1.38): TLS 1.3 clients
 and servers (hardened TLS 1.2 on explicit request), identities, trust anchors
 and certificate chain verification.
 

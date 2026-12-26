@@ -1,7 +1,7 @@
 # Specification — `opentls` (native Rust API)
 
 The `opentls` crate (`crates/opentls`) is the second product built on the
-OpenTLS core, next to the C ABI of `compat-openssl` (`decisions.md` §1.31). It
+OpenTLS core, next to the C ABI of `compat-openssl` (`decisions.md` §1.38). It
 is an idiomatic Rust façade with strong types, one error type and a semver
 stability promise. It is distributed as a Cargo crate; the `.rpm` / `.deb`
 packages keep carrying the C libraries only.
@@ -141,7 +141,7 @@ message text.
 
 ### 3.4 Raw public keys (RFC 7250)
 
-Promoted under §1.31 because OpenSSL has the same feature (decisions.md
+Promoted under §1.38 because OpenSSL has the same feature (decisions.md
 §1.30 note). TLS 1.3 and hardened TLS 1.2 (decisions.md §1.36), DTLS
 included. `RawPublicKey` (canonical DER
 `SubjectPublicKeyInfo`: `from_der`, `from_pem`, `der`, `to_pem`);
@@ -386,7 +386,7 @@ trust store loader does not exist in the core; the C ABI's default paths are
 
 ## 5. Promotion of features that need a new API
 
-As decided in §1.31: a feature that needs a new API (Exported
+As decided in §1.38: a feature that needs a new API (Exported
 Authenticators RFC 9261 (done, §3.7), Raw Public Keys RFC 7250 (done, §3.4), certificate compression
 RFC 8879, Delegated Credentials RFC 9345 (done, §3.7), PSK importer RFC 9258 and DTLS
 connection IDs (done, §3.7), LMS / XMSS (verification done, §6.2.2), DANE / TLSA without I/O (done, §3.5),

@@ -1690,7 +1690,7 @@ is loaded, no DNSSEC validation path is used).
 
 ## Raw public keys (RFC 7250) (2026-12-23)
 
-OpenSSL 3.2+ API, OpenSSL 4.0 semantics (decisions.md §1.31: the feature
+OpenSSL 3.2+ API, OpenSSL 4.0 semantics (decisions.md §1.38: the feature
 reaches the C ABI because OpenSSL has the same functions). Negotiation in
 `tls-proto` (module `rpk`), C layer in `crates/compat-openssl/src/ssl/conn/rpk.rs`.
 Differential test `libssl_rpk.c` (both endpoints in-process over memory BIOs,
