@@ -107,12 +107,12 @@ cached `Â` and `t₁·2^d` are rebuilt each time.
 | ml-dsa-87 | sign | op/s | 8 134 – 8 872 | 1 056 – 1 081 | 7.70 – 8.21 | 1 009 – 1 111 | 7.32 – 8.79 |
 | ml-dsa-87 | verify | op/s | 51 905 – 56 630 | 4 022 – 4 357 | 12.91 – 13.00 | 4 014 – 4 136 | 12.55 – 14.11 |
 | ml-dsa-87 | verify-coldkey | op/s | 12 582 – 13 906 | 4 022 – 4 357 | 3.13 – 3.19 | 4 014 – 4 136 | 3.04 – 3.46 |
-| slh-dsa-sha2-128f | sign | op/s | 124 – 132 | 144 | 0.86 – 0.91 | 49.0 – 50.0 | 2.48 – 2.68 |
-| slh-dsa-sha2-128f | sign-mt | op/s | 409 – 412 | 144 | 2.84 – 2.86 | 49.0 – 50.0 | 8.23 – 8.34 |
-| slh-dsa-sha2-128f | verify | op/s | 2 420 – 2 487 | 2 323 – 2 386 | 1.01 – 1.07 | 777 – 780 | 3.10 – 3.20 |
-| slh-dsa-shake-128f | sign | op/s | 39.6 | 28.0 – 28.4 | 1.39 – 1.41 | 26.9 – 30.1 | 1.32 – 1.47 |
-| slh-dsa-shake-128f | sign-mt | op/s | 117 – 121 | 28.0 – 28.4 | 4.19 – 4.25 | 26.9 – 30.1 | 3.89 – 4.49 |
-| slh-dsa-shake-128f | verify | op/s | 716 – 748 | 473 – 482 | 1.49 – 1.58 | 482 – 488 | 1.47 – 1.55 |
+| slh-dsa-sha2-128f | sign | op/s | 334 – 384 | 150 – 151 | 2.23 – 2.54 | 51.5 – 55.0 | 6.50 – 6.98 |
+| slh-dsa-sha2-128f | sign-mt | op/s | 756 – 911 | 150 – 151 | 5.04 – 6.03 | 51.5 – 55.0 | 14.67 – 16.56 |
+| slh-dsa-sha2-128f | verify | op/s | 5 071 – 5 400 | 2 453 – 2 469 | 2.05 – 2.20 | 852 – 869 | 5.95 – 6.21 |
+| slh-dsa-shake-128f | sign | op/s | 165 – 175 | 29.4 | 5.61 – 5.96 | 30.4 – 31.4 | 5.42 – 5.58 |
+| slh-dsa-shake-128f | sign-mt | op/s | 404 – 498 | 29.4 | 13.74 – 16.92 | 30.4 – 31.4 | 13.29 – 15.84 |
+| slh-dsa-shake-128f | verify | op/s | 2 635 – 2 956 | 493 – 511 | 5.16 – 6.00 | 470 – 509 | 5.61 – 5.81 |
 | argon2id | derive | op/s | 11.2 – 11.3 | 7.9 | 1.42 – 1.43 | 7.8 – 7.9 | 1.42 – 1.44 |
 | pbkdf2-sha256 | derive | op/s | 7.5 | 10.5 – 11.7 | 0.64 – 0.71 | 4.1 – 4.2 | 1.80 – 1.81 |
 
@@ -124,10 +124,10 @@ Reading the table:
   AVX-512 IFMA (X25519, Ed25519, RSA), MULX/ADX (P-384) or AVX2/AVX-512 NTT
   with multi-lane Keccak (ML-KEM, ML-DSA). This explains the large ML-DSA
   ratios, together with the per-key caches (`verify` vs `verify-coldkey`).
-- SLH-DSA: single-threaded signing is 0.86 – 0.91 (SHA2-128f, where OpenSSL
-  uses SHA-NI) and 1.39 – 1.41 (SHAKE-128f). Earlier figures of about 4×
-  for SHAKE-128f signing were measured with the default multi-threaded
-  signing.
+- SLH-DSA (rows updated 2026-12-26 after the multi-buffer hashing, see the
+  section "SLH-DSA multi-buffer hashing" at the end): single-threaded
+  signing is 2.23 – 2.54 (SHA2-128f, against OpenSSL's SHA-NI) and
+  5.61 – 5.96 (SHAKE-128f); before, 0.86 – 0.91 and 1.39 – 1.41.
 - OpenTLS is behind on P-256 (OpenSSL's `ecp_nistz256` assembly), Ed448,
   ML-DSA key generation (pairwise test, intended) and PBKDF2.
 - Rows without an OpenSSL figure have no `openssl speed` equivalent.
@@ -1947,3 +1947,48 @@ After decisions.md §1.33 (commit c4c3e5a7; the table header shows the previous 
 | s_time -reuse (serial), ecdsa, X25519MLKEM768 | conn/s | 1737.3 | 2071.2 | 1.19 | 3527 | 5782 | 1.64 | 14 / 22 |
 
 Ratio = OpenTLS / OpenSSL (> 1: OpenTLS faster). "Per server CPU s": handshakes (or connections, or MB) per CPU second used by the nginx worker processes (user + system), medians over 3 runs. "Kernel %": share of that CPU time spent in the kernel (system time).
+
+## SLH-DSA multi-buffer hashing (2026-12-26)
+
+The one-block tweakable hashes of SLH-DSA (F, PRF, H) are independent
+across WOTS+ chains, FORS leaves and Merkle nodes: they are now computed 16
+at a time (SHA-256, AVX-512F/BW, byte blocks decoded and transposed in
+registers), 8 at a time (SHA-512 for the H of the `n > 16` SHA2 sets,
+AVX-512F/BW; Keccak-f[1600] for the SHAKE sets), with a lane scheduler for
+the WOTS+ chains (longest first, several key pairs together), whole FORS
+trees, batched Merkle levels and level-synchronous FORS verification
+(`docs/specs/crypto-core.md` §3). Below six useful lanes, SHA-NI one block
+at a time (a 16-lane AVX-512 call costs about six SHA-NI blocks: 254 – 274 ns
+against 44 – 45 ns). The AVX2 SHA-256 kernel (8 lanes) costs about one
+SHA-NI block per lane: used only on CPUs without SHA-NI. Outputs unchanged
+(KATs, OpenSSL differential tests, multi-buffer ≡ scalar test on the 12
+sets); `scripts/ct-audit.sh`: SLH-DSA SHAKE-128f and SHA2-128f keygen /
+signing |t| ≤ 1.5.
+
+`python3 -I scripts/bench_vs_openssl.py slh-dsa`, two runs, machine **not
+quiet** (other builds running, load 2.6 – 3.7): the ratios are reliable, the
+absolute values less so.
+
+| Set | Before: sign / verify ratio | After: sign / verify ratio |
+|---|---:|---:|
+| SLH-DSA-SHA2-128f | 0.82 / 0.95 (this machine, same day) | **2.23 – 2.54 / 2.05 – 2.20** |
+| SLH-DSA-SHAKE-128f | 1.29 / 1.45 (this machine, same day) | **5.61 – 5.96 / 5.16 – 6.00** |
+
+All twelve sets, single thread (one-off `#[ignore]` timing of `sign` /
+`verify`, op/s; OpenSSL: `openssl speed -seconds 1
+-signature-algorithms …`, same session):
+
+| Set | OpenTLS sign / verify | OpenSSL sign / verify | ratio |
+|---|---:|---:|---:|
+| SHA2-128s | 17.1 / 15 265 | 6.5 / 6 331 | 2.6 / 2.4 |
+| SHA2-128f | 323 / 4 927 | 137 / 2 199 | 2.4 / 2.2 |
+| SHA2-192s | 9.2 / 7 601 | 2.6 / 2 866 | 3.5 / 2.7 |
+| SHA2-192f | 195 / 3 007 | 65.0 / 1 236 | 3.0 / 2.4 |
+| SHA2-256s | 9.6 / 5 138 | 2.6 / 2 081 | 3.7 / 2.5 |
+| SHA2-256f | 89.1 / 2 779 | 31.0 / 1 142 | 2.9 / 2.4 |
+| SHAKE-128s | 7.6 / 6 127 | 1.3 / 1 269 | 5.8 / 4.8 |
+| SHAKE-128f | 146 / 2 390 | 26.2 / 448 | 5.6 / 5.3 |
+| SHAKE-192s | 4.2 / 4 470 | 0.7 / 908 | 6.0 / 4.9 |
+| SHAKE-192f | 88.7 / 1 578 | 16.5 / 302 | 5.4 / 5.2 |
+| SHAKE-256s | 4.5 / 2 773 | 0.8 / 604 | 5.6 / 4.6 |
+| SHAKE-256f | 41.6 / 1 447 | 8.0 / 300 | 5.2 / 4.8 |

@@ -43,11 +43,17 @@ pub(crate) mod p256_adx;
 pub(crate) mod poly1305_ifma;
 #[allow(unsafe_code)]
 pub(crate) mod polyval_clmul;
+/// Multi-buffer SHA-256 (16 lanes AVX-512F, 8 lanes AVX2).
+#[allow(unsafe_code)]
+pub(crate) mod sha256_mb;
 pub(crate) mod sha256_shani;
 #[allow(unsafe_code)]
 pub(crate) mod sha512_avx2;
 #[allow(unsafe_code)]
 pub(crate) mod sha512_avx512;
+/// Multi-buffer SHA-512 (8 lanes AVX-512F/BW).
+#[allow(unsafe_code)]
+pub(crate) mod sha512_mb;
 #[allow(unsafe_code)]
 pub(crate) mod x25519_ifma;
 
@@ -175,6 +181,11 @@ pub(crate) fn keccak_f1600_bmi(a: &mut [u64; 25]) {
     // SAFETY: installed by `arch::keccak_f1600` only after
     // `has_bmi12() == true`.
     unsafe { inner(a) }
+}
+
+/// Does the CPU support AVX-512F and AVX-512BW?
+pub(crate) fn has_avx512bw() -> bool {
+    has_avx512f() && std::is_x86_feature_detected!("avx512bw")
 }
 
 /// Does the CPU support AVX-512F and AVX-512VL?
