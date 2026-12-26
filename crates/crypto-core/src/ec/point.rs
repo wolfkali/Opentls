@@ -160,7 +160,8 @@ pub(crate) struct Curve<const L: usize> {
     pub(crate) fn_: Field<L>,
     /// `b` (Montgomery).
     pub(crate) b: Fe<L>,
-    /// `3b` (RCB formulas).
+    /// `3b` (algorithm 1 of RCB, test reference only).
+    #[cfg(test)]
     b3: Fe<L>,
     /// Generator `G`.
     pub(crate) g: Point<L>,
@@ -241,6 +242,7 @@ impl<const L: usize> Curve<L> {
         let fp = Field::new(params.p);
         let fn_ = Field::new(params.n);
         let b = fp.enter(&params.b);
+        #[cfg(test)]
         let b3 = fp.add(&fp.add(&b, &b), &b);
         let g = Point {
             x: fp.enter(&params.gx),
@@ -251,6 +253,7 @@ impl<const L: usize> Curve<L> {
             fp,
             fn_,
             b,
+            #[cfg(test)]
             b3,
             g,
             gtab: Vec::new(),
@@ -317,10 +320,97 @@ impl<const L: usize> Curve<L> {
         f.neg(&t3)
     }
 
+    /// End of the complete addition for a=-3 (RCB 2016, algorithms 4 and 5,
+    /// lines 19-43 / 12-36) from `t0 = X1X2`, `t1 = Y1Y2`, `t2 = Z1Z2`,
+    /// `t3 = X1Y2 + X2Y1`, `t4 = Y1Z2 + Y2Z1`, `u = X1Z2 + X2Z1`: the
+    /// multiplications by `a` of algorithm 1 become additions (29 additions in
+    /// total instead of 32), 2 products by `b` instead of `3b`.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn add_tail_a3(
+        &self,
+        mut t0: Fe<L>,
+        mut t1: Fe<L>,
+        mut t2: Fe<L>,
+        t3: Fe<L>,
+        t4: Fe<L>,
+        u: Fe<L>,
+    ) -> Point<L> {
+        let f = &self.fp;
+        let mut z3 = f.mul(&self.b, &t2);
+        let mut x3 = f.sub(&u, &z3);
+        z3 = f.add(&x3, &x3);
+        x3 = f.add(&x3, &z3);
+        z3 = f.sub(&t1, &x3);
+        x3 = f.add(&t1, &x3);
+        let mut y3 = f.mul(&self.b, &u);
+        t1 = f.add(&t2, &t2);
+        t2 = f.add(&t1, &t2);
+        y3 = f.sub(&y3, &t2);
+        y3 = f.sub(&y3, &t0);
+        t1 = f.add(&y3, &y3);
+        y3 = f.add(&t1, &y3);
+        t1 = f.add(&t0, &t0);
+        t0 = f.add(&t1, &t0);
+        t0 = f.sub(&t0, &t2);
+        t1 = f.mul(&t4, &y3);
+        t2 = f.mul(&t0, &y3);
+        y3 = f.mul(&x3, &z3);
+        y3 = f.add(&y3, &t2);
+        x3 = f.mul(&t3, &x3);
+        x3 = f.sub(&x3, &t1);
+        z3 = f.mul(&t4, &z3);
+        t1 = f.mul(&t3, &t0);
+        z3 = f.add(&z3, &t1);
+        Point {
+            x: x3,
+            y: y3,
+            z: z3,
+        }
+    }
+
+    /// Complete addition for `a = −3` (RCB 2016, algorithm 4: 12 products,
+    /// 2 products by `b`, 29 additions).
+    pub(crate) fn add(&self, p: &Point<L>, q: &Point<L>) -> Point<L> {
+        let f = &self.fp;
+        let t0 = f.mul(&p.x, &q.x);
+        let t1 = f.mul(&p.y, &q.y);
+        let t2 = f.mul(&p.z, &q.z);
+        let t3 = f.sub(
+            &f.mul(&f.add(&p.x, &p.y), &f.add(&q.x, &q.y)),
+            &f.add(&t0, &t1),
+        );
+        let t4 = f.sub(
+            &f.mul(&f.add(&p.y, &p.z), &f.add(&q.y, &q.z)),
+            &f.add(&t1, &t2),
+        );
+        let u = f.sub(
+            &f.mul(&f.add(&p.x, &p.z), &f.add(&q.x, &q.z)),
+            &f.add(&t0, &t2),
+        );
+        self.add_tail_a3(t0, t1, t2, t3, t4, u)
+    }
+
+    /// Mixed addition `P + Q`, `Q = (x, y)` finite affine (RCB 2016,
+    /// algorithm 5: algorithm 4 with `Z₂ = 1`, 11 products). Complete in `P`
+    /// (including infinity and `P = ±Q`).
+    pub(crate) fn add_mixed(&self, p: &Point<L>, q: &Affine<L>) -> Point<L> {
+        let f = &self.fp;
+        let t0 = f.mul(&p.x, &q.x);
+        let t1 = f.mul(&p.y, &q.y);
+        let t3 = f.sub(
+            &f.mul(&f.add(&q.x, &q.y), &f.add(&p.x, &p.y)),
+            &f.add(&t0, &t1),
+        );
+        let t4 = f.add(&f.mul(&q.y, &p.z), &p.y);
+        let u = f.add(&f.mul(&q.x, &p.z), &p.x);
+        self.add_tail_a3(t0, t1, p.z, t3, t4, u)
+    }
+
     /// End of the complete addition (RCB 2016, algorithm 1) from
     /// `t0 = X1X2`, `t1 = Y1Y2`, `t2 = Z1Z2`, `t3 = X1Y2 + X2Y1`,
-    /// `t4 = X1Z2 + X2Z1`, `t5 = Y1Z2 + Y2Z1`.
-    #[inline(always)]
+    /// `t4 = X1Z2 + X2Z1`, `t5 = Y1Z2 + Y2Z1`. Test reference.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn add_tail(
         &self,
@@ -361,8 +451,10 @@ impl<const L: usize> Curve<L> {
         }
     }
 
-    /// Complete addition (RCB 2016, algorithm 1; 12 products).
-    pub(crate) fn add(&self, p: &Point<L>, q: &Point<L>) -> Point<L> {
+    /// Complete addition (RCB 2016, algorithm 1, any `a`; 12 products). Test
+    /// reference for [`Curve::add`].
+    #[cfg(test)]
+    pub(crate) fn add_alg1(&self, p: &Point<L>, q: &Point<L>) -> Point<L> {
         let f = &self.fp;
         let t0 = f.mul(&p.x, &q.x);
         let t1 = f.mul(&p.y, &q.y);
@@ -382,10 +474,10 @@ impl<const L: usize> Curve<L> {
         self.add_tail(t0, t1, t2, t3, t4, t5)
     }
 
-    /// Mixed addition `P + Q`, `Q = (x, y)` finite affine: the complete
-    /// formula with `Z₂ = 1` (11 products). Complete in `P` (including
-    /// infinity and `P = ±Q`).
-    pub(crate) fn add_mixed(&self, p: &Point<L>, q: &Affine<L>) -> Point<L> {
+    /// Mixed addition by algorithm 1 with `Z₂ = 1`. Test reference for
+    /// [`Curve::add_mixed`].
+    #[cfg(test)]
+    pub(crate) fn add_mixed_alg1(&self, p: &Point<L>, q: &Affine<L>) -> Point<L> {
         let f = &self.fp;
         let t0 = f.mul(&p.x, &q.x);
         let t1 = f.mul(&p.y, &q.y);
@@ -452,9 +544,16 @@ impl<const L: usize> Curve<L> {
     /// exceptional case, no branch.
     #[inline(always)]
     fn homogeneous_to_jac(&self, p: &Point<L>) -> Jac<L> {
+        self.homogeneous_to_jac_zz(p, &self.fp.sqr(&p.z))
+    }
+
+    /// [`Curve::homogeneous_to_jac`] with `zz = Z²` supplied by the caller
+    /// (also the `Z²` of the first Jacobian doubling, see
+    /// [`Curve::double_run`]).
+    #[inline(always)]
+    fn homogeneous_to_jac_zz(&self, p: &Point<L>, zz: &Fe<L>) -> Jac<L> {
         let f = &self.fp;
-        let zz = f.sqr(&p.z);
-        let y = f.mul(&p.y, &zz);
+        let y = f.mul(&p.y, zz);
         Jac {
             x: f.mul(&p.x, &p.z),
             y: f.select(&y, &p.y, f.is_zero(&p.z)),
@@ -486,13 +585,18 @@ impl<const L: usize> Curve<L> {
     /// (`Y₃ = −8Y⁴`).
     #[inline(always)]
     fn double_jac(&self, p: &Jac<L>) -> Jac<L> {
+        self.double_jac_zz(p, &self.fp.sqr(&p.z))
+    }
+
+    /// [`Curve::double_jac`] with `zz = Z²` supplied by the caller.
+    #[inline(always)]
+    fn double_jac_zz(&self, p: &Jac<L>, zz: &Fe<L>) -> Jac<L> {
         let f = &self.fp;
         let (x, y, z) = (&p.x, &p.y, &p.z);
-        let zz = f.sqr(z);
         let y2 = f.add(y, y);
         let yz = f.mul(y, z);
         let z3 = f.add(&yz, &yz);
-        let m = f.mul(&f.sub(x, &zz), &f.add(x, &zz));
+        let m = f.mul(&f.sub(x, zz), &f.add(x, zz));
         let alpha = f.add(&f.add(&m, &m), &m);
         let s4 = f.sqr(&y2);
         let s = f.mul(x, &s4);
@@ -510,8 +614,13 @@ impl<const L: usize> Curve<L> {
     /// (2S + 4M in total), much cheaper than `n` complete homogeneous
     /// doublings as soon as `n ≥ 2`. No branch and no exceptional case.
     pub(crate) fn double_run(&self, p: &Point<L>, n: usize) -> Point<L> {
-        let mut j = WipedCell(self.homogeneous_to_jac(p));
-        for _ in 0..n {
+        // `Z²` serves both the conversion and the first doubling (same `Z`).
+        let zz = crate::secret::Wiped::new(self.fp.sqr(&p.z));
+        let mut j = WipedCell(self.homogeneous_to_jac_zz(p, &zz.0));
+        if n > 0 {
+            j.0 = self.double_jac_zz(&j.0, &zz.0);
+        }
+        for _ in 1..n {
             j.0 = self.double_jac(&j.0);
         }
         self.jac_to_homogeneous(&j.0)
@@ -1070,6 +1179,57 @@ mod tests {
         let mut bad = p;
         bad.x = c.fp.add(&bad.x, &c.fp.one);
         assert_eq!(c.on_curve_proj(&bad), 0);
+    }
+
+    /// Valid representation: on the curve, and `Y ≠ 0` for the point at
+    /// infinity (`(0 : 0 : 0)` is not a point).
+    fn valid<const L: usize>(c: &Curve<L>, p: &Point<L>) -> bool {
+        let f = &c.fp;
+        c.on_curve_proj(p) != 0 && !(f.is_zero(&p.z) != 0 && f.is_zero(&p.y) != 0)
+    }
+
+    /// Algorithms 4 / 5 (`a = −3`) ≡ algorithm 1 on random points (random
+    /// projective representations) and on every exceptional pair: `O + O`,
+    /// `O + P`, `P + O`, `P + P`, `P + (−P)`.
+    fn check_a3<const L: usize>(params: &'static CurveParams<L>) {
+        let c = Curve::new(params);
+        let f = &c.fp;
+        let mut pts = vec![c.identity(), c.g];
+        let mut lam = f.enter(&{
+            let mut l = [0u64; L];
+            l[0] = 0x1357_9bdf_0246_8ace;
+            l
+        });
+        for k in scalars(&c) {
+            let p = c.mul(&c.g, &k, None);
+            pts.push(p);
+            pts.push(c.neg(&p));
+            pts.push(c.rescale(&p, &lam));
+            lam = f.sqr(&lam);
+        }
+        for p in &pts {
+            for q in &pts {
+                let r = c.add(p, q);
+                assert!(valid(&c, &r));
+                assert!(same(&c, &r, &c.add_alg1(p, q)));
+                if let Some((x, y)) = c.to_affine(q) {
+                    let qa = Affine {
+                        x: f.enter(&x),
+                        y: f.enter(&y),
+                    };
+                    let m = c.add_mixed(p, &qa);
+                    assert!(valid(&c, &m));
+                    assert!(same(&c, &m, &c.add_mixed_alg1(p, &qa)));
+                    assert!(same(&c, &m, &r));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a3_additions_match_algorithm_1() {
+        check_a3(&curves::P256);
+        check_a3(&curves::P384);
     }
 
     #[test]
