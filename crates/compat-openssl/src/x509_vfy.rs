@@ -27,7 +27,7 @@ use std::path::Path;
 use std::sync::{OnceLock, RwLock};
 
 use pki_x509::hostname;
-use pki_x509::verify::{Purpose, TrustStore, VerifyError, VerifyParams};
+use pki_x509::verify::{Parallelism, Purpose, TrustStore, VerifyError, VerifyParams};
 
 use crate::err::raise;
 use crate::ffi;
@@ -78,7 +78,7 @@ pub type VerifyCb = Option<unsafe extern "C" fn(c_int, *mut StoreCtx) -> c_int>;
 // ---------------------------------------------------------------------------
 
 /// `X509_VERIFY_PARAM`.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Param {
     /// `pki-x509` parameters.
     params: VerifyParams,
@@ -99,6 +99,27 @@ pub struct Param {
     /// verification (`X509_VERIFY_PARAM_get0_peername`, read by
     /// `SSL_get0_peername`); not inherited by `param_overlay`.
     peername: Option<Vec<u8>>,
+}
+
+impl Default for Param {
+    fn default() -> Self {
+        Self {
+            // OpenSSL has no setting for parallel chain verification: the
+            // C ABI keeps its sequential behaviour (no helper thread inside
+            // `X509_verify_cert` or `SSL_do_handshake`, decisions.md §1.37).
+            params: VerifyParams {
+                parallelism: Parallelism::Sequential,
+                ..VerifyParams::default()
+            },
+            flags: 0,
+            host: None,
+            more_hosts: Vec::new(),
+            hostflags: 0,
+            email: None,
+            ip: None,
+            peername: None,
+        }
+    }
 }
 
 impl Param {

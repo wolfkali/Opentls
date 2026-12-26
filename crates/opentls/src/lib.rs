@@ -164,8 +164,8 @@ pub use info::{AuditHook, ConnectionInfo, PeerIdentity, version};
 pub use kem::{DecapsulationKey, EncapsulationKey, KemAlgorithm};
 pub use keys::{KeyPair, PublicKey};
 pub use params::{
-    CertificateType, CipherSuite, KeyExchangeGroup, MaxFragmentLength, ProtocolVersion,
-    ProtocolVersions,
+    CertificateType, CipherSuite, HandshakeParallelism, KeyExchangeGroup, MaxFragmentLength,
+    ProtocolVersion, ProtocolVersions,
 };
 #[allow(deprecated)]
 pub use pki::{

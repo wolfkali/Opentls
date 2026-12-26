@@ -233,6 +233,8 @@ pub struct ClientConfigBuilder {
     versions: ProtocolVersions,
     /// Accepted groups (`None`: the core's defaults).
     groups: Option<Vec<KeyExchangeGroup>>,
+    /// Parallelism inside one handshake.
+    parallelism: crate::HandshakeParallelism,
     /// `ECHConfigList` of the server.
     ech: Option<Vec<u8>>,
     /// 0-RTT on resumption.
@@ -268,8 +270,13 @@ pub struct ClientConfigBuilder {
 }
 
 /// `v`, accepting FN-DSA chains when `fn_dsa` (experimental opt-in,
-/// decisions.md §1.36).
-fn fn_dsa_verifier(v: WebPkiVerifier, fn_dsa: bool) -> WebPkiVerifier {
+/// decisions.md §1.36), with the chain parallelism `par`.
+fn fn_dsa_verifier(
+    v: WebPkiVerifier,
+    fn_dsa: bool,
+    par: crate::HandshakeParallelism,
+) -> WebPkiVerifier {
+    let v = v.with_parallelism(par.to_core());
     if fn_dsa { v.experimental_fn_dsa() } else { v }
 }
 
@@ -339,6 +346,15 @@ impl ClientConfigBuilder {
     /// Offered versions (TLS 1.3 only by default).
     pub const fn protocol_versions(mut self, versions: ProtocolVersions) -> Self {
         self.versions = versions;
+        self
+    }
+
+    /// Parallelism inside one handshake ([`crate::HandshakeParallelism`]):
+    /// key exchange halves and chain signatures (client certificates for a
+    /// server). [`HandshakeParallelism::Auto`](crate::HandshakeParallelism::Auto)
+    /// by default; same outcome in every mode.
+    pub const fn handshake_parallelism(mut self, parallelism: crate::HandshakeParallelism) -> Self {
+        self.parallelism = parallelism;
         self
     }
 
@@ -482,6 +498,7 @@ impl ClientConfigBuilder {
             Some(a) => Some(fn_dsa_verifier(
                 a.verifier("empty trust anchors")?,
                 self.experimental_fn_dsa,
+                self.parallelism,
             )),
             None if self.raw_keys.is_empty() => {
                 return Err(Error::config("no trust anchors configured"));
@@ -504,7 +521,8 @@ impl ClientConfigBuilder {
         };
         c = c
             .with_protocol_versions(&self.versions.to_core())
-            .map_err(config_error)?;
+            .map_err(config_error)?
+            .with_parallelism(self.parallelism.to_core());
         if let Some(groups) = &groups {
             c = c
                 .with_groups(groups, &initial_shares(groups))
@@ -710,6 +728,7 @@ impl ServerConfig {
             early_data: None,
             versions: ProtocolVersions::default(),
             groups: None,
+            parallelism: crate::HandshakeParallelism::Auto,
             ech_keys: Vec::new(),
             profile: SecurityProfile::Standard,
             audit: HookSlot::default(),
@@ -759,6 +778,8 @@ pub struct ServerConfigBuilder {
     versions: ProtocolVersions,
     /// Accepted groups (`None`: the core's defaults).
     groups: Option<Vec<KeyExchangeGroup>>,
+    /// Parallelism inside one handshake.
+    parallelism: crate::HandshakeParallelism,
     /// ECH keys.
     ech_keys: Vec<EchKey>,
     /// Security profile.
@@ -823,6 +844,15 @@ impl ServerConfigBuilder {
     /// Accepted versions (TLS 1.3 only by default).
     pub const fn protocol_versions(mut self, versions: ProtocolVersions) -> Self {
         self.versions = versions;
+        self
+    }
+
+    /// Parallelism inside one handshake ([`crate::HandshakeParallelism`]):
+    /// key exchange halves and chain signatures (client certificates for a
+    /// server). [`HandshakeParallelism::Auto`](crate::HandshakeParallelism::Auto)
+    /// by default; same outcome in every mode.
+    pub const fn handshake_parallelism(mut self, parallelism: crate::HandshakeParallelism) -> Self {
+        self.parallelism = parallelism;
         self
     }
 
@@ -928,7 +958,8 @@ impl ServerConfigBuilder {
         };
         let mut c = tls_proto::config::ServerConfig::new(resolver)
             .with_protocol_versions(&self.versions.to_core())
-            .map_err(config_error)?;
+            .map_err(config_error)?
+            .with_parallelism(self.parallelism.to_core());
         if let Some(groups) = &groups {
             c = c.with_groups(groups).map_err(config_error)?;
         }
@@ -949,6 +980,7 @@ impl ServerConfigBuilder {
                     let mut verifier = fn_dsa_verifier(
                         anchors.verifier("empty client authentication anchors")?,
                         self.experimental_fn_dsa,
+                        self.parallelism,
                     );
                     if !required {
                         verifier = verifier.optional();
