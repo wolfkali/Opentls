@@ -1,0 +1,81 @@
+== KEM
+HQC-1: name=HQC-1 id=-1 bits=17928 sec=128 size=4433 pub=1/2241 priv=1/32
+  raw public import=ok eq=1
+  encapsulate_init=1 sizes=1 ct=4433 ss=32 encapsulate=1
+  decapsulate_init=1 decapsulate=1 same=1 short ct=0
+[HQC-1] errors=no
+HQC-3: name=HQC-3 id=-1 bits=36112 sec=192 size=8978 pub=1/4514 priv=1/32
+  raw public import=ok eq=1
+  encapsulate_init=1 sizes=1 ct=8978 ss=32 encapsulate=1
+  decapsulate_init=1 decapsulate=1 same=1 short ct=0
+[HQC-3] errors=no
+HQC-5: name=HQC-5 id=-1 bits=57896 sec=256 size=14421 pub=1/7237 priv=1/32
+  raw public import=ok eq=1
+  encapsulate_init=1 sizes=1 ct=14421 ss=32 encapsulate=1
+  decapsulate_init=1 decapsulate=1 same=1 short ct=0
+[HQC-5] errors=no
+mceliece348864f: name=mceliece348864f id=-1 bits=2088960 sec=128 size=96 pub=1/261120 priv=1/6492
+  raw public import=ok eq=1
+  encapsulate_init=1 sizes=1 ct=96 ss=32 encapsulate=1
+  decapsulate_init=1 decapsulate=1 same=1 short ct=0
+[mceliece348864f] errors=no
+== signatures
+FN-DSA-512: name=FN-DSA-512 id=-1 bits=7176 sec=128 size=666 pub=1/897 priv=1/1281
+  sign=1 within size=1 verify=1 other msg=0 sign ctx=0
+[FN-DSA-512] errors=yes
+FN-DSA-1024: name=FN-DSA-1024 id=-1 bits=14344 sec=256 size=1280 pub=1/1793 priv=1/2305
+  sign=1 within size=1 verify=1 other msg=0 sign ctx=0
+[FN-DSA-1024] errors=yes
+MLDSA44-Ed25519-SHA512: name=MLDSA44-Ed25519-SHA512 id=-1 bits=10752 sec=128 size=2484 pub=1/1344 priv=1/64
+  sign=1 within size=1 verify=1 other msg=0 sign ctx=1 verify ctx=1
+[MLDSA44-Ed25519-SHA512] errors=yes
+MLDSA65-ECDSA-P256-SHA512: name=MLDSA65-ECDSA-P256-SHA512 id=-1 bits=16136 sec=192 size=3381 pub=1/2017 priv=1/83
+  sign=1 within size=1 verify=1 other msg=0 sign ctx=1 verify ctx=1
+[MLDSA65-ECDSA-P256-SHA512] errors=yes
+MLDSA87-Ed448-SHAKE256: name=MLDSA87-Ed448-SHAKE256 id=-1 bits=21192 sec=256 size=4741 pub=1/2649 priv=1/89
+  sign=1 within size=1 verify=1 other msg=0 sign ctx=1 verify ctx=1
+[MLDSA87-Ed448-SHAKE256] errors=yes
+== LMS
+LMS A.1: fromdata_init=1 fromdata=1 name=LMS verify=1 tampered=0 sign=0
+[LMS] errors=yes
+LMS A.2: fromdata_init=1 fromdata=1 name=LMS verify=1 tampered=0 sign=0
+[LMS] errors=yes
+LMS A.3: fromdata_init=1 fromdata=1 name=LMS verify=1 tampered=0 sign=0
+[LMS] errors=yes
+LMS A.4: fromdata_init=1 fromdata=1 name=LMS verify=1 tampered=0 sign=0
+[LMS] errors=yes
+LMS generate=NULL
+[LMS generate] errors=yes
+LMS raw private import=NULL
+[LMS private] errors=yes
+== names
+name HQC-128: ctx=ok
+[HQC-128] errors=no
+name hqc192: ctx=ok
+[hqc192] errors=no
+name Classic-McEliece-460896f: ctx=ok
+[Classic-McEliece-460896f] errors=no
+name falcon512: ctx=ok
+[falcon512] errors=no
+name Falcon-1024: ctx=ok
+[Falcon-1024] errors=no
+name id-MLDSA65-Ed25519-SHA512: ctx=ok
+[id-MLDSA65-Ed25519-SHA512] errors=no
+name 1.3.6.1.5.5.7.6.40: ctx=ok
+[1.3.6.1.5.5.7.6.40] errors=no
+name mldsa44_p256: ctx=ok
+[mldsa44_p256] errors=no
+name HSS: ctx=ok
+[HSS] errors=no
+name id-alg-hss-lms-hashsig: ctx=ok
+[id-alg-hss-lms-hashsig] errors=no
+name XMSS: ctx=ok
+[XMSS] errors=no
+name XMSS-MT: ctx=ok
+[XMSS-MT] errors=no
+name MLDSA87-ECDSA-P521-SHA512: ctx=NULL
+[MLDSA87-ECDSA-P521-SHA512] errors=yes
+name MLDSA65-ECDSA-brainpoolP256r1-SHA512: ctx=NULL
+[MLDSA65-ECDSA-brainpoolP256r1-SHA512] errors=yes
+name HQC-7: ctx=NULL
+[HQC-7] errors=yes
