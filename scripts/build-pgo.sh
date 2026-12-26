@@ -39,6 +39,11 @@
 #
 # Usage: scripts/build-pgo.sh [--profile FILE.profdata] [--no-bolt | --bolt]
 #                             [--bolt-profile-dir DIR] [--compare]
+#        scripts/build-pgo.sh --bolt-check
+#   --bolt-check          only check the BOLT prerequisites (llvm-bolt,
+#                         merge-fdata, the options used below, a test
+#                         link with --emit-relocs) and print the install
+#                         command if something is missing; builds nothing
 #   --profile FILE        use this merged profile instead of training (pinned)
 #   --no-bolt             PGO only, even if llvm-bolt is available
 #   --bolt                require BOLT (fail if llvm-bolt is missing)
@@ -46,7 +51,9 @@
 #   --compare             also build the plain release build in
 #                         $PGO_DIR/baseline and measure both with the workload
 #                         in bench mode (PGO_BENCH_REPS runs each, alternated,
-#                         medians; markdown table on stdout)
+#                         medians; markdown table on stdout); with BOLT, the
+#                         PGO-only artefacts are kept in $PGO_DIR/pgo-only
+#                         and measured as a third variant
 # Environment: PGO_DIR, LLVM_PROFDATA (default: the llvm-tools component of
 # the rustup toolchain, then llvm-profdata in PATH; its LLVM major version
 # must be the one of rustc), LLVM_BOLT, MERGE_FDATA, PGO_BENCH_REPS
@@ -65,8 +72,9 @@ while (($#)); do
         --bolt) bolt=yes ;;
         --bolt-profile-dir) bolt_profile_dir=${2:?--bolt-profile-dir needs a directory}; shift ;;
         --compare) compare=1 ;;
+        --bolt-check) bolt=check ;;
         *)
-            echo "usage: $0 [--profile FILE.profdata] [--no-bolt | --bolt] [--bolt-profile-dir DIR] [--compare]" >&2
+            echo "usage: $0 [--profile FILE.profdata] [--no-bolt | --bolt] [--bolt-profile-dir DIR] [--compare] | --bolt-check" >&2
             exit 2
             ;;
     esac
@@ -86,6 +94,89 @@ die() {
 note() { echo "== $*" >&2; }
 
 # ---------------------------------------------------------------- tools
+
+find_tool() { # $1 = env value, $2 = tool name
+    if [[ -n "$1" ]]; then
+        echo "$1"
+        return
+    fi
+    local cand
+    for cand in "$(command -v "$2" || true)" /usr/lib64/llvm*/bin/"$2" /usr/lib/llvm-*/bin/"$2"; do
+        if [[ -n "$cand" && -x "$cand" ]]; then
+            echo "$cand"
+            return
+        fi
+    done
+}
+# Install hint for the BOLT tools (Fedora: package llvm-bolt, which ships
+# llvm-bolt, merge-fdata, perf2bolt and the instrumentation runtime;
+# Debian / Ubuntu: bolt or bolt-<version>).
+bolt_install_hint() {
+    if command -v dnf > /dev/null; then
+        echo "  sudo dnf install llvm-bolt"
+    elif command -v apt-get > /dev/null; then
+        echo "  sudo apt-get install bolt   (or bolt-<LLVM version>)"
+    else
+        echo "  install the LLVM BOLT tools (llvm-bolt, merge-fdata) of your distribution"
+    fi
+}
+
+# --bolt-check: prerequisites only, nothing is built.
+if [[ "$bolt" == check ]]; then
+    ok=1
+    llvm_bolt=$(find_tool "${LLVM_BOLT:-}" llvm-bolt)
+    merge_fdata=$(find_tool "${MERGE_FDATA:-}" merge-fdata)
+    for t in "llvm-bolt:$llvm_bolt" "merge-fdata:$merge_fdata"; do
+        if [[ -n "${t#*:}" ]]; then
+            echo "found   ${t%%:*}: ${t#*:}"
+        else
+            echo "missing ${t%%:*}"
+            ok=0
+        fi
+    done
+    if [[ -n "$llvm_bolt" ]]; then
+        "$llvm_bolt" --version | sed -n 's/^ *LLVM version/llvm-bolt: LLVM version/p'
+        help=$("$llvm_bolt" --help-hidden 2> /dev/null || true)
+        for o in instrument instrumentation-file instrumentation-file-append-pid \
+            reorder-blocks reorder-functions split-functions split-all-cold split-eh icf dyno-stats; do
+            if ! grep -q -- "--$o\b" <<< "$help"; then
+                echo "missing llvm-bolt option --$o (llvm-bolt too old?)"
+                ok=0
+            fi
+        done
+        grep -q "=cdsort" <<< "$help" || {
+            echo "missing --reorder-functions=cdsort (LLVM >= 18)"
+            ok=0
+        }
+        # Instrumented binaries need the BOLT runtime next to llvm-bolt.
+        rt=$(compgen -G "$(dirname "$(realpath "$llvm_bolt")")/../lib*/libbolt_rt_instr.a" | head -n 1 || true)
+        if [[ -n "$rt" ]]; then
+            echo "found   instrumentation runtime: $(realpath "$rt")"
+        else
+            echo "missing libbolt_rt_instr.a (BOLT instrumentation runtime)"
+            ok=0
+        fi
+        # The artefacts must keep their relocations (--emit-relocs).
+        tmp=$(mktemp -d)
+        printf 'int main(void){return 0;}\n' > "$tmp/t.c"
+        if cc -O2 -Wl,--emit-relocs -o "$tmp/t" "$tmp/t.c" 2> /dev/null &&
+            "$llvm_bolt" "$tmp/t" -o "$tmp/t.bolt" > /dev/null 2>&1; then
+            echo "ok      test link with --emit-relocs rewritten by llvm-bolt"
+        else
+            echo "failed  test link with --emit-relocs or its llvm-bolt rewrite"
+            ok=0
+        fi
+        rm -rf "$tmp"
+    fi
+    if ((ok)); then
+        echo "BOLT prerequisites present: scripts/build-pgo.sh --bolt [--compare]"
+        exit 0
+    fi
+    echo "BOLT prerequisites missing; install with:"
+    bolt_install_hint
+    exit 1
+fi
+
 llvm_major() { sed -n 's/.*LLVM version:\{0,1\} \([0-9][0-9]*\).*/\1/p' | head -n 1; }
 rustc_llvm=$(rustc -vV | llvm_major)
 [[ -n "$rustc_llvm" ]] || die "cannot read the LLVM version of rustc (rustc -vV)"
@@ -122,27 +213,14 @@ portable across LLVM versions. Run 'rustup component add llvm-tools-preview' or
 set LLVM_PROFDATA to an llvm-profdata of LLVM $rustc_llvm."
 fi
 note "llvm-profdata: $profdata (LLVM $profdata_llvm)"
-
-find_tool() { # $1 = env value, $2 = tool name
-    if [[ -n "$1" ]]; then
-        echo "$1"
-        return
-    fi
-    local cand
-    for cand in "$(command -v "$2" || true)" /usr/lib64/llvm*/bin/"$2" /usr/lib/llvm-*/bin/"$2"; do
-        if [[ -n "$cand" && -x "$cand" ]]; then
-            echo "$cand"
-            return
-        fi
-    done
-}
 llvm_bolt=
 merge_fdata=
 if [[ "$bolt" != no ]]; then
     llvm_bolt=$(find_tool "${LLVM_BOLT:-}" llvm-bolt)
     merge_fdata=$(find_tool "${MERGE_FDATA:-}" merge-fdata)
     if [[ -z "$llvm_bolt" || -z "$merge_fdata" ]]; then
-        [[ "$bolt" == yes ]] && die "--bolt: llvm-bolt and merge-fdata are required (package llvm-bolt / bolt, or set LLVM_BOLT and MERGE_FDATA)"
+        [[ "$bolt" == yes ]] && die "--bolt: llvm-bolt and merge-fdata are required (or set LLVM_BOLT and MERGE_FDATA); install with:
+$(bolt_install_hint)"
         note "BOLT skipped: llvm-bolt or merge-fdata not found (PGO only)"
         bolt=no
     else
@@ -281,6 +359,10 @@ out="$pgo_dir/optimized/opentls"
 
 # ---------------------------------------------------------------- BOLT
 if [[ "$bolt" == yes ]]; then
+    # PGO-only artefacts, kept for --compare (third variant).
+    rm -rf "$pgo_dir/pgo-only"
+    mkdir -p "$pgo_dir/pgo-only"
+    cp -a "$out" "$pgo_dir/pgo-only/"
     fdata_dir="$pgo_dir/bolt"
     if [[ -n "$bolt_profile_dir" ]]; then
         fdata_dir=$(realpath "$bolt_profile_dir")
@@ -307,7 +389,7 @@ if [[ "$bolt" == yes ]]; then
         [[ -f "$fdata_dir/$a.fdata" ]] || die "$fdata_dir/$a.fdata missing"
         "$llvm_bolt" "$out/$a" -o "$out/$a.bolt" -data="$fdata_dir/$a.fdata" \
             -reorder-blocks=ext-tsp -reorder-functions=cdsort -split-functions \
-            -split-all-cold -split-eh -dyno-stats > "$fdata_dir/$a.log"
+            -split-all-cold -split-eh -icf=safe -dyno-stats > "$fdata_dir/$a.log"
         mv "$out/$a.bolt" "$out/$a"
     done
 fi
@@ -325,31 +407,41 @@ if ((compare)); then
     [[ -d "$pgo_dir/pki" ]] || train_cli "$out/opentls" "$pgo_dir/pki"
     results="$pgo_dir/compare.tsv"
     : > "$results"
+    variants=(baseline optimized)
+    [[ "$bolt" == yes ]] && variants=(baseline pgo-only optimized)
     for ((i = 0; i < reps; i++)); do
-        order=(baseline optimized)
-        ((i % 2)) && order=(optimized baseline)
+        order=("${variants[@]}")
+        if ((i % 2)); then
+            order=()
+            for ((j = ${#variants[@]} - 1; j >= 0; j--)); do order+=("${variants[j]}"); done
+        fi
         for v in "${order[@]}"; do
             note "bench $v (run $((i + 1)) / $reps)"
             LD_LIBRARY_PATH="$pgo_dir/$v/opentls" "$workload_bin" "$pgo_dir/pki" bench "$secs" \
                 | sed "s/^/$v\t/" >> "$results"
         done
     done
-    python3 -I - "$results" << 'EOF'
+    python3 -I - "$results" "${variants[@]}" << 'EOF'
 import statistics, sys
+variants = sys.argv[2:]
+label = {"baseline": "Release", "pgo-only": "PGO",
+         "optimized": "PGO + BOLT" if "pgo-only" in variants else "PGO"}
 rows = {}
 order = []
 for line in open(sys.argv[1]):
     variant, name, rate, unit = line.rstrip("\n").split("\t")
     if name not in rows:
-        rows[name] = {"unit": unit, "baseline": [], "optimized": []}
+        rows[name] = {"unit": unit, **{v: [] for v in variants}}
         order.append(name)
     rows[name][variant].append(float(rate))
-print("| Measure | Unit | Release | PGO | Ratio |")
-print("|---|---|---:|---:|---:|")
+heads = [label[v] for v in variants]
+ratios = [f"{label[v]} / Release" for v in variants[1:]]
+print("| Measure | Unit | " + " | ".join(heads + ratios) + " |")
+print("|---|---|" + "---:|" * (len(heads) + len(ratios)))
 for name in order:
     r = rows[name]
-    b = statistics.median(r["baseline"])
-    o = statistics.median(r["optimized"])
-    print(f"| {name} | {r['unit']} | {b:.1f} | {o:.1f} | {o / b:.2f} |")
+    med = [statistics.median(r[v]) for v in variants]
+    cells = [f"{m:.1f}" for m in med] + [f"{m / med[0]:.2f}" for m in med[1:]]
+    print(f"| {name} | {r['unit']} | " + " | ".join(cells) + " |")
 EOF
 fi
