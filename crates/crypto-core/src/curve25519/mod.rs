@@ -39,13 +39,12 @@
 //! - **strict** verification identical to OpenSSL: `S < L`, then
 //!   `ENC([h](−A) + [S]B) == R` byte for byte; same context rules.
 //!   Rejected: "cofactored" verification (`[8]...`), not used by OpenSSL;
-//!   batch verification (Bos–Coster) — a batch equation with random
-//!   coefficients is not equivalent to strict cofactorless verification (an
-//!   order-8 component passes with probability ≈ 1/8, chosen signatures can
-//!   cancel out), contrary to §1.1/§1.2. Re-examined on 2026-12-05 (batch
-//!   14) and upheld: a strictly equivalent batch would require proving `A`
-//!   and `R` torsion-free (`[L]P = O` or three point halvings by square
-//!   root), at least as costly as individual verification.
+//! - batch verification (`batch`, decisions.md §1.38): one-by-one
+//!   verification sharing key decoding and the final inversions (default),
+//!   or a random linear combination made exact by per-item checks (`S < L`,
+//!   canonical `R`, torsion-free `A` and `R`), slower here because of the
+//!   per-item torsion check `[L]R` (re-examined 2026-12-26: a plain batch
+//!   equation is not equivalent to strict cofactorless verification).
 //!
 //! Validation: `tests/curve25519.rs` (`rfc7748_vectors`, `rfc8032_vectors`,
 //! `verification_rules`, `ed25519_signatures_are_identical_to_openssl`,

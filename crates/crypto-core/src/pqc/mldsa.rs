@@ -1492,18 +1492,29 @@ pub fn mldsa_verify_batch(items: &[MlDsaBatchItem<'_>]) -> Result<Vec<bool>, Err
     // One expansion per distinct key.
     let mut cache: std::collections::HashMap<(MlDsaParams, &[u8]), &PubExp> =
         std::collections::HashMap::new();
-    let mut live: Vec<(usize, &PubExp, ParsedSig<'_>)> = Vec::with_capacity(items.len());
-    for (i, &(key, _, sig)) in items.iter().enumerate() {
-        let x = *cache
-            .entry((key.params, key.pk.as_slice()))
-            .or_insert_with(|| key.expanded());
-        if let Some(sg) = parse_sig(key.params, sig) {
-            live.push((i, x, sg));
-        }
+    let mut exps: Vec<&PubExp> = Vec::with_capacity(items.len());
+    for &(key, _, _) in items {
+        exps.push(
+            *cache
+                .entry((key.params, key.pk.as_slice()))
+                .or_insert_with(|| key.expanded()),
+        );
     }
-    // Groups of 8 items (one 8-way permutation per block, small working
-    // set).
-    for group in live.chunks(8) {
+    // Groups of 8 items, decoded group by group (one 8-way permutation per
+    // block, small working set).
+    let mut live: Vec<(usize, &PubExp, ParsedSig<'_>)> = Vec::with_capacity(8);
+    let mut next = 0usize;
+    while next < items.len() {
+        live.clear();
+        while live.len() < 8 && next < items.len() {
+            if let (Some(&(key, _, sig)), Some(&x)) = (items.get(next), exps.get(next))
+                && let Some(sg) = parse_sig(key.params, sig)
+            {
+                live.push((next, x, sg));
+            }
+            next += 1;
+        }
+        let group = live.as_slice();
         // μ = SHAKE256(tr ‖ 0 ‖ 0 ‖ M).
         let hdr = [0u8, 0u8];
         let mu_parts: Vec<[&[u8]; 3]> = group

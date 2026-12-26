@@ -135,6 +135,49 @@ fn mldsa() -> Result<(), crypto_core::Error> {
     Ok(())
 }
 
+/// ML-DSA with cold keys: every item carries its own key object, decoded
+/// from bytes (as when keys arrive with the data); 64 items, one key.
+fn mldsa_cold() -> Result<(), crypto_core::Error> {
+    println!("ML-DSA, cold keys (key object built from bytes per item), n = 64");
+    for params in [
+        MlDsaParams::MlDsa44,
+        MlDsaParams::MlDsa65,
+        MlDsaParams::MlDsa87,
+    ] {
+        let k = MlDsaPrivateKey::from_seed(params, &[5; 32]);
+        let bytes = k.public_key().as_bytes().to_vec();
+        let msgs: Vec<Vec<u8>> = (0..64u8).map(|i| vec![i; 64]).collect();
+        let sigs = msgs
+            .iter()
+            .map(|m| k.sign(m, &[], true))
+            .collect::<Result<Vec<_>, _>>()?;
+        let single = best(4, &mut || {
+            for (m, s) in msgs.iter().zip(&sigs) {
+                if let Ok(pk) = MlDsaPublicKey::from_bytes(params, &bytes) {
+                    let _ = pk.verify(m, &[], s);
+                }
+            }
+        }) / 64.0;
+        let batch = best(4, &mut || {
+            let pks: Vec<MlDsaPublicKey> = (0..64)
+                .filter_map(|_| MlDsaPublicKey::from_bytes(params, &bytes).ok())
+                .collect();
+            let items: Vec<_> = pks
+                .iter()
+                .zip(msgs.iter().zip(&sigs))
+                .map(|(pk, (m, s))| (pk, m.as_slice(), s.as_slice()))
+                .collect();
+            let _ = mldsa_verify_batch(&items);
+        }) / 64.0;
+        println!(
+            "  {}: {single:6.2} / {batch:6.2}  (x{:.1})",
+            params.name(),
+            single / batch
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), crypto_core::Error> {
     let which = std::env::args().nth(1).unwrap_or_default();
     if which.is_empty() || which == "ed25519" {
@@ -142,6 +185,7 @@ fn main() -> Result<(), crypto_core::Error> {
     }
     if which.is_empty() || which == "mldsa" {
         mldsa()?;
+        mldsa_cold()?;
     }
     Ok(())
 }

@@ -579,6 +579,23 @@ profile sees its usual category (`AlertReceived` or `Protocol`). The
 profiles are compatible with each other: every pair of profiles negotiates
 (`tests/profiles.rs`).
 
+### 6.6 Batch signature verification (`decisions.md` §1.38)
+
+Module `opentls::batch` (file `batch/verify.rs`; other batch operations
+join the same module). Additions under the semver rules of §2.
+
+| Item | Contract | Core mapping |
+| :--- | :--- | :--- |
+| `batch::verify_many(&[(&PublicKey, &[u8], &Signature)]) -> BatchVerdict` | item `i` is valid exactly when `key.verify(data, signature)` (`Verifier`) accepts it, with the same error otherwise; items may mix keys and algorithms. Ed25519 and ML-DSA items go through the core's batch verifiers, the others one by one; an item a batch verifier refuses is verified again alone for its exact error. **Implemented** | `crypto_core::curve25519::ed25519_verify_batch`, `crypto_core::pqc::mldsa_verify_batch` |
+| `BatchVerdict` | `all_valid()` (fast path; true for an empty batch), `len()`, `is_empty()`, `is_valid(i)` (false past the end), `invalid_indices()`, `error(i)`, `into_results()`. `Debug`, `Send + Sync`. **Implemented** | — |
+
+Verdicts are never weaker than one call per item: the Ed25519 batch is
+one-by-one verification with shared work (keys decoded once, final
+inversions merged), the ML-DSA batch the same computation with keys
+expanded once and hashes 8 items per Keccak permutation. Gains:
+`docs/performance-x86_64.md`, "Batch signature verification". C ABI:
+`otls_verify_many` (`opentls-ffi.md` §6.1.1).
+
 ## 7. C FFI (`opentls-ffi`, `decisions.md` §1.34)
 
 Specified in `docs/specs/opentls-ffi.md`. Summary: `libopentls.so.0`,

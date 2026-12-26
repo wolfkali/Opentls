@@ -1,6 +1,17 @@
-//! Ed25519 batch verification by random linear combination
-//! (`docs/specs/decisions.md` §1.38), never weaker than one-by-one
-//! verification.
+//! Ed25519 batch verification (`docs/specs/decisions.md` §1.38), never
+//! weaker than one-by-one verification. Two methods, same verdicts:
+//!
+//! - **shared one-by-one verification** (the default of
+//!   [`ed25519_verify_batch`]): each item verified with the single rule,
+//!   each distinct key decoded once for the batch, and the final
+//!   inversions of `ENC([S]B − [k]A)` merged into one (Montgomery's
+//!   trick). Exact by construction;
+//! - **random linear combination** ([`ed25519_verify_batch_with`]`(…,
+//!   true)`), described below. Made exact by per-item checks whose cost
+//!   (a torsion check `[L]R`, about 250 doublings, for every item) leaves
+//!   it slower than the shared method on this hardware (measured in
+//!   `docs/performance-x86_64.md`, "Batch signature verification"), so it
+//!   is not the default; it stays for comparison and differential tests.
 //!
 //! Single verification ([`super::Ed25519PublicKey::verify`]) is OpenSSL's
 //! strict, **cofactorless** rule: `S < L`, then `ENC([S]B − [k]A) == R`
@@ -38,10 +49,10 @@
 //! Everything here handles **public data** (keys, messages, signatures,
 //! coefficients drawn for this call only) and runs in variable time.
 //!
-//! A key that signs fewer than [`KEY_MIN_ITEMS`] items of the batch, and a
-//! batch of fewer than [`MIN_BATCH`] items, take single verification: the
-//! torsion check of a key costs about as much as the savings on a few
-//! items (`docs/performance-x86_64.md`, "Batch signature verification").
+//! With the combination, a key that signs fewer than [`KEY_MIN_ITEMS`]
+//! items of the batch, and a batch of fewer than [`MIN_BATCH`] items, take
+//! the shared one-by-one verification: the torsion check of a key costs
+//! about as much as the savings on a few items.
 
 use super::{
     Arith, Cached, Consts, Ed25519PublicKey, Ed25519Variant, Fe, Ge, L, Port, Tables, consts,
@@ -99,9 +110,9 @@ struct Pending {
 
 /// Verifies a batch of pure Ed25519 signatures (RFC 8032, OpenSSL's strict
 /// rules) and returns one verdict per item, in order: `true` exactly when
-/// [`Ed25519PublicKey::verify`] accepts the item (a false acceptance has
-/// probability at most `2⁻¹²⁸`, see the module documentation). An empty
-/// batch gives an empty vector.
+/// [`Ed25519PublicKey::verify`] accepts the item (same computation, with
+/// the work shared across items: see the module documentation). An
+/// empty batch gives an empty vector.
 ///
 /// ```
 /// use crypto_core::curve25519::{Ed25519PrivateKey, Ed25519Variant, ed25519_verify_batch};

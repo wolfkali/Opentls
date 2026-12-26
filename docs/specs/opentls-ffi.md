@@ -135,6 +135,27 @@ a signature envelope. Key pairs imported from PKCS#8 also cover the twelve
 SLH-DSA sets (FIPS 205; `envelope.md` §3), which no profile generates
 (`profile` returns `OTLS_PROFILE_UNKNOWN`).
 
+#### 6.1.1 Batch signature verification (decisions.md §1.38)
+
+`otls_verify_many(keys, data, data_lens, signatures, signature_lens,
+count, verdicts)` (`batch.rs`) verifies `count` items given as parallel
+arrays: item `i` is `keys[i]`, `data[i]` over `data_lens[i]` bytes and the
+signature envelope `signatures[i]` over `signature_lens[i]` bytes;
+`verdicts[i]` receives the status `otls_public_key_verify` would return for
+the item (`OTLS_OK`, `OTLS_ERR_BAD_SIGNATURE`, `OTLS_ERR_INVALID_INPUT` for
+malformed envelope bytes). Return value: `OTLS_OK` when every item
+verified (also `count == 0`, where every array may be NULL),
+`OTLS_ERR_BAD_SIGNATURE` when at least one did not (last error: "N of M
+signatures did not verify"), otherwise an argument error with `verdicts`
+untouched: NULL array, key or data pointer (`OTLS_ERR_NULL_POINTER`),
+`count` above `OTLS_MAX_BATCH` (65 536), misaligned array, or `verdicts`
+overlapping one of the input arrays (`OTLS_ERR_INVALID_INPUT`). Every
+pointer and length is checked before any verification; the verdicts are
+written last, once no reference into the caller's memory remains. Over
+`opentls::batch::verify_many` (opentls-api.md §6.6): Ed25519 and ML-DSA
+items verified together, other algorithms one by one. Python:
+`verify_many(items)` → list of statuses.
+
 ### 6.2 Encryption at rest and passwords (API block 2)
 
 `otls_sealing_key`: `generate`, `id` (8 bytes), `seal(plaintext, aad)` →
@@ -530,7 +551,9 @@ exposed.
   profiles, signatures (`OTLS_ERR_BAD_SIGNATURE`), encrypted PKCS#8 and
   PKCS#12 round trips with wrong passwords, sealing (wrong AAD, other key,
   tampered envelope), protected export, password hashes and KDF, code
-  names (`test_keys.c`); chain verification per purpose and its refusals,
+  names (`test_keys.c`); batch verification with Ed25519, ML-DSA and
+  ECDSA items mixed, one invalid item at every position, malformed
+  envelopes and every argument error (`test_batch.c`); chain verification per purpose and its refusals,
   SAN, CSR, CRL and OCSP revocation including stale and unrelated data
   (`test_pki.c`); DTLS with a lost flight and the retransmission timer, the
   audit hook, shared trust store replacement, QUIC secrets, transport
@@ -612,6 +635,7 @@ handles are freed when the Python object is collected or by `close()` /
 `QuicTlsServer`, `QuicKeys`, `Session`, `DecapsulationKey`,
 `EncapsulationKey` (with `KEM_*`), and the functions `envelope_kind`,
 `kem_algorithm_name`, `signature_from_raw`, `signature_raw_value`,
+`verify_many`,
 `password_hash`, `password_verify`, `revocation_check`,
 `protocol_version_name`, `cipher_suite_name`, `key_exchange_group_name`.
 `audit_hook=` on `ClientConfig` / `ServerConfig` takes a Python callable
