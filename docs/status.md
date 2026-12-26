@@ -23,7 +23,7 @@ Legend: ✅ done · 🟡 partial · ❌ not done · ⛔ refused by design
 | Item | Status | Detail |
 |---|---|---|
 | Per-thread pool of locked memory for secrets | ✅ | decisions.md §1.33 |
-| Dedicated P-256 | 🟡 | sign 1.07, verify 1.23, ECDH 0.73 (complete formulas kept, §1.7) |
+| Dedicated P-256 | 🟡 | sign 1.08, verify 1.21, ECDH 0.82 (2026-12-26, machine not fully quiet; the same-cycle comparison gives 1.10 / 1.19 / 0.84). Wave 3: `a = −3` complete formulas, new MULX/ADX product and square, halving in assembly: sign −4.7 % cycles, ECDH −2.4 % cycles (−7.4 % instructions), verify unchanged. Complete formulas kept (§1.7); `docs/performance-x86_64.md` wave 3 |
 | PBKDF2 | ✅ | 1.56 |
 | SLH-DSA-SHA2 | 🟡 | 0.86 – 0.91 single thread |
 | Certificate and key cached per `SSL_CTX` | ✅ | wave 2 |

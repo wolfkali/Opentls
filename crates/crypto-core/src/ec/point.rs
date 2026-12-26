@@ -3,7 +3,10 @@
 //! addition formulas** of Renes, Costello and Batina ("Complete addition
 //! formulas for prime order elliptic curves", EUROCRYPT 2016): a single
 //! formula, with no special case (doubling, negation, point at infinity),
-//! hence no data-dependent branch.
+//! hence no data-dependent branch. The additions use the `a = −3` forms
+//! (algorithm 4, and algorithm 5 for `Z₂ = 1`: 12 or 11 products, 2 products
+//! by `b`, 29 or 23 modular additions) rather than the any-`a` algorithm 1
+//! (3 more additions, kept as test reference); same completeness.
 //!
 //! Scalar multiplications (§1.7):
 //! - **secret, variable point** (ECDH): signed Booth recoding
@@ -44,7 +47,9 @@
 //! Validation: test `scalar_multiplications_are_consistent` (Booth, fixed
 //! table, NAF, interleaved NAFs including the doubling and infinity cases,
 //! and mixed addition against a naive double-and-add, off-curve points
-//! detected); constant time: `examples/ct_audit` (section `ec`).
+//! detected), `a3_additions_match_algorithm_1` (algorithms 4 / 5 against
+//! algorithm 1 over random representations and every exceptional pair);
+//! constant time: `examples/ct_audit` (section `ec`).
 
 use super::field::{Fe, Field};
 use super::recode::{TBL, W, booth_recode, booth_recode_w, eq_small, wnaf, wnaf5};
