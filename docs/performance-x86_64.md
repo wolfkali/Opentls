@@ -475,6 +475,81 @@ estimated) keeps those sequential and takes the P-256 (-21 %), P-384
 (-40 %) and SLH-DSA (-42 to -45 %) chains. The RSA-2048 chain time is not
 in its signatures (9 µs each): no gain possible.
 
+## Batch API — multi-buffer AEAD and hashing (2026-12-26, decisions.md §1.38)
+
+Same machine (i7-11390H, AVX-512 + IFMA + VAES + SHA-NI), busy (load
+average 6 – 8 from other builds): ratios vary by ±0.1 between runs.
+`cargo bench -p crypto-core --bench batch`: one call per message versus
+one batch call over the same messages, distinct keys and nonces per
+message (the many-sessions case), equal lengths in one case. Ratio =
+batch / single throughput (> 1: batch faster). The open rows use wrong
+tags: they measure the tag check, the decryption of valid items costing
+what sealing does.
+
+| Case | 64 B ×8 | 64 B ×64 | 256 B ×8 | 256 B ×64 | 1 KiB ×8 | 1 KiB ×64 | 16 KiB ×8 | 16 KiB ×64 |
+|---|---|---|---|---|---|---|---|---|
+| ChaCha20-Poly1305 seal | 1.26 | 2.16 | 1.56 | 1.86 – 2.00 | 1.02 – 1.07 | 1.16 | 1.01 | 0.99 |
+| ChaCha20-Poly1305 open | — | 2.35 | — | 1.81 – 1.94 | 1.07 | 1.16 – 1.17 | 1.01 | 1.07 |
+| AES-128/256-GCM seal | 1.5 – 1.8 | 1.5 – 1.8 | 0.95 – 1.07 | 1.05 – 1.15 | loop: 0.93 – 0.96 (noise) | loop: 0.96 | loop: 0.99 | loop: 0.97 |
+| AES-128/256-GCM open | 1.1 – 1.4 | 1.1 – 1.4 | — | 1.09 | 1.01 – 1.04 | 1.01 – 1.07 | 1.00 | 1.00 – 1.04 |
+| SHA-256 | — | 2.2 – 3.0 | — | 2.16 | 1.05 | 1.92 | 0.97 | 1.87 |
+| SHA-384 / SHA-512 | — | 5.0 – 6.0 | 4.75 | 5.0 | 4.3 | 4.5 | 4.2 | 4.2 |
+| SHA3-256 / 512, SHAKE128 / 256 | — | 3.7 – 4.5 | 3.7 – 3.9 | 3.8 – 4.0 | 3.9 – 4.3 | 3.7 – 4.1 | 3.9 – 4.5 | 3.6 – 4.6 |
+
+Absolute values at 1 KiB ×64: ChaCha20-Poly1305 seal 1522 → 1762 MB/s,
+SHA-256 1214 → 2335 MB/s, SHA-512 477 → 2157 MB/s, SHA3-256 491 → 1951
+MB/s. At 16 KiB the single-message paths are already at the core's limit
+(ChaCha20 AVX-512 ×16 blocks, stitched VAES AES-GCM 8.5 – 9.8 GB/s): the
+batch path then is a plain loop.
+
+**What runs across messages** (`crypto_core::batch`):
+
+- ChaCha20-Poly1305: one-time Poly1305 keys (block 0 of every message)
+  and the tail blocks of all messages through a 16-lane (AVX-512) or
+  8-lane (AVX2) ChaCha20 kernel where each lane is an independent state
+  (`arch::x86_64::chacha20_simd::blocks_multi_*`); bodies through the
+  single-message ×16 kernel. Poly1305 of messages up to 34 blocks
+  (≈ 540 bytes with AAD) through an 8-lane IFMA Horner kernel (52-bit
+  limbs, one lane per message, a lane refilled as soon as its message
+  ends; `poly1305_ifma::multi_steps`), with at least 3 such messages;
+  longer messages keep the single-message 8-way IFMA Poly1305, which is
+  already faster per byte.
+- AES-GCM: the tag masks `E(K, J₀)` of all messages and the whole
+  keystream of messages ≤ 64 bytes through a multi-key AES-NI kernel
+  (8 independent keys and blocks in flight, `aes_ni::encrypt_multi_key`:
+  4.1 ns per block against 0.9 for the VAES ×4 single-key loop, so it only
+  helps where the single path pays its pipeline latency); longer bodies
+  use the single-key VAES CTR, and GHASH borrows each key's precomputed
+  powers (no copy). Messages ≥ 512 bytes are sealed one by one, the
+  single seal stitching CTR and GHASH in one pass.
+- Hashing: SHA-256 ×16 (AVX-512) from 6 messages when SHA-NI is present
+  (one SHA-NI block costs about one AVX-512 lane, hence the ~1.0 at 8
+  messages), SHA-384 / 512 ×8 (AVX-512) and Keccak-f[1600] ×8 from 3
+  messages; each lane carries its own state and takes the next message
+  when its own is done.
+
+**Discarded (measured)**: multi-key AES for bodies > 64 bytes (slower than
+VAES single-key, 4.1 vs 0.9 ns per block); 8-lane Poly1305 for long
+messages (up to 1100 blocks: 16 KiB batches four times slower than the
+8-way single kernel); per-byte volatile wiping of keystream buffers
+(replaced by word-wise `zeroize_bytes`).
+
+**Security**: every item gets its own verdict; opening computes all tags
+first, compares them in constant time (`ct::eq`) and decrypts only the
+verified items; keystream and one-time key buffers are wiped. Outputs are
+byte-identical to one-by-one calls (`crypto-core/tests/batch.rs`: random
+counts 0 – 64, lengths 0, 1, 15, 16, 63, 64, 1500, 16 KiB and random,
+tampered tags, AAD and ciphertexts, bad nonce / tag lengths; `arch` tests
+of each multi-lane kernel against the portable code). Constant time:
+`examples/ct_audit` section `batch` (open ×8 with a bad tag first / last,
+seal with fixed / random keys; |t| 1.4 – 3.2, threshold 4.5).
+
+**Not done**: no multi-key VAES kernel (four keys per 512-bit register
+would need per-lane round keys, i.e. 4× the key loads); no GHASH across
+messages (aggregated reduction already amortises it per message); AVX2-
+only CPUs not measured (the AVX2 ChaCha20 and Keccak paths are tested,
+not timed).
+
 ## Batch 1 — AES, AES-GCM, GHASH/POLYVAL (2026-11-30)
 
 ### Results (MB/s, higher = better)
