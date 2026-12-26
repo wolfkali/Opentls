@@ -373,8 +373,15 @@ Module `src/tls_ext.rs`, over `opentls-api.md` §3.7; no new handle type.
 OpenSSL 4.0 has none of these APIs, so they exist in this ABI only (never
 in `compat-openssl`).
 
-- **Exported Authenticators (RFC 9261)**, established TLS 1.3
-  `otls_connection` only (`OTLS_ERR_INVALID_INPUT` otherwise):
+- **Exported Authenticators (RFC 9261)**, on an established TLS 1.3 or
+  hardened TLS 1.2 `otls_connection` (`OTLS_ERR_INVALID_INPUT` before the
+  end of the handshake); `otls_dtls_connection_exported_authenticator_request`,
+  `otls_dtls_connection_exported_authenticator`,
+  `otls_dtls_connection_validate_exported_authenticator` (DTLS 1.3 and
+  hardened DTLS 1.2) and `otls_quic_tls_exported_authenticator_request`,
+  `otls_quic_tls_exported_authenticator`,
+  `otls_quic_tls_validate_exported_authenticator` take the same arguments
+  on the other handle types (one shared body):
   `otls_connection_exported_authenticator_request(c, server_name,
   authorities, &out)` (client: optional host name, `authorities` NULL;
   server: optional `otls_trust_store` whose subjects are named,
@@ -523,7 +530,9 @@ exposed.
   XMSS CA chain verified only (`test_pqc.c`, vectors read from the source
   tree);
   exported authenticators both ways (tampered, replayed, declined,
-  spontaneous, wrong side, before the handshake), imported PSKs (selected,
+  spontaneous, wrong side, before the handshake), also on DTLS 1.3 and
+  hardened DTLS 1.2 connections (`test_tls_ext.c`) and QUIC-TLS endpoints
+  (`test_dtls_quic.c`), imported PSKs (selected,
   other context, bad arguments), delegated credentials (server and client,
   fallback, refusals), composite schemes only when opted in, DTLS
   connection IDs (routing, newest datagram, spare IDs, request, settings

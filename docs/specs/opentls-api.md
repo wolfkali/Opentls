@@ -197,9 +197,14 @@ Façade over the wave B features of `tls-proto` (`docs/specs/tls-proto.md`
 off by default. Validation: `tests/tls_extensions.rs` (both directions and
 a refusal per feature), unit tests of each module.
 
-- **Exported Authenticators (RFC 9261)**, `src/exported_auth.rs`, TLS 1.3
-  connections (`ClientConnection`, `ServerConnection`; not DTLS, not the
-  façade's QUIC-TLS endpoints). Client:
+- **Exported Authenticators (RFC 9261)**, `src/exported_auth.rs`, on
+  established TLS 1.3 and hardened TLS 1.2 connections (`ClientConnection`,
+  `ServerConnection`), DTLS 1.3 and hardened DTLS 1.2 connections
+  (`DtlsClientConnection`, `DtlsServerConnection`; the messages use TLS
+  framing, carried as application data) and QUIC-TLS endpoints
+  (`QuicTlsClient`, `QuicTlsServer`; carried on QUIC streams), with the
+  same methods on each client type and on each server type
+  (decisions.md §1.36). Client:
   `exported_authenticator_request(server_name: Option<&str>)`,
   `exported_authenticator(request, identity: Option<&Identity>)` (`None`
   declines), `validate_exported_authenticator(request: Option<&[u8]>,
@@ -594,7 +599,10 @@ in this workspace (no Tokio dependency).
   (`cargo test -p opentls --release --lib -- --ignored slh_dsa_small_sets`).
 - `tests/tls_extensions.rs` (§3.7): exported authenticators both ways
   (named host verified by the application, wrong name, replay, tampered,
-  declined, spontaneous, wrong direction, before the handshake); imported
+  declined, spontaneous, wrong direction, before the handshake); on
+  hardened TLS 1.2 against a TLS 1.2-only core peer
+  (`tests/loopback.rs`), on DTLS 1.3, hardened DTLS 1.2 and QUIC-TLS
+  endpoints (`tests/dtls_quic.rs`); imported
   PSK selected (SHA-256, SHA-384 under `SovereignPqc`), other context
   (certificate fallback), other key (refused), DTLS 1.3; server and client
   delegated credentials, fallback to the certificate key, refusals (no
