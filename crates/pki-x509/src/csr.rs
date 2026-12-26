@@ -358,52 +358,85 @@ impl RequestBuilder {
         extensions: &[OwnedExtension],
     ) -> Result<Csr, Error> {
         Name::parse(&self.subject)?;
-        let public = key.public_key();
-        let alg = match alg {
-            Some(a) => *a,
-            None => SignatureAlgorithm::default_for(&public)?,
-        };
-        let spki = public.to_der()?;
-        // `attributes [0]` always written, empty without extensions (like
-        // OpenSSL without attributes).
-        let attrs_der = if extensions.is_empty() {
-            vec![0xA0u8, 0x00]
-        } else {
-            let borrowed: Vec<Extension<'_>> = extensions
-                .iter()
-                .map(|e| {
-                    Ok(Extension {
-                        oid: ObjectIdentifier::from_content(&e.oid)
-                            .map_err(|_| Error::InvalidExtension)?,
-                        critical: e.critical,
-                        explicit_false: false,
-                        value: &e.value,
-                    })
-                })
-                .collect::<Result<_, Error>>()?;
-            let list = encode_extensions(&borrowed)?;
-            let mut attr = crate::encode_tlv(Tag::OID, EXTENSION_REQUEST.as_bytes())?;
-            attr.extend_from_slice(&crate::encode_tlv(Tag::SET, &list)?);
-            let attr = crate::encode_tlv(Tag::SEQUENCE, &attr)?;
-            crate::encode_tlv(Tag::context(0, true), &attr)?
-        };
-        let info = der::to_vec(&Constructed {
-            tag: Tag::SEQUENCE,
-            items: &[
-                &SmallUint(0),
-                &Raw(&self.subject),
-                &Raw(&spki),
-                &Raw(&attrs_der),
-            ],
-        })?;
-        let sig = key.sign(&alg, &info)?;
-        let alg_der = alg.to_der()?;
-        let csr = der::to_vec(&Constructed {
-            tag: Tag::SEQUENCE,
-            items: &[&Raw(&info), &Raw(&alg_der), &BitStringOctets(&sig)],
-        })?;
-        Csr::from_der(csr)
+        let alg = resolve_algorithm(key, alg)?;
+        let spki = key.public_key().to_der()?;
+        let attrs: Vec<Vec<u8>> = extension_request_attribute(extensions)?
+            .into_iter()
+            .collect();
+        let info = encode_request_info(&self.subject, &spki, &attrs)?;
+        sign_request_info(info, key, &alg)
     }
+}
+
+/// `alg`, else the default signature algorithm for `key`.
+pub(crate) fn resolve_algorithm(
+    key: &PrivateKey,
+    alg: Option<&SignatureAlgorithm>,
+) -> Result<SignatureAlgorithm, Error> {
+    match alg {
+        Some(a) => Ok(*a),
+        None => Ok(SignatureAlgorithm::default_for(&key.public_key())?),
+    }
+}
+
+/// `extensionRequest` attribute (`SEQUENCE { OID, SET { Extensions } }`)
+/// for `extensions`; `None` for an empty list.
+pub(crate) fn extension_request_attribute(
+    extensions: &[OwnedExtension],
+) -> Result<Option<Vec<u8>>, Error> {
+    if extensions.is_empty() {
+        return Ok(None);
+    }
+    let list = encode_owned_extensions(extensions)?;
+    let mut attr = crate::encode_tlv(Tag::OID, EXTENSION_REQUEST.as_bytes())?;
+    attr.extend_from_slice(&crate::encode_tlv(Tag::SET, &list)?);
+    Ok(Some(crate::encode_tlv(Tag::SEQUENCE, &attr)?))
+}
+
+/// [`encode_extensions`] for owned extensions.
+pub(crate) fn encode_owned_extensions(extensions: &[OwnedExtension]) -> Result<Vec<u8>, Error> {
+    let borrowed: Vec<Extension<'_>> = extensions
+        .iter()
+        .map(|e| {
+            Ok(Extension {
+                oid: ObjectIdentifier::from_content(&e.oid).map_err(|_| Error::InvalidExtension)?,
+                critical: e.critical,
+                explicit_false: false,
+                value: &e.value,
+            })
+        })
+        .collect::<Result<_, Error>>()?;
+    encode_extensions(&borrowed)
+}
+
+/// `CertificationRequestInfo` (version 0) with the full attribute encodings
+/// `attrs`, in order; `attributes [0]` is always written, empty without
+/// attributes (like OpenSSL).
+pub(crate) fn encode_request_info(
+    subject: &[u8],
+    spki: &[u8],
+    attrs: &[Vec<u8>],
+) -> Result<Vec<u8>, Error> {
+    let attrs_der = crate::encode_tlv(Tag::context(0, true), &attrs.concat())?;
+    Ok(der::to_vec(&Constructed {
+        tag: Tag::SEQUENCE,
+        items: &[&SmallUint(0), &Raw(subject), &Raw(spki), &Raw(&attrs_der)],
+    })?)
+}
+
+/// Signs `info` with `key` under `alg` and assembles the `CertificationRequest`.
+pub(crate) fn sign_request_info(
+    info: Vec<u8>,
+    key: &PrivateKey,
+    alg: &SignatureAlgorithm,
+) -> Result<Csr, Error> {
+    let sig = key.sign(alg, &info)?;
+    let alg_der = alg.to_der()?;
+    let csr = der::to_vec(&Constructed {
+        tag: Tag::SEQUENCE,
+        items: &[&Raw(&info), &Raw(&alg_der), &BitStringOctets(&sig)],
+    })?;
+    Csr::from_der(csr)
 }
 
 /// `subjectAltName` extension (RFC 5280 §4.2.1.6) carrying `names`, in

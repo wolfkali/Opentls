@@ -34,9 +34,13 @@
 //!   certificate must parse, and holds no DCD.
 //! - Certificates are read in strict DER (the private `raw` module).
 //!
-//! The draft's CSR attributes (§5, `deltaCertificateRequest`) are not
-//! implemented. The DCD OID is the draft's temporary Entrust arc and will
-//! change if the draft progresses.
+//! Paired certificate requests (§5): [`sign_paired_request`] adds the
+//! `deltaCertificateRequest` and `deltaCertificateRequestSignature`
+//! attributes to a PKCS#10 request (delta key signature first, base key
+//! last); [`verify_paired_request`] checks both signatures (§5.2). The
+//! draft gives no CSR example, so these are checked by round trips only.
+//! The DCD and attribute OIDs are the draft's temporary Entrust arc and
+//! will change if the draft progresses.
 //!
 //! Reconstruction does not judge trust: the draft (§6) requires full path
 //! validation of whichever certificate is used.
@@ -68,7 +72,8 @@ pub const ID_CE_DELTA_CERTIFICATE_DESCRIPTOR: Oid = Oid::from_dotted("2.16.840.1
 pub enum DeltaError {
     /// The base certificate has no DCD extension.
     NotBaseCertificate,
-    /// Malformed DCD (DER, empty extension list, trailing data).
+    /// Malformed DCD or paired request attribute (DER, empty extension
+    /// list, trailing data, missing companion attribute, several values).
     Malformed,
     /// An optional DCD field repeats the base certificate value.
     RedundantField,
@@ -77,6 +82,8 @@ pub enum DeltaError {
     /// A DCD extension is absent from the base certificate, repeats its
     /// value, is the DCD itself, or breaks the base order.
     InvalidExtension,
+    /// A certificate request carries neither paired request attribute.
+    NotPairedRequest,
     /// Issuance: the base and delta certificates do not have the same
     /// extension types in the same order, the delta certificate has unique
     /// identifiers, is not v3 or carries a DCD.
@@ -90,10 +97,11 @@ impl fmt::Display for DeltaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::NotBaseCertificate => "no delta certificate descriptor",
-            Self::Malformed => "malformed delta certificate descriptor",
+            Self::Malformed => "malformed delta certificate descriptor or request attribute",
             Self::RedundantField => "descriptor field equal to the base certificate",
             Self::SameKey => "base and delta certificates certify the same key",
             Self::InvalidExtension => "invalid descriptor extension",
+            Self::NotPairedRequest => "no delta certificate request attribute",
             Self::Unpairable => "certificates cannot be paired",
             Self::Mismatch => "rebuilt delta certificate differs",
         })
@@ -453,6 +461,361 @@ pub fn issue_base(
     Ok(base)
 }
 
+// ---------------------------------------------------------------------------
+// Paired certificate requests (draft-07 §5)
+// ---------------------------------------------------------------------------
+
+/// `id-at-deltaCertificateRequest` (draft-07 §5, Appendix A; temporary OID).
+pub const ID_AT_DELTA_CERTIFICATE_REQUEST: Oid = Oid::from_dotted("2.16.840.1.114027.80.6.2");
+/// `id-at-deltaCertificateRequestSignature` (draft-07 §5, Appendix A;
+/// temporary OID).
+pub const ID_AT_DELTA_CERTIFICATE_REQUEST_SIGNATURE: Oid =
+    Oid::from_dotted("2.16.840.1.114027.80.6.3");
+
+/// Parsed `DeltaCertificateRequestValue` (views into the attribute value).
+///
+/// ```text
+/// DeltaCertificateRequestValue ::= SEQUENCE {
+///   subject                [0] EXPLICIT Name OPTIONAL,
+///   subjectPKInfo          SubjectPublicKeyInfo,
+///   extensions             [1] EXPLICIT Extensions OPTIONAL,
+///   signatureAlgorithm     [2] EXPLICIT AlgorithmIdentifier OPTIONAL }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeltaCertificateRequest<'a> {
+    /// `subject` Name element (absent: the base request subject).
+    pub subject: Option<&'a [u8]>,
+    /// `subjectPKInfo` element.
+    pub spki: &'a [u8],
+    /// Requested extensions (full `Extension` elements), in order (absent:
+    /// the base request extensions).
+    pub extensions: Option<Vec<&'a [u8]>>,
+    /// `signatureAlgorithm` element (absent: the base request algorithm).
+    pub signature_algorithm: Option<&'a [u8]>,
+}
+
+impl<'a> DeltaCertificateRequest<'a> {
+    /// Parses the attribute value (strict DER, nothing after it).
+    ///
+    /// # Errors
+    ///
+    /// [`DeltaError::Malformed`].
+    pub fn parse(value: &'a [u8]) -> Result<Self, Error> {
+        Self::parse_inner(value).map_err(|_| DeltaError::Malformed.into())
+    }
+
+    /// [`DeltaCertificateRequest::parse`] with the underlying errors.
+    fn parse_inner(value: &'a [u8]) -> Result<Self, Error> {
+        let mut top = Reader::new(value);
+        let mut s = top.sequence()?;
+        top.finish()?;
+        let subject = explicit_sequence(&mut s, 0)?;
+        if let Some(n) = subject {
+            crate::name::Name::parse(n)?;
+        }
+        let spki_t = s.read(Tag::SEQUENCE)?;
+        formats_store::spki::SubjectPublicKeyInfo::parse(spki_t.raw)?;
+        let extensions = match s.explicit(1)? {
+            Some(mut inner) => {
+                let list = RawExtension::read_list(&mut inner)?;
+                inner.finish()?;
+                Some(list.iter().map(|e| e.raw).collect())
+            }
+            None => None,
+        };
+        let signature_algorithm = explicit_sequence(&mut s, 2)?;
+        if let Some(a) = signature_algorithm {
+            let mut r = Reader::new(a);
+            formats_store::spki::AlgorithmIdentifier::read(&mut r)?;
+            r.finish()?;
+        }
+        s.finish()?;
+        Ok(Self {
+            subject,
+            spki: spki_t.raw,
+            extensions,
+            signature_algorithm,
+        })
+    }
+
+    /// Encodes the attribute value.
+    ///
+    /// # Errors
+    ///
+    /// Encoding error.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let mut body = Vec::new();
+        if let Some(n) = self.subject {
+            body.extend_from_slice(&crate::encode_tlv(Tag::context(0, true), n)?);
+        }
+        body.extend_from_slice(self.spki);
+        if let Some(exts) = &self.extensions {
+            let seq = crate::encode_tlv(Tag::SEQUENCE, &exts.concat())?;
+            body.extend_from_slice(&crate::encode_tlv(Tag::context(1, true), &seq)?);
+        }
+        if let Some(a) = self.signature_algorithm {
+            body.extend_from_slice(&crate::encode_tlv(Tag::context(2, true), a)?);
+        }
+        crate::encode_tlv(Tag::SEQUENCE, &body)
+    }
+}
+
+/// The delta half of a paired certificate request.
+pub struct DeltaRequestParams<'a> {
+    /// Delta subject (DER `Name`); `None` or equal to the base subject: the
+    /// field is left out.
+    pub subject: Option<Vec<u8>>,
+    /// Delta private key (signs the delta request signature attribute).
+    pub key: &'a PrivateKey,
+    /// Delta signature algorithm (the key's default if `None`); left out of
+    /// the attribute when equal to the base algorithm.
+    pub algorithm: Option<SignatureAlgorithm>,
+    /// Delta requested extensions; an empty list leaves the field out (the
+    /// base request extensions then apply).
+    pub extensions: Vec<OwnedExtension>,
+}
+
+impl fmt::Debug for DeltaRequestParams<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeltaRequestParams")
+            .field("subject", &self.subject)
+            .field("algorithm", &self.algorithm)
+            .field("extensions", &self.extensions.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// `SEQUENCE { OID, SET { value } }` attribute encoding.
+fn attribute(oid: &Oid, value: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut a = crate::encode_tlv(Tag::OID, oid.as_bytes())?;
+    a.extend_from_slice(&crate::encode_tlv(Tag::SET, value)?);
+    crate::encode_tlv(Tag::SEQUENCE, &a)
+}
+
+/// Signs a paired certificate request (draft-07 §5.1): one PKCS#10 request
+/// for the base certificate (`base`, `base_key`, `base_extensions`) that
+/// also carries the `deltaCertificateRequest` attribute for the delta
+/// certificate and the `deltaCertificateRequestSignature` attribute, the
+/// delta key's signature over the request info before that attribute is
+/// added. The base key signs last, over all attributes.
+///
+/// # Errors
+///
+/// [`DeltaError::SameKey`] if both keys are the same; as
+/// [`crate::csr::RequestBuilder::sign_with_extensions`] for either key.
+pub fn sign_paired_request(
+    base: &crate::csr::RequestBuilder,
+    base_key: &PrivateKey,
+    base_alg: Option<&SignatureAlgorithm>,
+    base_extensions: &[OwnedExtension],
+    delta: &DeltaRequestParams<'_>,
+) -> Result<crate::csr::Csr, Error> {
+    use crate::csr::{
+        encode_owned_extensions, encode_request_info, extension_request_attribute,
+        resolve_algorithm, sign_request_info,
+    };
+    crate::name::Name::parse(&base.subject)?;
+    let base_alg = resolve_algorithm(base_key, base_alg)?;
+    let delta_alg = resolve_algorithm(delta.key, delta.algorithm.as_ref())?;
+    let base_spki = base_key.public_key().to_der()?;
+    let delta_spki = delta.key.public_key().to_der()?;
+    if base_spki == delta_spki {
+        return Err(DeltaError::SameKey.into());
+    }
+    let delta_subject = match &delta.subject {
+        Some(n) => {
+            crate::name::Name::parse(n)?;
+            (*n != base.subject).then_some(n.as_slice())
+        }
+        None => None,
+    };
+    let ext_list = if delta.extensions.is_empty() {
+        None
+    } else {
+        Some(encode_owned_extensions(&delta.extensions)?)
+    };
+    let mut ext_elements: Option<Vec<&[u8]>> = None;
+    if let Some(list) = &ext_list {
+        let mut r = Reader::new(list);
+        let mut seq = r.sequence()?;
+        let mut v = Vec::new();
+        while !seq.is_empty() {
+            v.push(seq.read(Tag::SEQUENCE)?.raw);
+        }
+        ext_elements = Some(v);
+    }
+    let base_alg_der = base_alg.to_der()?;
+    let delta_alg_der = delta_alg.to_der()?;
+    let request = DeltaCertificateRequest {
+        subject: delta_subject,
+        spki: &delta_spki,
+        extensions: ext_elements,
+        signature_algorithm: (delta_alg_der != base_alg_der).then_some(delta_alg_der.as_slice()),
+    };
+    let mut attrs: Vec<Vec<u8>> = extension_request_attribute(base_extensions)?
+        .into_iter()
+        .collect();
+    attrs.push(attribute(
+        &ID_AT_DELTA_CERTIFICATE_REQUEST,
+        &request.encode()?,
+    )?);
+    // §5.1 steps 1-4: the delta key signs the request info without the
+    // signature attribute.
+    let info = encode_request_info(&base.subject, &base_spki, &attrs)?;
+    let delta_sig = delta.key.sign(&delta_alg, &info)?;
+    let bits = der::to_vec(&der::BitStringOctets(&delta_sig))?;
+    attrs.push(attribute(
+        &ID_AT_DELTA_CERTIFICATE_REQUEST_SIGNATURE,
+        &bits,
+    )?);
+    // §5.1 steps 5-7: the base key signs the complete request info.
+    let info = encode_request_info(&base.subject, &base_spki, &attrs)?;
+    sign_request_info(info, base_key, &base_alg)
+}
+
+/// A paired certificate request whose two signatures verified
+/// ([`verify_paired_request`]).
+#[derive(Clone, Debug)]
+pub struct PairedRequest<'a> {
+    /// The request as a whole (base subject, key and extensions).
+    pub base: crate::csr::CertificationRequest<'a>,
+    /// The `deltaCertificateRequest` attribute.
+    pub delta: DeltaCertificateRequest<'a>,
+}
+
+impl<'a> PairedRequest<'a> {
+    /// Delta subject: the attribute's, else the base subject (Name DER).
+    ///
+    /// # Errors
+    ///
+    /// None in practice (both names were parsed).
+    pub fn delta_subject(&self) -> Result<crate::name::Name<'a>, Error> {
+        match self.delta.subject {
+            Some(n) => crate::name::Name::parse(n),
+            None => Ok(self.base.subject.clone()),
+        }
+    }
+
+    /// Delta public key.
+    ///
+    /// # Errors
+    ///
+    /// Unsupported key family.
+    pub fn delta_public_key(&self) -> Result<PublicKey, Error> {
+        Ok(PublicKey::from_der(self.delta.spki)?)
+    }
+
+    /// Delta requested extensions: the attribute's, else the base request
+    /// extensions. **To inspect, never to copy unchecked** (as
+    /// [`crate::csr::CertificationRequest::extensions`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidExtension`] / [`Error::DuplicateExtension`].
+    pub fn delta_extensions(&self) -> Result<Vec<crate::extension::Extension<'a>>, Error> {
+        let Some(list) = &self.delta.extensions else {
+            return Ok(self.base.extensions.clone());
+        };
+        let mut out: Vec<crate::extension::Extension<'a>> = Vec::new();
+        for raw in list {
+            let mut r = Reader::new(raw);
+            let e = crate::extension::Extension::read(&mut r)?;
+            if out.iter().any(|x| x.oid == e.oid) {
+                return Err(Error::DuplicateExtension);
+            }
+            out.push(e);
+        }
+        Ok(out)
+    }
+}
+
+/// Verifies a paired certificate request (draft-07 §5.2): the base
+/// signature over the whole request, then the delta signature over the
+/// request info without the `deltaCertificateRequestSignature` attribute,
+/// with the delta key and the delta algorithm (else the base algorithm).
+/// Proof of possession only: what the CA issues stays its own policy.
+///
+/// # Errors
+///
+/// [`DeltaError::NotPairedRequest`] if the request carries neither
+/// attribute; [`DeltaError::Malformed`] if only one is present or either is
+/// malformed (several values included); [`DeltaError::SameKey`]; signature
+/// and key errors of either signature.
+pub fn verify_paired_request(csr: &crate::csr::Csr) -> Result<PairedRequest<'_>, Error> {
+    let req = csr.request()?;
+    let find = |oid: &Oid| {
+        req.attributes
+            .iter()
+            .find(|a| a.oid == *oid)
+            .map(|a| a.values)
+    };
+    let (value, sig_set) = match (
+        find(&ID_AT_DELTA_CERTIFICATE_REQUEST),
+        find(&ID_AT_DELTA_CERTIFICATE_REQUEST_SIGNATURE),
+    ) {
+        (None, None) => return Err(DeltaError::NotPairedRequest.into()),
+        (Some(v), Some(s)) => (v, s),
+        _ => return Err(DeltaError::Malformed.into()),
+    };
+    // SINGLE VALUE: each SET holds exactly one element.
+    let delta = DeltaCertificateRequest::parse(value)?;
+    let delta_sig = single_bit_string(sig_set).map_err(|_| Error::from(DeltaError::Malformed))?;
+    if delta.spki == req.spki {
+        return Err(DeltaError::SameKey.into());
+    }
+    req.verify_signature()?;
+    let info = info_without(req.info, &ID_AT_DELTA_CERTIFICATE_REQUEST_SIGNATURE)?;
+    let alg_storage;
+    let alg = match delta.signature_algorithm {
+        Some(a) => {
+            let mut r = Reader::new(a);
+            alg_storage = formats_store::spki::AlgorithmIdentifier::read(&mut r)?;
+            &alg_storage
+        }
+        None => &req.signature_algorithm,
+    };
+    let delta_key = PublicKey::from_der(delta.spki)?;
+    crate::certificate::verify_signed(alg, &info, delta_sig, &delta_key)?;
+    Ok(PairedRequest { base: req, delta })
+}
+
+/// The single BIT STRING (whole octets) of a `SET` content.
+fn single_bit_string(set: &[u8]) -> Result<&[u8], Error> {
+    let mut r = Reader::new(set);
+    let bits = r
+        .bit_string()?
+        .as_octets()
+        .ok_or(Error::Format(formats_store::Error::SignatureInvalid))?;
+    r.finish()?;
+    Ok(bits)
+}
+
+/// Re-encodes a `CertificationRequestInfo` without the attribute `oid`
+/// (draft-07 §5.2 step 3); every other element is copied byte for byte.
+fn info_without(info: &[u8], oid: &Oid) -> Result<Vec<u8>, Error> {
+    let mut top = Reader::new(info);
+    let mut s = top.sequence()?;
+    top.finish()?;
+    let version = s.read(Tag::INTEGER)?.raw;
+    let subject = s.read(Tag::SEQUENCE)?.raw;
+    let spki = s.read(Tag::SEQUENCE)?.raw;
+    let attrs_t = s.read(Tag::context(0, true))?;
+    s.finish()?;
+    let mut attrs = Reader::new(attrs_t.value);
+    let mut kept = Vec::new();
+    while !attrs.is_empty() {
+        let a = attrs.read(Tag::SEQUENCE)?;
+        if Reader::new(a.value).oid()? != *oid {
+            kept.extend_from_slice(a.raw);
+        }
+    }
+    let attrs_der = crate::encode_tlv(Tag::context(0, true), &kept)?;
+    crate::encode_tlv(
+        Tag::SEQUENCE,
+        &[version, subject, spki, &attrs_der].concat(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
@@ -618,5 +981,265 @@ mod tests {
             Error::DeltaCertificate(DeltaError::NotBaseCertificate)
         );
         let _ = dn("unused");
+    }
+
+    /// Owned extension from an OpenSSL-style `(name, value)` pair, for a leaf.
+    fn leaf_ext(name: &str, value: &str) -> OwnedExtension {
+        let spki = key().public_key().to_der().unwrap();
+        let mut b = CertBuilder {
+            serial: vec![1],
+            issuer: dn("x"),
+            subject: dn("x"),
+            not_before: Time::from_unix(0).unwrap(),
+            not_after: Time::from_unix(1).unwrap(),
+            spki: spki.clone(),
+            extensions: Vec::new(),
+            force_v1: false,
+        };
+        b.add_extensions(
+            &[(name.to_owned(), value.to_owned())],
+            Issuer::SelfIssued { issuer_spki: &spki },
+        )
+        .unwrap();
+        b.extensions.pop().unwrap()
+    }
+
+    fn ml_dsa_key() -> PrivateKey {
+        PrivateKey::generate(KeySpec::MlDsa(
+            crypto_core::pqc::mldsa::MlDsaParams::MlDsa65,
+        ))
+        .unwrap()
+    }
+
+    /// EC base, ML-DSA-65 delta (another subject, another SAN): both
+    /// signatures verify and every delta field reads back.
+    #[test]
+    fn paired_request_round_trip() {
+        let base_key = PrivateKey::generate(KeySpec::Ec(crypto_core::ec::EcCurve::P256)).unwrap();
+        let delta_key = ml_dsa_key();
+        let base = crate::csr::RequestBuilder {
+            subject: dn("leaf.example"),
+        };
+        let base_san = leaf_ext("subjectAltName", "DNS:leaf.example");
+        let delta_san = leaf_ext("subjectAltName", "DNS:pq.leaf.example");
+        let params = DeltaRequestParams {
+            subject: Some(dn("pq.leaf.example")),
+            key: &delta_key,
+            algorithm: None,
+            extensions: vec![delta_san.clone()],
+        };
+        let csr = sign_paired_request(
+            &base,
+            &base_key,
+            None,
+            core::slice::from_ref(&base_san),
+            &params,
+        )
+        .unwrap();
+        // An ordinary PKCS#10 parser accepts it and its signature verifies.
+        let req = csr.request().unwrap();
+        req.verify_signature().unwrap();
+        assert_eq!(req.attributes.len(), 3);
+
+        let paired = verify_paired_request(&csr).unwrap();
+        assert_eq!(paired.delta_subject().unwrap().raw, dn("pq.leaf.example"));
+        assert_eq!(
+            paired.delta_public_key().unwrap().to_der().unwrap(),
+            delta_key.public_key().to_der().unwrap()
+        );
+        let exts = paired.delta_extensions().unwrap();
+        assert_eq!(exts.len(), 1);
+        assert_eq!(exts[0].value, delta_san.value.as_slice());
+        // Other algorithm than the base: carried in the attribute.
+        assert!(paired.delta.signature_algorithm.is_some());
+        // Re-encoding the attribute value is byte-exact.
+        let v = req
+            .attributes
+            .iter()
+            .find(|a| a.oid == ID_AT_DELTA_CERTIFICATE_REQUEST)
+            .unwrap()
+            .values;
+        assert_eq!(
+            DeltaCertificateRequest::parse(v).unwrap().encode().unwrap(),
+            v
+        );
+        // PEM round trip.
+        let pem = csr.to_pem().unwrap();
+        let back = crate::csr::Csr::from_pem(pem.as_bytes()).unwrap();
+        verify_paired_request(&back).unwrap();
+    }
+
+    /// Same subject, same algorithm family, no delta extension: the optional
+    /// fields are left out and the base values apply.
+    #[test]
+    fn paired_request_defaults() {
+        let (base_key, delta_key) = (key(), key());
+        let base = crate::csr::RequestBuilder {
+            subject: dn("leaf.example"),
+        };
+        let san = leaf_ext("subjectAltName", "DNS:leaf.example");
+        let params = DeltaRequestParams {
+            subject: Some(dn("leaf.example")),
+            key: &delta_key,
+            algorithm: None,
+            extensions: Vec::new(),
+        };
+        let csr = sign_paired_request(&base, &base_key, None, core::slice::from_ref(&san), &params)
+            .unwrap();
+        let paired = verify_paired_request(&csr).unwrap();
+        assert!(paired.delta.subject.is_none());
+        assert!(paired.delta.extensions.is_none());
+        assert!(paired.delta.signature_algorithm.is_none());
+        assert_eq!(paired.delta_subject().unwrap().raw, dn("leaf.example"));
+        assert_eq!(
+            paired.delta_extensions().unwrap()[0].value,
+            san.value.as_slice()
+        );
+        // No base extension either: only the two paired attributes.
+        let csr = sign_paired_request(&base, &base_key, None, &[], &params).unwrap();
+        assert_eq!(csr.request().unwrap().attributes.len(), 2);
+        assert!(
+            verify_paired_request(&csr)
+                .unwrap()
+                .delta_extensions()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// Refusals: same key, plain request, one attribute missing, damaged
+    /// delta or base signature, delta signature by another key.
+    #[test]
+    fn paired_request_refusals() {
+        let (base_key, delta_key) = (key(), key());
+        let base = crate::csr::RequestBuilder {
+            subject: dn("leaf.example"),
+        };
+        let params = |k| DeltaRequestParams {
+            subject: None,
+            key: k,
+            algorithm: None,
+            extensions: Vec::new(),
+        };
+        assert_eq!(
+            sign_paired_request(&base, &base_key, None, &[], &params(&base_key)).unwrap_err(),
+            Error::DeltaCertificate(DeltaError::SameKey)
+        );
+        let plain = base.sign(&base_key, None).unwrap();
+        assert_eq!(
+            verify_paired_request(&plain).unwrap_err(),
+            Error::DeltaCertificate(DeltaError::NotPairedRequest)
+        );
+
+        let csr = sign_paired_request(&base, &base_key, None, &[], &params(&delta_key)).unwrap();
+        let req = csr.request().unwrap();
+        let spki = base_key.public_key().to_der().unwrap();
+        let attr_raw = |oid: &Oid| {
+            let a = req.attributes.iter().find(|a| a.oid == *oid).unwrap();
+            attribute(oid, a.values).unwrap()
+        };
+        let request_attr = attr_raw(&ID_AT_DELTA_CERTIFICATE_REQUEST);
+        let sig_attr = attr_raw(&ID_AT_DELTA_CERTIFICATE_REQUEST_SIGNATURE);
+        let resign = |attrs: &[Vec<u8>]| {
+            let info = crate::csr::encode_request_info(&base.subject, &spki, attrs).unwrap();
+            let alg = crate::csr::resolve_algorithm(&base_key, None).unwrap();
+            crate::csr::sign_request_info(info, &base_key, &alg).unwrap()
+        };
+        // Only one of the two attributes.
+        for only in [&request_attr, &sig_attr] {
+            assert_eq!(
+                verify_paired_request(&resign(core::slice::from_ref(only))).unwrap_err(),
+                Error::DeltaCertificate(DeltaError::Malformed)
+            );
+        }
+        // Damaged delta signature (base signature recomputed, so valid).
+        let mut bad_sig = sig_attr.clone();
+        let n = bad_sig.len();
+        bad_sig[n - 1] ^= 1;
+        assert!(verify_paired_request(&resign(&[request_attr.clone(), bad_sig])).is_err());
+        // Attribute order does not matter to the delta signature: the
+        // signature attribute first still verifies.
+        verify_paired_request(&resign(&[sig_attr.clone(), request_attr.clone()])).unwrap();
+        // Damaged base signature.
+        let mut der = csr.der().to_vec();
+        let n = der.len();
+        der[n - 1] ^= 1;
+        let tampered = crate::csr::Csr::from_der(der).unwrap();
+        assert!(verify_paired_request(&tampered).is_err());
+        // Delta signature made by a third key over the right info.
+        let third = key();
+        let info = crate::csr::encode_request_info(
+            &base.subject,
+            &spki,
+            core::slice::from_ref(&request_attr),
+        )
+        .unwrap();
+        let alg = crate::csr::resolve_algorithm(&third, None).unwrap();
+        let forged = third.sign(&alg, &info).unwrap();
+        let forged_attr = attribute(
+            &ID_AT_DELTA_CERTIFICATE_REQUEST_SIGNATURE,
+            &der::to_vec(&der::BitStringOctets(&forged)).unwrap(),
+        )
+        .unwrap();
+        assert!(verify_paired_request(&resign(&[request_attr, forged_attr])).is_err());
+    }
+
+    /// Delta request attribute: two values, trailing data and an invalid
+    /// key are malformed.
+    #[test]
+    fn delta_request_parse_refusals() {
+        let spki = key().public_key().to_der().unwrap();
+        let ok = DeltaCertificateRequest {
+            subject: None,
+            spki: &spki,
+            extensions: None,
+            signature_algorithm: None,
+        }
+        .encode()
+        .unwrap();
+        DeltaCertificateRequest::parse(&ok).unwrap();
+        let two = [ok.clone(), ok.clone()].concat();
+        assert_eq!(
+            DeltaCertificateRequest::parse(&two).unwrap_err(),
+            Error::DeltaCertificate(DeltaError::Malformed)
+        );
+        let bad_key = DeltaCertificateRequest {
+            subject: None,
+            spki: &[0x30, 0x00],
+            extensions: None,
+            signature_algorithm: None,
+        }
+        .encode()
+        .unwrap();
+        assert!(DeltaCertificateRequest::parse(&bad_key).is_err());
+    }
+
+    /// End to end: the CA issues the delta certificate, then the base
+    /// certificate with the descriptor, from the verified paired request.
+    #[test]
+    fn paired_request_to_certificates() {
+        let rk = key();
+        let root = cert("Root", &rk, None, CA, 1);
+        let (base_key, delta_key) = (key(), ml_dsa_key());
+        let base = crate::csr::RequestBuilder {
+            subject: dn("leaf.example"),
+        };
+        let params = DeltaRequestParams {
+            subject: None,
+            key: &delta_key,
+            algorithm: None,
+            extensions: Vec::new(),
+        };
+        let csr = sign_paired_request(&base, &base_key, None, &[], &params).unwrap();
+        let paired = verify_paired_request(&csr).unwrap();
+        let delta = cert("leaf.example", &delta_key, Some((&root, &rk)), LEAF, 7);
+        assert_eq!(
+            delta.cert().unwrap().subject.raw,
+            paired.delta_subject().unwrap().raw
+        );
+        let b = base_builder(&root, paired.base.spki.to_vec(), &delta, BASE_LEAF);
+        let base_cert = issue_base(&b, &rk, None, &delta).unwrap();
+        let rebuilt = verify_paired(&base_cert, &rk.public_key(), &rk.public_key()).unwrap();
+        assert_eq!(rebuilt.cert().unwrap().spki, paired.delta.spki);
     }
 }
