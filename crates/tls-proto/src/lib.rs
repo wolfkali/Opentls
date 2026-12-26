@@ -30,7 +30,8 @@
 //! - [`dtls`]: I/O-free DTLS 1.3 and hardened DTLS 1.2.
 //! - [`ech`]: Encrypted Client Hello (bounded HPKE from `crypto-core`).
 //! - [`exported_auth`]: Exported Authenticators (RFC 9261) on an
-//!   established TLS 1.3 connection.
+//!   established TLS 1.3 (including QUIC), hardened TLS 1.2, DTLS 1.3 or
+//!   hardened DTLS 1.2 connection.
 //! - [`quic`]: TLS interface for an external QUIC stack (RFC 9001 §4).
 //! - [`hooks`]: application hooks (`ClientHello` inspection, message
 //!   observation).

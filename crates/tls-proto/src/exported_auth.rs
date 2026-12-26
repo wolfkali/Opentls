@@ -1,7 +1,7 @@
-//! Exported Authenticators (RFC 9261, decisions.md §1.35).
+//! Exported Authenticators (RFC 9261, decisions.md §1.35, §1.36).
 //!
 //! Proof of possession of an additional certificate on an established
-//! TLS 1.3 connection, carried by the application (e.g. HTTP/2 frames)
+//! (D)TLS connection, carried by the application (e.g. HTTP/2 frames)
 //! rather than by the TLS records:
 //!
 //! ```text
@@ -11,18 +11,28 @@
 //!                 | Finished                 (empty authenticator: refusal)
 //! ```
 //!
+//! - **Versions** (§1, §5.1, §7): TLS 1.3 and DTLS 1.3, and TLS 1.2 /
+//!   DTLS 1.2 of the hardened profile (decisions.md §1.18), whose master
+//!   secret always goes through the *Extended Master Secret* (RFC 7627);
+//!   the exporter of a 1.2 connection records it and a 1.2 exporter
+//!   without it is refused (RFC 9261 §5.1, §7). Messages keep the TLS 1.3
+//!   structures and TLS handshake framing whatever the version (§4, §5.2:
+//!   no DTLS header), so a DTLS authenticator is byte-compatible with a TLS
+//!   one. QUIC connections (RFC 9001) are TLS 1.3 connections.
 //! - **Keys** (§5.1): `Handshake Context` and `Finished MAC Key` are
-//!   exported from the connection's `exporter_master_secret` (RFC 8446
-//!   §7.5) with the labels `EXPORTER-{client,server} authenticator
-//!   handshake context` / `... finished key` (the sender's role), an
-//!   empty context and the length of the suite's hash. They change with
-//!   the connection, so an authenticator cannot be replayed on another.
+//!   exported from the connection (TLS 1.3: `exporter_master_secret`,
+//!   RFC 8446 §7.5; TLS 1.2: RFC 5705 with the master secret) with the
+//!   labels `EXPORTER-{client,server} authenticator handshake context` /
+//!   `... finished key` (the sender's role), an empty (zero-length)
+//!   context and the length of the authenticator hash: the suite's in
+//!   TLS 1.3, the PRF's in TLS 1.2. They change with the connection, so
+//!   an authenticator cannot be replayed on another.
 //! - **Signature** (§5.2.2): 64 spaces, `"Exported Authenticator"`, a zero
 //!   byte, then `Hash(Handshake Context ‖ request ‖ Certificate)` (request
 //!   empty for a spontaneous server authenticator); a scheme of the
 //!   request's `signature_algorithms` (of the `ClientHello` for a
-//!   spontaneous one), TLS 1.3 schemes only (the project has no
-//!   RSASSA-PKCS1-v1_5 in TLS 1.3).
+//!   spontaneous one), TLS 1.3 schemes only, also on a 1.2 connection
+//!   (ECDSA bound to its curve, no RSASSA-PKCS1-v1_5).
 //! - **Finished** (§5.2.3): `HMAC(Finished MAC Key, Hash(Handshake Context
 //!   ‖ request ‖ Certificate ‖ CertificateVerify))`, compared in constant
 //!   time. Empty authenticator (§6): the `Finished` alone, over a
@@ -37,22 +47,22 @@
 //!   application verifies it with its verifier (`ServerCertVerifier`,
 //!   `ClientCertVerifier`, `pki-x509`), since the identity asserted by an
 //!   authenticator (e.g. another host name) is the application's choice.
-//! - **Scope**: TLS 1.3 connections (`ClientConnection`,
-//!   `ServerConnection`, including QUIC), X.509 only (no raw public key,
-//!   §5.2.1). Refused in TLS 1.2 (the hardened profile adds no new API,
-//!   decisions.md §1.18). Not on `DtlsConnection`. Signing must be
-//!   immediate: a deferred key ([`crate::step`]) is refused. Exposure in the
-//!   `opentls` façade is wave D (decisions.md §1.35).
+//! - **Scope**: `ClientConnection`, `ServerConnection` (TLS 1.3 including
+//!   QUIC, hardened TLS 1.2) and `DtlsConnection` (DTLS 1.3, hardened
+//!   DTLS 1.2, once established); X.509 only (no raw public key, §5.2.1).
+//!   Signing must be immediate: a deferred key ([`crate::step`]) is
+//!   refused.
 //! - **Errors** never affect the connection: authenticators travel outside
 //!   the TLS records, a failure is returned to the caller only.
 //!
-//! Validation: `src/exported_auth_tests.rs`, in-memory TLS 1.3
-//! connections (both directions with the returned chain then verified by
-//! `WebPkiVerifier`, empty authenticators, spontaneous server
-//! authenticator, wrong context, replay, foreign request, authenticator
-//! from another connection, tampered `CertificateVerify` / `Finished`,
-//! swapped role labels, TLS 1.2 and pre-handshake refusal, malformed
-//! requests).
+//! Validation: `src/exported_auth_tests.rs`, in-memory TLS 1.3, TLS 1.2,
+//! DTLS 1.3 and DTLS 1.2 connections (both directions with the returned
+//! chain then verified by `WebPkiVerifier`, empty authenticators,
+//! spontaneous server authenticator, wrong context, replay, foreign
+//! request, authenticator from another connection or another version,
+//! tampered `CertificateVerify` / `Finished`, swapped role labels, 1.2
+//! exporter without *Extended Master Secret*, pre-handshake refusal,
+//! wrong DTLS role arguments, malformed requests).
 
 use crate::Error;
 use crate::alert::AlertDescription;
@@ -313,20 +323,35 @@ impl Keys {
     /// # Errors
     ///
     /// [`Error::InvalidConfig`] if the connection is not an established
-    /// TLS 1.3 connection.
+    /// TLS 1.3 connection or TLS 1.2 connection with the *Extended Master
+    /// Secret* (RFC 9261 §5.1, §7).
     fn export(info: &Negotiated, client: bool) -> Result<Self, Error> {
-        if info.version != Some(ProtocolVersion::Tls13) {
-            return Err(Error::InvalidConfig(
-                "exported authenticators: established TLS 1.3 connection only",
-            ));
-        }
-        let (Some(suite), Some(exporter @ Exporter::Tls13(_))) = (info.suite, &info.exporter)
+        const NOT_ESTABLISHED: Error = Error::InvalidConfig(
+            "exported authenticators: established TLS 1.3 or hardened TLS 1.2 connection only",
+        );
+        let (Some(version), Some(suite), Some(exporter)) =
+            (info.version, info.suite, &info.exporter)
         else {
-            return Err(Error::InvalidConfig(
-                "exported authenticators: established TLS 1.3 connection only",
-            ));
+            return Err(NOT_ESTABLISHED);
         };
-        let alg = suite.hash();
+        let alg = match (version, exporter) {
+            (ProtocolVersion::Tls13, Exporter::Tls13(_)) => suite.hash(),
+            // Authenticator hash: the PRF's (RFC 9261 §5.1).
+            (
+                ProtocolVersion::Tls12,
+                Exporter::Tls12 {
+                    alg,
+                    extended_master_secret: true,
+                    ..
+                },
+            ) => *alg,
+            (ProtocolVersion::Tls12, Exporter::Tls12 { .. }) => {
+                return Err(Error::InvalidConfig(
+                    "exported authenticators: TLS 1.2 without extended master secret",
+                ));
+            }
+            _ => return Err(NOT_ESTABLISHED),
+        };
         let n = alg.output_len();
         let (hc_label, fk_label): (&[u8], &[u8]) = if client {
             (
@@ -413,7 +438,7 @@ fn create_request(
     from_client: bool,
     extensions: &Extensions<'_>,
 ) -> Result<Vec<u8>, Error> {
-    // Refused outside an established TLS 1.3 connection.
+    // Refused outside an established connection.
     Keys::export(info, from_client)?;
     let context = random_context()?;
     let t = if from_client {
@@ -634,7 +659,8 @@ impl crate::client::ClientConnection {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidConfig`]: not an established TLS 1.3 connection,
+    /// [`Error::InvalidConfig`]: not an established (TLS 1.3 or 1.2)
+    /// connection,
     /// invalid server name, too many contexts.
     pub fn exported_authenticator_request(
         &mut self,
@@ -660,8 +686,8 @@ impl crate::client::ClientConnection {
     /// # Errors
     ///
     /// Malformed request or one sent by a client; context already used on
-    /// the connection (`illegal_parameter`); not an established TLS 1.3
-    /// connection; deferred signing key.
+    /// the connection (`illegal_parameter`); not an established (TLS 1.3
+    /// or 1.2) connection; deferred signing key.
     pub fn exported_authenticator(
         &mut self,
         request: &[u8],
@@ -684,7 +710,8 @@ impl crate::client::ClientConnection {
     /// Request not issued on this connection or already answered;
     /// malformed authenticator; context mismatch or already used;
     /// scheme not offered; invalid signature or `Finished`
-    /// (`decrypt_error`); not an established TLS 1.3 connection.
+    /// (`decrypt_error`); not an established (TLS 1.3 or 1.2)
+    /// connection.
     pub fn validate_exported_authenticator(
         &mut self,
         request: Option<&[u8]>,
@@ -703,7 +730,8 @@ impl crate::server::ServerConnection {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidConfig`]: not an established TLS 1.3 connection,
+    /// [`Error::InvalidConfig`]: not an established (TLS 1.3 or 1.2)
+    /// connection,
     /// names too long, too many contexts.
     pub fn exported_authenticator_request(&mut self, ca_names: &[&[u8]]) -> Result<Vec<u8>, Error> {
         let mut e = Extensions::new();
@@ -732,7 +760,8 @@ impl crate::server::ServerConnection {
     ///
     /// Malformed request or one sent by a server; context already used
     /// (`illegal_parameter`); spontaneous without a usable certificate;
-    /// not an established TLS 1.3 connection; deferred signing key.
+    /// not an established (TLS 1.3 or 1.2) connection; deferred signing
+    /// key.
     pub fn exported_authenticator(
         &mut self,
         request: Option<&[u8]>,

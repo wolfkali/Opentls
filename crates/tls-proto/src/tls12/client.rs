@@ -732,6 +732,7 @@ impl ClientConnection {
             master,
             alg: h.suite.hash(),
             randoms,
+            extended_master_secret: true,
         });
         Ok(State::Connected)
     }

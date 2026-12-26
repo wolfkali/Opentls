@@ -1553,6 +1553,11 @@ pub(crate) enum Exporter {
         alg: crypto_core::digest::DigestAlgorithm,
         /// `client_random ‖ server_random`.
         randoms: [u8; 64],
+        /// Master secret derived through the *Extended Master Secret*
+        /// (RFC 7627): always `true` in the hardened profile (decisions.md
+        /// §1.18), checked again by the exported authenticators (RFC 9261
+        /// §5.1).
+        extended_master_secret: bool,
     },
 }
 
@@ -1591,6 +1596,7 @@ impl Exporter {
                 master,
                 alg,
                 randoms,
+                ..
             } => {
                 if RESERVED_LABELS.iter().any(|r| label.starts_with(r)) {
                     return Err(Error::InvalidConfig("reserved exporter label"));

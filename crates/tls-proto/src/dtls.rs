@@ -1153,6 +1153,110 @@ impl DtlsConnection {
         tls!(&self.tls, t => t.export_keying_material(label, context, out))
     }
 
+    // ----- Exported Authenticators (RFC 9261) -----
+
+    /// Exported authenticators need an established connection.
+    fn ea_established(&self) -> Result<(), Error> {
+        if self.state == DtlsState::Established {
+            Ok(())
+        } else {
+            Err(Error::InvalidConfig(
+                "exported authenticators: established connection only",
+            ))
+        }
+    }
+
+    /// Creates an authenticator request (RFC 9261 §4) on an established
+    /// DTLS 1.3 or hardened DTLS 1.2 connection (see
+    /// [`crate::exported_auth`]). Client: `ClientCertificateRequest`
+    /// naming `server_name` if given, `ca_names` must be empty. Server:
+    /// `CertificateRequest` naming the authorities `ca_names` (DER
+    /// `Name`s), `server_name` must be `None`. The messages use TLS
+    /// handshake framing (RFC 9261 §4), as on a TLS connection.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`]: not established, argument of the other
+    /// role, invalid server name, too many contexts.
+    pub fn exported_authenticator_request(
+        &mut self,
+        server_name: Option<&str>,
+        ca_names: &[&[u8]],
+    ) -> Result<Vec<u8>, Error> {
+        self.ea_established()?;
+        match &mut self.tls {
+            Tls::Client(c) => {
+                if !ca_names.is_empty() {
+                    return Err(Error::InvalidConfig(
+                        "exported authenticators: certificate_authorities on the server side only",
+                    ));
+                }
+                c.exported_authenticator_request(server_name)
+            }
+            Tls::Server(s) => {
+                if server_name.is_some() {
+                    return Err(Error::InvalidConfig(
+                        "exported authenticators: server_name on the client side only",
+                    ));
+                }
+                s.exported_authenticator_request(ca_names)
+            }
+        }
+    }
+
+    /// Authenticator (RFC 9261 §5) answering the peer's `request` with
+    /// `cert`, or empty (refusal, §6) if `cert` is `None` or unusable. A
+    /// server may pass `request` `None` for a spontaneous authenticator
+    /// (`cert` then required); a client always answers a request (§5).
+    ///
+    /// # Errors
+    ///
+    /// Not established; a client without `request` (`unexpected_message`);
+    /// as `ClientConnection::exported_authenticator` /
+    /// `ServerConnection::exported_authenticator`.
+    pub fn exported_authenticator(
+        &mut self,
+        request: Option<&[u8]>,
+        cert: Option<&crate::sign::CertifiedKey>,
+    ) -> Result<Vec<u8>, Error> {
+        self.ea_established()?;
+        match &mut self.tls {
+            Tls::Client(c) => {
+                let request = request.ok_or(Error::unexpected(
+                    "client authenticator without a request (RFC 9261 §5)",
+                ))?;
+                c.exported_authenticator(request, cert)
+            }
+            Tls::Server(s) => s.exported_authenticator(request, cert),
+        }
+    }
+
+    /// Validates the peer's `authenticator` answering our `request` (from
+    /// [`Self::exported_authenticator_request`]); a client may pass
+    /// `None` for a spontaneous server authenticator. The returned chain is
+    /// **not** verified: check it with the application's verifier.
+    ///
+    /// # Errors
+    ///
+    /// Not established; a server without `request` (`unexpected_message`);
+    /// as `ClientConnection::validate_exported_authenticator`.
+    pub fn validate_exported_authenticator(
+        &mut self,
+        request: Option<&[u8]>,
+        authenticator: &[u8],
+    ) -> Result<crate::exported_auth::ValidatedAuthenticator, Error> {
+        self.ea_established()?;
+        match &mut self.tls {
+            Tls::Client(c) => c.validate_exported_authenticator(request, authenticator),
+            Tls::Server(s) => {
+                let request = request.ok_or(Error::unexpected(
+                    "client authenticator without a request (RFC 9261 §5)",
+                ))?;
+                s.validate_exported_authenticator(request, authenticator)
+            }
+        }
+    }
+
     // ----- Application data -----
 
     /// Emits `data` in one record (one datagram), after the
