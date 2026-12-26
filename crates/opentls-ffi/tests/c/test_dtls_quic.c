@@ -1,8 +1,8 @@
 /*
  * Block 3 of the C ABI: I/O-free DTLS (with the retransmission timer in
  * milliseconds since each connection's origin), TLS for a QUIC stack
- * (levels, secrets, transport parameters), the audit hook callback and
- * hot-reloadable shared trust stores.
+ * (levels, secrets, transport parameters, Exported Authenticators), the
+ * audit hook callback and hot-reloadable shared trust stores.
  */
 #include "common.h"
 
@@ -443,6 +443,56 @@ static void quic(const char *dir) {
     int present = 1;
     CHECK_OK(otls_quic_tls_crypto_error_code(c, &err, &present));
     CHECK(present == 0);
+
+    /* Exported Authenticators (RFC 9261) on the QUIC-TLS endpoints. */
+    otls_identity *other = load_identity(dir, "other.pem", "other.key");
+    otls_identity *client_id = load_identity(dir, "client.pem", "client.key");
+    otls_trust_store *store = load_store(dir, "ca.pem");
+    otls_buffer *req = NULL, *auth = NULL;
+    CHECK_ST(otls_quic_tls_exported_authenticator_request(c, NULL, store, &req),
+             OTLS_ERR_INVALID_INPUT);
+    CHECK_OK(otls_quic_tls_exported_authenticator_request(c, "other.example",
+                                                          NULL, &req));
+    CHECK_OK(otls_quic_tls_exported_authenticator(
+        s, otls_buffer_data(req), otls_buffer_len(req), other, &auth));
+    otls_certificate_chain *chain = NULL;
+    CHECK_OK(otls_quic_tls_validate_exported_authenticator(
+        c, otls_buffer_data(req), otls_buffer_len(req), otls_buffer_data(auth),
+        otls_buffer_len(auth), &chain));
+    CHECK(chain != NULL);
+    otls_verified_chain *path = NULL;
+    CHECK_OK(otls_certificate_chain_verify(chain, store, OTLS_PURPOSE_SERVER,
+                                           "other.example", NULL, &path));
+    otls_verified_chain_free(path);
+    otls_certificate_chain_free(chain);
+    otls_buffer_free(auth);
+    otls_buffer_free(req);
+    CHECK_OK(otls_quic_tls_exported_authenticator_request(s, NULL, store, &req));
+    CHECK_OK(otls_quic_tls_exported_authenticator(
+        c, otls_buffer_data(req), otls_buffer_len(req), client_id, &auth));
+    size_t alen = otls_buffer_len(auth);
+    uint8_t *bad = malloc(alen);
+    CHECK(bad != NULL);
+    memcpy(bad, otls_buffer_data(auth), alen);
+    bad[alen - 1] ^= 1;
+    chain = NULL;
+    CHECK_ST(otls_quic_tls_validate_exported_authenticator(
+                 s, otls_buffer_data(req), otls_buffer_len(req), bad, alen,
+                 &chain),
+             OTLS_ERR_PROTOCOL);
+    free(bad);
+    CHECK_OK(otls_quic_tls_validate_exported_authenticator(
+        s, otls_buffer_data(req), otls_buffer_len(req), otls_buffer_data(auth),
+        alen, &chain));
+    CHECK(chain != NULL);
+    otls_certificate_chain_free(chain);
+    otls_buffer_free(auth);
+    otls_buffer_free(req);
+    CHECK_ST(otls_quic_tls_exported_authenticator(NULL, NULL, 0, NULL, &auth),
+             OTLS_ERR_NULL_POINTER);
+    otls_trust_store_free(store);
+    otls_identity_free(client_id);
+    otls_identity_free(other);
 
     for (int i = 0; i < ck.n; i++)
         otls_quic_keys_free(ck.k[i]);

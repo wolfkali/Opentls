@@ -4,7 +4,8 @@
  * replayed, wrong side), the external PSK importer (selected, other
  * context, bad arguments), Delegated Credentials (server and client,
  * refusals), the experimental composite ML-DSA schemes (opt-in), DTLS
- * connection IDs (routing, new and spare IDs, request, bad settings).
+ * connection IDs (routing, new and spare IDs, request, bad settings),
+ * Exported Authenticators on DTLS 1.3 and hardened DTLS 1.2 connections.
  */
 #include "common.h"
 
@@ -616,6 +617,136 @@ static void dtls_cid(const char *dir) {
     otls_identity_free(server);
 }
 
+/* ------------------------- exported authenticators on DTLS (1.3, 1.2) */
+
+static void dtls_exported_authenticators(const char *dir, int v12) {
+    otls_identity *server = load_identity(dir, "server.pem", "server.key");
+    otls_identity *other = load_identity(dir, "other.pem", "other.key");
+    otls_identity *client = load_identity(dir, "client.pem", "client.key");
+    otls_trust_store *store = load_store(dir, "ca.pem");
+    otls_client_config_builder *cb = client_builder(dir);
+    otls_server_config_builder *sb = server_builder(server);
+    if (v12) {
+        CHECK_OK(otls_client_config_builder_set_versions(
+            cb, OTLS_VERSIONS_TLS13_AND_HARDENED_TLS12));
+        CHECK_OK(otls_server_config_builder_set_versions(
+            sb, OTLS_VERSIONS_TLS13_AND_HARDENED_TLS12));
+    }
+    otls_client_config *cc = build_client(cb);
+    otls_server_config *sc = build_server(sb);
+    otls_dtls_connection *c = NULL, *s = NULL;
+    if (v12)
+        CHECK_OK(otls_dtls_client_connection_new_hardened_dtls12(
+            cc, "server.example", &c));
+    else
+        CHECK_OK(otls_dtls_client_connection_new(cc, "server.example", &c));
+    CHECK_OK(otls_dtls_server_connection_new(sc, &s));
+
+    /* Refused before the handshake. */
+    otls_buffer *req = NULL, *auth = NULL;
+    CHECK_ST(otls_dtls_connection_exported_authenticator_request(c, NULL, NULL,
+                                                                 &req),
+             OTLS_ERR_INVALID_INPUT);
+    CHECK_ST(otls_dtls_connection_exported_authenticator_request(NULL, NULL,
+                                                                 NULL, &req),
+             OTLS_ERR_NULL_POINTER);
+    uint64_t now = dtls_run(c, s, 0);
+    int established = 0;
+    CHECK_OK(otls_dtls_connection_is_established(c, &established));
+    CHECK(established == 1);
+
+    /* Client asks the server to prove other.example. */
+    CHECK_ST(otls_dtls_connection_exported_authenticator_request(c, NULL, store,
+                                                                 &req),
+             OTLS_ERR_INVALID_INPUT);
+    CHECK_OK(otls_dtls_connection_exported_authenticator_request(
+        c, "other.example", NULL, &req));
+    CHECK_OK(otls_dtls_connection_exported_authenticator(
+        s, otls_buffer_data(req), otls_buffer_len(req), other, &auth));
+    otls_certificate_chain *chain = NULL;
+    CHECK_OK(otls_dtls_connection_validate_exported_authenticator(
+        c, otls_buffer_data(req), otls_buffer_len(req), otls_buffer_data(auth),
+        otls_buffer_len(auth), &chain));
+    CHECK(chain != NULL);
+    otls_verified_chain *path = NULL;
+    CHECK_OK(otls_certificate_chain_verify(chain, store, OTLS_PURPOSE_SERVER,
+                                           "other.example", NULL, &path));
+    otls_verified_chain_free(path);
+    otls_certificate_chain_free(chain);
+    chain = NULL;
+    /* Replay: refused. */
+    CHECK_ST(otls_dtls_connection_validate_exported_authenticator(
+                 c, otls_buffer_data(req), otls_buffer_len(req),
+                 otls_buffer_data(auth), otls_buffer_len(auth), &chain),
+             OTLS_ERR_PROTOCOL);
+    otls_buffer_free(auth);
+    otls_buffer_free(req);
+
+    /* Server asks the client; a client must answer a request. */
+    CHECK_ST(otls_dtls_connection_exported_authenticator_request(
+                 s, "x.example", NULL, &req),
+             OTLS_ERR_INVALID_INPUT);
+    CHECK_OK(otls_dtls_connection_exported_authenticator_request(s, NULL, store,
+                                                                 &req));
+    CHECK_ST(otls_dtls_connection_exported_authenticator(c, NULL, 0, client,
+                                                         &auth),
+             OTLS_ERR_NULL_POINTER);
+    CHECK_OK(otls_dtls_connection_exported_authenticator(
+        c, otls_buffer_data(req), otls_buffer_len(req), client, &auth));
+    CHECK_ST(otls_dtls_connection_validate_exported_authenticator(
+                 s, NULL, 0, otls_buffer_data(auth), otls_buffer_len(auth),
+                 &chain),
+             OTLS_ERR_NULL_POINTER);
+    CHECK_OK(otls_dtls_connection_validate_exported_authenticator(
+        s, otls_buffer_data(req), otls_buffer_len(req), otls_buffer_data(auth),
+        otls_buffer_len(auth), &chain));
+    CHECK(chain != NULL);
+    CHECK_OK(otls_certificate_chain_verify(chain, store, OTLS_PURPOSE_CLIENT, NULL,
+                                           NULL, &path));
+    otls_verified_chain_free(path);
+    otls_certificate_chain_free(chain);
+    otls_buffer_free(auth);
+    otls_buffer_free(req);
+
+    /* Spontaneous server authenticator, then a declined request. */
+    CHECK_OK(otls_dtls_connection_exported_authenticator(s, NULL, 0, other,
+                                                         &auth));
+    chain = NULL;
+    CHECK_OK(otls_dtls_connection_validate_exported_authenticator(
+        c, NULL, 0, otls_buffer_data(auth), otls_buffer_len(auth), &chain));
+    CHECK(chain != NULL);
+    otls_certificate_chain_free(chain);
+    otls_buffer_free(auth);
+    CHECK_OK(otls_dtls_connection_exported_authenticator_request(s, NULL, NULL,
+                                                                 &req));
+    CHECK_OK(otls_dtls_connection_exported_authenticator(
+        c, otls_buffer_data(req), otls_buffer_len(req), NULL, &auth));
+    chain = (otls_certificate_chain *)1;
+    CHECK_OK(otls_dtls_connection_validate_exported_authenticator(
+        s, otls_buffer_data(req), otls_buffer_len(req), otls_buffer_data(auth),
+        otls_buffer_len(auth), &chain));
+    CHECK(chain == NULL);
+    otls_buffer_free(auth);
+    otls_buffer_free(req);
+
+    /* Data still flows. */
+    CHECK_OK(otls_dtls_connection_send(c, (const uint8_t *)"ea", 2));
+    move(c, s, now, NULL);
+    otls_buffer *msg = NULL;
+    CHECK_OK(otls_dtls_connection_recv(s, &msg));
+    CHECK(buffer_is(msg, "ea"));
+    otls_buffer_free(msg);
+
+    otls_dtls_connection_free(c);
+    otls_dtls_connection_free(s);
+    otls_client_config_free(cc);
+    otls_server_config_free(sc);
+    otls_trust_store_free(store);
+    otls_identity_free(client);
+    otls_identity_free(other);
+    otls_identity_free(server);
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s PKI_DIR\n", argv[0]);
@@ -626,5 +757,7 @@ int main(int argc, char **argv) {
     delegated_credentials(argv[1]);
     composite(argv[1]);
     dtls_cid(argv[1]);
+    dtls_exported_authenticators(argv[1], 0);
+    dtls_exported_authenticators(argv[1], 1);
     return finish("test_tls_ext");
 }

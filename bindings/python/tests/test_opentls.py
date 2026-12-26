@@ -753,6 +753,57 @@ class TlsExtensions(unittest.TestCase):
         with self.assertRaises(opentls.OpenTLSError):
             c.exported_authenticator_request(authorities=store())
 
+    def test_exported_authenticators_on_dtls(self):
+        for v12 in (False, True):
+            versions = (opentls.VERSIONS_TLS13_AND_HARDENED_TLS12 if v12
+                        else opentls.VERSIONS_TLS13)
+            c = opentls.DtlsClientConnection(
+                opentls.ClientConfig(store(), versions=versions), "server.example",
+                hardened_dtls12=v12)
+            s = opentls.DtlsServerConnection(
+                opentls.ServerConfig(server_identity(), versions=versions))
+            with self.assertRaises(opentls.OpenTLSError) as e:
+                c.exported_authenticator_request()
+            self.assertEqual(e.exception.status, opentls.ERR_INVALID_INPUT)
+            dtls_run(c, s)
+            req = c.exported_authenticator_request("other.example")
+            auth = s.exported_authenticator(req, identity("other"))
+            c.validate_exported_authenticator(auth, req).verify(
+                store(), opentls.PURPOSE_SERVER, "other.example")
+            with self.assertRaises(opentls.OpenTLSError) as e:
+                c.validate_exported_authenticator(auth, req)  # replay
+            self.assertEqual(e.exception.status, opentls.ERR_PROTOCOL)
+            req = s.exported_authenticator_request(authorities=store())
+            auth = c.exported_authenticator(req, identity("client"))
+            s.validate_exported_authenticator(auth, req).verify(
+                store(), opentls.PURPOSE_CLIENT)
+            spontaneous = s.exported_authenticator(None, identity("other"))
+            self.assertIsNotNone(c.validate_exported_authenticator(spontaneous))
+
+    def test_exported_authenticators_on_quic(self):
+        c = opentls.QuicTlsClient(opentls.ClientConfig(store(), alpn=[b"h3"]),
+                                  "server.example", b"\x01")
+        s = opentls.QuicTlsServer(opentls.ServerConfig(server_identity(), alpn=[b"h3"]),
+                                  b"\x02")
+        for _ in range(32):
+            moved = False
+            while (m := c.write_handshake()) is not None:
+                moved = True
+                s.read_handshake(*m)
+            while (m := s.write_handshake()) is not None:
+                moved = True
+                c.read_handshake(*m)
+            if not moved:
+                break
+        self.assertFalse(c.is_handshaking or s.is_handshaking)
+        req = s.exported_authenticator_request()
+        empty = c.exported_authenticator(req, None)
+        self.assertIsNone(s.validate_exported_authenticator(empty, req))
+        req = c.exported_authenticator_request("other.example")
+        auth = s.exported_authenticator(req, identity("other"))
+        c.validate_exported_authenticator(auth, req).verify(
+            store(), opentls.PURPOSE_SERVER, "other.example")
+
     def test_imported_psk(self):
         psk = opentls.ImportedPsk(b"device-17", b"\x42" * 32, context=b"v1")
         self.assertNotIn("42", repr(psk))

@@ -216,6 +216,8 @@ function otls_dtls_client_connection_resume(const otls_client_config *, const ch
 function otls_dtls_connection_close(otls_dtls_connection *) -> otls_status
 function otls_dtls_connection_connection_id_negotiated(const otls_dtls_connection *, int *) -> otls_status
 function otls_dtls_connection_export_keying_material(const otls_dtls_connection *, const uint8_t *, size_t, const uint8_t *, size_t, size_t, otls_buffer **) -> otls_status
+function otls_dtls_connection_exported_authenticator(otls_dtls_connection *, const uint8_t *, size_t, const otls_identity *, otls_buffer **) -> otls_status
+function otls_dtls_connection_exported_authenticator_request(otls_dtls_connection *, const char *, const otls_trust_store *, otls_buffer **) -> otls_status
 function otls_dtls_connection_free(otls_dtls_connection *) -> void
 function otls_dtls_connection_get_info(const otls_dtls_connection *, otls_connection_info **) -> otls_status
 function otls_dtls_connection_handle_timeout(otls_dtls_connection *, uint64_t) -> otls_status
@@ -240,6 +242,7 @@ function otls_dtls_connection_take_connection_id_request(otls_dtls_connection *,
 function otls_dtls_connection_take_datagram(otls_dtls_connection *, uint64_t, otls_buffer **) -> otls_status
 function otls_dtls_connection_take_session(otls_dtls_connection *, otls_session **) -> otls_status
 function otls_dtls_connection_use_spare_connection_id(otls_dtls_connection *, int *) -> otls_status
+function otls_dtls_connection_validate_exported_authenticator(otls_dtls_connection *, const uint8_t *, size_t, const uint8_t *, size_t, otls_certificate_chain **) -> otls_status
 function otls_dtls_datagram_connection_id(const uint8_t *, size_t, size_t, otls_buffer **) -> otls_status
 function otls_dtls_server_connection_new(const otls_server_config *, otls_dtls_connection **) -> otls_status
 function otls_dtls_server_connection_new_for_peer(const otls_server_config *, const char *, otls_dtls_connection **) -> otls_status
@@ -300,6 +303,8 @@ function otls_quic_tls_client_new(const otls_client_config *, const char *, cons
 function otls_quic_tls_client_resume(const otls_client_config *, const char *, const uint8_t *, size_t, otls_session *, otls_quic_tls **) -> otls_status
 function otls_quic_tls_crypto_error_code(const otls_quic_tls *, uint64_t *, int *) -> otls_status
 function otls_quic_tls_export_keying_material(const otls_quic_tls *, const uint8_t *, size_t, const uint8_t *, size_t, size_t, otls_buffer **) -> otls_status
+function otls_quic_tls_exported_authenticator(otls_quic_tls *, const uint8_t *, size_t, const otls_identity *, otls_buffer **) -> otls_status
+function otls_quic_tls_exported_authenticator_request(otls_quic_tls *, const char *, const otls_trust_store *, otls_buffer **) -> otls_status
 function otls_quic_tls_free(otls_quic_tls *) -> void
 function otls_quic_tls_get_info(const otls_quic_tls *, otls_connection_info **) -> otls_status
 function otls_quic_tls_is_handshaking(const otls_quic_tls *, int *) -> otls_status
@@ -311,6 +316,7 @@ function otls_quic_tls_server_name(const otls_quic_tls *, otls_buffer **) -> otl
 function otls_quic_tls_server_new(const otls_server_config *, const uint8_t *, size_t, otls_quic_tls **) -> otls_status
 function otls_quic_tls_server_new_with_responder(const otls_server_config *, const uint8_t *, size_t, otls_transport_parameters_callback, void *, otls_quic_tls **) -> otls_status
 function otls_quic_tls_take_session(otls_quic_tls *, otls_session **) -> otls_status
+function otls_quic_tls_validate_exported_authenticator(otls_quic_tls *, const uint8_t *, size_t, const uint8_t *, size_t, otls_certificate_chain **) -> otls_status
 function otls_quic_tls_write_handshake(otls_quic_tls *, int *, otls_buffer **) -> otls_status
 function otls_revocation_check(const otls_certificate *, const otls_certificate *, const otls_crl *, const otls_ocsp_response *, const int64_t *, int *, int *, int64_t *) -> otls_status
 function otls_sealing_key_free(otls_sealing_key *) -> void
@@ -497,6 +503,8 @@ symbol otls_dtls_client_connection_resume@@OPENTLS_0 func
 symbol otls_dtls_connection_close@@OPENTLS_0 func
 symbol otls_dtls_connection_connection_id_negotiated@@OPENTLS_0 func
 symbol otls_dtls_connection_export_keying_material@@OPENTLS_0 func
+symbol otls_dtls_connection_exported_authenticator@@OPENTLS_0 func
+symbol otls_dtls_connection_exported_authenticator_request@@OPENTLS_0 func
 symbol otls_dtls_connection_free@@OPENTLS_0 func
 symbol otls_dtls_connection_get_info@@OPENTLS_0 func
 symbol otls_dtls_connection_handle_timeout@@OPENTLS_0 func
@@ -521,6 +529,7 @@ symbol otls_dtls_connection_take_connection_id_request@@OPENTLS_0 func
 symbol otls_dtls_connection_take_datagram@@OPENTLS_0 func
 symbol otls_dtls_connection_take_session@@OPENTLS_0 func
 symbol otls_dtls_connection_use_spare_connection_id@@OPENTLS_0 func
+symbol otls_dtls_connection_validate_exported_authenticator@@OPENTLS_0 func
 symbol otls_dtls_datagram_connection_id@@OPENTLS_0 func
 symbol otls_dtls_server_connection_new@@OPENTLS_0 func
 symbol otls_dtls_server_connection_new_for_peer@@OPENTLS_0 func
@@ -581,6 +590,8 @@ symbol otls_quic_tls_client_new@@OPENTLS_0 func
 symbol otls_quic_tls_client_resume@@OPENTLS_0 func
 symbol otls_quic_tls_crypto_error_code@@OPENTLS_0 func
 symbol otls_quic_tls_export_keying_material@@OPENTLS_0 func
+symbol otls_quic_tls_exported_authenticator@@OPENTLS_0 func
+symbol otls_quic_tls_exported_authenticator_request@@OPENTLS_0 func
 symbol otls_quic_tls_free@@OPENTLS_0 func
 symbol otls_quic_tls_get_info@@OPENTLS_0 func
 symbol otls_quic_tls_is_handshaking@@OPENTLS_0 func
@@ -592,6 +603,7 @@ symbol otls_quic_tls_server_name@@OPENTLS_0 func
 symbol otls_quic_tls_server_new@@OPENTLS_0 func
 symbol otls_quic_tls_server_new_with_responder@@OPENTLS_0 func
 symbol otls_quic_tls_take_session@@OPENTLS_0 func
+symbol otls_quic_tls_validate_exported_authenticator@@OPENTLS_0 func
 symbol otls_quic_tls_write_handshake@@OPENTLS_0 func
 symbol otls_revocation_check@@OPENTLS_0 func
 symbol otls_sealing_key_free@@OPENTLS_0 func

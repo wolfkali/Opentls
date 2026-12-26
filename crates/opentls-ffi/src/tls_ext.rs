@@ -1,5 +1,6 @@
 //! TLS extensions with their own API (decisions.md §1.35, wave D;
-//! `docs/specs/opentls-ffi.md` §10.4): Exported Authenticators (RFC 9261),
+//! `docs/specs/opentls-ffi.md` §10.4): Exported Authenticators (RFC 9261,
+//! on TLS, DTLS and QUIC-TLS handles),
 //! the external PSK importer (RFC 9258), Delegated Credentials (RFC 9345),
 //! DTLS connection IDs (RFC 9146, RFC 9147 §9) and the experimental
 //! composite ML-DSA signature schemes. Thin translations of the
@@ -17,10 +18,13 @@ use crate::error::Failure;
 use crate::ffi::{self, Out, c_bool, out_value};
 use crate::keys::{OtlsKeyPair, OtlsPublicKey};
 use crate::pki::{OtlsIdentity, OtlsTrustStore};
+use crate::quic::{OtlsQuicTls, Side as QuicSide};
 use core::ffi::{c_char, c_int};
 use opentls::{
-    Connection, ConnectionIdUsage, DelegatedCredential, DelegationRole, DtlsServerConnection,
-    ExportedAuthenticator, ExportedAuthenticatorRequest, ImportedPsk, PskHash,
+    ClientConnection, Connection, ConnectionIdUsage, DelegatedCredential, DelegationRole,
+    DtlsClientConnection, DtlsServerConnection, ExportedAuthenticator,
+    ExportedAuthenticatorRequest, Identity, ImportedPsk, PskHash, QuicTlsClient, QuicTlsServer,
+    ServerConnection, TrustStore,
 };
 use std::time::Duration;
 
@@ -413,12 +417,244 @@ pub unsafe extern "C" fn otls_server_config_builder_enable_experimental_composit
 
 // ---------------------------------------------- exported authenticators
 
+/// Client side of the exported authenticator API (TLS, DTLS, QUIC-TLS).
+trait EaClient {
+    /// `exported_authenticator_request`.
+    fn ea_request(&mut self, server_name: Option<&str>) -> opentls::Result<Vec<u8>>;
+    /// `exported_authenticator`.
+    fn ea_answer(&mut self, request: &[u8], id: Option<&Identity>) -> opentls::Result<Vec<u8>>;
+    /// `validate_exported_authenticator`.
+    fn ea_validate(
+        &mut self,
+        request: Option<&[u8]>,
+        authenticator: &[u8],
+    ) -> opentls::Result<ExportedAuthenticator>;
+}
+
+/// Server side of the exported authenticator API (TLS, DTLS, QUIC-TLS).
+trait EaServer {
+    /// `exported_authenticator_request`.
+    fn ea_request(&mut self, authorities: Option<&TrustStore>) -> opentls::Result<Vec<u8>>;
+    /// `exported_authenticator`.
+    fn ea_answer(
+        &mut self,
+        request: Option<&[u8]>,
+        id: Option<&Identity>,
+    ) -> opentls::Result<Vec<u8>>;
+    /// `validate_exported_authenticator`.
+    fn ea_validate(
+        &mut self,
+        request: &[u8],
+        authenticator: &[u8],
+    ) -> opentls::Result<ExportedAuthenticator>;
+}
+
+/// Implements [`EaClient`] / [`EaServer`] with the `opentls` methods of
+/// the same names.
+macro_rules! ea_sides {
+    ($($client:ty, $server:ty);*) => {
+        $(
+            impl EaClient for $client {
+                fn ea_request(&mut self, server_name: Option<&str>) -> opentls::Result<Vec<u8>> {
+                    self.exported_authenticator_request(server_name)
+                }
+                fn ea_answer(
+                    &mut self,
+                    request: &[u8],
+                    id: Option<&Identity>,
+                ) -> opentls::Result<Vec<u8>> {
+                    self.exported_authenticator(request, id)
+                }
+                fn ea_validate(
+                    &mut self,
+                    request: Option<&[u8]>,
+                    authenticator: &[u8],
+                ) -> opentls::Result<ExportedAuthenticator> {
+                    self.validate_exported_authenticator(request, authenticator)
+                }
+            }
+
+            impl EaServer for $server {
+                fn ea_request(
+                    &mut self,
+                    authorities: Option<&TrustStore>,
+                ) -> opentls::Result<Vec<u8>> {
+                    self.exported_authenticator_request(authorities)
+                }
+                fn ea_answer(
+                    &mut self,
+                    request: Option<&[u8]>,
+                    id: Option<&Identity>,
+                ) -> opentls::Result<Vec<u8>> {
+                    self.exported_authenticator(request, id)
+                }
+                fn ea_validate(
+                    &mut self,
+                    request: &[u8],
+                    authenticator: &[u8],
+                ) -> opentls::Result<ExportedAuthenticator> {
+                    self.validate_exported_authenticator(request, authenticator)
+                }
+            }
+        )*
+    };
+}
+
+ea_sides!(
+    ClientConnection, ServerConnection;
+    DtlsClientConnection, DtlsServerConnection;
+    QuicTlsClient, QuicTlsServer
+);
+
+/// The side of a connection handle, for the exported authenticator calls.
+enum EaSide<'a> {
+    /// Client.
+    Client(&'a mut dyn EaClient),
+    /// Server.
+    Server(&'a mut dyn EaServer),
+}
+
+impl<'a> From<&'a mut Connection> for EaSide<'a> {
+    fn from(c: &'a mut Connection) -> Self {
+        match c {
+            Connection::Client(x) => Self::Client(x),
+            Connection::Server(x) => Self::Server(x),
+        }
+    }
+}
+
+impl<'a> From<&'a mut Side> for EaSide<'a> {
+    fn from(c: &'a mut Side) -> Self {
+        match c {
+            Side::Client(x) => Self::Client(&mut **x),
+            Side::Server(x) => Self::Server(&mut **x),
+        }
+    }
+}
+
+impl<'a> From<&'a mut QuicSide> for EaSide<'a> {
+    fn from(c: &'a mut QuicSide) -> Self {
+        match c {
+            QuicSide::Client(x) => Self::Client(x),
+            QuicSide::Server(x) => Self::Server(x),
+        }
+    }
+}
+
+/// Body of the `*_exported_authenticator_request` functions.
+///
+/// # Safety
+///
+/// `server_name` NULL or a C string; `authorities` NULL or live; `out`
+/// writable for one pointer.
+unsafe fn ea_request(
+    side: EaSide<'_>,
+    server_name: *const c_char,
+    authorities: *const OtlsTrustStore,
+    out: *mut *mut OtlsBuffer,
+) -> Result<(), Failure> {
+    let out = Out::new(out, "out")?;
+    let name = if server_name.is_null() {
+        None
+    } else {
+        // SAFETY: non-null C string, bounded (contract).
+        Some(unsafe { ffi::cstr(server_name, "server_name") }?)
+    };
+    // SAFETY: `authorities` NULL or live, read only (contract).
+    let store = unsafe { authorities.as_ref() };
+    let request = match side {
+        EaSide::Client(x) => {
+            if store.is_some() {
+                return Err(Failure::invalid("authorities", "server connections only"));
+            }
+            x.ea_request(name)?
+        }
+        EaSide::Server(x) => {
+            if name.is_some() {
+                return Err(Failure::invalid("server_name", "client connections only"));
+            }
+            x.ea_request(store.map(|s| &s.inner))?
+        }
+    };
+    // SAFETY: `out` writable for one pointer (contract).
+    unsafe { out.set_handle(OtlsBuffer::from_vec(request)) };
+    Ok(())
+}
+
+/// Body of the `*_exported_authenticator` functions.
+///
+/// # Safety
+///
+/// `request` NULL (with length 0) or readable over `request_len`;
+/// `identity` NULL or live; `out` writable for one pointer.
+unsafe fn ea_answer(
+    side: EaSide<'_>,
+    request: *const u8,
+    request_len: usize,
+    identity: *const OtlsIdentity,
+    out: *mut *mut OtlsBuffer,
+) -> Result<(), Failure> {
+    let out = Out::new(out, "out")?;
+    // SAFETY: contract passed on.
+    let request = unsafe { ffi::opt_bytes(request, request_len, "request") }?;
+    // SAFETY: `identity` NULL or live, read only (contract).
+    let identity = unsafe { identity.as_ref() }.map(|i| &i.inner);
+    let auth = match side {
+        EaSide::Client(x) => {
+            let request = request.ok_or_else(|| Failure::null("request"))?;
+            x.ea_answer(request, identity)?
+        }
+        EaSide::Server(x) => x.ea_answer(request, identity)?,
+    };
+    // SAFETY: `out` writable for one pointer (contract).
+    unsafe { out.set_handle(OtlsBuffer::from_vec(auth)) };
+    Ok(())
+}
+
+/// Body of the `*_validate_exported_authenticator` functions.
+///
+/// # Safety
+///
+/// `request` NULL (with length 0) or readable over `request_len`;
+/// `authenticator` readable over `authenticator_len`; `out` writable for
+/// one pointer.
+unsafe fn ea_validate(
+    side: EaSide<'_>,
+    request: *const u8,
+    request_len: usize,
+    authenticator: *const u8,
+    authenticator_len: usize,
+    out: *mut *mut OtlsCertificateChain,
+) -> Result<(), Failure> {
+    let out = Out::new(out, "out")?;
+    // SAFETY: contract passed on.
+    let request = unsafe { ffi::opt_bytes(request, request_len, "request") }?;
+    // SAFETY: contract passed on.
+    let auth = unsafe { ffi::bytes(authenticator, authenticator_len, "authenticator") }?;
+    let v = match side {
+        EaSide::Client(x) => x.ea_validate(request, auth)?,
+        EaSide::Server(x) => {
+            let request = request.ok_or_else(|| Failure::null("request"))?;
+            x.ea_validate(request, auth)?
+        }
+    };
+    let chain = match v {
+        ExportedAuthenticator::Certificate { chain, .. } => {
+            ffi::into_raw(OtlsCertificateChain { inner: chain })
+        }
+        _ => core::ptr::null_mut(),
+    };
+    // SAFETY: `out` writable for one pointer (contract).
+    unsafe { out.set(chain) };
+    Ok(())
+}
+
 /// Creates an exported authenticator request (RFC 9261) on an established
-/// TLS 1.3 connection. Client: `server_name` (NULL for none) is the host
-/// name the server should prove, `authorities` must be NULL. Server:
-/// `authorities` (NULL for none) names the subjects of a trust store,
-/// `server_name` must be NULL. Before the end of the handshake or in TLS
-/// 1.2: `OTLS_ERR_INVALID_INPUT`.
+/// TLS 1.3 or hardened TLS 1.2 connection. Client: `server_name` (NULL for
+/// none) is the host name the server should prove, `authorities` must be
+/// NULL. Server: `authorities` (NULL for none) names the subjects of a
+/// trust store, `server_name` must be NULL. Before the end of the
+/// handshake: `OTLS_ERR_INVALID_INPUT`.
 ///
 /// # Safety
 ///
@@ -432,34 +668,10 @@ pub unsafe extern "C" fn otls_connection_exported_authenticator_request(
     out: *mut *mut OtlsBuffer,
 ) -> c_int {
     ffi::call(|| {
-        let out = Out::new(out, "out")?;
         // SAFETY: `c` NULL (refused) or live, exclusive (contract).
         let c = unsafe { ffi::handle_mut(c, "conn") }?;
-        let name = if server_name.is_null() {
-            None
-        } else {
-            // SAFETY: non-null C string, bounded (contract).
-            Some(unsafe { ffi::cstr(server_name, "server_name") }?)
-        };
-        // SAFETY: `authorities` NULL or live, read only (contract).
-        let store = unsafe { authorities.as_ref() };
-        let request = match &mut c.inner {
-            Connection::Client(x) => {
-                if store.is_some() {
-                    return Err(Failure::invalid("authorities", "server connections only"));
-                }
-                x.exported_authenticator_request(name)?
-            }
-            Connection::Server(x) => {
-                if name.is_some() {
-                    return Err(Failure::invalid("server_name", "client connections only"));
-                }
-                x.exported_authenticator_request(store.map(|s| &s.inner))?
-            }
-        };
-        // SAFETY: `out` writable for one pointer (contract).
-        unsafe { out.set_handle(OtlsBuffer::from_vec(request)) };
-        Ok(())
+        // SAFETY: contract passed on.
+        unsafe { ea_request((&mut c.inner).into(), server_name, authorities, out) }
     })
 }
 
@@ -482,23 +694,10 @@ pub unsafe extern "C" fn otls_connection_exported_authenticator(
     out: *mut *mut OtlsBuffer,
 ) -> c_int {
     ffi::call(|| {
-        let out = Out::new(out, "out")?;
         // SAFETY: `c` NULL (refused) or live, exclusive (contract).
         let c = unsafe { ffi::handle_mut(c, "conn") }?;
         // SAFETY: contract passed on.
-        let request = unsafe { ffi::opt_bytes(request, request_len, "request") }?;
-        // SAFETY: `identity` NULL or live, read only (contract).
-        let identity = unsafe { identity.as_ref() }.map(|i| &i.inner);
-        let auth = match &mut c.inner {
-            Connection::Client(x) => {
-                let request = request.ok_or_else(|| Failure::null("request"))?;
-                x.exported_authenticator(request, identity)?
-            }
-            Connection::Server(x) => x.exported_authenticator(request, identity)?,
-        };
-        // SAFETY: `out` writable for one pointer (contract).
-        unsafe { out.set_handle(OtlsBuffer::from_vec(auth)) };
-        Ok(())
+        unsafe { ea_answer((&mut c.inner).into(), request, request_len, identity, out) }
     })
 }
 
@@ -524,29 +723,179 @@ pub unsafe extern "C" fn otls_connection_validate_exported_authenticator(
     out: *mut *mut OtlsCertificateChain,
 ) -> c_int {
     ffi::call(|| {
-        let out = Out::new(out, "out")?;
         // SAFETY: `c` NULL (refused) or live, exclusive (contract).
         let c = unsafe { ffi::handle_mut(c, "conn") }?;
         // SAFETY: contract passed on.
-        let request = unsafe { ffi::opt_bytes(request, request_len, "request") }?;
+        unsafe {
+            ea_validate(
+                (&mut c.inner).into(),
+                request,
+                request_len,
+                authenticator,
+                authenticator_len,
+                out,
+            )
+        }
+    })
+}
+
+/// `otls_connection_exported_authenticator_request` on an established
+/// DTLS 1.3 or hardened DTLS 1.2 connection (same messages, TLS framing:
+/// carry them as application data). Before the end of the handshake:
+/// `OTLS_ERR_INVALID_INPUT`.
+///
+/// # Safety
+///
+/// `c` NULL or live, not used concurrently; `server_name` NULL or a C
+/// string; `authorities` NULL or live; `out` writable for one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otls_dtls_connection_exported_authenticator_request(
+    c: *mut OtlsDtlsConnection,
+    server_name: *const c_char,
+    authorities: *const OtlsTrustStore,
+    out: *mut *mut OtlsBuffer,
+) -> c_int {
+    ffi::call(|| {
+        // SAFETY: `c` NULL (refused) or live, exclusive (contract).
+        let c = unsafe { ffi::handle_mut(c, "conn") }?;
         // SAFETY: contract passed on.
-        let auth = unsafe { ffi::bytes(authenticator, authenticator_len, "authenticator") }?;
-        let v = match &mut c.inner {
-            Connection::Client(x) => x.validate_exported_authenticator(request, auth)?,
-            Connection::Server(x) => {
-                let request = request.ok_or_else(|| Failure::null("request"))?;
-                x.validate_exported_authenticator(request, auth)?
-            }
-        };
-        let chain = match v {
-            ExportedAuthenticator::Certificate { chain, .. } => {
-                ffi::into_raw(OtlsCertificateChain { inner: chain })
-            }
-            _ => core::ptr::null_mut(),
-        };
-        // SAFETY: `out` writable for one pointer (contract).
-        unsafe { out.set(chain) };
-        Ok(())
+        unsafe { ea_request((&mut c.side).into(), server_name, authorities, out) }
+    })
+}
+
+/// `otls_connection_exported_authenticator` on a DTLS connection.
+///
+/// # Safety
+///
+/// `c` NULL or live, not used concurrently; `request` NULL (with length
+/// 0) or readable over `request_len`; `identity` NULL or live; `out`
+/// writable for one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otls_dtls_connection_exported_authenticator(
+    c: *mut OtlsDtlsConnection,
+    request: *const u8,
+    request_len: usize,
+    identity: *const OtlsIdentity,
+    out: *mut *mut OtlsBuffer,
+) -> c_int {
+    ffi::call(|| {
+        // SAFETY: `c` NULL (refused) or live, exclusive (contract).
+        let c = unsafe { ffi::handle_mut(c, "conn") }?;
+        // SAFETY: contract passed on.
+        unsafe { ea_answer((&mut c.side).into(), request, request_len, identity, out) }
+    })
+}
+
+/// `otls_connection_validate_exported_authenticator` on a DTLS connection.
+///
+/// # Safety
+///
+/// `c` NULL or live, not used concurrently; `request` NULL (with length
+/// 0) or readable over `request_len`; `authenticator` readable over
+/// `authenticator_len`; `out` writable for one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otls_dtls_connection_validate_exported_authenticator(
+    c: *mut OtlsDtlsConnection,
+    request: *const u8,
+    request_len: usize,
+    authenticator: *const u8,
+    authenticator_len: usize,
+    out: *mut *mut OtlsCertificateChain,
+) -> c_int {
+    ffi::call(|| {
+        // SAFETY: `c` NULL (refused) or live, exclusive (contract).
+        let c = unsafe { ffi::handle_mut(c, "conn") }?;
+        // SAFETY: contract passed on.
+        unsafe {
+            ea_validate(
+                (&mut c.side).into(),
+                request,
+                request_len,
+                authenticator,
+                authenticator_len,
+                out,
+            )
+        }
+    })
+}
+
+/// `otls_connection_exported_authenticator_request` on a QUIC-TLS
+/// endpoint whose handshake is complete (the application carries the
+/// messages on its QUIC streams).
+///
+/// # Safety
+///
+/// `q` NULL or live, not used concurrently; `server_name` NULL or a C
+/// string; `authorities` NULL or live; `out` writable for one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otls_quic_tls_exported_authenticator_request(
+    q: *mut OtlsQuicTls,
+    server_name: *const c_char,
+    authorities: *const OtlsTrustStore,
+    out: *mut *mut OtlsBuffer,
+) -> c_int {
+    ffi::call(|| {
+        // SAFETY: `q` NULL (refused) or live, exclusive (contract).
+        let q = unsafe { ffi::handle_mut(q, "quic") }?;
+        // SAFETY: contract passed on.
+        unsafe { ea_request((&mut q.side).into(), server_name, authorities, out) }
+    })
+}
+
+/// `otls_connection_exported_authenticator` on a QUIC-TLS endpoint.
+///
+/// # Safety
+///
+/// `q` NULL or live, not used concurrently; `request` NULL (with length
+/// 0) or readable over `request_len`; `identity` NULL or live; `out`
+/// writable for one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otls_quic_tls_exported_authenticator(
+    q: *mut OtlsQuicTls,
+    request: *const u8,
+    request_len: usize,
+    identity: *const OtlsIdentity,
+    out: *mut *mut OtlsBuffer,
+) -> c_int {
+    ffi::call(|| {
+        // SAFETY: `q` NULL (refused) or live, exclusive (contract).
+        let q = unsafe { ffi::handle_mut(q, "quic") }?;
+        // SAFETY: contract passed on.
+        unsafe { ea_answer((&mut q.side).into(), request, request_len, identity, out) }
+    })
+}
+
+/// `otls_connection_validate_exported_authenticator` on a QUIC-TLS
+/// endpoint.
+///
+/// # Safety
+///
+/// `q` NULL or live, not used concurrently; `request` NULL (with length
+/// 0) or readable over `request_len`; `authenticator` readable over
+/// `authenticator_len`; `out` writable for one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otls_quic_tls_validate_exported_authenticator(
+    q: *mut OtlsQuicTls,
+    request: *const u8,
+    request_len: usize,
+    authenticator: *const u8,
+    authenticator_len: usize,
+    out: *mut *mut OtlsCertificateChain,
+) -> c_int {
+    ffi::call(|| {
+        // SAFETY: `q` NULL (refused) or live, exclusive (contract).
+        let q = unsafe { ffi::handle_mut(q, "quic") }?;
+        // SAFETY: contract passed on.
+        unsafe {
+            ea_validate(
+                (&mut q.side).into(),
+                request,
+                request_len,
+                authenticator,
+                authenticator_len,
+                out,
+            )
+        }
     })
 }
 
