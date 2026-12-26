@@ -299,7 +299,7 @@ pub struct ClientConnection {
     /// SNI sent?
     pub(crate) sent_sni: bool,
     /// Negotiated values.
-    pub(crate) info: Negotiated,
+    pub(crate) info: Box<Negotiated>,
     /// Received sessions (tickets) not yet collected.
     pub(crate) sessions: VecDeque<StoredSession>,
     /// ECH outcome.
@@ -583,15 +583,15 @@ impl ClientConnection {
             state: State::Poisoned,
             server_name: server_name.to_owned(),
             sent_sni: sni,
-            info: Negotiated::default(),
+            info: Box::default(),
             sessions: VecDeque::new(),
             ech_status: crate::ech::EchStatus::NotOffered,
             ech_retry_configs: None,
             pha: pha::ClientPha::default(),
         };
         conn.info.trust_generation = conn.config.verifier.trust_generation();
-        conn.core.key_log.clone_from(&conn.config.key_log);
-        conn.core.observer.clone_from(&conn.config.observer);
+        conn.core.cold.key_log.clone_from(&conn.config.key_log);
+        conn.core.cold.observer.clone_from(&conn.config.observer);
         // QUIC and DTLS 1.3: neither legacy_session_id nor compatibility mode
         // (RFC 9001 §8.4, RFC 9147 §5.3).
         let session_id = match &offer {
@@ -648,7 +648,7 @@ impl ClientConnection {
             }
             _ => {}
         }
-        conn.core.client_random = wait.random;
+        conn.core.cold.client_random = wait.random;
         conn.pha.offered = conn.offers_pha();
         conn.state = State::ServerHello(Box::new(conn.send_client_hello(wait, None, true)?));
         Ok(conn)

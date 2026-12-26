@@ -102,7 +102,36 @@ struct AppKeys {
     aead: AeadAlgorithm,
 }
 
-/// Common state of a connection.
+/// Cold part of [`Core`]: state used by the handshake, key updates,
+/// diagnostics and 0-RTT, not by the protection of application records
+/// (hot / cold split: the record path touches only [`Core`]'s own fields).
+#[derive(Default)]
+pub(crate) struct CoreCold {
+    /// Application read keys (after the handshake).
+    read_app: Option<AppKeys>,
+    /// Application write keys.
+    write_app: Option<AppKeys>,
+    /// TLS 1.2: read keys enabled by the next
+    /// `change_cipher_spec`.
+    pending_read: Option<RecordCipher>,
+    /// Secret log (disabled by default).
+    pub(crate) key_log: Option<Arc<dyn KeyLog>>,
+    /// Client random (secret log key).
+    pub(crate) client_random: [u8; 32],
+    /// Negotiated suite (QUIC mode: handed over with each secret).
+    pub(crate) quic_suite: Option<CipherSuite>,
+    /// Server: received early data not yet read.
+    early_received: VecDeque<u8>,
+    /// Observer of the protocol messages (`hooks::MessageObserver`).
+    pub(crate) observer: Option<Arc<dyn crate::hooks::MessageObserver>>,
+    /// `verify_data` of the last `Finished` sent.
+    pub(crate) finished_sent: Vec<u8>,
+    /// `verify_data` of the last `Finished` received.
+    pub(crate) finished_received: Vec<u8>,
+}
+
+/// Common state of a connection: the fields of the record path (hot); the
+/// rest is boxed in [`CoreCold`].
 pub(crate) struct Core {
     /// Bytes received: unprocessed records and, in place, the
     /// application data decrypted but not read yet.
@@ -113,17 +142,10 @@ pub(crate) struct Core {
     read: Option<RecordCipher>,
     /// Write protection.
     write: Option<RecordCipher>,
-    /// Application read keys (after the handshake).
-    read_app: Option<AppKeys>,
-    /// Application write keys.
-    write_app: Option<AppKeys>,
     /// Reassembly of handshake messages.
     joiner: HandshakeJoiner,
     /// Records in TLS 1.2 format.
     tls12: bool,
-    /// TLS 1.2: read keys enabled by the next
-    /// `change_cipher_spec`.
-    pending_read: Option<RecordCipher>,
     /// TLS 1.2: `change_cipher_spec` received, `Finished` expected.
     ccs_received: bool,
     /// Application data allowed for reading.
@@ -147,31 +169,20 @@ pub(crate) struct Core {
     local_closed: bool,
     /// First fatal error.
     failed: Option<Error>,
-    /// Secret log (disabled by default).
-    pub(crate) key_log: Option<Arc<dyn KeyLog>>,
-    /// Client random (secret log key).
-    pub(crate) client_random: [u8; 32],
     /// QUIC mode (RFC 9001): no records, messages and secrets
     /// exchanged per level with the QUIC layer.
     pub(crate) quic: Option<Box<QuicTls>>,
-    /// Negotiated suite (QUIC mode: handed over with each secret).
-    pub(crate) quic_suite: Option<CipherSuite>,
     /// Client: writing under the early keys, bytes still allowed.
     pub(crate) early_write: Option<usize>,
     /// Server: reading accepted early data, bytes still
     /// allowed.
     pub(crate) early_read: Option<usize>,
-    /// Server: received early data not yet read.
-    early_received: VecDeque<u8>,
     /// Server: bytes of refused early records still to
     /// skip.
     pub(crate) skip_early: usize,
-    /// Observer of the protocol messages (`hooks::MessageObserver`).
-    pub(crate) observer: Option<Arc<dyn crate::hooks::MessageObserver>>,
-    /// `verify_data` of the last `Finished` sent.
-    pub(crate) finished_sent: Vec<u8>,
-    /// `verify_data` of the last `Finished` received.
-    pub(crate) finished_received: Vec<u8>,
+    /// Rarely used state (handshake, key updates, secret log, observer,
+    /// early data received): kept out of the record path's cache lines.
+    pub(crate) cold: Box<CoreCold>,
     /// `KeyUpdate`s sent (application write key generation).
     key_updates_sent: u64,
     /// Our `update_requested` not yet followed by a `KeyUpdate` of the
@@ -280,14 +291,14 @@ impl Core {
 
     /// Hands `secret` to the secret log, if there is one.
     pub(crate) fn log_secret(&self, label: &'static str, secret: &[u8]) {
-        if let Some(k) = &self.key_log {
-            k.log(label, &self.client_random, secret);
+        if let Some(k) = &self.cold.key_log {
+            k.log(label, &self.cold.client_random, secret);
         }
     }
 
     /// Secret log of the TLS 1.3 application secrets.
     pub(crate) fn log_app_secrets(&self, client: &Secret, server: &Secret, exporter: &Secret) {
-        if self.key_log.is_some() {
+        if self.cold.key_log.is_some() {
             self.log_secret(keylog::CLIENT_TRAFFIC_SECRET_0, client.expose_secret());
             self.log_secret(keylog::SERVER_TRAFFIC_SECRET_0, server.expose_secret());
             self.log_secret(keylog::EXPORTER_SECRET, exporter.expose_secret());
@@ -302,11 +313,9 @@ impl Core {
             outgoing: Vec::new(),
             read: None,
             write: None,
-            read_app: None,
-            write_app: None,
             joiner: HandshakeJoiner::new(max_message_len),
+            cold: Box::default(),
             tls12: false,
-            pending_read: None,
             ccs_received: false,
             app_read: false,
             app_write: false,
@@ -314,17 +323,10 @@ impl Core {
             max_fragment: MAX_PLAINTEXT_LEN,
             max_recv_plaintext: MAX_PLAINTEXT_LEN,
             limit_unprotected: false,
-            key_log: None,
-            client_random: [0; 32],
             quic: None,
-            quic_suite: None,
             early_write: None,
             early_read: None,
-            early_received: VecDeque::new(),
             skip_early: 0,
-            observer: None,
-            finished_sent: Vec::new(),
-            finished_received: Vec::new(),
             key_updates_sent: 0,
             key_update_requested: false,
             peer_closed: false,
@@ -341,12 +343,12 @@ impl Core {
         {
             let body = msg.get(4..).unwrap_or_default().to_vec();
             if sent {
-                self.finished_sent = body;
+                self.cold.finished_sent = body;
             } else {
-                self.finished_received = body;
+                self.cold.finished_received = body;
             }
         }
-        if let Some(o) = &self.observer {
+        if let Some(o) = &self.cold.observer {
             o.message(sent, content_type, msg);
         }
     }
@@ -465,7 +467,7 @@ impl Core {
                 if body != [1] {
                     return Err(Error::unexpected("invalid change_cipher_spec"));
                 }
-                if let Some(o) = &self.observer {
+                if let Some(o) = &self.cold.observer {
                     o.message(false, crate::hooks::CONTENT_CHANGE_CIPHER_SPEC, &[1]);
                 }
                 if !self.joiner.is_empty() {
@@ -474,6 +476,7 @@ impl Core {
                     ));
                 }
                 let next = self
+                    .cold
                     .pending_read
                     .take()
                     .ok_or(Error::unexpected("unexpected change_cipher_spec"))?;
@@ -512,7 +515,7 @@ impl Core {
                 match inner {
                     ContentType::Handshake => self.joiner.push(plain),
                     ContentType::Alert => {
-                        if let Some(o) = &self.observer {
+                        if let Some(o) = &self.cold.observer {
                             o.message(false, crate::hooks::CONTENT_ALERT, plain);
                         }
                         let alert = Alert::decode(plain)?;
@@ -526,7 +529,7 @@ impl Core {
                             ));
                         }
                         self.early_read = Some(left - plain.len());
-                        self.early_received.extend(plain.iter());
+                        self.cold.early_received.extend(plain.iter());
                         Ok(())
                     }
                     ContentType::ApplicationData => {
@@ -552,7 +555,7 @@ impl Core {
                 Err(Error::unexpected("plaintext alert after the key change"))
             }
             ContentType::Alert => {
-                if let Some(o) = &self.observer {
+                if let Some(o) = &self.cold.observer {
                     o.message(false, crate::hooks::CONTENT_ALERT, body);
                 }
                 let alert = Alert::decode(body)?;
@@ -613,7 +616,7 @@ impl Core {
                 "handshake message split by a level change",
             ));
         }
-        self.quic_suite = Some(suite);
+        self.cold.quic_suite = Some(suite);
         let q = self.quic.as_mut().ok_or(Error::internal("mode QUIC"))?;
         let slot = if write {
             &mut q.write_level
@@ -670,13 +673,13 @@ impl Core {
         aead: AeadAlgorithm,
     ) -> Result<(), Error> {
         if self.quic.is_some() {
-            let suite = self.quic_suite.ok_or(Error::internal("suite QUIC"))?;
+            let suite = self.cold.quic_suite.ok_or(Error::internal("suite QUIC"))?;
             self.quic_key(&secret, suite, false)?;
             self.app_read = true;
             return Ok(());
         }
         self.set_read(&TrafficKeys::derive(&secret, aead)?)?;
-        self.read_app = Some(AppKeys { secret, aead });
+        self.cold.read_app = Some(AppKeys { secret, aead });
         self.app_read = true;
         Ok(())
     }
@@ -688,13 +691,13 @@ impl Core {
         aead: AeadAlgorithm,
     ) -> Result<(), Error> {
         if self.quic.is_some() {
-            let suite = self.quic_suite.ok_or(Error::internal("suite QUIC"))?;
+            let suite = self.cold.quic_suite.ok_or(Error::internal("suite QUIC"))?;
             self.quic_key(&secret, suite, true)?;
             self.app_write = true;
             return Ok(());
         }
         self.set_write(&TrafficKeys::derive(&secret, aead)?)?;
-        self.write_app = Some(AppKeys { secret, aead });
+        self.cold.write_app = Some(AppKeys { secret, aead });
         self.app_write = true;
         Ok(())
     }
@@ -703,13 +706,13 @@ impl Core {
     /// handshake): base key of a post-handshake `Finished` sent (RFC 8446
     /// §4.4).
     pub(crate) fn write_app_secret(&self) -> Option<&Secret> {
-        self.write_app.as_ref().map(|a| &a.secret)
+        self.cold.write_app.as_ref().map(|a| &a.secret)
     }
 
     /// Current application read traffic secret: base key of a
     /// post-handshake `Finished` received.
     pub(crate) fn read_app_secret(&self) -> Option<&Secret> {
-        self.read_app.as_ref().map(|a| &a.secret)
+        self.cold.read_app.as_ref().map(|a| &a.secret)
     }
 
     /// Switches to the TLS 1.2 record format (after a TLS 1.2
@@ -726,7 +729,7 @@ impl Core {
             q.dtls12_read = Some(cipher);
             return;
         }
-        self.pending_read = Some(cipher);
+        self.cold.pending_read = Some(cipher);
     }
 
     /// TLS 1.2: emits `change_cipher_spec` then protects what follows with
@@ -786,7 +789,7 @@ impl Core {
         if self.quic.is_some() {
             return;
         }
-        if let Some(o) = &self.observer {
+        if let Some(o) = &self.cold.observer {
             o.message(true, crate::hooks::CONTENT_CHANGE_CIPHER_SPEC, &[1]);
         }
         let [v0, v1] = LEGACY_RECORD_VERSION.to_be_bytes();
@@ -833,7 +836,7 @@ impl Core {
         }
         let mut p = Vec::with_capacity(2);
         alert.encode(&mut crate::codec::Writer::new(&mut p));
-        if let Some(o) = &self.observer {
+        if let Some(o) = &self.cold.observer {
             o.message(true, crate::hooks::CONTENT_ALERT, &p);
         }
         self.send(ContentType::Alert, &p)
@@ -853,7 +856,13 @@ impl Core {
         if !self.app_write {
             return Err(Error::InvalidConfig("handshake not finished"));
         }
-        for chunk in data.chunks(self.max_fragment.max(1)) {
+        // One reservation for all the records (header, inner type, tag,
+        // TLS 1.2 explicit nonce: at most 30 bytes each): each record is
+        // then copied once and encrypted in place, without reallocation.
+        let fragment = self.max_fragment.max(1);
+        self.outgoing
+            .reserve(data.len() + data.len().div_ceil(fragment) * (HEADER_LEN + 1 + 16 + 8));
+        for chunk in data.chunks(fragment) {
             // At the update bound, the key is used up to its limit, where
             // sealing fails and the connection closes (RFC 9846 §5.5).
             if !self.tls12
@@ -896,6 +905,7 @@ impl Core {
         encode_key_update(request, &mut msg)?;
         self.send_handshake(&msg)?;
         let app = self
+            .cold
             .write_app
             .as_ref()
             .ok_or(Error::internal("application keys absent"))?;
@@ -912,7 +922,7 @@ impl Core {
         if self.quic.is_some() {
             return Err(Error::unexpected("TLS KeyUpdate forbidden in QUIC"));
         }
-        let app = self.read_app.as_ref().ok_or(Error::unexpected(
+        let app = self.cold.read_app.as_ref().ok_or(Error::unexpected(
             "KeyUpdate before the end of the handshake",
         ))?;
         let next = next_traffic_secret(&app.secret)?;
@@ -961,8 +971,8 @@ impl Core {
 
     /// Server: reads received early data.
     pub(crate) fn recv_early(&mut self, buf: &mut [u8]) -> usize {
-        let n = buf.len().min(self.early_received.len());
-        for (dst, src) in buf.iter_mut().zip(self.early_received.drain(..n)) {
+        let n = buf.len().min(self.cold.early_received.len());
+        for (dst, src) in buf.iter_mut().zip(self.cold.early_received.drain(..n)) {
             *dst = src;
         }
         n
@@ -1064,14 +1074,14 @@ impl Core {
     pub(crate) fn wipe_closed_secrets(&mut self) -> bool {
         if self.local_closed || self.failed.is_some() {
             self.write = None;
-            self.write_app = None;
+            self.cold.write_app = None;
             self.early_write = None;
         }
         let over = self.failed.is_some() || (self.local_closed && self.peer_closed);
         if over {
             self.read = None;
-            self.read_app = None;
-            self.pending_read = None;
+            self.cold.read_app = None;
+            self.cold.pending_read = None;
         }
         over
     }
@@ -1083,7 +1093,7 @@ impl Core {
 
     /// Heap capacity of the record buffers.
     pub(crate) fn buffer_capacity(&self) -> usize {
-        self.input.capacity() + self.outgoing.capacity() + self.early_received.capacity()
+        self.input.capacity() + self.outgoing.capacity() + self.cold.early_received.capacity()
     }
 }
 
@@ -1241,13 +1251,13 @@ macro_rules! connection_api {
             /// `verify_data` of the last `Finished` sent (empty before).
             #[must_use]
             pub fn finished_sent(&self) -> &[u8] {
-                &self.core.finished_sent
+                &self.core.cold.finished_sent
             }
 
             /// `verify_data` of the last `Finished` received (empty before).
             #[must_use]
             pub fn finished_received(&self) -> &[u8] {
-                &self.core.finished_received
+                &self.core.cold.finished_received
             }
 
             /// Completes the deferred operation then resumes processing
@@ -1841,7 +1851,7 @@ mod tests {
         let m = r.next_handshake().unwrap().unwrap();
         assert_eq!(m[0], crate::handshake::HandshakeType::KeyUpdate.to_u8());
         let requested = crate::handshake::msgs::decode_key_update(&m[4..]).unwrap();
-        let next = next_traffic_secret(&r.read_app.as_ref().unwrap().secret).unwrap();
+        let next = next_traffic_secret(&r.cold.read_app.as_ref().unwrap().secret).unwrap();
         r.set_read_app(next, AeadAlgorithm::Aes128Gcm).unwrap();
         requested
     }
@@ -2135,5 +2145,36 @@ mod tests {
             }
             assert!(r.buffer_capacity() < 512 * 1024);
         }
+    }
+
+    /// Hot / cold split: the record path's state stays compact (sizes on
+    /// x86_64; a regression fails here). Before the split (2026-12):
+    /// `Core` 792 B, `ClientConnection` 1608 B, `ServerConnection` 1576 B.
+    #[test]
+    fn hot_state_stays_compact() {
+        use core::mem::size_of;
+        let sizes = [
+            ("Core", size_of::<Core>()),
+            ("CoreCold", size_of::<CoreCold>()),
+            ("Negotiated", size_of::<Negotiated>()),
+            (
+                "ClientConnection",
+                size_of::<crate::client::ClientConnection>(),
+            ),
+            (
+                "ServerConnection",
+                size_of::<crate::server::ServerConnection>(),
+            ),
+        ];
+        eprintln!("{sizes:?}");
+        assert!(size_of::<Core>() <= 448, "{sizes:?}");
+        assert!(
+            size_of::<crate::client::ClientConnection>() <= 640,
+            "{sizes:?}"
+        );
+        assert!(
+            size_of::<crate::server::ServerConnection>() <= 640,
+            "{sizes:?}"
+        );
     }
 }
