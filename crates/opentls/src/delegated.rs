@@ -30,8 +30,15 @@
 //! (`0xFE01`–`0xFE10`, `docs/specs/tls-proto.md` §1.4) that interoperate
 //! only with OpenTLS, and may change.
 //!
+//! **Experimental FN-DSA** (decisions.md §1.36, provisional code points):
+//! with `experimental_fn_dsa()` on the receiving configuration, FN-DSA
+//! credential keys are accepted as well (and an FN-DSA certificate may sign
+//! a credential); without it they are never offered, so a server holding
+//! an FN-DSA credential falls back to its certificate key. FN-DSA keys come
+//! from `opentls::experimental::fn_dsa` only.
+//!
 //! Validation: this module's tests; `tests/tls_extensions.rs`,
-//! `tests/composite_identities.rs`.
+//! `tests/composite_identities.rs`, `tests/experimental_fn_dsa.rs`.
 
 use crate::config::{ClientConfigBuilder, ServerConfigBuilder};
 use crate::conn::{ClientConnection, ServerConnection};
@@ -221,9 +228,10 @@ pub(crate) fn handshake_schemes(composite: bool, fn_dsa: bool) -> Option<Vec<Sig
 }
 
 /// Schemes accepted as `dc_cert_verify_algorithm`: those of the
-/// configuration allowed for credentials.
-pub(crate) fn credential_schemes(composite: bool) -> Vec<SignatureScheme> {
-    handshake_schemes(composite, false)
+/// configuration allowed for credentials (the experimental FN-DSA schemes
+/// only with the configuration's `experimental_fn_dsa` opt-in).
+pub(crate) fn credential_schemes(composite: bool, fn_dsa: bool) -> Vec<SignatureScheme> {
+    handshake_schemes(composite, fn_dsa)
         .unwrap_or_else(|| SignatureScheme::DEFAULT.to_vec())
         .into_iter()
         .filter(|s| dc::dc_scheme_allowed(*s))
@@ -321,11 +329,18 @@ mod tests {
         let all = handshake_schemes(true, false).unwrap_or_default();
         assert!(all.iter().any(|s| s.is_composite()));
         assert!(all.iter().all(|s| s.allowed_in_certificate_verify()));
-        let dc = credential_schemes(false);
+        let dc = credential_schemes(false, false);
         assert!(!dc.contains(&SignatureScheme::RsaPssRsaeSha256));
         assert!(dc.contains(&SignatureScheme::Ed25519));
-        assert!(!dc.iter().any(|s| s.is_composite()));
-        assert!(credential_schemes(true).iter().any(|s| s.is_composite()));
+        assert!(!dc.iter().any(|s| s.is_composite() || s.is_fn_dsa()));
+        assert!(
+            credential_schemes(true, false)
+                .iter()
+                .any(|s| s.is_composite())
+        );
+        let fn_dsa = credential_schemes(false, true);
+        assert!(fn_dsa.iter().any(|s| s.is_fn_dsa()));
+        assert!(!fn_dsa.iter().any(|s| s.is_composite()));
     }
 
     #[test]

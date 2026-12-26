@@ -2,7 +2,8 @@
 //! non-interoperable OIDs and TLS code points): the stable API refuses
 //! FN-DSA PKCS#8 / SPKI / certificates; `opentls::experimental::fn_dsa`
 //! and the `experimental_fn_dsa` builder switches enable key import and
-//! export, CSRs, chain verification and TLS 1.3 authentication.
+//! export, CSRs, chain verification and TLS 1.3 authentication, delegated
+//! credentials and Exported Authenticators.
 
 #![allow(
     clippy::unwrap_used,
@@ -20,8 +21,8 @@ use formats_store::key::{KeySpec, PrivateKey};
 use opentls::experimental::fn_dsa::{self, Variant};
 use opentls::{
     Certificate, CertificateChain, ClientAuth, ClientConfig, ClientConnection, CsrBuilder,
-    ErrorKind, Identity, KeyPair, PublicKey, Purpose, ServerConfig, ServerConnection, Signer,
-    Verifier,
+    DelegatedCredential, DelegationRole, ErrorKind, ExportedAuthenticator, Identity, KeyPair,
+    PublicKey, Purpose, ServerConfig, ServerConnection, Signer, Verifier,
 };
 
 fn fn_dsa_key(p: FnDsaParams) -> PrivateKey {
@@ -180,4 +181,150 @@ fn tls_server_and_client_authentication() {
         let (ec, _) = connect(&plain, &sc);
         assert!(ec.is_some(), "{p:?}");
     }
+}
+
+/// Established in-memory connection.
+fn established(cc: &ClientConfig, sc: &ServerConfig) -> (ClientConnection, ServerConnection) {
+    let mut c = ClientConnection::new(cc, HOST).unwrap();
+    let mut s = ServerConnection::new(sc);
+    for _ in 0..64 {
+        let to_s = c.take_tls();
+        if !to_s.is_empty() {
+            feed_server(&mut s, &to_s).unwrap();
+        }
+        let to_c = s.take_tls();
+        if !to_c.is_empty() {
+            feed_client(&mut c, &to_c).unwrap();
+        }
+        if to_s.is_empty() && to_c.is_empty() {
+            break;
+        }
+    }
+    assert!(!c.is_handshaking() && !s.is_handshaking());
+    (c, s)
+}
+
+const DELEGATION_USAGE: (&str, &str) = ("1.3.6.1.4.1.44363.44", "DER:0500");
+
+#[test]
+fn delegated_credential_with_fn_dsa_key() {
+    let ca = Ca::new("DC CA");
+    let pem = ca.issue_with_extensions(
+        &format!("DNS:{HOST}"),
+        "serverAuth",
+        common::p256(),
+        &[DELEGATION_USAGE],
+    );
+    let base = Identity::from_pem(pem.chain.as_bytes(), pem.key.as_bytes()).unwrap();
+    let dc_key = fn_dsa::generate(Variant::FnDsa512).unwrap();
+    let dc = DelegatedCredential::issue(
+        &base,
+        &dc_key.public_key(),
+        DelegationRole::Server,
+        std::time::Duration::from_secs(3600),
+    )
+    .unwrap();
+    // The stable accessor refuses the FN-DSA key, as for any container.
+    assert_eq!(dc.public_key().unwrap_err().kind(), ErrorKind::InvalidInput);
+    let sc = ServerConfig::builder(base.with_delegated_credential(&dc, &dc_key).unwrap())
+        .build()
+        .unwrap();
+    // Opted in: the FN-DSA credential is accepted.
+    let cc = ClientConfig::builder()
+        .trust_anchors(ca.anchors())
+        .accept_delegated_credentials()
+        .experimental_fn_dsa()
+        .build()
+        .unwrap();
+    let (c, s) = established(&cc, &sc);
+    assert!(s.used_delegated_credential());
+    assert_eq!(c.peer_delegated_credential(), Some(dc));
+    // Credentials accepted without the FN-DSA opt-in: the scheme is not
+    // listed, the server falls back to its certificate key.
+    let cc = ClientConfig::builder()
+        .trust_anchors(ca.anchors())
+        .accept_delegated_credentials()
+        .build()
+        .unwrap();
+    let (c, s) = established(&cc, &sc);
+    assert!(!s.used_delegated_credential());
+    assert_eq!(c.peer_delegated_credential(), None);
+}
+
+#[test]
+fn exported_authenticators_with_fn_dsa_identities() {
+    let ca = Ca::new("EA CA");
+    let other = ca.issue_with_key(
+        "DNS:other.example",
+        "serverAuth",
+        fn_dsa_key(FnDsaParams::FnDsa512),
+    );
+    let other = fn_dsa::identity_from_pem(other.chain.as_bytes(), other.key.as_bytes()).unwrap();
+    let client = ca.issue_with_key(
+        "DNS:client.example",
+        "clientAuth",
+        fn_dsa_key(FnDsaParams::FnDsa1024),
+    );
+    let client = fn_dsa::identity_from_pem(client.chain.as_bytes(), client.key.as_bytes()).unwrap();
+    let purpose = Purpose::server("other.example");
+
+    // Both sides opted in.
+    let cc = ClientConfig::builder()
+        .trust_anchors(ca.anchors())
+        .experimental_fn_dsa()
+        .build()
+        .unwrap();
+    let sc = ServerConfig::builder(ca.server())
+        .experimental_fn_dsa()
+        .build()
+        .unwrap();
+    let (mut c, mut s) = established(&cc, &sc);
+    let request = c
+        .exported_authenticator_request(Some("other.example"))
+        .unwrap();
+    let auth = s
+        .exported_authenticator(Some(&request), Some(&other))
+        .unwrap();
+    let v = c
+        .validate_exported_authenticator(Some(&request), &auth)
+        .unwrap();
+    let ExportedAuthenticator::Certificate { chain, .. } = &v else {
+        panic!("{v:?}");
+    };
+    // The stable verification refuses the FN-DSA chain; the experimental
+    // one accepts it.
+    assert!(v.verify(&ca.anchors(), &purpose, None).is_err());
+    fn_dsa::verify_chain(chain, &ca.anchors(), &purpose, None).unwrap();
+    let request = s.exported_authenticator_request(None).unwrap();
+    let auth = c.exported_authenticator(&request, Some(&client)).unwrap();
+    let v = s.validate_exported_authenticator(&request, &auth).unwrap();
+    let ExportedAuthenticator::Certificate { chain, .. } = &v else {
+        panic!("{v:?}");
+    };
+    fn_dsa::verify_chain(chain, &ca.anchors(), &Purpose::Client, None).unwrap();
+
+    // Without the opt-in, FN-DSA is never requested: declined.
+    let cc = ClientConfig::builder()
+        .trust_anchors(ca.anchors())
+        .build()
+        .unwrap();
+    let sc = ServerConfig::builder(ca.server()).build().unwrap();
+    let (mut c, mut s) = established(&cc, &sc);
+    let request = c
+        .exported_authenticator_request(Some("other.example"))
+        .unwrap();
+    let auth = s
+        .exported_authenticator(Some(&request), Some(&other))
+        .unwrap();
+    assert!(matches!(
+        c.validate_exported_authenticator(Some(&request), &auth)
+            .unwrap(),
+        ExportedAuthenticator::Declined { .. }
+    ));
+    let request = s.exported_authenticator_request(None).unwrap();
+    let auth = c.exported_authenticator(&request, Some(&client)).unwrap();
+    assert!(matches!(
+        s.validate_exported_authenticator(&request, &auth).unwrap(),
+        ExportedAuthenticator::Declined { .. }
+    ));
 }

@@ -218,10 +218,16 @@ fn fn_dsa_authenticators_only_when_requested() {
     let req = c
         .exported_authenticator_request(Some("autre.example"))
         .unwrap();
-    let auth = s.exported_authenticator(Some(&req), Some(&server_fn)).unwrap();
+    let auth = s
+        .exported_authenticator(Some(&req), Some(&server_fn))
+        .unwrap();
     assert!(matches!(
-        c.validate_exported_authenticator(Some(&req), &auth).unwrap(),
-        ValidatedAuthenticator::Certificate { scheme: SignatureScheme::FnDsa(P::FnDsa1024), .. }
+        c.validate_exported_authenticator(Some(&req), &auth)
+            .unwrap(),
+        ValidatedAuthenticator::Certificate {
+            scheme: SignatureScheme::FnDsa(P::FnDsa1024),
+            ..
+        }
     ));
     let auth = s.exported_authenticator(None, Some(&server_fn)).unwrap();
     assert!(c.validate_exported_authenticator(None, &auth).is_ok());

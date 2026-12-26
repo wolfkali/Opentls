@@ -25,9 +25,12 @@
 //!   **provisional, non-interoperable** private OIDs and code points
 //!   (`formats_store::experimental`); off unless the functions of this
 //!   module or [`ClientConfigBuilder::experimental_fn_dsa`] /
-//!   [`ServerConfigBuilder::experimental_fn_dsa`] are used. The stable
-//!   raw-key API (`KeyPair::from_raw_private_key`, `PublicKey::from_raw`)
-//!   is unchanged.
+//!   [`ServerConfigBuilder::experimental_fn_dsa`] are used. The same
+//!   switches extend to delegated credentials (FN-DSA credential keys
+//!   accepted, `accept_delegated_credentials`) and to Exported
+//!   Authenticators (FN-DSA requested, the returned chain verified with
+//!   [`fn_dsa::verify_chain`]). The stable raw-key API
+//!   (`KeyPair::from_raw_private_key`, `PublicKey::from_raw`) is unchanged.
 
 use crate::error::Facade;
 use crate::{

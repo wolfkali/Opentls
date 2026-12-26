@@ -436,7 +436,12 @@ algorithms belongs to a security profile (`profile()` is `None`) and
   interoperable); such key pairs export encrypted PKCS#8, sign CSRs and
   form identities. `ClientConfigBuilder::experimental_fn_dsa` /
   `ServerConfigBuilder::experimental_fn_dsa` (hidden) offer / request the
-  TLS 1.3 schemes `0xFE20` / `0xFE21` and accept FN-DSA peer chains. The
+  TLS 1.3 schemes `0xFE20` / `0xFE21` and accept FN-DSA peer chains; the
+  same switches accept FN-DSA delegated credential keys
+  (`accept_delegated_credentials`, without them a server falls back to its
+  certificate key) and request FN-DSA in Exported Authenticators (without
+  them an FN-DSA identity yields a declined authenticator; the returned
+  chain is verified with `fn_dsa::verify_chain`). The
   stable imports (`KeyPair::from_pem`, `PublicKey::from_der`,
   `Identity::from_pem`, `Certificate::public_key`, `CertificateChain::verify`…)
   refuse FN-DSA containers (`InvalidInput` / certificate error). Not in
