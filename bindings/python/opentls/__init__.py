@@ -45,6 +45,7 @@ __all__ = [
     "ImportedPsk",
     "delegated_credential_issue", "exported_authenticator_context",
     "exported_authenticator_request_server_name", "dtls_datagram_connection_id",
+    "AeadKey", "seal_many", "open_many", "hash_many",
 ]
 
 # Status codes (otls_status): opentls::Error::code(), then C ABI codes.
@@ -96,6 +97,21 @@ ENVELOPE_SIGNATURE = 2
 ENVELOPE_PASSWORD_HASH = 3
 ENVELOPE_PROTECTED_KEY = 4
 ENVELOPE_PROTECTED_KEM_KEY = 5
+
+# Batch API (decisions.md §1.38): AEAD and hash algorithms.
+AEAD_AES_128_GCM = 1
+AEAD_AES_256_GCM = 2
+AEAD_CHACHA20_POLY1305 = 3
+HASH_SHA256 = 1
+HASH_SHA384 = 2
+HASH_SHA512 = 3
+HASH_SHA3_256 = 4
+HASH_SHA3_384 = 5
+HASH_SHA3_512 = 6
+HASH_SHAKE128 = 7
+HASH_SHAKE256 = 8
+_HASH_LEN = {HASH_SHA256: 32, HASH_SHA384: 48, HASH_SHA512: 64,
+             HASH_SHA3_256: 32, HASH_SHA3_384: 48, HASH_SHA3_512: 64}
 
 # Key encapsulation algorithms (OTLS_KEM_*).
 KEM_ML_KEM_512 = 1
@@ -236,7 +252,8 @@ for _t in ("certificate", "certificate_chain", "certificate_request",
            "identity", "key_pair", "ocsp_response", "public_key", "quic_keys",
            "quic_tls", "sealing_key", "server_config", "server_config_builder",
            "session", "shared_trust_store", "stream", "trust_store",
-           "verified_chain", "decapsulation_key", "encapsulation_key"):
+           "verified_chain", "decapsulation_key", "encapsulation_key",
+           "aead_key"):
     setattr(_H, _t, type("otls_" + _t, (_HandlePointer,), {}))
 
 _SIGS = {
@@ -574,6 +591,28 @@ _SIGS.update({
     "otls_dtls_connection_request_connection_ids": (_I, [_H.dtls_connection, _S]),
     "otls_dtls_connection_last_datagram_is_newest": (_I, [_H.dtls_connection, _IP]),
     "otls_dtls_datagram_connection_id": (_I, [_B, _S, _S, _PP]),
+})
+
+
+
+class _AeadItem(ctypes.Structure):
+    """`otls_aead_item`."""
+    _fields_ = [("key", _P), ("nonce", _P), ("aad", _P), ("aad_len", _S),
+                ("buf", _P), ("len", _S), ("tag", _P), ("status", _I)]
+
+
+class _HashInput(ctypes.Structure):
+    """`otls_hash_input`."""
+    _fields_ = [("data", _P), ("len", _S)]
+
+
+_SIGS.update({
+    # batch API (decisions.md §1.38)
+    "otls_aead_key_new": (_I, [_I, _B, _S, _PP]),
+    "otls_aead_key_free": (None, [_H.aead_key]),
+    "otls_aead_seal_many": (_I, [ctypes.POINTER(_AeadItem), _S]),
+    "otls_aead_open_many": (_I, [ctypes.POINTER(_AeadItem), _S]),
+    "otls_hash_many": (_I, [_I, ctypes.POINTER(_HashInput), _S, _S, _P, _S]),
 })
 
 for _name, (_res, _args) in _SIGS.items():
@@ -1603,6 +1642,90 @@ class SealingKey(_Handle):
     def to_protected(self, password):
         return _buffer_call(_lib.otls_sealing_key_to_protected, self._h,
                             *_bytes(password))
+
+
+# ------------------------------------------------------------ batch API
+
+class AeadKey(_Handle):
+    """Keyed AEAD context for the batch API (AEAD_*; 16-byte key for
+    AES-128-GCM, 32 otherwise)."""
+
+    _free = _lib.otls_aead_key_free
+
+    def __init__(self, algorithm, key):
+        super().__init__(_new(_lib.otls_aead_key_new, algorithm, *_bytes(key)))
+
+
+def _aead_batch(fn, entries, with_tag):
+    """Runs a batch call; returns the per-item (status, buffer, tag)."""
+    n = len(entries)
+    items = (_AeadItem * n)()
+    keep = []
+    for item, e in zip(items, entries):
+        key, nonce, aad, data = e[0], bytes(e[1]), bytes(e[2]), bytes(e[3])
+        if len(nonce) != 12:
+            raise ValueError("nonce must be 12 bytes")
+        tag = ctypes.create_string_buffer(bytes(e[4]) if with_tag else 16, 16)
+        buf = ctypes.create_string_buffer(data, max(len(data), 1))
+        nb = ctypes.create_string_buffer(nonce, 12)
+        ab = ctypes.create_string_buffer(aad, max(len(aad), 1))
+        keep += [nb, ab, buf, tag]
+        item.key = key._h.value
+        item.nonce = ctypes.cast(nb, _P)
+        item.aad = ctypes.cast(ab, _P)
+        item.aad_len = len(aad)
+        item.buf = ctypes.cast(buf, _P)
+        item.len = len(data)
+        item.tag = ctypes.cast(tag, _P)
+        item.status = -1
+    st = fn(items, n)
+    if st not in (OK,) and all(it.status == -1 for it in items):
+        _check(st)
+    out = []
+    for item, (nb, ab, buf, tag) in zip(items, zip(*[iter(keep)] * 4)):
+        out.append((item.status, buf.raw[:item.len], tag.raw[:16]))
+    return out
+
+
+def _item_error(status):
+    return OpenTLSError(status, "batch item failed")
+
+
+def seal_many(entries):
+    """Seals `(key, nonce, aad, plaintext)` entries in one call; returns,
+    per entry, `(ciphertext, tag)` or an OpenTLSError instance."""
+    return [(ct, tag) if st == OK else _item_error(st)
+            for st, ct, tag in _aead_batch(_lib.otls_aead_seal_many, entries, False)]
+
+
+def open_many(entries):
+    """Opens `(key, nonce, aad, ciphertext, tag)` entries in one call;
+    returns, per entry, the plaintext or an OpenTLSError instance (a wrong
+    tag gives status ERR_DECRYPTION)."""
+    return [pt if st == OK else _item_error(st)
+            for st, pt, _ in _aead_batch(_lib.otls_aead_open_many, entries, True)]
+
+
+def hash_many(algorithm, messages, output_len=None):
+    """Digests of `messages` (list of bytes) with HASH_*; `output_len` is
+    required for SHAKE, implied otherwise."""
+    if output_len is None:
+        if algorithm not in _HASH_LEN:
+            raise ValueError("output_len is required for SHAKE")
+        output_len = _HASH_LEN[algorithm]
+    msgs = [bytes(m) for m in messages]
+    n = len(msgs)
+    inputs = (_HashInput * n)()
+    keep = []
+    for inp, m in zip(inputs, msgs):
+        b = ctypes.create_string_buffer(m, max(len(m), 1))
+        keep.append(b)
+        inp.data = ctypes.cast(b, _P)
+        inp.len = len(m)
+    out = ctypes.create_string_buffer(max(n * output_len, 1))
+    _check(_lib.otls_hash_many(algorithm, inputs, n, output_len, out, n * output_len))
+    raw = out.raw
+    return [raw[i * output_len:(i + 1) * output_len] for i in range(n)]
 
 
 def envelope_kind(data):

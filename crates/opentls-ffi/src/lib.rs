@@ -11,6 +11,8 @@
 //!
 //! - [`ffi`], panic guard, pointer / length / C string checks, handles;
 //! - [`error`], status codes, last error, version;
+//! - [`batch`], batch AEAD sealing / opening and hashing (decisions.md
+//!   §1.38);
 //! - [`buffer`], `otls_buffer`;
 //! - [`pki`], certificates, trust stores, identities;
 //! - [`config`], client and server configurations;
@@ -50,6 +52,7 @@
 // The C ABI requires raw pointers (CLAUDE.md §0.1, decisions.md §1.34).
 #![allow(unsafe_code)]
 
+pub mod batch;
 pub mod buffer;
 pub mod chain;
 pub mod config;

@@ -84,6 +84,11 @@ impl Failure {
         Self::plain(INVALID_INPUT, format!("{what}: {why}"))
     }
 
+    /// `otls_status` value of this failure.
+    pub(crate) fn status(&self) -> c_int {
+        self.status
+    }
+
     /// Panic caught at the C boundary.
     pub(crate) fn internal() -> Self {
         Self::plain(INTERNAL, "internal error (panic caught at the C boundary)")

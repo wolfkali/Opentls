@@ -245,6 +245,40 @@ class KeysAndSealing(unittest.TestCase):
         d2 = opentls.SealingKey.derive(b"pw", b"s" * 16)
         self.assertEqual(d1.id, d2.id)
 
+    def test_batch(self):
+        import hashlib
+        keys = [opentls.AeadKey(opentls.AEAD_AES_128_GCM, b"k" * 16),
+                opentls.AeadKey(opentls.AEAD_AES_256_GCM, b"k" * 32),
+                opentls.AeadKey(opentls.AEAD_CHACHA20_POLY1305, b"c" * 32)]
+        pts = [bytes([i]) * (i * 41) for i in range(19)]
+        entries = [(keys[i % 3], bytes([i]) * 12, b"hdr", pts[i]) for i in range(19)]
+        sealed = opentls.seal_many(entries)
+        # Same bytes as a batch of one.
+        for e, s in zip(entries, sealed):
+            self.assertEqual(opentls.seal_many([e])[0], s)
+        opens = [(e[0], e[1], e[2], ct, tag) for e, (ct, tag) in zip(entries, sealed)]
+        bad_ct, bad_tag = opens[5][3], bytearray(opens[5][4])
+        bad_tag[3] ^= 1
+        opens[5] = opens[5][:4] + (bytes(bad_tag),)
+        res = opentls.open_many(opens)
+        for i, r in enumerate(res):
+            if i == 5:
+                self.assertIsInstance(r, opentls.OpenTLSError)
+                self.assertEqual(r.status, opentls.ERR_DECRYPTION)
+            else:
+                self.assertEqual(r, pts[i])
+        self.assertNotEqual(bad_ct, pts[5])
+        with self.assertRaises(opentls.OpenTLSError) as e:
+            opentls.AeadKey(opentls.AEAD_AES_256_GCM, b"short")
+        self.assertEqual(e.exception.status, opentls.ERR_INVALID_INPUT)
+        msgs = [bytes([i]) * (i * 50) for i in range(20)]
+        for alg, h in ((opentls.HASH_SHA256, hashlib.sha256),
+                       (opentls.HASH_SHA512, hashlib.sha512),
+                       (opentls.HASH_SHA3_256, hashlib.sha3_256)):
+            self.assertEqual(opentls.hash_many(alg, msgs), [h(m).digest() for m in msgs])
+        self.assertEqual(opentls.hash_many(opentls.HASH_SHAKE128, msgs, 100),
+                         [hashlib.shake_128(m).digest(100) for m in msgs])
+
     def test_password_hash(self):
         h = opentls.password_hash(b"hunter22")
         self.assertEqual(opentls.envelope_kind(h), opentls.ENVELOPE_PASSWORD_HASH)
