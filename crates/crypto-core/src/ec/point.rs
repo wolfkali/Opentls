@@ -538,20 +538,13 @@ impl<const L: usize> Curve<L> {
         }
     }
 
-    /// Homogeneous `(X : Y : Z)` → Jacobian `(XZ : YZ² : Z)` (1S + 2M). For
-    /// the point at infinity (`Z = 0`), `Y` is kept by masked selection
-    /// so that the Jacobian representation stays valid (`Y ≠ 0`): no
-    /// exceptional case, no branch.
+    /// Homogeneous `(X : Y : Z)` → Jacobian `(XZ : YZ² : Z)` (2M), `zz = Z²`
+    /// being supplied by the caller (it is also the `Z²` of the first Jacobian
+    /// doubling, see [`Curve::double_run`]). For the point at infinity
+    /// (`Z = 0`), `Y` is kept by masked selection so that the Jacobian
+    /// representation stays valid (`Y ≠ 0`): no exceptional case, no branch.
     #[inline(always)]
-    fn homogeneous_to_jac(&self, p: &Point<L>) -> Jac<L> {
-        self.homogeneous_to_jac_zz(p, &self.fp.sqr(&p.z))
-    }
-
-    /// [`Curve::homogeneous_to_jac`] with `zz = Z²` supplied by the caller
-    /// (also the `Z²` of the first Jacobian doubling, see
-    /// [`Curve::double_run`]).
-    #[inline(always)]
-    fn homogeneous_to_jac_zz(&self, p: &Point<L>, zz: &Fe<L>) -> Jac<L> {
+    fn homogeneous_to_jac(&self, p: &Point<L>, zz: &Fe<L>) -> Jac<L> {
         let f = &self.fp;
         let y = f.mul(&p.y, zz);
         Jac {
@@ -611,12 +604,13 @@ impl<const L: usize> Curve<L> {
     }
 
     /// `2ⁿ·P`: `n` Jacobian doublings surrounded by two conversions
-    /// (2S + 4M in total), much cheaper than `n` complete homogeneous
+    /// (1S + 4M in total, the first doubling reusing the `Z²` of the
+    /// conversion), much cheaper than `n` complete homogeneous
     /// doublings as soon as `n ≥ 2`. No branch and no exceptional case.
     pub(crate) fn double_run(&self, p: &Point<L>, n: usize) -> Point<L> {
         // `Z²` serves both the conversion and the first doubling (same `Z`).
         let zz = crate::secret::Wiped::new(self.fp.sqr(&p.z));
-        let mut j = WipedCell(self.homogeneous_to_jac_zz(p, &zz.0));
+        let mut j = WipedCell(self.homogeneous_to_jac(p, &zz.0));
         if n > 0 {
             j.0 = self.double_jac_zz(&j.0, &zz.0);
         }
