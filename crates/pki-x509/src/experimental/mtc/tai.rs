@@ -452,3 +452,169 @@ impl TrustAnchorIdPattern {
         pattern_contains(&self.0, id)
     }
 }
+
+/// A family of timestamped landmark groups (`draft-ietf-plants-merkle-tree-certs-09`
+/// §8.2.2): trust anchor groups spanning several Merkle Tree CAs, versioned
+/// like `draft-ietf-tls-trust-anchor-ids-08` §6.1, whose landmark state is
+/// a tick of a predictable clock.
+///
+/// Given versions `V` and ticks `T`, group `base.V` contains the
+/// standalone certificates of the CAs in version `V`, and group
+/// `base.V.T` contains those plus the landmark-relative certificates of
+/// the same CAs whose landmark was active at `start_time + T *
+/// tick_duration` (seconds since the Epoch). A landmark is active from
+/// `active_from` (included) to its expiry `active_until` (excluded), as in
+/// [`super::landmark::LandmarkSequence::active`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimestampedLandmarkGroups {
+    /// Base arc of the family.
+    base: TrustAnchorId,
+    /// Time of tick zero.
+    start_time: u64,
+    /// Seconds between ticks (non-zero).
+    tick_duration: u64,
+}
+
+impl TimestampedLandmarkGroups {
+    /// Family `base`, tick zero at `start_time`, one tick every
+    /// `tick_duration` seconds.
+    ///
+    /// # Errors
+    ///
+    /// [`MtcError::Malformed`] for a zero tick duration.
+    pub fn new(base: TrustAnchorId, start_time: u64, tick_duration: u64) -> Result<Self, MtcError> {
+        if tick_duration == 0 {
+            return Err(MtcError::Malformed);
+        }
+        Ok(Self {
+            base,
+            start_time,
+            tick_duration,
+        })
+    }
+
+    /// Base arc.
+    #[must_use]
+    pub const fn base(&self) -> &TrustAnchorId {
+        &self.base
+    }
+
+    /// Time of tick zero (seconds since the Epoch).
+    #[must_use]
+    pub const fn start_time(&self) -> u64 {
+        self.start_time
+    }
+
+    /// Seconds between ticks.
+    #[must_use]
+    pub const fn tick_duration(&self) -> u64 {
+        self.tick_duration
+    }
+
+    /// Last tick at or before `time` (`None` before tick zero).
+    #[must_use]
+    pub fn tick_at(&self, time: u64) -> Option<u64> {
+        time.checked_sub(self.start_time)
+            .and_then(|d| d.checked_div(self.tick_duration))
+    }
+
+    /// Group of version `version` without landmark state, `base.V`:
+    /// standalone certificates only.
+    ///
+    /// # Errors
+    ///
+    /// [`MtcError::InvalidTrustAnchorId`] if the ID exceeds 32 bytes.
+    pub fn version_group_id(&self, version: u64) -> Result<TrustAnchorId, MtcError> {
+        self.base.child(&[version])
+    }
+
+    /// Group `base.V.T` of version `version` at tick `tick`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::version_group_id`].
+    pub fn group_id(&self, version: u64, tick: u64) -> Result<TrustAnchorId, MtcError> {
+        self.base.child(&[version, tick])
+    }
+
+    /// ID a relying party requests (§8.2.2): `base.V.T` where `T` is the
+    /// tick of `landmarks_as_of`, the time up to which its landmark
+    /// information is complete; `base.V` when it has none (`None`), when it
+    /// is too stale for the application, or before tick zero.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::version_group_id`].
+    pub fn relying_party_id(
+        &self,
+        version: u64,
+        landmarks_as_of: Option<u64>,
+    ) -> Result<TrustAnchorId, MtcError> {
+        match landmarks_as_of.and_then(|t| self.tick_at(t)) {
+            Some(tick) => self.group_id(version, tick),
+            None => self.version_group_id(version),
+        }
+    }
+
+    /// Version bounds `{V_min-V_max}` followed by `tail`.
+    fn pattern(
+        &self,
+        v_min: u64,
+        v_max: Option<u64>,
+        tail: Option<(u64, Option<u64>)>,
+    ) -> Result<TrustAnchorIdPattern, MtcError> {
+        let mut ranges: Vec<(u64, Option<u64>)> = self.base.arcs().map(|a| (a, Some(a))).collect();
+        ranges.push((v_min, v_max));
+        ranges.extend(tail);
+        TrustAnchorIdPattern::from_ranges(&ranges)
+    }
+
+    /// Group patterns of a standalone certificate of a CA added in version
+    /// `v_min` and removed after `v_max` (`None`: still present):
+    /// `base.{V_min-V_max}` and `base.{V_min-V_max}.{0-}`.
+    ///
+    /// # Errors
+    ///
+    /// [`MtcError::InvalidTrustAnchorId`] for `v_max < v_min`.
+    pub fn standalone_patterns(
+        &self,
+        v_min: u64,
+        v_max: Option<u64>,
+    ) -> Result<[TrustAnchorIdPattern; 2], MtcError> {
+        Ok([
+            self.pattern(v_min, v_max, None)?,
+            self.pattern(v_min, v_max, Some((0, None)))?,
+        ])
+    }
+
+    /// Group pattern of a landmark-relative certificate of such a CA whose
+    /// landmark is active from `active_from` to `active_until` (excluded):
+    /// `base.{V_min-V_max}.{T_min-T_max}`, where `T_min` and `T_max` are the
+    /// first and last ticks inside that interval.
+    ///
+    /// # Errors
+    ///
+    /// [`MtcError::InvalidLandmark`] when no tick falls inside the
+    /// interval; [`MtcError::InvalidTrustAnchorId`] for `v_max < v_min`.
+    pub fn landmark_pattern(
+        &self,
+        v_min: u64,
+        v_max: Option<u64>,
+        active_from: u64,
+        active_until: u64,
+    ) -> Result<TrustAnchorIdPattern, MtcError> {
+        let tick = self.tick_duration;
+        let t_min = match active_from.checked_sub(self.start_time) {
+            None | Some(0) => 0,
+            Some(d) => d.div_ceil(tick),
+        };
+        let t_max = active_until
+            .checked_sub(1)
+            .and_then(|last| self.tick_at(last))
+            .ok_or(MtcError::InvalidLandmark)?;
+        if t_min > t_max || active_until <= active_from {
+            return Err(MtcError::InvalidLandmark);
+        }
+        self.pattern(v_min, v_max, Some((t_min, Some(t_max))))
+    }
+}
