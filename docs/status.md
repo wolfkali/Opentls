@@ -35,7 +35,7 @@ Legend: ✅ done · 🟡 partial · ❌ not done · ⛔ refused by design
 | Parallelism inside one handshake (X.509 chain, X25519 ∥ ML-KEM) | ❌ | only SLH-DSA is multi-threaded |
 | Linux kTLS | ❌ | `SSL_OP_ENABLE_KTLS` accepted with no effect |
 | aarch64 (NEON / SVE2 / Crypto Extensions) | ❌ | deferred to v2 / v3 (§1.27) |
-| PGO / BOLT | ❌ | |
+| PGO / BOLT | 🟡 | optional build, never the default: `scripts/build-pgo.sh` (instrumented build, training with the CLI, `scripts/pgo/workload.c` on libssl / libcrypto and the `opentls-ffi` C tests, `-Cprofile-use`, then BOLT if `llvm-bolt` is present), `OPENTLS_PGO=1` for the packages; bit-reproducible with a pinned profile (`--profile`, checked). Measured: no gain (ratios 0.86 – 1.08, Ed25519 0.86 – 0.92); BOLT path written but not run (`llvm-bolt` absent). docs/packaging.md §9 |
 
 ## 3. Standards
 

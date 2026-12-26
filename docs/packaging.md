@@ -199,6 +199,9 @@ scripts/build-packages.sh --no-build    # reuse target/reproducible/opentls/
 scripts/build-packages.sh --rpm-only    # or --deb-only
 ```
 
+`OPENTLS_PGO=1` (default off) packages the optional profile-guided build
+instead (§9); the default packages always come from the reproducible build.
+
 Tools: `rpmbuild` (`packaging/rpm/opentls.spec`, which compiles nothing:
 it lays out the staged artefacts) and `dpkg-deb --root-owner-group` (no
 `fakeroot`, no `debhelper`; templates in `packaging/deb/`). No network. The
@@ -248,3 +251,89 @@ Results on 2026-12-21: Fedora 45 PASS (all checks; `opentls-run curl
 --version` does not run yet, missing symbols), Debian trixie and sid PASS
 (option A not applicable: OpenSSL 3 sonames). No `rpmlint` / `lintian` was available
 on the build machine.
+
+## 9. Optional profile-guided build (PGO / BOLT)
+
+`scripts/build-pgo.sh` builds the same four artefacts with profile-guided
+optimisation. It is **opt-in only**: the default build
+(`scripts/build-release.sh`), the tests and the packages do not use it, and
+nothing it needs is required elsewhere.
+
+```sh
+rustup component add llvm-tools-preview    # llvm-profdata of rustc's LLVM
+scripts/build-pgo.sh                       # train, then PGO (+ BOLT if found)
+scripts/build-pgo.sh --compare             # also measure release vs PGO
+scripts/build-pgo.sh --profile p.profdata  # pinned profile, no training
+OPENTLS_PGO=1 scripts/build-packages.sh    # packages from the PGO build
+OPENTLS_PGO=1 OPENTLS_PGO_PROFILE=p.profdata scripts/build-packages.sh
+```
+
+Steps, everything under `target/pgo/` (`PGO_DIR`; `target/` is ignored by
+git, `*.profraw` / `*.profdata` too: profile data is never committed):
+
+1. instrumented build: `scripts/build-release.sh` with
+   `RUSTFLAGS=-Cprofile-generate` (same path remapping), in
+   `target/pgo/instrumented/`. The shared libraries are linked by `cc` from
+   Rust static archives, which do not carry the profiler runtime: its C
+   objects are taken from the toolchain's `profiler_builtins` rlib and passed
+   through `OPENTLS_EXTRA_LDFLAGS` (a hook of `build-libcrypto.sh` and
+   `build-opentls-ffi.sh`, empty by default);
+2. training: the instrumented `opentls` CLI makes the training PKI
+   (`genpkey`, `req`, `x509 -req`, `pkcs8`, `pkcs12`, `pkey`, `dgst`);
+   `scripts/pgo/workload.c` (compiled against the OpenSSL 4 headers) runs on
+   the instrumented `libssl.so.4` / `libcrypto.so.4`: TLS 1.3 handshakes over
+   memory BIOs (X25519MLKEM768, X25519, P-256; ECDSA P-256 and ML-DSA-65
+   chains, host name verified), ticket resumption, AES-GCM and
+   ChaCha20-Poly1305 bulk records, EVP AEAD and hashes, ECDSA / Ed25519 /
+   ML-DSA-65, ML-KEM-768, X.509 chain verification; the C tests of
+   `crates/opentls-ffi/tests/c` run on the instrumented `libopentls.so.0`;
+3. `llvm-profdata merge` into `target/pgo/opentls.profdata`;
+4. optimised build with `-Cprofile-use` in `target/pgo/optimized/opentls/`
+   (same layout as `target/reproducible/opentls/`);
+5. BOLT, when `llvm-bolt` and `merge-fdata` are found (`LLVM_BOLT`,
+   `MERGE_FDATA`, `PATH`, `/usr/lib64/llvm*/bin`) unless `--no-bolt`
+   (`--bolt` makes them mandatory): the optimised build is linked with
+   `--emit-relocs`, `opentls`, `libcrypto.so.4` and `libopentls.so.0` are
+   instrumented by `llvm-bolt -instrument` (no `perf` needed), trained with
+   the same workload, then rewritten (`-reorder-blocks=ext-tsp
+   -reorder-functions=cdsort -split-functions -split-all-cold`).
+   `libssl.so.4` only holds trampolines and is left as is.
+
+Tools: `llvm-profdata` must come from the LLVM version of rustc (raw
+profiles are not portable across LLVM versions); the script looks in the
+rustup `llvm-tools` component first, then `PATH`, and fails with the
+`rustup component add llvm-tools-preview` hint on a missing or mismatched
+tool. `cc` and the OpenSSL 4 headers are needed for the C workload.
+
+Reproducibility: a trained profile depends on timings, scheduling and the
+machine, so two training runs give two different binaries; a PGO build is
+**not** bit-reproducible by itself. It becomes reproducible once the profile
+is pinned: keep the `.profdata` (outside the repository, e.g. next to the
+release notes, with its SHA-256, which the script prints) and rebuild with
+`--profile FILE` / `OPENTLS_PGO_PROFILE=FILE`; same sources, same toolchain
+and same profile give the same artefacts. A BOLT build also needs its
+`.fdata` files pinned (`--bolt-profile-dir DIR`). A profile made from older
+sources still applies (functions whose hash changed are simply not
+optimised), but the result is then a different, equally pinned, build.
+
+Measured gain (2026-12-26, rustc 1.96.1 / LLVM 22, Fedora 45, x86_64 with
+AVX-512, `--compare`, two series of 3 alternated runs of 1 s per measure,
+medians, PGO only: `llvm-bolt` is not installed on the build machine, so
+the BOLT path has not been run): **no gain**. Ratios PGO / release, first
+and second series (same binaries): handshakes 0.98 – 1.00 and 0.88 – 0.97
+(X25519MLKEM768 + ECDSA P-256: 0.99, 0.92), bulk TLS 1.00 – 1.04 and
+0.93 – 0.98, EVP AES-GCM / ChaCha20-Poly1305 0.98 – 1.00 and 0.91 – 0.98,
+SHA-256 / SHA3-256 1.04 and 0.96 – 0.99, ECDSA P-256 0.96 – 1.02,
+ML-DSA-65 0.95 – 1.05, ML-KEM-768 0.98 – 1.08, X.509 verification
+1.01 – 1.02, Ed25519 0.86 – 0.92 (the only steady loss). The spread
+between the two series (machine shared with other builds) is as large as
+the differences. The hot paths are already hand-vectorised straight-line
+code (AES-NI / VAES, AVX-512 Keccak, SHA-NI, IFMA modular arithmetic)
+built with fat LTO and one codegen unit, where block layout and inlining
+hints change little. The build therefore stays optional and off; it can be
+measured on the target machine with `--compare` (or `scripts/bench-e2e.sh
+--no-build` with `CARGO_TARGET_DIR=target/pgo/optimized`).
+
+Pinned profile check (same day): `--profile` with the profile of the first
+run, from another `PGO_DIR` and another profile path, gave SHA-256
+identical to the trained build for the four artefacts.

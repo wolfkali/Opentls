@@ -20,6 +20,13 @@
 #
 # Usage: scripts/build-packages.sh [--no-build] [--rpm-only | --deb-only]
 #   --no-build  reuse target/reproducible/opentls/ (skip build-release.sh)
+#
+# OPENTLS_PGO=1 (opt-in, default off) packages the profile-guided build of
+# scripts/build-pgo.sh ($PGO_DIR/optimized/opentls/, default target/pgo)
+# instead of the reproducible one; OPENTLS_PGO_PROFILE=FILE.profdata pins
+# the profile (--profile), which is what makes a PGO package rebuildable bit
+# for bit (docs/packaging.md §9). With --no-build, the existing PGO output
+# is reused.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -51,13 +58,26 @@ if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     exit 1
 fi
 
-if [ "$build" = 1 ]; then
-    scripts/build-release.sh
+if [ "${OPENTLS_PGO:-0}" = 1 ]; then
+    pgo_args=()
+    if [ -n "${OPENTLS_PGO_PROFILE:-}" ]; then
+        pgo_args=(--profile "$OPENTLS_PGO_PROFILE")
+    fi
+    if [ "$build" = 1 ]; then
+        scripts/build-pgo.sh "${pgo_args[@]}"
+    fi
+    artefacts="${PGO_DIR:-target/pgo}/optimized/opentls"
+    build_kind="profile-guided (PGO) release build"
+else
+    if [ "$build" = 1 ]; then
+        scripts/build-release.sh
+    fi
+    artefacts="${CARGO_TARGET_DIR:-target/reproducible}/opentls"
+    build_kind="reproducible release build"
 fi
-artefacts="${CARGO_TARGET_DIR:-target/reproducible}/opentls"
 for f in opentls libcrypto.so.4 libssl.so.4 libopentls.so.0 include/opentls.h; do
     if [ ! -f "$artefacts/$f" ]; then
-        echo "error: $artefacts/$f missing (run scripts/build-release.sh)" >&2
+        echo "error: $artefacts/$f missing (run scripts/build-release.sh, or scripts/build-pgo.sh with OPENTLS_PGO=1)" >&2
         exit 1
     fi
 done
@@ -125,7 +145,7 @@ if [ "$want_deb" = 1 ]; then
         {
             echo "$2 ($version) unstable; urgency=medium"
             echo
-            echo "  * Package built from the reproducible release build."
+            echo "  * Package built from the $build_kind."
             echo
             echo " -- OpenTLS contributors <opentls@localhost>  $(date -u -d "@$SOURCE_DATE_EPOCH" -R)"
         } | gzip -9n > "$d/changelog.gz"
