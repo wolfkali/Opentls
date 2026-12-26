@@ -360,14 +360,12 @@ struct Lanes {
     inp: [[u8; 64]; MAXL],
     /// Output of each lane (`n` bytes used).
     out: [[u8; 32]; MAXL],
-    /// SHA-256 message words (`w[j][l]`).
-    w: [[u32; 16]; 16],
-    /// SHA-256 states (`st[i][l]`).
-    st: [[u32; 16]; 8],
+    /// SHA-256 block of each lane.
+    blocks: [[u8; 64]; MAXL],
+    /// SHA-256 state of each lane after its block.
+    res: [[u32; 8]; MAXL],
     /// Keccak states (`ks[j][l]`).
     ks: [[u64; 8]; 25],
-    /// SHA-256 block being built.
-    blk: [u8; 64],
     /// SHAKE block being built.
     kblk: [u8; 136],
 }
@@ -380,10 +378,9 @@ impl Lanes {
             adrs: [Adrs::default(); MAXL],
             inp: [[0; 64]; MAXL],
             out: [[0; 32]; MAXL],
-            w: [[0; 16]; 16],
-            st: [[0; 16]; 8],
+            blocks: [[0; 64]; MAXL],
+            res: [[0; 8]; MAXL],
             ks: [[0; 8]; 25],
-            blk: [0; 64],
             kblk: [0; 136],
         }
     }
@@ -394,10 +391,9 @@ impl Drop for Lanes {
         if self.secret {
             crate::sys::zeroize(self.inp.as_flattened_mut());
             crate::sys::zeroize(self.out.as_flattened_mut());
-            crate::sys::zeroize(self.w.as_flattened_mut());
-            crate::sys::zeroize(self.st.as_flattened_mut());
+            crate::sys::zeroize(self.blocks.as_flattened_mut());
+            crate::sys::zeroize(self.res.as_flattened_mut());
             crate::sys::zeroize(self.ks.as_flattened_mut());
-            crate::sys::zeroize(&mut self.blk);
             crate::sys::zeroize(&mut self.kblk);
         }
     }
@@ -610,39 +606,54 @@ impl Ctx<'_> {
     /// [`Ctx::run`] with SHA-256, sixteen lanes: one block per lane
     /// (`22 + ilen ≤ 55` bytes), compressed from the precomputed state.
     fn run_sha256(&self, imp: arch::Sha256Mb, lz: &mut Lanes, ilen: usize) {
+        let two = ilen > self.p.n;
+        match self.p.n {
+            16 => self.run_sha256_n::<16>(imp, lz, two),
+            24 => self.run_sha256_n::<24>(imp, lz, two),
+            _ => self.run_sha256_n::<32>(imp, lz, two),
+        }
+    }
+
+    /// [`Ctx::run_sha256`] for `n = N` (fixed-size copies), input of `N`
+    /// bytes, or `2N` if `two`.
+    fn run_sha256_n<const N: usize>(&self, imp: arch::Sha256Mb, lz: &mut Lanes, two: bool) {
+        let ilen = if two { 2 * N } else { N };
+        let len_bits = (((64 + 22 + ilen) as u64) * 8).to_be_bytes();
         let Lanes {
             adrs,
             inp,
             out,
-            w,
-            st,
-            blk,
+            blocks,
+            res,
             ..
         } = lz;
-        for (l, (a, i)) in adrs.iter().zip(inp.iter()).enumerate() {
-            blk.fill(0);
-            let end = fill(blk, 0, &[&a.compressed()]);
-            fill(blk, end, &[i.get(..ilen).unwrap_or(&[])]);
-            pad256(blk, 22 + ilen);
-            for (row, c) in w.iter_mut().zip(blk.as_chunks::<4>().0) {
-                if let Some(x) = row.get_mut(l) {
-                    *x = u32::from_be_bytes(*c);
+        // Blocks built in `lz` (wiped on `Drop` when secret), not on the
+        // stack.
+        for ((a, i), b) in adrs.iter().zip(inp.iter()).zip(blocks.iter_mut()) {
+            let a = &a.0;
+            b[0] = a[3];
+            b[1..9].copy_from_slice(&a[8..16]);
+            b[9] = a[19];
+            b[10..22].copy_from_slice(&a[20..32]);
+            if two {
+                if let (Some(d), Some(x)) = (b.get_mut(22..22 + 2 * N), i.get(..2 * N)) {
+                    d.copy_from_slice(x);
                 }
+            } else if let (Some(d), Some(x)) = (b.get_mut(22..22 + N), i.get(..N)) {
+                d.copy_from_slice(x);
             }
+            if let Some(t) = b.get_mut(22 + ilen..56) {
+                t.fill(0);
+            }
+            if let Some(x) = b.get_mut(22 + ilen) {
+                *x = 0x80;
+            }
+            b[56..].copy_from_slice(&len_bits);
         }
-        for (row, &v) in st.iter_mut().zip(&self.st256) {
-            *row = [v; 16];
-        }
-        arch::sha256_x16(imp, st, w);
-        let n = self.p.n;
-        for (l, o) in out.iter_mut().enumerate() {
-            for (ob, row) in o
-                .get_mut(..n)
-                .unwrap_or(&mut [])
-                .chunks_mut(4)
-                .zip(st.iter())
-            {
-                ob.copy_clamped(&row.get(l).copied().unwrap_or(0).to_be_bytes());
+        arch::sha256_x16_blocks(imp, &self.st256, blocks, res);
+        for (o, r) in out.iter_mut().zip(res.iter()) {
+            for (ob, x) in o.as_chunks_mut::<4>().0.iter_mut().zip(r).take(N / 4) {
+                *ob = x.to_be_bytes();
             }
         }
     }
@@ -650,27 +661,50 @@ impl Ctx<'_> {
     /// [`Ctx::run`] with SHAKE256, eight lanes: `PK.seed ‖ ADRS ‖ input`
     /// fits in one 136-byte block (`n + 32 + ilen ≤ 128`).
     fn run_keccak(&self, lz: &mut Lanes, ilen: usize) {
-        let n = self.p.n;
+        let two = ilen > self.p.n;
+        match self.p.n {
+            16 => self.run_keccak_n::<16>(lz, two),
+            24 => self.run_keccak_n::<24>(lz, two),
+            _ => self.run_keccak_n::<32>(lz, two),
+        }
+    }
+
+    /// [`Ctx::run_keccak`] for `n = N` (fixed-size copies).
+    fn run_keccak_n<const N: usize>(&self, lz: &mut Lanes, two: bool) {
+        let ilen = if two { 2 * N } else { N };
         let Lanes {
             adrs,
             inp,
             out,
             ks,
-            kblk,
+            kblk: b,
             ..
         } = lz;
         for row in ks.iter_mut() {
             *row = [0; 8];
         }
+        let mut seed = [0u8; N];
+        seed.copy_clamped(self.pk_seed);
         for (l, (a, i)) in adrs.iter().zip(inp.iter()).enumerate().take(8) {
-            kblk.fill(0);
-            let end = fill(kblk, 0, &[self.pk_seed, &a.0]);
-            fill(kblk, end, &[i.get(..ilen).unwrap_or(&[])]);
-            if let Some(b) = kblk.get_mut(n + 32 + ilen) {
-                *b ^= 0x1f;
+            *b = [0u8; 136];
+            if let Some(d) = b.get_mut(..N) {
+                d.copy_from_slice(&seed);
             }
-            kblk[135] ^= 0x80;
-            for (row, c) in ks.iter_mut().zip(kblk.as_chunks::<8>().0) {
+            if let Some(d) = b.get_mut(N..N + 32) {
+                d.copy_from_slice(&a.0);
+            }
+            if two {
+                if let (Some(d), Some(x)) = (b.get_mut(N + 32..N + 32 + 2 * N), i.get(..2 * N)) {
+                    d.copy_from_slice(x);
+                }
+            } else if let (Some(d), Some(x)) = (b.get_mut(N + 32..2 * N + 32), i.get(..N)) {
+                d.copy_from_slice(x);
+            }
+            if let Some(x) = b.get_mut(N + 32 + ilen) {
+                *x ^= 0x1f;
+            }
+            b[135] ^= 0x80;
+            for (row, c) in ks.iter_mut().zip(b.as_chunks::<8>().0) {
                 if let Some(x) = row.get_mut(l) {
                     *x = u64::from_le_bytes(*c);
                 }
@@ -679,12 +713,13 @@ impl Ctx<'_> {
         arch::keccak_f1600_x8(ks);
         for (l, o) in out.iter_mut().enumerate().take(8) {
             for (ob, row) in o
-                .get_mut(..n)
-                .unwrap_or(&mut [])
-                .chunks_mut(8)
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
                 .zip(ks.iter())
+                .take(N / 8)
             {
-                ob.copy_clamped(&row.get(l).copied().unwrap_or(0).to_le_bytes());
+                *ob = row.get(l).copied().unwrap_or(0).to_le_bytes();
             }
         }
     }
@@ -804,14 +839,18 @@ impl Ctx<'_> {
                                 .unwrap_or(&mut [])
                                 .copy_clamped(vals.get(ci * n..(ci + 1) * n).unwrap_or(&[]));
                         }
+                        // Chain address set once; only the hash index
+                        // changes from step to step.
+                        if let Some(a) = lz.adrs.get_mut(l) {
+                            *a = bases.get(ci / len.max(1)).copied().unwrap_or_default();
+                            a.set_chain((ci % len.max(1)) as u32);
+                        }
                     }
                     next += 1;
                 }
                 if s.0 != IDLE {
                     act |= 1 << l;
                     if let Some(a) = lz.adrs.get_mut(l) {
-                        *a = bases.get(s.0 / len.max(1)).copied().unwrap_or_default();
-                        a.set_chain((s.0 % len.max(1)) as u32);
                         a.set_hash(s.1);
                     }
                 }
@@ -828,9 +867,7 @@ impl Ctx<'_> {
                 if s.0 == IDLE {
                     continue;
                 }
-                i.get_mut(..n)
-                    .unwrap_or(&mut [])
-                    .copy_clamped(o.get(..n).unwrap_or(&[]));
+                i[..32].copy_from_slice(o);
                 s.1 += 1;
                 if s.1 == s.2 {
                     crate::util::copy_at(vals, s.0 * n, i.get(..n).unwrap_or(&[]));

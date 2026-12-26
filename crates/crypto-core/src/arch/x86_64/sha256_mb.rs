@@ -15,12 +15,19 @@
 //! Additions, logic operations and constant shifts only: constant time.
 //! Same result, lane by lane, as the portable compression.
 //!
+//! The byte-block entry point ([`compress_x16_blocks`]) decodes and
+//! interleaves the 16 blocks in registers (`VPSHUFB`, 16 × 16 transposition)
+//! and transposes the states back: no scalar scatter of words (whose
+//! store-to-load forwarding stalls cost more than the compression).
+//!
 //! Validation: `arch::tests::sha256_multibuffer_matches_portable`;
 //! `pqc::slhdsa::tests::multibuffer_matches_scalar`.
 
 use core::arch::x86_64::{
     __m256i, __m512i, _mm256_add_epi32, _mm256_loadu_si256, _mm256_storeu_si256, _mm512_add_epi32,
-    _mm512_loadu_si512, _mm512_storeu_si512,
+    _mm512_castsi512_si256, _mm512_loadu_si512, _mm512_set_epi8, _mm512_set1_epi32,
+    _mm512_setzero_si512, _mm512_shuffle_epi8, _mm512_shuffle_i32x4, _mm512_storeu_si512,
+    _mm512_unpackhi_epi32, _mm512_unpackhi_epi64, _mm512_unpacklo_epi32, _mm512_unpacklo_epi64,
 };
 
 use crate::digest::sha2::sha256::K;
@@ -248,5 +255,206 @@ pub(crate) fn compress_x8(state: &mut [[u32; 8]; 8], w: &[[u32; 8]; 16]) {
         // SAFETY: `x` points to 32 writable bytes, exclusive access;
         // `storeu` needs no alignment.
         unsafe { _mm256_storeu_si256(x.as_mut_ptr().cast(), sum) }
+    }
+}
+
+/// Transposes the 16 × 16 matrix of 32-bit words held in `r` (row `i` =
+/// register `i`): unpacking of 32-bit then 64-bit pairs (4 × 4 blocks inside
+/// each 128-bit chunk), then two passes of 128-bit chunk shuffles.
+#[inline]
+#[target_feature(enable = "avx512f")]
+fn transpose16(r: &[__m512i; 16]) -> [__m512i; 16] {
+    let [
+        r0,
+        r1,
+        r2,
+        r3,
+        r4,
+        r5,
+        r6,
+        r7,
+        r8,
+        r9,
+        r10,
+        r11,
+        r12,
+        r13,
+        r14,
+        r15,
+    ] = *r;
+    let t = [
+        _mm512_unpacklo_epi32(r0, r1),
+        _mm512_unpackhi_epi32(r0, r1),
+        _mm512_unpacklo_epi32(r2, r3),
+        _mm512_unpackhi_epi32(r2, r3),
+        _mm512_unpacklo_epi32(r4, r5),
+        _mm512_unpackhi_epi32(r4, r5),
+        _mm512_unpacklo_epi32(r6, r7),
+        _mm512_unpackhi_epi32(r6, r7),
+        _mm512_unpacklo_epi32(r8, r9),
+        _mm512_unpackhi_epi32(r8, r9),
+        _mm512_unpacklo_epi32(r10, r11),
+        _mm512_unpackhi_epi32(r10, r11),
+        _mm512_unpacklo_epi32(r12, r13),
+        _mm512_unpackhi_epi32(r12, r13),
+        _mm512_unpacklo_epi32(r14, r15),
+        _mm512_unpackhi_epi32(r14, r15),
+    ];
+    // u[4g + c], 128-bit chunk k = column 4k + c of rows 4g … 4g + 3.
+    let [
+        t0,
+        t1,
+        t2,
+        t3,
+        t4,
+        t5,
+        t6,
+        t7,
+        t8,
+        t9,
+        t10,
+        t11,
+        t12,
+        t13,
+        t14,
+        t15,
+    ] = t;
+    let u = [
+        _mm512_unpacklo_epi64(t0, t2),
+        _mm512_unpackhi_epi64(t0, t2),
+        _mm512_unpacklo_epi64(t1, t3),
+        _mm512_unpackhi_epi64(t1, t3),
+        _mm512_unpacklo_epi64(t4, t6),
+        _mm512_unpackhi_epi64(t4, t6),
+        _mm512_unpacklo_epi64(t5, t7),
+        _mm512_unpackhi_epi64(t5, t7),
+        _mm512_unpacklo_epi64(t8, t10),
+        _mm512_unpackhi_epi64(t8, t10),
+        _mm512_unpacklo_epi64(t9, t11),
+        _mm512_unpackhi_epi64(t9, t11),
+        _mm512_unpacklo_epi64(t12, t14),
+        _mm512_unpackhi_epi64(t12, t14),
+        _mm512_unpacklo_epi64(t13, t15),
+        _mm512_unpackhi_epi64(t13, t15),
+    ];
+    let [
+        u0,
+        u1,
+        u2,
+        u3,
+        u4,
+        u5,
+        u6,
+        u7,
+        u8,
+        u9,
+        u10,
+        u11,
+        u12,
+        u13,
+        u14,
+        u15,
+    ] = u;
+    // Chunks 0 and 2 (`0x88`) or 1 and 3 (`0xDD`) of each operand.
+    let x = [
+        _mm512_shuffle_i32x4::<0x88>(u0, u4),
+        _mm512_shuffle_i32x4::<0x88>(u1, u5),
+        _mm512_shuffle_i32x4::<0x88>(u2, u6),
+        _mm512_shuffle_i32x4::<0x88>(u3, u7),
+    ];
+    let y = [
+        _mm512_shuffle_i32x4::<0xDD>(u0, u4),
+        _mm512_shuffle_i32x4::<0xDD>(u1, u5),
+        _mm512_shuffle_i32x4::<0xDD>(u2, u6),
+        _mm512_shuffle_i32x4::<0xDD>(u3, u7),
+    ];
+    let xp = [
+        _mm512_shuffle_i32x4::<0x88>(u8, u12),
+        _mm512_shuffle_i32x4::<0x88>(u9, u13),
+        _mm512_shuffle_i32x4::<0x88>(u10, u14),
+        _mm512_shuffle_i32x4::<0x88>(u11, u15),
+    ];
+    let yp = [
+        _mm512_shuffle_i32x4::<0xDD>(u8, u12),
+        _mm512_shuffle_i32x4::<0xDD>(u9, u13),
+        _mm512_shuffle_i32x4::<0xDD>(u10, u14),
+        _mm512_shuffle_i32x4::<0xDD>(u11, u15),
+    ];
+    let [x0, x1, x2, x3] = x;
+    let [y0, y1, y2, y3] = y;
+    let [xp0, xp1, xp2, xp3] = xp;
+    let [yp0, yp1, yp2, yp3] = yp;
+    [
+        _mm512_shuffle_i32x4::<0x88>(x0, xp0),
+        _mm512_shuffle_i32x4::<0x88>(x1, xp1),
+        _mm512_shuffle_i32x4::<0x88>(x2, xp2),
+        _mm512_shuffle_i32x4::<0x88>(x3, xp3),
+        _mm512_shuffle_i32x4::<0x88>(y0, yp0),
+        _mm512_shuffle_i32x4::<0x88>(y1, yp1),
+        _mm512_shuffle_i32x4::<0x88>(y2, yp2),
+        _mm512_shuffle_i32x4::<0x88>(y3, yp3),
+        _mm512_shuffle_i32x4::<0xDD>(x0, xp0),
+        _mm512_shuffle_i32x4::<0xDD>(x1, xp1),
+        _mm512_shuffle_i32x4::<0xDD>(x2, xp2),
+        _mm512_shuffle_i32x4::<0xDD>(x3, xp3),
+        _mm512_shuffle_i32x4::<0xDD>(y0, yp0),
+        _mm512_shuffle_i32x4::<0xDD>(y1, yp1),
+        _mm512_shuffle_i32x4::<0xDD>(y2, yp2),
+        _mm512_shuffle_i32x4::<0xDD>(y3, yp3),
+    ]
+}
+
+/// One block for each of 16 messages starting from the same state `init`,
+/// blocks given as bytes (`blocks[l]` = block of lane `l`): big-endian
+/// decoding (`VPSHUFB`) and word interleaving (16 × 16 transposition) in
+/// registers, then the 64 rounds; `out[l]` = new state of lane `l`.
+#[target_feature(enable = "avx512f,avx512bw")]
+pub(crate) fn compress_x16_blocks(
+    init: &[u32; 8],
+    blocks: &[[u8; 64]; 16],
+    out: &mut [[u32; 8]; 16],
+) {
+    // Reverses the bytes of each 32-bit word.
+    let bswap = _mm512_set_epi8(
+        60, 61, 62, 63, 56, 57, 58, 59, 52, 53, 54, 55, 48, 49, 50, 51, 44, 45, 46, 47, 40, 41, 42,
+        43, 36, 37, 38, 39, 32, 33, 34, 35, 28, 29, 30, 31, 24, 25, 26, 27, 20, 21, 22, 23, 16, 17,
+        18, 19, 12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3,
+    );
+    let rows: [__m512i; 16] = blocks.each_ref().map(|b| {
+        // SAFETY: `b` points to 64 readable bytes; `loadu` needs no
+        // alignment.
+        let v = unsafe { _mm512_loadu_si512(b.as_ptr().cast()) };
+        _mm512_shuffle_epi8(v, bswap)
+    });
+    let mut m = transpose16(&rows);
+    let iv: [__m512i; 8] = init.map(|x| _mm512_set1_epi32(x as i32));
+    let mut v = iv;
+    rounds!(z, m, v);
+    let z0 = _mm512_setzero_si512();
+    let [a, b, c, d, e, f, g, h] = v;
+    let [ia, ib, ic, id, ie, if_, ig, ih] = iv;
+    let fin = [
+        _mm512_add_epi32(a, ia),
+        _mm512_add_epi32(b, ib),
+        _mm512_add_epi32(c, ic),
+        _mm512_add_epi32(d, id),
+        _mm512_add_epi32(e, ie),
+        _mm512_add_epi32(f, if_),
+        _mm512_add_epi32(g, ig),
+        _mm512_add_epi32(h, ih),
+        z0,
+        z0,
+        z0,
+        z0,
+        z0,
+        z0,
+        z0,
+        z0,
+    ];
+    for (o, r) in out.iter_mut().zip(transpose16(&fin)) {
+        let lo = _mm512_castsi512_si256(r);
+        // SAFETY: `o` points to 32 writable bytes, exclusive access;
+        // `storeu` needs no alignment.
+        unsafe { _mm256_storeu_si256(o.as_mut_ptr().cast(), lo) }
     }
 }

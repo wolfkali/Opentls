@@ -149,6 +149,42 @@ pub(crate) fn sha256_x16(imp: Sha256Mb, state: &mut [[u32; 16]; 8], w: &[[u32; 1
     }
 }
 
+/// One SHA-256 block for each of 16 independent messages, all starting from
+/// the state `init`, blocks given as bytes; `out[l]` = new state of lane `l`.
+/// AVX-512F/BW: decoding and interleaving in registers; otherwise through
+/// [`sha256_x16`]. Same result, lane by lane, whatever the backend.
+#[allow(unsafe_code)]
+pub(crate) fn sha256_x16_blocks(
+    imp: Sha256Mb,
+    init: &[u32; 8],
+    blocks: &[[u8; 64]; 16],
+    out: &mut [[u32; 8]; 16],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if imp == Sha256Mb::Avx512 && x86_64::has_avx512bw() {
+        // SAFETY: AVX-512F and AVX-512BW detected just above.
+        unsafe { x86_64::sha256_mb::compress_x16_blocks(init, blocks, out) };
+        return;
+    }
+    let mut st: [[u32; 16]; 8] = init.map(|v| [v; 16]);
+    let mut w = [[0u32; 16]; 16];
+    for (l, b) in blocks.iter().enumerate() {
+        for (row, c) in w.iter_mut().zip(b.as_chunks::<4>().0) {
+            if let Some(x) = row.get_mut(l) {
+                *x = u32::from_be_bytes(*c);
+            }
+        }
+    }
+    sha256_x16(imp, &mut st, &w);
+    for (l, o) in out.iter_mut().enumerate() {
+        for (x, row) in o.iter_mut().zip(&st) {
+            *x = row.get(l).copied().unwrap_or(0);
+        }
+    }
+    crate::sys::zeroize(w.as_flattened_mut());
+    crate::sys::zeroize(st.as_flattened_mut());
+}
+
 /// Portable twin of [`sha256_x16`]: sixteen calls of the portable
 /// compression.
 pub(crate) fn sha256_x16_portable(state: &mut [[u32; 16]; 8], w: &[[u32; 16]; 16]) {
@@ -1317,6 +1353,25 @@ mod tests {
                 let mut st = st0;
                 super::sha256_x16(imp, &mut st, &w);
                 assert_eq!(st, reference, "{imp:?}");
+            }
+            // Byte-block interface, common initial state.
+            let init: [u32; 8] = core::array::from_fn(|i| st0[i][0]);
+            let blocks: [[u8; 64]; 16] = core::array::from_fn(|l| {
+                let mut b = [0u8; 64];
+                for j in 0..16 {
+                    b[4 * j..4 * j + 4].copy_from_slice(&w[j][l].to_be_bytes());
+                }
+                b
+            });
+            let expect: [[u32; 8]; 16] = core::array::from_fn(|l| {
+                let mut st = init;
+                sha256::compress(&mut st, &[blocks[l]]);
+                st
+            });
+            for &imp in &imps {
+                let mut out = [[0u32; 8]; 16];
+                super::sha256_x16_blocks(imp, &init, &blocks, &mut out);
+                assert_eq!(out, expect, "blocks {imp:?}");
             }
         }
     }

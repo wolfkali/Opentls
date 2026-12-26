@@ -180,6 +180,11 @@ pub(crate) fn keccak_f1600_bmi(a: &mut [u64; 25]) {
     unsafe { inner(a) }
 }
 
+/// Does the CPU support AVX-512F and AVX-512BW?
+pub(crate) fn has_avx512bw() -> bool {
+    has_avx512f() && std::is_x86_feature_detected!("avx512bw")
+}
+
 /// Does the CPU support AVX-512F and AVX-512VL?
 pub(crate) fn has_avx512vl() -> bool {
     has_avx512f() && std::is_x86_feature_detected!("avx512vl")
