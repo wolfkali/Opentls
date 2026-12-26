@@ -572,7 +572,7 @@ impl ClientConnection {
             config
                 .initial_shares
                 .iter()
-                .map(|g| KeyShare::generate(*g))
+                .map(|g| KeyShare::generate_with(*g, config.parallelism))
                 .collect::<Result<Vec<_>, _>>()?
         } else {
             Vec::new()
@@ -1521,7 +1521,7 @@ impl ClientConnection {
                 if w.shares.iter().any(|s| s.group() == group) {
                     return Err(Error::illegal("requested group already supplied"));
                 }
-                vec![KeyShare::generate(group)?]
+                vec![KeyShare::generate_with(group, self.config.parallelism)?]
             }
             None if cookie.is_some() => core::mem::take(&mut w.shares),
             None => return Err(Error::illegal("HelloRetryRequest with no effect")),

@@ -32,6 +32,21 @@
 //!   (specification v5.1, FIPS 207 unpublished). Never in
 //!   [`NamedGroup::DEFAULT`], never in TLS 1.2: used only when configured.
 //!
+//! **Parallelism** ([`Parallelism`], `ClientConfig::with_parallelism` /
+//! `ServerConfig::with_parallelism`): the components of a hybrid group are
+//! independent, so key generation (client), encapsulation (server) and
+//! decapsulation plus agreement (client) can run their halves on two
+//! threads ([`crypto_core::parallel::join`]); the result is the same
+//! (same shares layout, same secret, same first error). With
+//! [`Parallelism::Auto`] (default) a group is split only when the cheaper
+//! half is estimated above the thread cost
+//! ([`crypto_core::parallel::AUTO_THRESHOLD_US`]): in practice the HQC groups
+//! with an X448 component (`HQCKEM256X448`, `HQCKEM256MLKEM1024X448`), the
+//! HQC half on the calling thread and the rest on a helper. The ML-KEM
+//! hybrids stay sequential: their ML-KEM half (15–40 µs) costs less than
+//! a helper thread, measured in `docs/performance-x86_64.md` ("Parallelism
+//! inside one handshake"). [`Parallelism::Parallel`] forces the split.
+//!
 //! Finite-field groups (`ffdhe*`) and all other values are
 //! unknown (CLAUDE.md §0.2, decisions.md §1.12).
 //!
@@ -48,6 +63,20 @@ use crypto_core::pqc::hqc::{HqcDecapsKey, HqcEncapsKey, HqcParams};
 use crypto_core::pqc::hybrid::{HybridDecapsKey, HybridEncapsKey, HybridKemParams};
 use crypto_core::pqc::mlkem::{MlKemDecapsKey, MlKemEncapsKey, MlKemParams};
 use crypto_core::secret::SecretBytes;
+
+pub use crypto_core::parallel::Parallelism;
+
+/// Step of a key exchange, for the cost estimates of
+/// [`Parallelism::Auto`].
+#[derive(Clone, Copy)]
+enum Step {
+    /// Client key generation.
+    Generate,
+    /// Server encapsulation (or ephemeral agreement).
+    Respond,
+    /// Client decapsulation (or agreement).
+    Complete,
+}
 
 /// Accepted named group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -145,6 +174,24 @@ impl Component {
             Self::MlKem(p) => p.ct_len(),
             Self::X25519 => 32,
             Self::X448 => 56,
+        }
+    }
+
+    /// Estimated cost of `step` in microseconds (x86-64 reference machine,
+    /// `docs/performance-x86_64.md`); orders of magnitude only.
+    const fn cost_us(self, step: Step) -> u32 {
+        let (g, r, c) = match self {
+            Self::Hqc(HqcParams::Hqc1) => (600, 1300, 1900),
+            Self::Hqc(HqcParams::Hqc3) => (1700, 3700, 5300),
+            Self::Hqc(_) => (3400, 7500, 10700),
+            Self::MlKem(_) => (40, 25, 35),
+            Self::X25519 => (17, 60, 40),
+            Self::X448 => (190, 400, 210),
+        };
+        match step {
+            Step::Generate => g,
+            Step::Respond => r,
+            Step::Complete => c,
         }
     }
 
@@ -280,6 +327,34 @@ impl NamedGroup {
             Self::MlKem1024X448 => Some(HybridKemParams::X448MlKem1024),
             _ => None,
         }
+    }
+
+    /// Should `step` of this group run its halves in parallel under `par`?
+    fn split(self, step: Step, par: Parallelism) -> bool {
+        let costs: [u32; 2] = if let Some(parts) = self.hqc() {
+            if parts.len() < 2 {
+                return false;
+            }
+            let mut it = parts.iter().map(|c| c.cost_us(step));
+            let first = it.next().unwrap_or(0);
+            [first, it.sum()]
+        } else if let Some(h) = self.hybrid() {
+            let mlkem = Component::MlKem(MlKemParams::MlKem768).cost_us(step);
+            let classical = match (h, step) {
+                (HybridKemParams::X25519MlKem768, s) => Component::X25519.cost_us(s),
+                (HybridKemParams::X448MlKem1024, s) => Component::X448.cost_us(s),
+                (HybridKemParams::SecP256r1MlKem768, Step::Generate) => 30,
+                (HybridKemParams::SecP256r1MlKem768, Step::Respond) => 80,
+                (HybridKemParams::SecP256r1MlKem768, Step::Complete) => 50,
+                (_, Step::Generate) => 110,
+                (_, Step::Respond) => 340,
+                (_, Step::Complete) => 240,
+            };
+            [classical, mlkem]
+        } else {
+            return false;
+        };
+        par.decide(&costs)
     }
 
     /// NIST curve, if any.
@@ -439,6 +514,78 @@ fn put(out: &mut [u8], v: &[u8]) {
     }
 }
 
+/// Generates the secrets of `parts`, in order.
+fn generate_parts(parts: &[Component]) -> Result<Vec<ComponentSecret>, Error> {
+    parts
+        .iter()
+        .map(|&c| ComponentSecret::generate(c))
+        .collect()
+}
+
+/// Client side of the components `parts` with their secrets and the
+/// server's parts `peers`: the concatenated secrets, in order (first error
+/// in component order).
+fn complete_parts(
+    secrets: &[ComponentSecret],
+    parts: &[Component],
+    peers: &[&[u8]],
+) -> Result<SecretBytes, Error> {
+    let mut ss = SecretBytes::zeroed(secret_len(parts));
+    let mut at = 0;
+    for ((s, c), p) in secrets.iter().zip(parts).zip(peers) {
+        let end = at + c.secret_len();
+        let slot = ss
+            .expose_secret_mut()
+            .get_mut(at..end)
+            .ok_or_else(bad_share)?;
+        s.complete(p, slot)?;
+        at = end;
+    }
+    Ok(ss)
+}
+
+/// Server side of the components `parts` with the client's parts
+/// `clients`: the concatenated server parts and secrets, in order (first
+/// error in component order).
+fn respond_parts(parts: &[Component], clients: &[&[u8]]) -> Result<(Vec<u8>, SecretBytes), Error> {
+    let mut share = Vec::with_capacity(parts.iter().map(|c| c.server_len()).sum());
+    let mut ss = SecretBytes::zeroed(secret_len(parts));
+    let mut at = 0;
+    for (&c, p) in parts.iter().zip(clients) {
+        let end = at + c.secret_len();
+        let slot = ss
+            .expose_secret_mut()
+            .get_mut(at..end)
+            .ok_or_else(bad_share)?;
+        respond_component(c, p, &mut share, slot)?;
+        at = end;
+    }
+    Ok((share, ss))
+}
+
+/// Concatenates two (share, secret) halves, the first one first.
+fn join_halves(
+    a: Result<(Vec<u8>, SecretBytes), Error>,
+    b: Result<(Vec<u8>, SecretBytes), Error>,
+) -> Result<(Vec<u8>, SecretBytes), Error> {
+    let (mut share, ka) = a?;
+    let (sb, kb) = b?;
+    share.extend_from_slice(&sb);
+    Ok((share, concat_secrets(&ka, &kb)))
+}
+
+/// `a ‖ b` in a wiped container.
+fn concat_secrets(a: &SecretBytes, b: &SecretBytes) -> SecretBytes {
+    let (a, b) = (a.expose_secret(), b.expose_secret());
+    let mut ss = SecretBytes::zeroed(a.len() + b.len());
+    let out = ss.expose_secret_mut();
+    put(out, a);
+    if let Some(tail) = out.get_mut(a.len()..) {
+        put(tail, b);
+    }
+    ss
+}
+
 /// Total shared secret size of an HQC group.
 fn secret_len(parts: &[Component]) -> usize {
     parts.iter().map(|c| c.secret_len()).sum()
@@ -452,6 +599,8 @@ pub struct KeyShare {
     secret: Ephemeral,
     /// Public value (`key_exchange`).
     public: Vec<u8>,
+    /// Parallelism of the completion (that of the generation).
+    par: Parallelism,
 }
 
 impl core::fmt::Debug for KeyShare {
@@ -467,14 +616,29 @@ impl KeyShare {
     ///
     /// Random generator error.
     pub fn generate(group: NamedGroup) -> Result<Self, Error> {
+        Self::generate_with(group, Parallelism::Auto)
+    }
+
+    /// [`generate`](Self::generate) with the parallelism policy `par` (also
+    /// used by [`complete`](Self::complete); module documentation).
+    ///
+    /// # Errors
+    ///
+    /// Random generator error.
+    pub fn generate_with(group: NamedGroup, par: Parallelism) -> Result<Self, Error> {
+        let split = group.split(Step::Generate, par);
         let secret = if let Some(parts) = group.hqc() {
-            let secrets = parts
-                .iter()
-                .map(|&c| ComponentSecret::generate(c))
-                .collect::<Result<Vec<_>, _>>()?;
+            let (head, tail) = parts.split_at(1.min(parts.len()));
+            let (a, b) = crypto_core::parallel::join(
+                split,
+                || generate_parts(head),
+                || generate_parts(tail),
+            );
+            let mut secrets = a?;
+            secrets.extend(b?);
             Ephemeral::Hqc(secrets)
         } else if let Some(h) = group.hybrid() {
-            Ephemeral::Hybrid(Box::new(HybridDecapsKey::generate(h)?))
+            Ephemeral::Hybrid(Box::new(HybridDecapsKey::generate_with(h, split)?))
         } else if let Some(p) = group.mlkem() {
             Ephemeral::MlKem(Box::new(MlKemDecapsKey::generate(p)?))
         } else if let Some(c) = group.ec_curve() {
@@ -484,7 +648,7 @@ impl KeyShare {
         } else {
             Ephemeral::X25519(X25519PrivateKey::generate()?)
         };
-        Self::from_ephemeral(group, secret)
+        Self::from_ephemeral(group, secret, par)
     }
 
     /// X25519 share with an imposed scalar (replay of test traces).
@@ -496,11 +660,16 @@ impl KeyShare {
             group: NamedGroup::X25519,
             secret: Ephemeral::X25519(k),
             public,
+            par: Parallelism::Sequential,
         }
     }
 
     /// Computes the public value.
-    fn from_ephemeral(group: NamedGroup, secret: Ephemeral) -> Result<Self, Error> {
+    fn from_ephemeral(
+        group: NamedGroup,
+        secret: Ephemeral,
+        par: Parallelism,
+    ) -> Result<Self, Error> {
         let public = match &secret {
             Ephemeral::X25519(k) => k.public_key().to_vec(),
             Ephemeral::X448(k) => k.public_key().to_vec(),
@@ -519,6 +688,7 @@ impl KeyShare {
             group,
             secret,
             public,
+            par,
         })
     }
 
@@ -542,6 +712,11 @@ impl KeyShare {
     /// `illegal_parameter` for an invalid share (size, point off the
     /// curve, zero secret, malformed ciphertext).
     pub fn complete(self, peer: &[u8]) -> Result<SecretBytes, Error> {
+        self.complete_with(peer, self.par)
+    }
+
+    /// Completion under the parallelism policy `par`.
+    fn complete_with(&self, peer: &[u8], par: Parallelism) -> Result<SecretBytes, Error> {
         match &self.secret {
             Ephemeral::X25519(k) => {
                 let p = <&[u8; 32]>::try_from(peer).map_err(|_| bad_share())?;
@@ -557,7 +732,10 @@ impl KeyShare {
                 let q = ec_point(k.public_key().curve(), peer)?;
                 k.ecdh(&q).map_err(|_| bad_share())
             }
-            Ephemeral::Hybrid(k) => k.decapsulate(peer).map_err(|_| bad_share()),
+            Ephemeral::Hybrid(k) => {
+                let split = self.group.split(Step::Complete, par);
+                k.decapsulate_with(peer, split).map_err(|_| bad_share())
+            }
             Ephemeral::MlKem(k) => {
                 let ss = k.decapsulate(peer).map_err(|_| bad_share())?;
                 Ok(SecretBytes::from_slice(ss.expose_secret()))
@@ -565,18 +743,19 @@ impl KeyShare {
             Ephemeral::Hqc(secrets) => {
                 let parts = self.group.hqc().ok_or_else(bad_share)?;
                 let peers = split_parts(peer, parts, Component::server_len)?;
-                let mut ss = SecretBytes::zeroed(secret_len(parts));
-                let mut at = 0;
-                for ((s, c), p) in secrets.iter().zip(parts).zip(peers) {
-                    let end = at + c.secret_len();
-                    let slot = ss
-                        .expose_secret_mut()
-                        .get_mut(at..end)
-                        .ok_or_else(bad_share)?;
-                    s.complete(p, slot)?;
-                    at = end;
+                if !self.group.split(Step::Complete, par) {
+                    return complete_parts(secrets, parts, &peers);
                 }
-                Ok(ss)
+                let n = 1.min(parts.len());
+                let (sh, st) = secrets.split_at(n.min(secrets.len()));
+                let (ph, pt) = parts.split_at(n);
+                let (rh, rt) = peers.split_at(n.min(peers.len()));
+                let (a, b) = crypto_core::parallel::join(
+                    true,
+                    || complete_parts(sh, ph, rh),
+                    || complete_parts(st, pt, rt),
+                );
+                Ok(concat_secrets(&a?, &b?))
             }
         }
     }
@@ -590,25 +769,35 @@ impl KeyShare {
 /// `illegal_parameter` for an invalid client share; random
 /// generator error.
 pub fn respond(group: NamedGroup, client_share: &[u8]) -> Result<(Vec<u8>, SecretBytes), Error> {
+    respond_with(group, client_share, Parallelism::Auto)
+}
+
+/// [`respond`] with the parallelism policy `par` (module documentation).
+///
+/// # Errors
+///
+/// As [`respond`].
+pub fn respond_with(
+    group: NamedGroup,
+    client_share: &[u8],
+    par: Parallelism,
+) -> Result<(Vec<u8>, SecretBytes), Error> {
+    let split = group.split(Step::Respond, par);
     if let Some(parts) = group.hqc() {
         let clients = split_parts(client_share, parts, Component::client_len)?;
-        let mut share = Vec::with_capacity(parts.iter().map(|c| c.server_len()).sum());
-        let mut ss = SecretBytes::zeroed(secret_len(parts));
-        let mut at = 0;
-        for (&c, p) in parts.iter().zip(clients) {
-            let end = at + c.secret_len();
-            let slot = ss
-                .expose_secret_mut()
-                .get_mut(at..end)
-                .ok_or_else(bad_share)?;
-            respond_component(c, p, &mut share, slot)?;
-            at = end;
+        if !split {
+            return respond_parts(parts, &clients);
         }
-        return Ok((share, ss));
+        let n = 1.min(parts.len());
+        let (ph, pt) = parts.split_at(n);
+        let (ch, ct) = clients.split_at(n.min(clients.len()));
+        let (a, b) =
+            crypto_core::parallel::join(true, || respond_parts(ph, ch), || respond_parts(pt, ct));
+        return join_halves(a, b);
     }
     if let Some(h) = group.hybrid() {
         let ek = HybridEncapsKey::from_bytes(h, client_share).map_err(|_| bad_share())?;
-        return ek.encapsulate().map_err(|_| bad_share());
+        return ek.encapsulate_with(split).map_err(|_| bad_share());
     }
     if let Some(p) = group.mlkem() {
         // FIPS 203 §7.2 size and modulus check: `illegal_parameter`.
@@ -849,5 +1038,80 @@ mod tests {
         share[0] ^= 1;
         let c_ss = client.complete(&share).unwrap();
         assert_ne!(c_ss.expose_secret(), s_ss.expose_secret());
+    }
+
+    #[test]
+    fn parallel_matches_sequential() {
+        // Every group (HQC included), every mix of policies on both sides:
+        // same share sizes, agreeing secrets; a randomly tampered server
+        // share gives the same outcome through both completion policies
+        // (same error, or the same implicit-rejection secret).
+        use Parallelism::{Auto, Parallel, Sequential};
+        let alert = |r: &Result<SecretBytes, Error>| r.as_ref().err().and_then(Error::alert);
+        let all: Vec<NamedGroup> = ALL
+            .iter()
+            .copied()
+            .chain(HQC_GROUPS.iter().map(|g| g.0))
+            .collect();
+        let mut rnd = [0u8; 256];
+        crypto_core::rand::bytes(&mut rnd).unwrap();
+        let mut r = rnd.iter().copied().cycle();
+        for g in all {
+            for (pc, ps) in [
+                (Sequential, Parallel),
+                (Parallel, Sequential),
+                (Parallel, Parallel),
+                (Auto, Auto),
+            ] {
+                let client = KeyShare::generate_with(g, pc).unwrap();
+                let (share, s_ss) = respond_with(g, client.public(), ps).unwrap();
+                let (seq_share, _) = respond_with(g, client.public(), Sequential).unwrap();
+                assert_eq!(share.len(), seq_share.len(), "{g:?}");
+                let mut bad = share.clone();
+                let i = (usize::from(r.next().unwrap()) << 8 | usize::from(r.next().unwrap()))
+                    % bad.len();
+                bad[i] ^= 1 | r.next().unwrap();
+                let a = client.complete_with(&bad, Sequential);
+                let b = client.complete_with(&bad, Parallel);
+                assert_eq!(alert(&a), alert(&b), "{g:?}");
+                if let (Ok(a), Ok(b)) = (&a, &b) {
+                    assert_eq!(a.expose_secret(), b.expose_secret(), "{g:?}");
+                }
+                for p in [Sequential, Parallel] {
+                    let c_ss = client.complete_with(&share, p).unwrap();
+                    assert_eq!(c_ss.expose_secret(), s_ss.expose_secret(), "{g:?} {p:?}");
+                }
+                // Truncated share: same error in both modes.
+                let a = client.complete_with(&share[1..], Sequential);
+                let b = client.complete_with(&share[1..], Parallel);
+                assert_eq!(alert(&a), alert(&b));
+                assert!(a.is_err());
+                let c_ss = client.complete(&share).unwrap();
+                assert_eq!(c_ss.expose_secret(), s_ss.expose_secret(), "{g:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn auto_splits_only_heavy_groups() {
+        if !crypto_core::parallel::available() {
+            return;
+        }
+        let heavy = [
+            NamedGroup::HqcKem256X448,
+            NamedGroup::HqcKem256MlKem1024X448,
+        ];
+        for g in NamedGroup::DEFAULT
+            .iter()
+            .chain(ALL.iter())
+            .chain(HQC_GROUPS.iter().map(|g| &g.0))
+        {
+            for step in [Step::Generate, Step::Respond, Step::Complete] {
+                assert_eq!(g.split(step, Parallelism::Auto), heavy.contains(g), "{g:?}");
+                assert!(!g.split(step, Parallelism::Sequential));
+                let hybrid = g.hybrid().is_some() || g.hqc().is_some_and(|p| p.len() > 1);
+                assert_eq!(g.split(step, Parallelism::Parallel), hybrid, "{g:?}");
+            }
+        }
     }
 }

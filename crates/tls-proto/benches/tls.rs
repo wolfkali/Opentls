@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tls_proto::client::ClientConnection;
 use tls_proto::config::{ClientConfig, ServerConfig};
-use tls_proto::kx::NamedGroup;
+use tls_proto::kx::{NamedGroup, Parallelism};
 use tls_proto::server::ServerConnection;
 use tls_proto::sign::SingleCert;
 use tls_proto::suites::{CipherSuite, ProtocolVersion};
@@ -140,6 +140,37 @@ fn tls_benches(filter: &str) {
                     black_box(handshake(&cc, &sc));
                 },
             );
+        }
+    }
+    // Parallel halves of the hybrid key exchange (`with_parallelism`):
+    // sequential, automatic and forced, on both sides.
+    for (gname, group) in [
+        ("x25519mlkem768", NamedGroup::X25519MlKem768),
+        ("secp384r1mlkem1024", NamedGroup::SecP384r1MlKem1024),
+        ("mlkem1024x448", NamedGroup::MlKem1024X448),
+        ("hqckem192x25519", NamedGroup::HqcKem192X25519),
+        ("hqckem256x448", NamedGroup::HqcKem256X448),
+        ("hqckem256mlkem1024x448", NamedGroup::HqcKem256MlKem1024X448),
+    ] {
+        for (mode, par) in [
+            ("seq", Parallelism::Sequential),
+            ("auto", Parallelism::Auto),
+            ("par", Parallelism::Parallel),
+        ] {
+            let name = format!("tls13/parallel/{gname}/{mode}");
+            if !name.contains(filter) {
+                continue;
+            }
+            let (cc, sc) = configs(&ca, Kind::P256);
+            let cc = Arc::new(
+                cc.with_groups(&[group], &[group])
+                    .unwrap()
+                    .with_parallelism(par),
+            );
+            let sc = Arc::new(sc.with_groups(&[group]).unwrap().with_parallelism(par));
+            bench(filter, &name, 0, || {
+                black_box(handshake(&cc, &sc));
+            });
         }
     }
     // Hardened TLS 1.2 (ECDHE-ECDSA, X25519).

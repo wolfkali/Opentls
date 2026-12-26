@@ -215,6 +215,9 @@ pub struct ClientConfig {
     pub(crate) suites: Vec<CipherSuite>,
     /// Accepted groups, by preference.
     pub(crate) groups: Vec<NamedGroup>,
+    /// Parallelism of the hybrid key exchange halves
+    /// (`with_parallelism`).
+    pub(crate) parallelism: crate::kx::Parallelism,
     /// Groups of the shares in the first `ClientHello`.
     pub(crate) initial_shares: Vec<NamedGroup>,
     /// Accepted signature schemes.
@@ -313,6 +316,7 @@ impl ClientConfig {
             versions: vec![ProtocolVersion::Tls13],
             suites: default_suites(),
             groups: NamedGroup::DEFAULT.to_vec(),
+            parallelism: crate::kx::Parallelism::Auto,
             initial_shares: vec![NamedGroup::X25519MlKem768, NamedGroup::X25519],
             schemes: SignatureScheme::DEFAULT.to_vec(),
             alpn: Vec::new(),
@@ -542,6 +546,20 @@ impl ClientConfig {
         check_coherence(&self.versions, suites, &self.groups)?;
         self.suites = suites.to_vec();
         Ok(self)
+    }
+
+    /// Parallelism of the key exchange inside one handshake: the halves of
+    /// a hybrid group on two threads ([`crate::kx`] module documentation).
+    /// [`Parallelism::Auto`](crate::kx::Parallelism::Auto) by default:
+    /// only where the estimated saving exceeds the thread cost (the HQC
+    /// groups with X448); `Sequential` never starts a thread. Same shares,
+    /// secrets and errors in every mode. Chain verification has its own
+    /// setting, `pki_x509::verify::VerifyParams::parallelism` (see
+    /// `WebPkiVerifier::with_parallelism`).
+    #[must_use]
+    pub fn with_parallelism(mut self, parallelism: crate::kx::Parallelism) -> Self {
+        self.parallelism = parallelism;
+        self
     }
 
     /// Accepted groups; the shares of the first `ClientHello` are taken
@@ -810,6 +828,9 @@ pub struct ServerConfig {
     pub(crate) suites: Vec<CipherSuite>,
     /// Accepted groups, by server preference.
     pub(crate) groups: Vec<NamedGroup>,
+    /// Parallelism of the hybrid key exchange halves
+    /// (`with_parallelism`).
+    pub(crate) parallelism: crate::kx::Parallelism,
     /// Certificate choice.
     pub(crate) resolver: Arc<dyn ResolvesServerCert>,
     /// Accepted ALPN protocols, by preference.
@@ -906,6 +927,7 @@ impl ServerConfig {
             versions: vec![ProtocolVersion::Tls13],
             suites: default_suites(),
             groups: NamedGroup::DEFAULT.to_vec(),
+            parallelism: crate::kx::Parallelism::Auto,
             resolver,
             alpn: Vec::new(),
             client_verifier: None,
@@ -1120,6 +1142,20 @@ impl ServerConfig {
         check_coherence(&self.versions, suites, &self.groups)?;
         self.suites = suites.to_vec();
         Ok(self)
+    }
+
+    /// Parallelism of the key exchange inside one handshake: the halves of
+    /// a hybrid group on two threads ([`crate::kx`] module documentation).
+    /// [`Parallelism::Auto`](crate::kx::Parallelism::Auto) by default:
+    /// only where the estimated saving exceeds the thread cost (the HQC
+    /// groups with X448); `Sequential` never starts a thread. Same shares,
+    /// secrets and errors in every mode. Chain verification has its own
+    /// setting, `pki_x509::verify::VerifyParams::parallelism` (see
+    /// `WebPkiVerifier::with_parallelism`).
+    #[must_use]
+    pub fn with_parallelism(mut self, parallelism: crate::kx::Parallelism) -> Self {
+        self.parallelism = parallelism;
+        self
     }
 
     /// Accepted groups, by preference (repeated groups kept once, at
