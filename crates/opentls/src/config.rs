@@ -256,11 +256,20 @@ pub struct ClientConfigBuilder {
     pub(crate) delegated_credentials: bool,
     /// Offer the experimental composite ML-DSA schemes.
     pub(crate) composite: bool,
+    /// Experimental FN-DSA (provisional identifiers, decisions.md §1.36):
+    /// schemes offered and FN-DSA server chains accepted.
+    pub(crate) experimental_fn_dsa: bool,
     /// Experimental Merkle Tree trust (module `experimental`).
     pub(crate) experimental_mtc: Option<tls_proto::trust_anchors::MtcClientTrust>,
     /// Experimental client trust anchor candidates (module `experimental`).
     pub(crate) experimental_client_trust_anchors:
         Vec<tls_proto::trust_anchors::TrustAnchorCandidate>,
+}
+
+/// `v`, accepting FN-DSA chains when `fn_dsa` (experimental opt-in,
+/// decisions.md §1.36).
+fn fn_dsa_verifier(v: WebPkiVerifier, fn_dsa: bool) -> WebPkiVerifier {
+    if fn_dsa { v.experimental_fn_dsa() } else { v }
 }
 
 /// Raw-key verifier over `keys`, delegating X.509 chains to `x509`.
@@ -467,7 +476,10 @@ impl ClientConfigBuilder {
         let (groups, suites) =
             profile_parameters(self.profile, self.groups.as_deref(), self.versions)?;
         let x509 = match &self.anchors {
-            Some(a) => Some(a.verifier("empty trust anchors")?),
+            Some(a) => Some(fn_dsa_verifier(
+                a.verifier("empty trust anchors")?,
+                self.experimental_fn_dsa,
+            )),
             None if self.raw_keys.is_empty() => {
                 return Err(Error::config("no trust anchors configured"));
             }
@@ -524,7 +536,9 @@ impl ClientConfigBuilder {
         if let Some(p) = &self.ct {
             c = c.with_ct_policy(p.to_core());
         }
-        if let Some(schemes) = crate::delegated::handshake_schemes(self.composite) {
+        if let Some(schemes) =
+            crate::delegated::handshake_schemes(self.composite, self.experimental_fn_dsa)
+        {
             c = c.with_signature_schemes(&schemes).map_err(config_error)?;
         }
         if self.delegated_credentials {
@@ -696,6 +710,7 @@ impl ServerConfig {
             imported_psks: Vec::new(),
             client_delegated_credentials: false,
             composite: false,
+            experimental_fn_dsa: false,
             experimental_trust_anchors: Vec::new(),
             experimental_client_mtc: None,
         }
@@ -750,6 +765,9 @@ pub struct ServerConfigBuilder {
     pub(crate) client_delegated_credentials: bool,
     /// Request the experimental composite ML-DSA schemes from clients.
     pub(crate) composite: bool,
+    /// Experimental FN-DSA (provisional identifiers, decisions.md §1.36):
+    /// schemes requested and FN-DSA client chains accepted.
+    pub(crate) experimental_fn_dsa: bool,
     /// Experimental trust anchor candidates (module `experimental`).
     pub(crate) experimental_trust_anchors: Vec<tls_proto::trust_anchors::TrustAnchorCandidate>,
     /// Experimental Merkle Tree trust for client certificates (module
@@ -920,7 +938,10 @@ impl ServerConfigBuilder {
         if let Some(auth) = &self.client_auth {
             c = match auth.parts() {
                 (ClientTrust::Anchors(anchors), required) => {
-                    let mut verifier = anchors.verifier("empty client authentication anchors")?;
+                    let mut verifier = fn_dsa_verifier(
+                        anchors.verifier("empty client authentication anchors")?,
+                        self.experimental_fn_dsa,
+                    );
                     if !required {
                         verifier = verifier.optional();
                     }
@@ -958,7 +979,9 @@ impl ServerConfigBuilder {
             c = c
                 .with_shared_ech_keys(self.ech_keys.iter().map(|k| Arc::clone(&k.inner)).collect());
         }
-        if let Some(schemes) = crate::delegated::handshake_schemes(self.composite) {
+        if let Some(schemes) =
+            crate::delegated::handshake_schemes(self.composite, self.experimental_fn_dsa)
+        {
             c = c
                 .with_client_signature_schemes(&schemes)
                 .map_err(config_error)?;

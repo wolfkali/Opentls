@@ -194,6 +194,12 @@ fn algorithm_for(key: &CorePublicKey) -> Result<(Algorithm, SignatureAlgorithm)>
         CorePublicKey::Hss(_) => (Algorithm::Hss, SignatureAlgorithm::Hss),
         CorePublicKey::Xmss(_) => (Algorithm::Xmss, SignatureAlgorithm::Xmss),
         CorePublicKey::XmssMt(_) => (Algorithm::XmssMt, SignatureAlgorithm::XmssMt),
+        // Experimental SPKI form (decisions.md §1.36): same envelope code
+        // as the raw form, same signatures.
+        CorePublicKey::FnDsa(k) => (
+            fn_dsa_algorithm(k.params()),
+            SignatureAlgorithm::FnDsa(k.params()),
+        ),
         _ => {
             return Err(Error::invalid(
                 "no envelope signature algorithm for this key",
