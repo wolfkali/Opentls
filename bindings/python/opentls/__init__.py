@@ -41,7 +41,7 @@ __all__ = [
     "key_exchange_group_name", "Session", "DecapsulationKey",
     "EncapsulationKey", "kem_algorithm_name", "signature_from_raw",
     "composite_algorithm_name",
-    "signature_raw_value",
+    "signature_raw_value", "verify_many",
     "ImportedPsk",
     "delegated_credential_issue", "exported_authenticator_context",
     "exported_authenticator_request_server_name", "dtls_datagram_connection_id",
@@ -368,6 +368,7 @@ _SIGS = {
     "otls_public_key_profile": (_I, [_H.public_key, _IP]),
     "otls_public_key_verify": (_I, [_H.public_key, _B, _S, _B, _S]),
     "otls_public_key_free": (None, [_H.public_key]),
+    "otls_verify_many": (_I, [_P, _P, _P, _P, _P, _S, _IP]),
     "otls_certificate_public_key": (_I, [_H.certificate, _PP]),
     "otls_certificate_verify": (_I, [_H.certificate, _B, _S, _B, _S]),
     "otls_certificate_subject_alt_name_count": (_I, [_H.certificate, _SP]),
@@ -1467,6 +1468,42 @@ class KeyPair(_Handle):
     def composite_algorithm(self):
         """COMPOSITE_* of the key, COMPOSITE_UNKNOWN if not composite."""
         return _get(_lib.otls_key_pair_composite_algorithm, self._h, ctypes.c_int)
+
+
+MAX_BATCH = 1 << 16
+
+
+def verify_many(items):
+    """Batch signature verification (section 1.38): `items` is a sequence
+    of (PublicKey, data, signature envelope) tuples. Returns one status per
+    item, in order: OK, or the code PublicKey.verify would raise
+    (ERR_BAD_SIGNATURE, ERR_INVALID_INPUT for malformed envelope bytes...).
+    Ed25519 and ML-DSA items are verified together, faster than one call
+    each. Raises OpenTLSError for an argument error (more than MAX_BATCH
+    items) and TypeError for an item that is not a PublicKey."""
+    items = list(items)
+    n = len(items)
+    if n == 0:
+        return []
+    for k, _, _ in items:
+        if not isinstance(k, PublicKey):
+            raise TypeError(f"expected PublicKey, got {type(k).__name__}")
+    datas = [_bytes(d)[0] for _, d, _ in items]
+    sigs = [_bytes(s)[0] for _, _, s in items]
+    keys = (_P * n)(*[k._h.value for k, _, _ in items])
+    data_arr = (ctypes.c_char_p * n)(*datas)
+    data_lens = (_S * n)(*[len(d) for d in datas])
+    sig_arr = (ctypes.c_char_p * n)(*sigs)
+    sig_lens = (_S * n)(*[len(s) for s in sigs])
+    verdicts = (_I * n)()
+    as_p = lambda a: ctypes.cast(a, _P)  # noqa: E731
+    status = _lib.otls_verify_many(as_p(keys), as_p(data_arr), as_p(data_lens),
+                                   as_p(sig_arr), as_p(sig_lens), n, verdicts)
+    if status not in (OK, ERR_BAD_SIGNATURE):
+        _check(status)
+    # Keep the keys alive until the call returned.
+    del items
+    return list(verdicts)
 
 
 def signature_from_raw(public_key, value):

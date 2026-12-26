@@ -84,6 +84,14 @@ impl Failure {
         Self::plain(INVALID_INPUT, format!("{what}: {why}"))
     }
 
+    /// `failed` of `count` signatures of a batch did not verify.
+    pub(crate) fn bad_signatures(failed: usize, count: usize) -> Self {
+        Self::plain(
+            BAD_SIGNATURE,
+            format!("{failed} of {count} signatures did not verify"),
+        )
+    }
+
     /// Panic caught at the C boundary.
     pub(crate) fn internal() -> Self {
         Self::plain(INTERNAL, "internal error (panic caught at the C boundary)")

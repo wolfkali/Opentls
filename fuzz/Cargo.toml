@@ -443,3 +443,10 @@ path = "fuzz_targets/x509_mtc_state.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "batch-verify"
+path = "fuzz_targets/batch_verify.rs"
+test = false
+doc = false
+bench = false
