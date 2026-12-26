@@ -175,8 +175,18 @@ Backed by `opentls-api.md` §6.2.1 and §6.2.2 (`src/pqc.rs`).
   for `otls_public_key_verify` / `otls_certificate_verify`;
   `otls_signature_raw_value` gives the value of envelope bytes.
 - Composite ML-DSA keys and hash-based certificates need no new function
-  (`otls_key_pair_from_pem`, `otls_certificate_public_key`,
-  `otls_certificate_chain_verify`).
+  to be imported and used (`otls_key_pair_from_pem`,
+  `otls_certificate_public_key`, `otls_certificate_chain_verify`).
+- Composite ML-DSA generation (decisions.md §1.36): `OTLS_COMPOSITE_*`
+  (1 `MLDSA44_RSA2048_PSS` to 15 `MLDSA87_RSA4096_PSS`, in
+  `CompositeAlgorithm::ALL` order; 0 `OTLS_COMPOSITE_UNKNOWN`: not a
+  composite key, 255: a variant unknown to this header),
+  `otls_composite_algorithm_name`, `otls_key_pair_generate_composite`
+  (outside every profile; exported only through
+  `otls_key_pair_to_encrypted_pkcs8_*`), `otls_key_pair_composite_algorithm`,
+  `otls_public_key_composite_algorithm`. Python: `KeyPair.generate_composite`,
+  `KeyPair.composite_algorithm`, `PublicKey.composite_algorithm`,
+  `composite_algorithm_name`, `COMPOSITE_*`.
 
 ### 6.3 PKI and validation (API block 4)
 
@@ -519,7 +529,9 @@ exposed.
   encapsulation for ML-KEM, HQC and Classic McEliece (profiles, raw keys,
   protected export, wrong password, tampering, unknown values, NULL
   outputs), FN-DSA raw keys from the official Falcon KAT, composite
-  ML-DSA keys and certificates of RFC 10073, RFC 9802 certificates and an
+  ML-DSA keys and certificates of RFC 10073, composite key generation
+  (names, algorithm queries, signature, encrypted PKCS#8 round trip,
+  unknown values, NULL outputs), RFC 9802 certificates and an
   XMSS CA chain verified only (`test_pqc.c`, vectors read from the source
   tree);
   exported authenticators both ways (tampered, replayed, declined,

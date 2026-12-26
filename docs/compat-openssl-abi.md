@@ -283,6 +283,38 @@ OpenSSL 4.0 behaviours reproduced, then checked by the differential test:
 - signature not replayable (`final error`), explicit digest refused (`Explicit digest not supported for ML-DSA operations`);
 - for SLH-DSA, the verification failure text includes the key description.
 
+## §1.36 — further post-quantum `EVP_PKEY` types by name (no new symbol, 2026-12-26)
+
+decisions.md §1.36 lets the algorithms of §1.35 reach the C ABI only
+through existing OpenSSL 4.0 functions with OpenSSL's semantics: the
+generic `EVP_PKEY` functions by name. No symbol is added; the names below
+are understood by `EVP_PKEY_CTX_new_from_name`, `EVP_PKEY_new_raw_*_key_ex`,
+`EVP_PKEY_is_a`, and returned by `EVP_PKEY_get0_type_name`. Lookup is
+case-insensitive, ignores hyphens and an `id-` prefix, and accepts OIDs
+where one exists. `EVP_PKEY_get_id` is -1, as for OpenSSL's provider-only
+types. Code: `crates/compat-openssl/src/pkey.rs` (`PQ`, `ALIASES`).
+
+| Type | Name (`get0_type_name`) | Other names accepted | Operations |
+|---|---|---|---|
+| HQC (spec v5.1) | `HQC-1`, `HQC-3`, `HQC-5` | `HQC-128`, `HQC-192`, `HQC-256` (round-4 names, liboqs / oqs-provider `hqc128`…) | `EVP_PKEY_generate`, raw keys (private: the 32-byte seed), `EVP_PKEY_encapsulate` / `decapsulate` (32-byte secret) |
+| Classic McEliece (round 4) | `mceliece348864` … `mceliece8192128f` (ten sets, the specification's names) | `Classic-McEliece-348864`… (liboqs) | as HQC; generation takes up to seconds, public keys 261 KB to 1.3 MB |
+| FN-DSA (Falcon round 3) | `FN-DSA-512`, `FN-DSA-1024` | `Falcon-512`, `Falcon-1024` (oqs-provider `falcon512`) | generation, raw keys (Falcon encodings), `EVP_DigestSign` / `EVP_DigestVerify` with a null digest, no context string; no PKCS#8 / SPKI yet (no assigned OID) |
+| Composite ML-DSA (RFC 10073) | `MLDSA44-RSA2048-PSS-SHA256` … (the fifteen RFC names without `id-`) | `id-` names, OIDs `1.3.6.1.5.5.7.6.37`…, oqs-provider names (`mldsa44_pss2048`, `mldsa44_rsa2048`, `mldsa44_ed25519`, `mldsa44_p256`, `mldsa65_pss3072`, `mldsa65_rsa3072`, `mldsa65_pss4096`, `mldsa65_rsa4096`, `mldsa65_p256`, `mldsa65_p384`, `mldsa65_ed25519`, `mldsa87_p384`, `mldsa87_ed448`, `mldsa87_pss3072`, `mldsa87_pss4096`) | generation, raw keys (RFC 10073 encodings), `EVP_DigestSign` / `EVP_DigestVerify` with a null digest and the `context-string` parameter, SPKI and PKCS#8 (`i2d_PUBKEY`, `d2i_PUBKEY`, `i2d_PrivateKey`, `d2i_AutoPrivateKey`, PEM). Brainpool and P-521 variants refused by policy |
+| LMS / HSS (RFC 8554) | `LMS` (OpenSSL's name) | `HSS`, `id-alg-hss-lms-hashsig`, `1.2.840.113549.1.9.16.3.17` | verification only, as OpenSSL 3.6+'s `LMS`: public key in XDR (HSS) form through `pub` or `encoded-pub-key` (`EVP_PKEY_fromdata`) or `EVP_PKEY_new_raw_public_key_ex`, SPKI (`d2i_PUBKEY`), `EVP_DigestVerify` with a null digest; signing, key generation and private keys refused |
+| XMSS, XMSS^MT (RFC 8391) | `XMSS`, `XMSSMT` | `XMSS-MT`, `id-alg-xmss-hashsig`, `id-alg-xmssmt-hashsig`, OIDs | as `LMS` (OpenTLS names: OpenSSL 4.0 has no XMSS) |
+
+Deviations: OpenSSL's `LMS` accepts only one HSS level and offers
+`EVP_PKEY_verify_message_init` / `EVP_PKEY_verify`; OpenTLS accepts up to 8
+levels and offers the backwards-compatible `EVP_DigestVerifyInit_ex` /
+`EVP_DigestVerify` path only (`EVP_SIGNATURE_fetch` is not provided). The
+`HQC`, McEliece, FN-DSA, composite and XMSS names are OpenTLS-specific:
+OpenSSL 4.0 has no such provider. There is therefore no differential
+oracle (the system OpenSSL 4.0.4 also builds without `enable-lms`): tests
+are `src/pkey/s136_tests.rs` (official vectors: Falcon KAT key, RFC 8554 /
+RFC 9858 / XMSS reference vectors; round trips for the KEMs and composites)
+and the OpenTLS-only program `tests/diff/policy_s136_pqc_by_name.c`; fuzz
+target `compat-pkey-raw`.
+
 ## Lot 5 — `BIO`, PEM and DER keys (56 more symbols, 536 total)
 
 | Family | Functions |
@@ -1139,8 +1171,7 @@ SHA-256 without failing.
 
 - `EVP_Cipher` (raw interface), `EVP_CIPHER_do_all*`, ASN.1 parameters
   (`EVP_CIPHER_param_to_asn1`…), pipelines.
-- RFC 10073 composite signatures (no OpenSSL 4.0 equivalent);
-  `EVP_PKEY_CTX_get_rsa_pss_saltlen`; `OBJ_create` and `OBJ_NAME_*`.
+- `EVP_PKEY_CTX_get_rsa_pss_saltlen`; `OBJ_create` and `OBJ_NAME_*`.
 - X.509: `X509_get_ext_d2i` and `X509V3_EXT_i2d` (typed extension structures),
   `X509_get0_extensions`, `X509_PUBKEY`, CRL and OCSP building and signing,
   `X509_LOOKUP`, `X509_STORE_set_default_paths`.
