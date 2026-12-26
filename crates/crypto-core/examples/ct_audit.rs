@@ -22,7 +22,7 @@
 //! end), AES-KW and AES-KWP (failures indistinguishable from one another; a
 //! branch on the KWP announced length was found and removed), SHA-2 and
 //! SHA-3 on secret data, HMAC (key), HKDF, PBKDF2, Argon2i, X25519MLKEM768
-//! (decapsulation), RSA-PSS, SLH-DSA (keygen and signing): all |t| < 4.5.
+//! (decapsulation), RSA-PSS, SLH-DSA SHAKE and SHA2 (keygen and signing): all |t| < 4.5.
 //! Argon2id exceeds the threshold, as expected (data-dependent addressing by
 //! design, RFC 9106 §3.4).
 //!
@@ -1007,36 +1007,41 @@ fn main() {
     }
     if want("slhdsa") {
         // Seed: secret sk_seed ‖ sk_prf (fixed / random), fixed public pk_seed.
-        // Deterministic signature of a fixed message.
-        let p = SlhDsaParams::Shake128f;
-        let n = 16;
-        let prep = |c: u8, r: &mut Rng| {
-            let mut seed = vec![0x77u8; 3 * n];
-            if c == 1 {
-                r.fill(&mut seed[..2 * n]);
-            }
-            seed
-        };
-        audit(
-            "SLH-DSA-SHAKE-128f keygen (fixed / random seed)",
-            2_000,
-            1,
-            prep,
-            |seed| {
-                black_box(SlhDsaPrivateKey::from_seed(p, seed).is_ok());
-            },
-        );
-        audit(
-            "SLH-DSA-SHAKE-128f signature (fixed / random key)",
-            600,
-            1,
-            |c, r| SlhDsaPrivateKey::from_seed(p, &prep(c, r)).ok(),
-            |k| {
-                if let Some(k) = k {
-                    black_box(k.sign(b"message public", b"", true).is_ok());
+        // Deterministic signature of a fixed message. SHAKE (Keccak ×8) and
+        // SHA2 (SHA-256 ×16 / SHA-NI) multi-buffer paths.
+        for (p, name) in [
+            (SlhDsaParams::Shake128f, "SLH-DSA-SHAKE-128f"),
+            (SlhDsaParams::Sha2_128f, "SLH-DSA-SHA2-128f"),
+        ] {
+            let n = 16;
+            let prep = |c: u8, r: &mut Rng| {
+                let mut seed = vec![0x77u8; 3 * n];
+                if c == 1 {
+                    r.fill(&mut seed[..2 * n]);
                 }
-            },
-        );
+                seed
+            };
+            audit(
+                &format!("{name} keygen (fixed / random seed)"),
+                2_000,
+                1,
+                prep,
+                |seed| {
+                    black_box(SlhDsaPrivateKey::from_seed(p, seed).is_ok());
+                },
+            );
+            audit(
+                &format!("{name} signature (fixed / random key)"),
+                600,
+                1,
+                |c, r| SlhDsaPrivateKey::from_seed(p, &prep(c, r)).ok(),
+                |k| {
+                    if let Some(k) = k {
+                        black_box(k.sign(b"message public", b"", true).is_ok());
+                    }
+                },
+            );
+        }
     }
     if want("composite") {
         // Composite ML-DSA (RFC 10073) private key encoding, the secret path

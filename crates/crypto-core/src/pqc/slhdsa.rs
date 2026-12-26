@@ -10,21 +10,29 @@
 //! fixed-length hash calls). References: FIPS 205, SPHINCS+
 //! (PQClean), slhdsa-c.
 //!
-//! Performance (without architecture-specific code):
+//! Performance:
 //! - SHA-256/512 state precomputed after the `PK.seed ‖ 0…` block;
 //! - **direct path** for F, H and PRF: the final block (compressed address,
 //!   inputs, padding, length) is built on the stack and compressed
 //!   only once from that state, without the generic hash engine;
 //!   with SHAKE, `PK.seed ‖ ADRS ‖ inputs` fits in one block (one
 //!   permutation). Buffers wiped when the inputs are secret;
-//! - WOTS+ chains computed in place; XMSS and FORS trees computed
-//!   level by level (without recursion), FORS keys in a wiped buffer.
+//! - **multi-buffer** ([`Mb`], [`Lanes`]): these one-block hashes are
+//!   independent across WOTS+ chains, FORS leaves and Merkle nodes, so they
+//!   are computed 16 at a time (SHA-256, AVX-512F/BW; AVX2 without SHA-NI)
+//!   or 8 at a time (SHA-512 for the H of the `n > 16` sets, AVX-512F/BW;
+//!   Keccak, AVX-512F or AVX2). WOTS+ chains are scheduled over the lanes
+//!   (longest first, several key pairs together); FORS trees are computed
+//!   whole and their levels batched; FORS verification advances the `k`
+//!   paths together. Below the break-even number of useful lanes, one call
+//!   per hash. Same bytes as the scalar path (test
+//!   `multibuffer_matches_scalar`).
 //!
 //! Rejected (measured): two-way interleaved SHA-NI compression to
 //! pair the independent WOTS+ chains (only +5 % for
 //! verification: on this processor, the SHA unit is
-//! throughput-bound, two interleaved blocks cost two blocks); the gain does not justify
-//! the extra intrinsics code.
+//! throughput-bound, two interleaved blocks cost two blocks); the 16-lane
+//! AVX-512 kernel is about 2.7 times faster per block than SHA-NI.
 //!
 //! Validation: test `signature_sizes_match_fips205`; `tests/pqc_slhdsa.rs`
 //! (`slhdsa_fast_variants_match_openssl`,
