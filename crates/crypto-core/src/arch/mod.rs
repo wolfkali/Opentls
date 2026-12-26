@@ -55,6 +55,104 @@ pub(crate) fn sha512_compress() -> Sha512Compress {
     })
 }
 
+/// Multi-buffer SHA-256 backend ([`sha256_x16`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sha256Mb {
+    /// Sixteen portable compressions (reference, and CPUs without AVX2).
+    Portable,
+    /// Two passes of the 8-lane AVX2 kernel.
+    #[cfg(target_arch = "x86_64")]
+    Avx2,
+    /// One pass of the 16-lane AVX-512F kernel.
+    #[cfg(target_arch = "x86_64")]
+    Avx512,
+}
+
+/// Multi-buffer SHA-256 backend for this process (detected once): AVX-512F,
+/// else AVX2, else portable. Whether it beats one SHA-NI compression per
+/// block is the caller's choice ([`sha256_mb_preferred`]).
+pub(crate) fn sha256_mb() -> Sha256Mb {
+    static IMPL: OnceLock<Sha256Mb> = OnceLock::new();
+    *IMPL.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        if x86_64::has_avx512f() {
+            return Sha256Mb::Avx512;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if x86_64::has_avx2() {
+            return Sha256Mb::Avx2;
+        }
+        Sha256Mb::Portable
+    })
+}
+
+/// Is the multi-buffer path faster than one compression per block on this
+/// CPU? AVX-512F (16 lanes): yes; AVX2 (8 lanes): only without SHA-NI
+/// (measured: one SHA-NI block costs about as much as one AVX2 lane);
+/// portable: no.
+pub(crate) fn sha256_mb_preferred() -> bool {
+    match sha256_mb() {
+        Sha256Mb::Portable => false,
+        #[cfg(target_arch = "x86_64")]
+        Sha256Mb::Avx512 => true,
+        #[cfg(target_arch = "x86_64")]
+        Sha256Mb::Avx2 => !x86_64::has_sha_ni(),
+    }
+}
+
+/// One SHA-256 block for each of 16 independent messages (word-interleaved
+/// layout: `state[i][l]` = state word `i` of lane `l`, `w[j][l]` = message
+/// word `j`, decoded big-endian, of lane `l`), with the backend `imp`. Same
+/// result, lane by lane, whatever the backend.
+#[allow(unsafe_code)]
+pub(crate) fn sha256_x16(imp: Sha256Mb, state: &mut [[u32; 16]; 8], w: &[[u32; 16]; 16]) {
+    match imp {
+        #[cfg(target_arch = "x86_64")]
+        Sha256Mb::Avx512 if x86_64::has_avx512f() => {
+            // SAFETY: AVX-512F detected just above.
+            unsafe { x86_64::sha256_mb::compress_x16(state, w) };
+        }
+        #[cfg(target_arch = "x86_64")]
+        Sha256Mb::Avx2 | Sha256Mb::Avx512 if x86_64::has_avx2() => {
+            for half in 0..2 {
+                let at = 8 * half;
+                let pick = |x: &[u32; 16]| -> [u32; 8] {
+                    core::array::from_fn(|l| x.get(at + l).copied().unwrap_or(0))
+                };
+                let mut st: [[u32; 8]; 8] = state.each_ref().map(pick);
+                let wh: [[u32; 8]; 16] = w.each_ref().map(pick);
+                // SAFETY: AVX2 detected just above.
+                unsafe { x86_64::sha256_mb::compress_x8(&mut st, &wh) };
+                for (dst, src) in state.iter_mut().zip(&st) {
+                    if let Some(d) = dst.get_mut(at..at + 8) {
+                        d.copy_from_slice(src);
+                    }
+                }
+            }
+        }
+        _ => sha256_x16_portable(state, w),
+    }
+}
+
+/// Portable twin of [`sha256_x16`]: sixteen calls of the portable
+/// compression.
+pub(crate) fn sha256_x16_portable(state: &mut [[u32; 16]; 8], w: &[[u32; 16]; 16]) {
+    for l in 0..16 {
+        let mut st: [u32; 8] =
+            core::array::from_fn(|i| state.get(i).and_then(|x| x.get(l)).copied().unwrap_or(0));
+        let mut blk = [0u8; 64];
+        for (b, x) in blk.chunks_mut(4).zip(w) {
+            b.copy_from_slice(&x.get(l).copied().unwrap_or(0).to_be_bytes());
+        }
+        sha256::compress(&mut st, &[blk]);
+        for (x, v) in state.iter_mut().zip(st) {
+            if let Some(d) = x.get_mut(l) {
+                *d = v;
+            }
+        }
+    }
+}
+
 /// AES implementation selected for this process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AesImpl {
@@ -1159,6 +1257,55 @@ mod tests {
     }
 
     #[cfg(target_arch = "x86_64")]
+    /// Multi-buffer SHA-256 (AVX-512F and AVX2 kernels) ≡ sixteen portable
+    /// compressions, on random states and blocks.
+    #[test]
+    fn sha256_multibuffer_matches_portable() {
+        use super::Sha256Mb;
+        let mut imps = vec![Sha256Mb::Portable];
+        #[cfg(target_arch = "x86_64")]
+        {
+            if super::x86_64::has_avx2() {
+                imps.push(Sha256Mb::Avx2);
+            }
+            if super::x86_64::has_avx512f() {
+                imps.push(Sha256Mb::Avx512);
+            }
+        }
+        for seed in 1..20u64 {
+            let bytes = test_blocks(9, seed);
+            let words: Vec<u32> = bytes
+                .iter()
+                .flat_map(|b| {
+                    b.chunks(4)
+                        .map(|c| u32::from_be_bytes(c.try_into().unwrap()))
+                })
+                .collect();
+            let mut it = words.iter().copied().cycle();
+            let st0: [[u32; 16]; 8] =
+                core::array::from_fn(|_| core::array::from_fn(|_| it.next().unwrap()));
+            let w: [[u32; 16]; 16] =
+                core::array::from_fn(|_| core::array::from_fn(|_| it.next().unwrap()));
+            let mut reference = st0;
+            for l in 0..16 {
+                let mut st: [u32; 8] = core::array::from_fn(|i| st0[i][l]);
+                let mut blk = [0u8; 64];
+                for j in 0..16 {
+                    blk[4 * j..4 * j + 4].copy_from_slice(&w[j][l].to_be_bytes());
+                }
+                sha256::compress(&mut st, &[blk]);
+                for i in 0..8 {
+                    reference[i][l] = st[i];
+                }
+            }
+            for &imp in &imps {
+                let mut st = st0;
+                super::sha256_x16(imp, &mut st, &w);
+                assert_eq!(st, reference, "{imp:?}");
+            }
+        }
+    }
+
     #[test]
     fn sha_ni_matches_portable_bit_for_bit() {
         if !super::x86_64::has_sha_ni() {

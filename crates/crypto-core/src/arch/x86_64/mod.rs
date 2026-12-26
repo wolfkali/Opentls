@@ -43,6 +43,9 @@ pub(crate) mod p256_adx;
 pub(crate) mod poly1305_ifma;
 #[allow(unsafe_code)]
 pub(crate) mod polyval_clmul;
+/// Multi-buffer SHA-256 (16 lanes AVX-512F, 8 lanes AVX2).
+#[allow(unsafe_code)]
+pub(crate) mod sha256_mb;
 pub(crate) mod sha256_shani;
 #[allow(unsafe_code)]
 pub(crate) mod sha512_avx2;
