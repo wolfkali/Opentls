@@ -725,6 +725,41 @@ otls_status otls_signature_from_raw(const otls_public_key *key,
 otls_status otls_signature_raw_value(const uint8_t *signature, size_t len,
                                      otls_buffer **out);
 
+/*
+ * Composite ML-DSA key pairs (RFC 10073, decisions.md §1.36): generated on
+ * explicit request only, outside every security profile. They sign, are
+ * exported as encrypted PKCS#8 like any key pair, and serve as TLS
+ * identities when experimental composite signatures are enabled (not the
+ * PKCS15 variants).
+ */
+#define OTLS_COMPOSITE_UNKNOWN 0
+#define OTLS_COMPOSITE_MLDSA44_RSA2048_PSS 1
+#define OTLS_COMPOSITE_MLDSA44_RSA2048_PKCS15 2
+#define OTLS_COMPOSITE_MLDSA44_ED25519 3
+#define OTLS_COMPOSITE_MLDSA44_ECDSA_P256 4
+#define OTLS_COMPOSITE_MLDSA65_RSA3072_PSS 5
+#define OTLS_COMPOSITE_MLDSA65_RSA3072_PKCS15 6
+#define OTLS_COMPOSITE_MLDSA65_RSA4096_PSS 7
+#define OTLS_COMPOSITE_MLDSA65_RSA4096_PKCS15 8
+#define OTLS_COMPOSITE_MLDSA65_ECDSA_P256 9
+#define OTLS_COMPOSITE_MLDSA65_ECDSA_P384 10
+#define OTLS_COMPOSITE_MLDSA65_ED25519 11
+#define OTLS_COMPOSITE_MLDSA87_ECDSA_P384 12
+#define OTLS_COMPOSITE_MLDSA87_ED448 13
+#define OTLS_COMPOSITE_MLDSA87_RSA3072_PSS 14
+#define OTLS_COMPOSITE_MLDSA87_RSA4096_PSS 15
+
+/** "MLDSA65-ECDSA-P256-SHA512"...; unknown value refused. */
+otls_status otls_composite_algorithm_name(int algorithm, otls_buffer **out);
+/** New key pair of an OTLS_COMPOSITE_* algorithm (RSA variants: slower). */
+otls_status otls_key_pair_generate_composite(int algorithm,
+                                             otls_key_pair **out);
+/** OTLS_COMPOSITE_* of the key, OTLS_COMPOSITE_UNKNOWN if not composite. */
+otls_status otls_key_pair_composite_algorithm(const otls_key_pair *key,
+                                              int *out);
+otls_status otls_public_key_composite_algorithm(const otls_public_key *key,
+                                                int *out);
+
 /* ------------------------------------------------- PKI and validation */
 
 #define OTLS_PURPOSE_SERVER 1

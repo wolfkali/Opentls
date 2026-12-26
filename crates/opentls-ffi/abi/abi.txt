@@ -14,6 +14,22 @@ define OTLS_CERT_UNKNOWN_ISSUER 1
 define OTLS_CERT_UNTRUSTED_RAW_PUBLIC_KEY 8
 define OTLS_CLIENT_AUTH_OPTIONAL 2
 define OTLS_CLIENT_AUTH_REQUIRED 1
+define OTLS_COMPOSITE_MLDSA44_ECDSA_P256 4
+define OTLS_COMPOSITE_MLDSA44_ED25519 3
+define OTLS_COMPOSITE_MLDSA44_RSA2048_PKCS15 2
+define OTLS_COMPOSITE_MLDSA44_RSA2048_PSS 1
+define OTLS_COMPOSITE_MLDSA65_ECDSA_P256 9
+define OTLS_COMPOSITE_MLDSA65_ECDSA_P384 10
+define OTLS_COMPOSITE_MLDSA65_ED25519 11
+define OTLS_COMPOSITE_MLDSA65_RSA3072_PKCS15 6
+define OTLS_COMPOSITE_MLDSA65_RSA3072_PSS 5
+define OTLS_COMPOSITE_MLDSA65_RSA4096_PKCS15 8
+define OTLS_COMPOSITE_MLDSA65_RSA4096_PSS 7
+define OTLS_COMPOSITE_MLDSA87_ECDSA_P384 12
+define OTLS_COMPOSITE_MLDSA87_ED448 13
+define OTLS_COMPOSITE_MLDSA87_RSA3072_PSS 14
+define OTLS_COMPOSITE_MLDSA87_RSA4096_PSS 15
+define OTLS_COMPOSITE_UNKNOWN 0
 define OTLS_CONNECTION_ID_IMMEDIATE 0
 define OTLS_CONNECTION_ID_SPARE 1
 define OTLS_DELEGATION_CLIENT 2
@@ -145,6 +161,7 @@ function otls_client_config_builder_set_versions(otls_client_config_builder *, i
 function otls_client_config_free(otls_client_config *) -> void
 function otls_client_connection_new(const otls_client_config *, const char *, otls_connection **) -> otls_status
 function otls_client_connection_resume(const otls_client_config *, const char *, otls_session *, otls_connection **) -> otls_status
+function otls_composite_algorithm_name(int, otls_buffer **) -> otls_status
 function otls_connection_close(otls_connection *) -> otls_status
 function otls_connection_export_keying_material(const otls_connection *, const uint8_t *, size_t, const uint8_t *, size_t, size_t, otls_buffer **) -> otls_status
 function otls_connection_exported_authenticator(otls_connection *, const uint8_t *, size_t, const otls_identity *, otls_buffer **) -> otls_status
@@ -262,12 +279,14 @@ function otls_identity_to_pkcs12(const otls_identity *, const uint8_t *, size_t,
 function otls_identity_with_delegated_credential(const otls_identity *, const uint8_t *, size_t, const otls_key_pair *, otls_identity **) -> otls_status
 function otls_kem_algorithm_name(int, otls_buffer **) -> otls_status
 function otls_key_exchange_group_name(uint16_t, otls_buffer **) -> otls_status
+function otls_key_pair_composite_algorithm(const otls_key_pair *, int *) -> otls_status
 function otls_key_pair_free(otls_key_pair *) -> void
 function otls_key_pair_from_encrypted_pkcs8_der(const uint8_t *, size_t, const uint8_t *, size_t, otls_key_pair **) -> otls_status
 function otls_key_pair_from_pem(const uint8_t *, size_t, const uint8_t *, size_t, otls_key_pair **) -> otls_status
 function otls_key_pair_from_pkcs8_der(const uint8_t *, size_t, otls_key_pair **) -> otls_status
 function otls_key_pair_from_raw_private_key(const uint8_t *, size_t, otls_key_pair **) -> otls_status
 function otls_key_pair_generate(int, otls_key_pair **) -> otls_status
+function otls_key_pair_generate_composite(int, otls_key_pair **) -> otls_status
 function otls_key_pair_profile(const otls_key_pair *, int *) -> otls_status
 function otls_key_pair_public_key(const otls_key_pair *, otls_public_key **) -> otls_status
 function otls_key_pair_sign(const otls_key_pair *, const uint8_t *, size_t, otls_buffer **) -> otls_status
@@ -282,6 +301,7 @@ function otls_password_hash(const uint8_t *, size_t, otls_buffer **) -> otls_sta
 function otls_password_kdf_derive(int, const uint8_t *, size_t, const uint8_t *, size_t, otls_sealing_key **) -> otls_status
 function otls_password_verify(const uint8_t *, size_t, const uint8_t *, size_t) -> otls_status
 function otls_protocol_version_name(uint16_t, otls_buffer **) -> otls_status
+function otls_public_key_composite_algorithm(const otls_public_key *, int *) -> otls_status
 function otls_public_key_free(otls_public_key *) -> void
 function otls_public_key_from_der(const uint8_t *, size_t, otls_public_key **) -> otls_status
 function otls_public_key_from_pem(const uint8_t *, size_t, otls_public_key **) -> otls_status
@@ -426,6 +446,7 @@ symbol otls_client_config_builder_set_versions@@OPENTLS_0 func
 symbol otls_client_config_free@@OPENTLS_0 func
 symbol otls_client_connection_new@@OPENTLS_0 func
 symbol otls_client_connection_resume@@OPENTLS_0 func
+symbol otls_composite_algorithm_name@@OPENTLS_0 func
 symbol otls_connection_close@@OPENTLS_0 func
 symbol otls_connection_export_keying_material@@OPENTLS_0 func
 symbol otls_connection_exported_authenticator@@OPENTLS_0 func
@@ -543,12 +564,14 @@ symbol otls_identity_to_pkcs12@@OPENTLS_0 func
 symbol otls_identity_with_delegated_credential@@OPENTLS_0 func
 symbol otls_kem_algorithm_name@@OPENTLS_0 func
 symbol otls_key_exchange_group_name@@OPENTLS_0 func
+symbol otls_key_pair_composite_algorithm@@OPENTLS_0 func
 symbol otls_key_pair_free@@OPENTLS_0 func
 symbol otls_key_pair_from_encrypted_pkcs8_der@@OPENTLS_0 func
 symbol otls_key_pair_from_pem@@OPENTLS_0 func
 symbol otls_key_pair_from_pkcs8_der@@OPENTLS_0 func
 symbol otls_key_pair_from_raw_private_key@@OPENTLS_0 func
 symbol otls_key_pair_generate@@OPENTLS_0 func
+symbol otls_key_pair_generate_composite@@OPENTLS_0 func
 symbol otls_key_pair_profile@@OPENTLS_0 func
 symbol otls_key_pair_public_key@@OPENTLS_0 func
 symbol otls_key_pair_sign@@OPENTLS_0 func
@@ -563,6 +586,7 @@ symbol otls_password_hash@@OPENTLS_0 func
 symbol otls_password_kdf_derive@@OPENTLS_0 func
 symbol otls_password_verify@@OPENTLS_0 func
 symbol otls_protocol_version_name@@OPENTLS_0 func
+symbol otls_public_key_composite_algorithm@@OPENTLS_0 func
 symbol otls_public_key_free@@OPENTLS_0 func
 symbol otls_public_key_from_der@@OPENTLS_0 func
 symbol otls_public_key_from_pem@@OPENTLS_0 func

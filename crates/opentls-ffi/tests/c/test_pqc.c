@@ -451,6 +451,78 @@ static void hash_based(void) {
     free(leaf);
 }
 
+/* Composite key generation outside the profiles (decisions.md §1.36). */
+static void composite_generate(void) {
+    const int algs[] = {OTLS_COMPOSITE_MLDSA44_ED25519,
+                        OTLS_COMPOSITE_MLDSA65_ECDSA_P256,
+                        OTLS_COMPOSITE_MLDSA87_ED448};
+    const char *names[] = {"MLDSA44-Ed25519-SHA512", "MLDSA65-ECDSA-P256-SHA512",
+                           "MLDSA87-Ed448-SHAKE256"};
+    static const uint8_t msg[] = "composite";
+    for (size_t i = 0; i < sizeof algs / sizeof algs[0]; i++) {
+        otls_buffer *name = NULL;
+        CHECK_OK(otls_composite_algorithm_name(algs[i], &name));
+        CHECK(otls_buffer_len(name) == strlen(names[i]) &&
+              memcmp(otls_buffer_data(name), names[i], strlen(names[i])) == 0);
+        otls_buffer_free(name);
+        otls_key_pair *kp = NULL;
+        CHECK_OK(otls_key_pair_generate_composite(algs[i], &kp));
+        int v = -1;
+        CHECK_OK(otls_key_pair_composite_algorithm(kp, &v));
+        CHECK(v == algs[i]);
+        CHECK_OK(otls_key_pair_profile(kp, &v));
+        CHECK(v == OTLS_PROFILE_UNKNOWN);
+        otls_public_key *pk = NULL;
+        CHECK_OK(otls_key_pair_public_key(kp, &pk));
+        CHECK_OK(otls_public_key_composite_algorithm(pk, &v));
+        CHECK(v == algs[i]);
+        otls_buffer *sig = NULL;
+        CHECK_OK(otls_key_pair_sign(kp, msg, sizeof msg - 1, &sig));
+        CHECK_OK(otls_public_key_verify(pk, msg, sizeof msg - 1,
+                                        otls_buffer_data(sig),
+                                        otls_buffer_len(sig)));
+        /* Encrypted PKCS#8 export and import: same public key. */
+        otls_buffer *der = NULL;
+        CHECK_OK(otls_key_pair_to_encrypted_pkcs8_der(kp, PW, PWLEN, &der));
+        otls_key_pair *back = NULL;
+        CHECK_OK(otls_key_pair_from_encrypted_pkcs8_der(
+            otls_buffer_data(der), otls_buffer_len(der), PW, PWLEN, &back));
+        CHECK_OK(otls_key_pair_composite_algorithm(back, &v));
+        CHECK(v == algs[i]);
+        otls_public_key *pk2 = NULL;
+        CHECK_OK(otls_key_pair_public_key(back, &pk2));
+        CHECK_OK(otls_public_key_verify(pk2, msg, sizeof msg - 1,
+                                        otls_buffer_data(sig),
+                                        otls_buffer_len(sig)));
+        otls_public_key_free(pk2);
+        otls_key_pair_free(back);
+        otls_buffer_free(der);
+        otls_buffer_free(sig);
+        otls_public_key_free(pk);
+        otls_key_pair_free(kp);
+    }
+    /* Profile key: not composite. */
+    otls_key_pair *kp = NULL;
+    CHECK_OK(otls_key_pair_generate(OTLS_PROFILE_STANDARD, &kp));
+    int v = -1;
+    CHECK_OK(otls_key_pair_composite_algorithm(kp, &v));
+    CHECK(v == OTLS_COMPOSITE_UNKNOWN);
+    otls_key_pair_free(kp);
+    /* Refusals. */
+    otls_key_pair *none = NULL;
+    CHECK_ST(otls_key_pair_generate_composite(0, &none), OTLS_ERR_INVALID_INPUT);
+    CHECK_ST(otls_key_pair_generate_composite(16, &none),
+             OTLS_ERR_INVALID_INPUT);
+    CHECK(none == NULL);
+    CHECK_ST(otls_key_pair_generate_composite(OTLS_COMPOSITE_MLDSA44_ED25519,
+                                              NULL),
+             OTLS_ERR_NULL_POINTER);
+    CHECK_ST(otls_key_pair_composite_algorithm(NULL, &v), OTLS_ERR_NULL_POINTER);
+    otls_buffer *name = NULL;
+    CHECK_ST(otls_composite_algorithm_name(99, &name), OTLS_ERR_INVALID_INPUT);
+    CHECK(name == NULL);
+}
+
 int main(int argc, char **argv) {
     /* argv[1]: the test PKI, unused (the vectors come from the source
      * tree). */
@@ -460,6 +532,7 @@ int main(int argc, char **argv) {
     kem();
     fn_dsa();
     composite();
+    composite_generate();
     hash_based();
     return finish("test_pqc");
 }

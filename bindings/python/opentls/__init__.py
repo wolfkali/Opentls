@@ -40,6 +40,7 @@ __all__ = [
     "QuicTlsServer", "QuicKeys", "protocol_version_name", "cipher_suite_name",
     "key_exchange_group_name", "Session", "DecapsulationKey",
     "EncapsulationKey", "kem_algorithm_name", "signature_from_raw",
+    "composite_algorithm_name",
     "signature_raw_value",
     "ImportedPsk",
     "delegated_credential_issue", "exported_authenticator_context",
@@ -113,6 +114,24 @@ KEM_MCELIECE_6960119 = 13
 KEM_MCELIECE_6960119F = 14
 KEM_MCELIECE_8192128 = 15
 KEM_MCELIECE_8192128F = 16
+
+# Composite ML-DSA algorithms (OTLS_COMPOSITE_*, RFC 10073 order).
+COMPOSITE_UNKNOWN = 0
+COMPOSITE_MLDSA44_RSA2048_PSS = 1
+COMPOSITE_MLDSA44_RSA2048_PKCS15 = 2
+COMPOSITE_MLDSA44_ED25519 = 3
+COMPOSITE_MLDSA44_ECDSA_P256 = 4
+COMPOSITE_MLDSA65_RSA3072_PSS = 5
+COMPOSITE_MLDSA65_RSA3072_PKCS15 = 6
+COMPOSITE_MLDSA65_RSA4096_PSS = 7
+COMPOSITE_MLDSA65_RSA4096_PKCS15 = 8
+COMPOSITE_MLDSA65_ECDSA_P256 = 9
+COMPOSITE_MLDSA65_ECDSA_P384 = 10
+COMPOSITE_MLDSA65_ED25519 = 11
+COMPOSITE_MLDSA87_ECDSA_P384 = 12
+COMPOSITE_MLDSA87_ED448 = 13
+COMPOSITE_MLDSA87_RSA3072_PSS = 14
+COMPOSITE_MLDSA87_RSA4096_PSS = 15
 
 PURPOSE_SERVER = 1
 PURPOSE_CLIENT = 2
@@ -509,6 +528,10 @@ _SIGS.update({
     "otls_public_key_to_raw": (_I, [_H.public_key, _PP]),
     "otls_signature_from_raw": (_I, [_H.public_key, _B, _S, _PP]),
     "otls_signature_raw_value": (_I, [_B, _S, _PP]),
+    "otls_composite_algorithm_name": (_I, [_I, _PP]),
+    "otls_key_pair_generate_composite": (_I, [_I, _PP]),
+    "otls_key_pair_composite_algorithm": (_I, [_H.key_pair, _IP]),
+    "otls_public_key_composite_algorithm": (_I, [_H.public_key, _IP]),
     # TLS extensions with their own API (decisions.md §1.35)
     "otls_connection_exported_authenticator_request": (_I, [_H.connection, _B, _H.trust_store, _PP]),
     "otls_connection_exported_authenticator": (_I, [_H.connection, _B, _S, _H.identity, _PP]),
@@ -1332,6 +1355,11 @@ class PublicKey(_Handle):
         """Raw encoding of an FN-DSA key, None for keys with a DER form."""
         return _opt_buffer_call(_lib.otls_public_key_to_raw, self._h)
 
+    @property
+    def composite_algorithm(self):
+        """COMPOSITE_* of the key, COMPOSITE_UNKNOWN if not composite."""
+        return _get(_lib.otls_public_key_composite_algorithm, self._h, ctypes.c_int)
+
 
 class KeyPair(_Handle):
     """Signing key pair of a security profile (exported only encrypted)."""
@@ -1380,6 +1408,16 @@ class KeyPair(_Handle):
         """FN-DSA key from its raw encoding: signs, cannot be exported."""
         return cls(_new(_lib.otls_key_pair_from_raw_private_key, *_bytes(data)))
 
+    @classmethod
+    def generate_composite(cls, algorithm):
+        """Composite ML-DSA key pair (COMPOSITE_*), outside the profiles."""
+        return cls(_new(_lib.otls_key_pair_generate_composite, algorithm))
+
+    @property
+    def composite_algorithm(self):
+        """COMPOSITE_* of the key, COMPOSITE_UNKNOWN if not composite."""
+        return _get(_lib.otls_key_pair_composite_algorithm, self._h, ctypes.c_int)
+
 
 def signature_from_raw(public_key, value):
     """Signature envelope for `public_key` around a value made outside
@@ -1393,6 +1431,10 @@ def signature_raw_value(signature):
 
 
 # --------------------------------------------------- key encapsulation
+
+def composite_algorithm_name(algorithm):
+    return _buffer_call(_lib.otls_composite_algorithm_name, algorithm).decode()
+
 
 def kem_algorithm_name(algorithm):
     return _buffer_call(_lib.otls_kem_algorithm_name, algorithm).decode()
