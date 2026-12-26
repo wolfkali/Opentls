@@ -36,6 +36,8 @@
 #[non_exhaustive] pub enum opentls::TlsaMatchingType
 #[non_exhaustive] pub enum opentls::TlsaSelector
 #[non_exhaustive] pub enum opentls::TlsaUsage
+#[non_exhaustive] pub enum opentls::batch::AeadAlgorithm
+#[non_exhaustive] pub enum opentls::batch::HashAlgorithm
 impl !panic::RefUnwindSafe for opentls::ClientConfig
 impl !panic::RefUnwindSafe for opentls::ClientConfigBuilder
 impl !panic::RefUnwindSafe for opentls::ClientConnection
@@ -125,6 +127,8 @@ impl clone::Clone for opentls::TlsaSelector
 impl clone::Clone for opentls::TlsaUsage
 impl clone::Clone for opentls::TrustStore
 impl clone::Clone for opentls::VerifiedChain
+impl clone::Clone for opentls::batch::AeadAlgorithm
+impl clone::Clone for opentls::batch::HashAlgorithm
 impl cmp::Eq for opentls::Certificate
 impl cmp::Eq for opentls::CertificateChain
 impl cmp::Eq for opentls::CertificateError
@@ -173,6 +177,8 @@ impl cmp::Eq for opentls::TlsaMatchingType
 impl cmp::Eq for opentls::TlsaRecord
 impl cmp::Eq for opentls::TlsaSelector
 impl cmp::Eq for opentls::TlsaUsage
+impl cmp::Eq for opentls::batch::AeadAlgorithm
+impl cmp::Eq for opentls::batch::HashAlgorithm
 impl cmp::Ord for opentls::EncryptionLevel
 impl cmp::Ord for opentls::ProtocolVersion
 impl cmp::PartialEq for opentls::Certificate
@@ -223,6 +229,8 @@ impl cmp::PartialEq for opentls::TlsaMatchingType
 impl cmp::PartialEq for opentls::TlsaRecord
 impl cmp::PartialEq for opentls::TlsaSelector
 impl cmp::PartialEq for opentls::TlsaUsage
+impl cmp::PartialEq for opentls::batch::AeadAlgorithm
+impl cmp::PartialEq for opentls::batch::HashAlgorithm
 impl cmp::PartialOrd for opentls::EncryptionLevel
 impl cmp::PartialOrd for opentls::ProtocolVersion
 impl convert::From<io::Error> for opentls::Error
@@ -318,6 +326,11 @@ impl fmt::Debug for opentls::TlsaSelector
 impl fmt::Debug for opentls::TlsaUsage
 impl fmt::Debug for opentls::TrustStore
 impl fmt::Debug for opentls::VerifiedChain
+impl fmt::Debug for opentls::batch::AeadAlgorithm
+impl fmt::Debug for opentls::batch::AeadKey
+impl fmt::Debug for opentls::batch::HashAlgorithm
+impl fmt::Debug for opentls::batch::OpenRequest<'_>
+impl fmt::Debug for opentls::batch::SealRequest<'_>
 impl fmt::Display for opentls::CertificateError
 impl fmt::Display for opentls::CipherSuite
 impl fmt::Display for opentls::Error
@@ -360,6 +373,8 @@ impl hash::Hash for opentls::TlsaMatchingType
 impl hash::Hash for opentls::TlsaRecord
 impl hash::Hash for opentls::TlsaSelector
 impl hash::Hash for opentls::TlsaUsage
+impl hash::Hash for opentls::batch::AeadAlgorithm
+impl hash::Hash for opentls::batch::HashAlgorithm
 impl marker::Copy for opentls::CertificateError
 impl marker::Copy for opentls::CertificateType
 impl marker::Copy for opentls::CipherSuite
@@ -387,6 +402,8 @@ impl marker::Copy for opentls::SecurityProfile
 impl marker::Copy for opentls::TlsaMatchingType
 impl marker::Copy for opentls::TlsaSelector
 impl marker::Copy for opentls::TlsaUsage
+impl marker::Copy for opentls::batch::AeadAlgorithm
+impl marker::Copy for opentls::batch::HashAlgorithm
 impl marker::Send for opentls::Certificate
 impl marker::Send for opentls::CertificateChain
 impl marker::Send for opentls::CertificateError
@@ -462,6 +479,9 @@ impl marker::Send for opentls::TlsaSelector
 impl marker::Send for opentls::TlsaUsage
 impl marker::Send for opentls::TrustStore
 impl marker::Send for opentls::VerifiedChain
+impl marker::Send for opentls::batch::AeadAlgorithm
+impl marker::Send for opentls::batch::AeadKey
+impl marker::Send for opentls::batch::HashAlgorithm
 impl marker::Sync for opentls::Certificate
 impl marker::Sync for opentls::CertificateChain
 impl marker::Sync for opentls::CertificateError
@@ -537,6 +557,9 @@ impl marker::Sync for opentls::TlsaSelector
 impl marker::Sync for opentls::TlsaUsage
 impl marker::Sync for opentls::TrustStore
 impl marker::Sync for opentls::VerifiedChain
+impl marker::Sync for opentls::batch::AeadAlgorithm
+impl marker::Sync for opentls::batch::AeadKey
+impl marker::Sync for opentls::batch::HashAlgorithm
 impl marker::Unpin for opentls::Certificate
 impl marker::Unpin for opentls::CertificateChain
 impl marker::Unpin for opentls::CertificateError
@@ -612,6 +635,9 @@ impl marker::Unpin for opentls::TlsaSelector
 impl marker::Unpin for opentls::TlsaUsage
 impl marker::Unpin for opentls::TrustStore
 impl marker::Unpin for opentls::VerifiedChain
+impl marker::Unpin for opentls::batch::AeadAlgorithm
+impl marker::Unpin for opentls::batch::AeadKey
+impl marker::Unpin for opentls::batch::HashAlgorithm
 impl opentls::Signer for opentls::Identity
 impl opentls::Signer for opentls::KeyPair
 impl opentls::Verifier for opentls::Certificate
@@ -678,6 +704,9 @@ impl panic::RefUnwindSafe for opentls::TlsaSelector
 impl panic::RefUnwindSafe for opentls::TlsaUsage
 impl panic::RefUnwindSafe for opentls::TrustStore
 impl panic::RefUnwindSafe for opentls::VerifiedChain
+impl panic::RefUnwindSafe for opentls::batch::AeadAlgorithm
+impl panic::RefUnwindSafe for opentls::batch::AeadKey
+impl panic::RefUnwindSafe for opentls::batch::HashAlgorithm
 impl panic::UnwindSafe for opentls::Certificate
 impl panic::UnwindSafe for opentls::CertificateChain
 impl panic::UnwindSafe for opentls::CertificateError
@@ -740,13 +769,26 @@ impl panic::UnwindSafe for opentls::TlsaSelector
 impl panic::UnwindSafe for opentls::TlsaUsage
 impl panic::UnwindSafe for opentls::TrustStore
 impl panic::UnwindSafe for opentls::VerifiedChain
+impl panic::UnwindSafe for opentls::batch::AeadAlgorithm
+impl panic::UnwindSafe for opentls::batch::AeadKey
+impl panic::UnwindSafe for opentls::batch::HashAlgorithm
+impl<'a> !panic::UnwindSafe for opentls::batch::OpenRequest<'a>
+impl<'a> !panic::UnwindSafe for opentls::batch::SealRequest<'a>
 impl<'a> clone::Clone for opentls::RevocationSource<'a>
 impl<'a> fmt::Debug for opentls::RevocationSource<'a>
 impl<'a> marker::Copy for opentls::RevocationSource<'a>
 impl<'a> marker::Send for opentls::RevocationSource<'a>
+impl<'a> marker::Send for opentls::batch::OpenRequest<'a>
+impl<'a> marker::Send for opentls::batch::SealRequest<'a>
 impl<'a> marker::Sync for opentls::RevocationSource<'a>
+impl<'a> marker::Sync for opentls::batch::OpenRequest<'a>
+impl<'a> marker::Sync for opentls::batch::SealRequest<'a>
 impl<'a> marker::Unpin for opentls::RevocationSource<'a>
+impl<'a> marker::Unpin for opentls::batch::OpenRequest<'a>
+impl<'a> marker::Unpin for opentls::batch::SealRequest<'a>
 impl<'a> panic::RefUnwindSafe for opentls::RevocationSource<'a>
+impl<'a> panic::RefUnwindSafe for opentls::batch::OpenRequest<'a>
+impl<'a> panic::RefUnwindSafe for opentls::batch::SealRequest<'a>
 impl<'a> panic::UnwindSafe for opentls::RevocationSource<'a>
 impl<T: io::Read + io::Write> io::BufRead for opentls::TlsStream<T>
 impl<T: io::Read + io::Write> io::Read for opentls::TlsStream<T>
@@ -843,10 +885,14 @@ pub const fn opentls::TlsStream<T>::transport_mut(&mut self) -> &mut T where T: 
 pub const fn opentls::TlsaRecord::matching_type(&self) -> opentls::TlsaMatchingType
 pub const fn opentls::TlsaRecord::selector(&self) -> opentls::TlsaSelector
 pub const fn opentls::TlsaRecord::usage(&self) -> opentls::TlsaUsage
+pub const fn opentls::batch::AeadAlgorithm::key_len(self) -> usize
+pub const fn opentls::batch::HashAlgorithm::output_len(self) -> option::Option<usize>
 pub const fn opentls::version() -> &'static str
 pub const opentls::CompositeAlgorithm::ALL: &'static [Self]
 pub const opentls::KemAlgorithm::ALL: &'static [Self]
 pub const opentls::TrustStore::SYSTEM_BUNDLES: [&'static str; 3]
+pub const opentls::batch::NONCE_LEN: usize
+pub const opentls::batch::TAG_LEN: usize
 pub enum opentls::Connection
 pub fn opentls::AsyncTlsStream<T>::accept(config: &opentls::ServerConfig, transport: T) -> Self where T: opentls::AsyncTransport
 pub fn opentls::AsyncTlsStream<T>::connect(config: &opentls::ClientConfig, server_name: &str, transport: T) -> opentls::Result<Self> where T: opentls::AsyncTransport
@@ -1287,7 +1333,13 @@ pub fn opentls::VerifiedChain::anchor(&self) -> option::Option<&opentls::Certifi
 pub fn opentls::VerifiedChain::certificates(&self) -> &[opentls::Certificate]
 pub fn opentls::VerifiedChain::end_entity(&self) -> option::Option<&opentls::Certificate>
 pub fn opentls::Verifier::verify(&self, data: &[u8], signature: &opentls::Signature) -> opentls::Result<()> [required]
+pub fn opentls::batch::AeadKey::algorithm(&self) -> opentls::batch::AeadAlgorithm
+pub fn opentls::batch::AeadKey::new(alg: opentls::batch::AeadAlgorithm, key: &[u8]) -> opentls::Result<Self>
+pub fn opentls::batch::hash_many(alg: opentls::batch::HashAlgorithm, messages: &[&[u8]], output_len: usize) -> opentls::Result<vec::Vec<u8>>
+pub fn opentls::batch::open_many(requests: &mut [opentls::batch::OpenRequest<'_>]) -> vec::Vec<opentls::Result<()>>
+pub fn opentls::batch::seal_many(requests: &mut [opentls::batch::SealRequest<'_>]) -> vec::Vec<opentls::Result<[u8; 16]>>
 pub mod opentls
+pub mod opentls::batch
 pub mod opentls::verify
 pub opentls::CertificateError::BadStatusResponse
 pub opentls::CertificateError::BadUsage
@@ -1464,6 +1516,26 @@ pub opentls::TlsaUsage::DaneEe
 pub opentls::TlsaUsage::DaneTa
 pub opentls::TlsaUsage::PkixEe
 pub opentls::TlsaUsage::PkixTa
+pub opentls::batch::AeadAlgorithm::Aes128Gcm
+pub opentls::batch::AeadAlgorithm::Aes256Gcm
+pub opentls::batch::AeadAlgorithm::ChaCha20Poly1305
+pub opentls::batch::HashAlgorithm::Sha256
+pub opentls::batch::HashAlgorithm::Sha384
+pub opentls::batch::HashAlgorithm::Sha3_256
+pub opentls::batch::HashAlgorithm::Sha3_384
+pub opentls::batch::HashAlgorithm::Sha3_512
+pub opentls::batch::HashAlgorithm::Sha512
+pub opentls::batch::HashAlgorithm::Shake128
+pub opentls::batch::HashAlgorithm::Shake256
+pub opentls::batch::OpenRequest::aad: &'a [u8]
+pub opentls::batch::OpenRequest::buf: &'a mut [u8]
+pub opentls::batch::OpenRequest::key: &'a opentls::batch::AeadKey
+pub opentls::batch::OpenRequest::nonce: &'a [u8; 12]
+pub opentls::batch::OpenRequest::tag: &'a [u8; 16]
+pub opentls::batch::SealRequest::aad: &'a [u8]
+pub opentls::batch::SealRequest::buf: &'a mut [u8]
+pub opentls::batch::SealRequest::key: &'a opentls::batch::AeadKey
+pub opentls::batch::SealRequest::nonce: &'a [u8; 12]
 pub struct opentls::AsyncTlsStream<T> { .. }
 pub struct opentls::Certificate { .. }
 pub struct opentls::CertificateChain { .. }
@@ -1509,6 +1581,9 @@ pub struct opentls::TlsStream<T> { .. }
 pub struct opentls::TlsaRecord { .. }
 pub struct opentls::TrustStore { .. }
 pub struct opentls::VerifiedChain { .. }
+pub struct opentls::batch::AeadKey { .. }
+pub struct opentls::batch::OpenRequest<'a>
+pub struct opentls::batch::SealRequest<'a>
 pub struct opentls::verify::VerifiedChain { .. }
 pub trait opentls::AsyncTransport
 pub trait opentls::AuditHook: marker::Send + marker::Sync

@@ -114,6 +114,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod batch;
 mod chain;
 mod composite;
 mod config;
