@@ -315,6 +315,12 @@ impl<const L: usize> Field<L> {
     /// over `64·L + 1` bits; the parity mask is opaque to the optimiser.
     #[inline(always)]
     pub(crate) fn half(&self, a: &Fe<L>) -> Fe<L> {
+        #[cfg(target_arch = "x86_64")]
+        if matches!(self.kind, Kind::P256 | Kind::P256Adx(_))
+            && let Some(r) = p256_hw(a, a, |a, _| crate::arch::p256_half(a))
+        {
+            return r;
+        }
         let mask = crate::arch::opaque_u64((a.first().copied().unwrap_or(0) & 1).wrapping_neg());
         let mut s = [0u64; L];
         let mut c = 0;
@@ -768,6 +774,53 @@ mod tests {
         check(&c::P256.n);
         check(&c::P384.p);
         check(&c::P384.n);
+    }
+
+    /// P-256 MULX/ADX product and square (operand scanning then reduction),
+    /// and assembly halving, against the generic kernels on 200 000 random operands, the
+    /// first factor of the product ranging over all of `[0, 2²⁵⁶)` (as in
+    /// [`Field::enter`]), plus words saturated at `0` and `2⁶⁴ − 1`.
+    #[test]
+    fn p256_adx_kernels_match_reference() {
+        let m = super::super::curves::P256.p;
+        let f = Field::new(m);
+        if !matches!(f.kind, Kind::P256Adx(_)) {
+            return;
+        }
+        let mut g = f;
+        g.kind = Kind::Generic;
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut mm1 = m;
+        mm1[0] -= 1;
+        let edges = [
+            [0u64; 4],
+            [1, 0, 0, 0],
+            mm1,
+            [u64::MAX; 4],
+            [0, 0, 0, u64::MAX],
+        ];
+        for i in 0..200_000usize {
+            let mut a = [next(), next(), next(), next()];
+            let mut b = [next(), next(), next(), next()];
+            if i < 25 {
+                a = edges[i % 5];
+                b = edges[i / 5];
+            }
+            if f.lt_modulus(&b) == 0 {
+                b = mm1;
+            }
+            assert_eq!(f.mul(&a, &b), g.mul(&a, &b));
+            if f.lt_modulus(&a) != 0 {
+                assert_eq!(f.sqr(&a), g.mul(&a, &a));
+                assert_eq!(f.half(&a), g.half(&a));
+            }
+        }
     }
 }
 

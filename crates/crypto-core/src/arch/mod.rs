@@ -786,10 +786,10 @@ pub(crate) fn opaque_u64(mut x: u64) -> u64 {
     }
 }
 
-/// P-256 addition and subtraction modulo `p` in assembly (base x86_64
+/// P-256 addition, subtraction and halving modulo `p` in assembly (base x86_64
 /// instructions, always available).
 #[cfg(target_arch = "x86_64")]
-pub(crate) use x86_64::p256_adx::{add as p256_add, sub as p256_sub};
+pub(crate) use x86_64::p256_adx::{add as p256_add, half as p256_half, sub as p256_sub};
 
 /// Does the CPU have MULX and ADCX/ADOX (detected once)?
 pub(crate) fn adx_available() -> bool {

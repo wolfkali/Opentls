@@ -1850,6 +1850,86 @@ Measured by the coordinator after merging all wave-2 work (DANE, CT, ML-DSA keyg
 
 Note: the "bulk AES-128-GCM, 2 streams" wall-clock row (0.53) is an outlier of the run (per server CPU second the ratio is 1.04, and AES-256-GCM with 2 streams gives 1.05); the per-CPU column is the reliable one. The remaining handshake gap is kernel time (58–62 % vs 13–17 %): one locked mapping per short-lived secret (see the profile findings above).
 
+## Wave 3 — P-256 (2026-12-26)
+
+**Method.** The machine was shared with other builds, so wall-clock A/B was
+too noisy (±25 % between runs of the same binary). The figures are user-mode
+**cycles and instructions retired** per operation, read from hardware counters
+(`perf_event_open`, `exclude_kernel`). Each figure is the difference between
+a run of N operations and a run of 0, minimum of 3, N = 2000 – 3000. The
+baseline is `main` at `565281d7`. OpenSSL 4.0.4 figures are cycles per
+operation from the same counters around `openssl speed -seconds 2`.
+
+| Operation | before (cycles) | after (cycles) | Δ cycles | before (instr.) | after (instr.) | Δ instr. | OpenSSL (cycles) | ratio after |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| ECDSA signature | 70 450 | 67 119 | −4.7 % | 226 040 | 214 151 | −5.3 % | ≈ 74 000 | ≈ 1.10 |
+| ECDSA verification | 191 220 | 191 393 | 0 | 617 464 | 595 431 | −3.6 % | ≈ 228 000 | ≈ 1.19 |
+| ECDH | 214 375 | 209 156 | −2.4 % | 684 513 | 633 948 | −7.4 % | ≈ 176 000 | ≈ 0.84 |
+
+`python3 -I scripts/bench_vs_openssl.py p256` in the same session (load ≈ 2):
+signature 53 591 op/s (ratio 1.08 accelerated, 1.07 unaccelerated),
+verification 19 259 (1.21 / 1.21), ECDH 16 939 (0.82 / 0.81). The cycle
+baseline puts the previous `main` near 0.82 for ECDH too, so most of the gap
+from the wave-2 figure (0.73) is measurement conditions, not this wave.
+
+### What was implemented
+
+- **P-256 product and square, `arch/x86_64/p256_adx.rs`**: operand scanning
+  then reduction, replacing the CIOS interleave (one reduction step after
+  each row). The 512-bit product is built in four `MULX` rows on two flag
+  chains (`ADOX` low halves, `ADCX` high halves). The square doubles its six
+  cross products on CF while OF adds the four diagonal squares in the same
+  pass. Then `REDC(T_low) + T_high` with the shift-based reduction specific
+  to `p` and one conditional subtraction. A zero word in memory is the
+  `ADCX` / `ADOX` source that folds a lone carry, since no register is free.
+  This saves about ten instructions per operation; isolated throughput is
+  +5 % for the product and +2 % for the square.
+- **Complete additions for `a = −3`** (RCB 2016, algorithm 4, and algorithm 5
+  for `Z₂ = 1`): 29 / 23 modular additions instead of 32 / 26, and products
+  by `b` instead of `3b`. They are as complete as before: algorithm 1 stays
+  as the test reference (`a3_additions_match_algorithm_1`, over random
+  representations and every exceptional pair). P-384 gets the same formulas.
+- **Doubling runs**: the `Z²` of the homogeneous-to-Jacobian conversion also
+  serves the first doubling (one square less per ECDH window).
+- **`Field::half` in assembly for P-256** (`NEG` parity mask, 257-bit
+  addition, `SHRD` chain): −0.65 % ECDH instructions.
+- Tests: `p256_adx_kernels_match_reference` checks the new product, square
+  and halving against the generic kernels on 200 000 random operands, with
+  the first factor over all of `[0, 2²⁵⁶)` (`Field::enter`) and saturated
+  words. `scripts/ct-audit.sh`: every P-256 row below 4.5 (ECDH 0.75,
+  `d·G` 1.07, signature 1.00, `EC_POINT_mul` 0.69 / 0.71, inversions
+  1.32 – 2.89). Two unrelated rows (RSA-OAEP decoding probe and composite
+  `from_bytes`) went over 4.5 once on the busy machine and were at 2.81 and
+  2.66 when run again.
+
+### Profile and discarded attempts
+
+- With the counters, an ECDH is about 634 000 instructions at about
+  3 instructions per cycle. The Jacobian doublings take about 56 %. The
+  kernels dominate each doubling (4 products and 4 squares of about 110
+  instructions each, plus about 11 modular additions); the Rust glue around
+  them is small.
+- **Hot kernels inline, others out of line** (to stop every product of the
+  point formulas from inlining all kernel variants: about 8 000 instructions
+  of code per Jacobian doubling): no measurable change. The untaken
+  variants are never fetched (predictable branch on the kernel kind).
+  Not kept.
+- `callgrind` cannot profile the ADX path: valgrind does not emulate ADX, so
+  detection falls back to the portable kernels.
+
+### Not done, with the reason
+
+- ECDH stays behind `ecp_nistz256` (about 0.84 in cycles), whose
+  incomplete Jacobian additions cost fewer operations. The complete formulas
+  are a §1.7 decision. A whole doubling in one `asm!` block was already
+  tried without gain (batch 10). Larger Booth windows lose (table build and
+  row scans grow faster than the additions they save).
+- The inversion (*safegcd*, 590 *divsteps* at about 38 instructions each)
+  is about 13 % of a signature (two inversions). A faster constant-time
+  formulation would need packed `u, v` / `q, r` updates (Pornin's binary
+  GCD). Blinded variable-time inversion was rejected: every operation on
+  a secret stays constant time (CLAUDE.md §0.1).
+
 ## Per-thread pool of locked memory — nginx end to end (2026-12-23, quiet machine)
 
 After decisions.md §1.33 (commit c4c3e5a7; the table header shows the previous HEAD because the run started from the uncommitted tree). `BENCH_SECTIONS="handshake groups resume" scripts/bench-e2e.sh`, 3 repetitions, server CPUs 0,1. The kernel share of OpenTLS handshakes fell from 58 – 62 % to 16 – 22 % (OpenSSL 13 – 17 %); every handshake measure is now ahead of OpenSSL per server CPU second (1.30 – 1.78; wave 2: 0.64 – 0.89).
