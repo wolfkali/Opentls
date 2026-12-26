@@ -4,7 +4,7 @@
 //!
 //! Without the flag, every command refuses to generate, read, sign or
 //! verify with such a key or certificate. The flag exists on `genpkey`,
-//! `pkey`, `req` and `x509`; the other commands always refuse.
+//! `pkey`, `req`, `x509` and `pkcs12`; the other commands always refuse.
 //!
 //! The switch is per thread and scoped to one command run ([`enable`]
 //! returns a guard that restores the previous state), so tests running
@@ -51,7 +51,7 @@ pub(crate) fn enabled() -> bool {
 fn refused(what: &str) -> CliError {
     CliError::new(format!(
         "{what}: experimental algorithm with provisional, non-interoperable identifiers \
-         (decisions.md §1.36); add -experimental to use it (genpkey, pkey, req, x509)"
+         (decisions.md §1.36); add -experimental to use it (genpkey, pkey, req, x509, pkcs12)"
     ))
 }
 
@@ -168,6 +168,28 @@ mod tests {
 
         assert!(crate::x509::run(argv(&["-in", &cert, "-noout", "-subject"])).is_err());
         crate::x509::run(argv(&["-experimental", "-in", &cert, "-noout", "-subject"])).unwrap();
+
+        // PKCS#12: export and reading, both behind the flag.
+        let (pfx, pass) = (p("k.p12"), "pass:p12-test");
+        let export = [
+            "-export", "-in", &cert, "-inkey", &key, "-passout", pass, "-out", &pfx,
+        ];
+        assert!(crate::pkcs12::run(argv(&export)).is_err());
+        assert!(!dir.join("k.p12").exists());
+        crate::pkcs12::run(argv(&[&["-experimental"], &export[..]].concat())).unwrap();
+        let shown = p("shown.pem");
+        let read = ["-in", &pfx, "-passin", pass, "-noenc", "-out", &shown];
+        assert!(crate::pkcs12::run(argv(&read)).is_err());
+        assert!(!dir.join("shown.pem").exists());
+        assert!(crate::pkcs12::run(argv(&["-in", &pfx, "-passin", pass, "-noout"])).is_err());
+        crate::pkcs12::run(argv(&[&["-experimental"], &read[..]].concat())).unwrap();
+        let text = std::fs::read_to_string(&shown).unwrap();
+        assert!(text.contains("BEGIN CERTIFICATE") && text.contains("BEGIN PRIVATE KEY"));
+        // An FN-DSA certificate alone (-nokeys) is refused as well.
+        let certs_only = [
+            "-export", "-nokeys", "-in", &cert, "-passout", pass, "-out", &pfx,
+        ];
+        assert!(crate::pkcs12::run(argv(&certs_only)).is_err());
 
         // Commands without the flag always refuse.
         let sig = p("sig");
