@@ -17,7 +17,7 @@
 //!   only once from that state, without the generic hash engine;
 //!   with SHAKE, `PK.seed ‖ ADRS ‖ inputs` fits in one block (one
 //!   permutation). Buffers wiped when the inputs are secret;
-//! - **multi-buffer** ([`Mb`], [`Lanes`]): these one-block hashes are
+//! - **multi-buffer** (`Mb`, `Lanes`): these one-block hashes are
 //!   independent across WOTS+ chains, FORS leaves and Merkle nodes, so they
 //!   are computed 16 at a time (SHA-256, AVX-512F/BW; AVX2 without SHA-NI)
 //!   or 8 at a time (SHA-512 for the H of the `n > 16` sets, AVX-512F/BW;
