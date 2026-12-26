@@ -218,6 +218,34 @@ impl<C: BlockCipher<16>> Gcm<C> {
     }
 }
 
+impl Gcm<crate::cipher::Aes> {
+    /// Hardware round keys and round count of the AES key (batch API,
+    /// `crate::batch`); `None` on the portable core.
+    pub(crate) fn batch_keys(&self) -> Option<(&crate::arch::AesRoundKeys, usize)> {
+        self.cipher.hw_round_keys()
+    }
+
+    /// `GHASH(H, A, C)` with the lengths block, without the `E(K, J₀)` mask
+    /// (batch API).
+    pub(crate) fn batch_ghash(&self, aad: &[u8], ct: &[u8]) -> [u8; 16] {
+        self.ghash.gcm_digest(aad, ct)
+    }
+
+    /// SP 800-38D length bound (batch API).
+    pub(crate) fn batch_len_ok(len: usize) -> bool {
+        len as u64 <= MAX_PLAINTEXT
+    }
+
+    /// CTR32 keystream from `J₀ + 1` of a 12-byte nonce XORed into `buf`
+    /// (single-message VAES / AES-NI loop; batch API).
+    pub(crate) fn batch_ctr(&self, nonce: &[u8; 12], buf: &mut [u8]) {
+        let mut ctr = [0u8; 16];
+        crate::util::copy_at(&mut ctr, 0, nonce);
+        ctr[15] = 2;
+        self.gctr(ctr, buf);
+    }
+}
+
 impl<C: BlockCipher<16>> Drop for Gcm<C> {
     fn drop(&mut self) {
         zeroize(&mut self.h);

@@ -134,18 +134,7 @@ impl Polyval {
 
     /// Absorbs blocks, bytes as-is (`be` false) or reversed (GHASH).
     fn absorb(&mut self, blocks: &[[u8; 16]], be: bool) {
-        if let Some(k) = &self.hw {
-            arch::polyval_hw(k.imp, &k.pow, &mut self.s, blocks, be);
-            return;
-        }
-        for b in blocks {
-            let x = split(if be {
-                u128::from_be_bytes(*b)
-            } else {
-                u128::from_le_bytes(*b)
-            });
-            self.s = polyval_mul((self.s.0 ^ x.0, self.s.1 ^ x.1), self.h);
-        }
+        absorb_into(self.h, self.hw.as_deref(), &mut self.s, blocks, be);
     }
 
     /// Absorbs full 16-byte blocks.
@@ -168,6 +157,29 @@ impl Polyval {
     #[must_use]
     pub(crate) fn finalize(self) -> [u8; 16] {
         join(self.s).to_le_bytes()
+    }
+}
+
+/// Absorbs `blocks` into the accumulator `s` with key `h` (hardware powers
+/// `hw` if any), bytes as-is (`be` false) or reversed (GHASH).
+fn absorb_into(
+    h: (u64, u64),
+    hw: Option<&HwKey>,
+    s: &mut (u64, u64),
+    blocks: &[[u8; 16]],
+    be: bool,
+) {
+    if let Some(k) = hw {
+        arch::polyval_hw(k.imp, &k.pow, s, blocks, be);
+        return;
+    }
+    for b in blocks {
+        let x = split(if be {
+            u128::from_be_bytes(*b)
+        } else {
+            u128::from_le_bytes(*b)
+        });
+        *s = polyval_mul((s.0 ^ x.0, s.1 ^ x.1), h);
     }
 }
 
@@ -215,6 +227,41 @@ impl GHash {
     #[must_use]
     pub(crate) fn finalize(self) -> [u8; 16] {
         join(self.0.s).to_be_bytes()
+    }
+
+    /// `GHASH(H, A, C)` of the GCM construction (AAD and ciphertext each
+    /// zero-padded, then the lengths block) from a fresh accumulator, using
+    /// this key without cloning its precomputed powers (batch API,
+    /// `crate::batch`). `self` is left unchanged.
+    pub(crate) fn gcm_digest(&self, aad: &[u8], ct: &[u8]) -> [u8; 16] {
+        let Polyval { h, hw, .. } = &self.0;
+        let mut s = (0u64, 0u64);
+        for data in [aad, ct] {
+            let (blocks, tail) = data.as_chunks::<16>();
+            absorb_into(*h, hw.as_deref(), &mut s, blocks, true);
+            if !tail.is_empty() {
+                let mut last = [0u8; 16];
+                crate::util::copy_at(&mut last, 0, tail);
+                absorb_into(
+                    *h,
+                    hw.as_deref(),
+                    &mut s,
+                    core::slice::from_ref(&last),
+                    true,
+                );
+            }
+        }
+        let mut len_block = [0u8; 16];
+        crate::util::copy_at(&mut len_block, 0, &((aad.len() as u64) << 3).to_be_bytes());
+        crate::util::copy_at(&mut len_block, 8, &((ct.len() as u64) << 3).to_be_bytes());
+        absorb_into(
+            *h,
+            hw.as_deref(),
+            &mut s,
+            core::slice::from_ref(&len_block),
+            true,
+        );
+        join(s).to_be_bytes()
     }
 }
 

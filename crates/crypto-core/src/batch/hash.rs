@@ -19,7 +19,7 @@ use crate::arch;
 use crate::digest::sha2::{IV_256, IV_384, IV_512};
 use crate::digest::sha3::{DOMAIN_SHA3, DOMAIN_SHAKE};
 use crate::digest::{DigestAlgorithm, Hasher};
-use crate::sys::zeroize;
+use crate::sys::{zeroize, zeroize_bytes};
 
 /// Fewest messages for which the SHA-512 8-lane kernel beats one AVX-512
 /// compression per block (measured, `benches/batch.rs`).
@@ -243,7 +243,7 @@ fn md_many<const B: usize, const L: usize, W: MdWord>(
                     md_digest(s, out.get_mut(at..at + out_len).unwrap_or_default());
                 }
             }
-            zeroize(&mut blk);
+            zeroize_bytes(&mut blk);
             break;
         }
         for (slot, b) in lanes.iter().zip(blocks.iter_mut()) {
@@ -263,7 +263,7 @@ fn md_many<const B: usize, const L: usize, W: MdWord>(
             }
         }
     }
-    zeroize(blocks.as_flattened_mut());
+    zeroize_bytes(blocks.as_flattened_mut());
     zeroize(&mut st);
 }
 
@@ -390,5 +390,5 @@ fn keccak_many<const R: usize>(msgs: &[&[u8]], out: &mut [u8], out_len: usize, d
     }
     zeroize(st.as_flattened_mut());
     zeroize(&mut one);
-    zeroize(&mut blk);
+    zeroize_bytes(&mut blk);
 }

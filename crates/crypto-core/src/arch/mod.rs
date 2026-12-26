@@ -439,6 +439,32 @@ pub(crate) fn aes_ctr32_hw(
     }
 }
 
+/// Encrypts `blocks[i]` with its own key schedule `keys[i]` (all with
+/// `rounds` rounds), eight keys interleaved (batch API, decisions.md §1.38);
+/// returns `false` doing nothing for [`AesImpl::Portable`] or if `keys` and
+/// `blocks` differ in length.
+#[allow(unsafe_code)]
+pub(crate) fn aes_encrypt_multi_key(
+    imp: AesImpl,
+    keys: &[&AesRoundKeys],
+    rounds: usize,
+    blocks: &mut [[u8; 16]],
+) -> bool {
+    if keys.len() != blocks.len() || !(10..=14).contains(&rounds) {
+        return false;
+    }
+    match imp {
+        AesImpl::Portable => false,
+        #[cfg(target_arch = "x86_64")]
+        AesImpl::Ni | AesImpl::Vaes256 | AesImpl::Vaes512 => {
+            // SAFETY: yielded by `aes_impl` after detecting AES-NI and
+            // SSE2 (required by every hardware variant).
+            unsafe { x86_64::aes_ni::encrypt_multi_key(keys, rounds, blocks) };
+            true
+        }
+    }
+}
+
 /// Does the CPU support the stitched AES-GCM loop?
 pub(crate) fn gcm_stitched_available() -> bool {
     #[cfg(target_arch = "x86_64")]
@@ -1643,6 +1669,43 @@ mod tests {
                 let mut e = st512[l];
                 sha512::compress(&mut e, &[blk512[l]]);
                 assert_eq!(s[l], e);
+            }
+        }
+    }
+
+    /// Multi-key AES ≡ one key at a time, for 1 to 17 blocks and every key
+    /// size (each block with its own key).
+    #[test]
+    fn aes_multi_key_matches_single() {
+        let imp = super::aes_impl();
+        if imp == super::AesImpl::Portable {
+            assert!(!super::aes_encrypt_multi_key(imp, &[], 10, &mut []));
+            return;
+        }
+        for (klen, rounds) in [(16usize, 10usize), (24, 12), (32, 14)] {
+            let raw = test_blocks(17, klen as u64);
+            let rks: Vec<super::AesRoundKeys> = raw
+                .iter()
+                .map(|b| {
+                    let mut rk = [[0u8; 16]; 15];
+                    assert!(super::aes_expand_key_hw(imp, &b[..klen], &mut rk));
+                    rk
+                })
+                .collect();
+            for n in 1..=17 {
+                let keys: Vec<&super::AesRoundKeys> = rks.iter().take(n).collect();
+                let pts: Vec<[u8; 16]> = raw
+                    .iter()
+                    .take(n)
+                    .map(|b| b[16..32].try_into().unwrap())
+                    .collect();
+                let mut got = pts.clone();
+                assert!(super::aes_encrypt_multi_key(imp, &keys, rounds, &mut got));
+                for ((g, p), k) in got.iter().zip(&pts).zip(&keys) {
+                    let mut e = [*p];
+                    super::aes_hw(imp, k, rounds, &mut e, false);
+                    assert_eq!(*g, e[0], "klen={klen} n={n}");
+                }
             }
         }
     }

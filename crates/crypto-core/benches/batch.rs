@@ -44,6 +44,7 @@ fn iters_for(bytes: usize, scale: u64) -> u64 {
     ((8 << 20) / bytes.max(1) as u64).clamp(4, 20_000) * scale
 }
 
+/// Prints one comparison line.
 fn report(name: &str, bytes: usize, single: f64, batch: f64) {
     let mb = |t: f64| bytes as f64 / t / 1e6;
     println!(

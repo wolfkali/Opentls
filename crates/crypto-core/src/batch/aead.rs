@@ -8,9 +8,13 @@
 //! full blocks keep the single-message vector kernel, and Poly1305 runs per
 //! message (its IFMA path is already 8 blocks wide).
 //!
-//! **AES-GCM**: per message, as the single path (the stitched VAES /
-//! VPCLMULQDQ loop already keeps 16 blocks in flight); the batch only
-//! amortises the self-test gate and the dispatch.
+//! **AES-GCM**: for short messages with a 12-byte nonce, the counter blocks
+//! and the tag masks `E(K, J₀)` of several messages, each with its own key,
+//! are interleaved eight at a time in the AES-NI multi-key kernel
+//! (`arch::aes_encrypt_multi_key`), and GHASH runs on each key's
+//! precomputed powers without cloning them. Long messages keep the
+//! single-message path (stitched VAES / VPCLMULQDQ loop, 16 blocks in
+//! flight).
 //!
 //! Opening: every tag is verified in constant time (`ct::eq`) before the
 //! matching buffer is decrypted; a failed item keeps its ciphertext and
@@ -22,7 +26,7 @@ use crate::aead::{AesGcm, ChaCha20Poly1305};
 use crate::arch::{self, ChaChaImpl, Poly1305Impl};
 use crate::cipher::chacha20::initial_state;
 use crate::selftest::{Family, gate};
-use crate::sys::zeroize;
+use crate::sys::{zeroize, zeroize_bytes};
 
 /// One message to seal: key context, nonce, associated data, and the buffer
 /// encrypted in place.
@@ -132,7 +136,7 @@ impl<'b> BlockQueue<'b> {
                 *b ^= x;
             }
         }
-        zeroize(ks.as_flattened_mut());
+        zeroize_bytes(ks.as_flattened_mut());
         zeroize(self.states.as_flattened_mut());
     }
 }
@@ -181,7 +185,7 @@ fn one_time_keys(imp: ChaChaImpl, jobs: &[(usize, &[u8; 32], [u8; 12])], otks: &
                 crate::util::copy_at(o, 0, k);
             }
         }
-        zeroize(ks.as_flattened_mut());
+        zeroize_bytes(ks.as_flattened_mut());
         zeroize(states.as_flattened_mut());
     }
 }
@@ -221,7 +225,10 @@ fn mac_block(aad: &[u8], ct: &[u8], b: usize) -> (u64, u64) {
             _ => (0, 0),
         }
     };
-    if let Some(full) = src.get(at..at + 16).and_then(|x| <&[u8; 16]>::try_from(x).ok()) {
+    if let Some(full) = src
+        .get(at..at + 16)
+        .and_then(|x| <&[u8; 16]>::try_from(x).ok())
+    {
         return words(full);
     }
     let mut blk = [0u8; 16];
@@ -325,7 +332,10 @@ fn macs_multi(imp: Poly1305Impl, jobs: &[MacJob<'_>], order: &[usize], tags: &mu
             }
         }
         let active = [mask; POLY_STEPS];
-        let (lo_s, hi_s) = (lo.get(..steps).unwrap_or(&[]), hi.get(..steps).unwrap_or(&[]));
+        let (lo_s, hi_s) = (
+            lo.get(..steps).unwrap_or(&[]),
+            hi.get(..steps).unwrap_or(&[]),
+        );
         let act = active.get(..steps).unwrap_or(&[]);
         if !arch::poly1305_multi_steps(imp, &mut h, &r, lo_s, hi_s, act) {
             break;
@@ -334,8 +344,9 @@ fn macs_multi(imp: Poly1305Impl, jobs: &[MacJob<'_>], order: &[usize], tags: &mu
             let Some(ln) = slot else { continue };
             ln.blk += steps;
             if ln.blk >= ln.nblk {
-                let limbs: [u64; 3] =
-                    core::array::from_fn(|k| h.get(k).and_then(|row| row.get(l)).copied().unwrap_or(0));
+                let limbs: [u64; 3] = core::array::from_fn(|k| {
+                    h.get(k).and_then(|row| row.get(l)).copied().unwrap_or(0)
+                });
                 let pad = pads.get(l).copied().unwrap_or_default();
                 if let Some(t) = tags.get_mut(ln.job) {
                     *t = crate::mac::poly1305_tag_from_limbs(limbs, pad);
@@ -412,7 +423,7 @@ pub fn chacha20poly1305_seal_many(
         .zip(&params)
         .zip(&otks)
         .filter(|((_, p), _)| p.is_ok())
-        .map(|((it, _), k)| (k, &*it.aad, &*it.buf))
+        .map(|((it, _), k)| (k, it.aad, &*it.buf))
         .collect();
     let mut tags = macs(&jobs).into_iter();
     drop(jobs);
@@ -420,7 +431,7 @@ pub fn chacha20poly1305_seal_many(
         .into_iter()
         .map(|p| p.and_then(|_| tags.next().ok_or(Error::InvalidLength)))
         .collect();
-    zeroize(otks.as_flattened_mut());
+    zeroize_bytes(otks.as_flattened_mut());
     out
 }
 
@@ -480,7 +491,7 @@ pub fn chacha20poly1305_open_many(
         .zip(&params)
         .zip(&otks)
         .filter(|((_, p), _)| p.is_ok())
-        .map(|((it, _), k)| (k, &*it.aad, &*it.buf))
+        .map(|((it, _), k)| (k, it.aad, &*it.buf))
         .collect();
     let mut expected = macs(&jobs);
     drop(jobs);
@@ -498,8 +509,8 @@ pub fn chacha20poly1305_open_many(
             }
         })
         .collect();
-    zeroize(otks.as_flattened_mut());
-    zeroize(expected.as_flattened_mut());
+    zeroize_bytes(otks.as_flattened_mut());
+    zeroize_bytes(expected.as_flattened_mut());
     {
         let mut queue = BlockQueue::new(imp);
         for (it, v) in items.iter_mut().zip(&verdicts) {
@@ -512,9 +523,113 @@ pub fn chacha20poly1305_open_many(
     verdicts.into_iter().map(|v| v.map(|_| ())).collect()
 }
 
+/// Longest AES-GCM message (bytes) whose counter blocks go through the
+/// multi-key kernel with its tag mask; longer bodies use the single-message
+/// CTR loop (VAES: four blocks per instruction, which the 128-bit
+/// multi-key kernel cannot match; measured, `benches/batch.rs`).
+const GCM_TINY_MAX: usize = 64;
+/// Longest message sealed by the batch path: from 512 bytes the
+/// single-message seal stitches CTR and GHASH in one pass.
+const GCM_SEAL_MAX: usize = 511;
+/// Fewest eligible messages for which the batch path pays off.
+const GCM_MIN_ITEMS: usize = 2;
+
+/// Counter block `J₀ + n` (32-bit big-endian increment, SP 800-38D §6.2) of
+/// a 12-byte nonce.
+fn gcm_counter(nonce: &[u8; 12], n: u32) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    crate::util::copy_at(&mut b, 0, nonce);
+    crate::util::copy_at(&mut b, 12, &1u32.wrapping_add(n).to_be_bytes());
+    b
+}
+
+/// One AES-GCM message of the multi-key path: key, nonce, first counter
+/// offset (0 = `J₀`, the tag mask) and number of blocks.
+type CtrJob<'j> = (&'j AesGcm, [u8; 12], u32, usize);
+
+/// Keystream blocks `E(K, J₀ + first + t)`, `t < count`, of every job, in
+/// job order (the blocks of job `j` follow those of job `j − 1`): jobs are
+/// grouped by round count and each group goes through the multi-key kernel
+/// (blocks of different messages interleaved). `None` if a key has no
+/// hardware schedule. Secret: the caller wipes the result.
+fn gcm_keystream(jobs: &[CtrJob<'_>]) -> Option<Vec<[u8; 16]>> {
+    let imp = arch::aes_impl();
+    let total: usize = jobs.iter().map(|j| j.3).sum();
+    // Counter blocks and keys in job order.
+    let mut out: Vec<[u8; 16]> = Vec::with_capacity(total);
+    let mut keys: Vec<&arch::AesRoundKeys> = Vec::with_capacity(total);
+    let mut rounds: Vec<usize> = Vec::with_capacity(total);
+    for (gcm, nonce, first, count) in jobs {
+        let (rk, r) = gcm.batch_keys()?;
+        for t in 0..*count {
+            out.push(gcm_counter(nonce, first.wrapping_add(t as u32)));
+            keys.push(rk);
+            rounds.push(r);
+        }
+    }
+    let first_rounds = rounds.first().copied().unwrap_or(10);
+    if rounds.iter().all(|&r| r == first_rounds) {
+        // One key size (the usual case): in place.
+        if !arch::aes_encrypt_multi_key(imp, &keys, first_rounds, &mut out) {
+            zeroize_bytes(out.as_flattened_mut());
+            return None;
+        }
+        return Some(out);
+    }
+    // Several key sizes: one kernel call per round count, gathered and
+    // scattered back.
+    for nr in [10usize, 12, 14] {
+        let pos: Vec<usize> = (0..total).filter(|&i| rounds.get(i) == Some(&nr)).collect();
+        if pos.is_empty() {
+            continue;
+        }
+        let ks: Vec<&arch::AesRoundKeys> =
+            pos.iter().filter_map(|&i| keys.get(i).copied()).collect();
+        let mut blocks: Vec<[u8; 16]> = pos.iter().filter_map(|&i| out.get(i).copied()).collect();
+        let ok = arch::aes_encrypt_multi_key(imp, &ks, nr, &mut blocks);
+        if ok {
+            for (p, b) in pos.iter().zip(&blocks) {
+                if let Some(o) = out.get_mut(*p) {
+                    *o = *b;
+                }
+            }
+        }
+        zeroize_bytes(blocks.as_flattened_mut());
+        if !ok {
+            zeroize_bytes(out.as_flattened_mut());
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// 12-byte nonce of an item eligible for the batch path (hardware AES key
+/// schedule), else `None`.
+fn gcm_nonce(key: &AesGcm, nonce: &[u8]) -> Option<[u8; 12]> {
+    key.batch_keys()?;
+    nonce.try_into().ok()
+}
+
+/// XORs `ks` (keystream blocks in order) into `buf`.
+fn xor_blocks(buf: &mut [u8], ks: &mut core::slice::Iter<'_, [u8; 16]>) {
+    for chunk in buf.chunks_mut(16) {
+        let k = ks.next().copied().unwrap_or_default();
+        for (b, x) in chunk.iter_mut().zip(k) {
+            *b ^= x;
+        }
+    }
+}
+
 /// Seals every item (AES-GCM, SP 800-38D); returns one result per item, in
 /// order: the full 16-byte tag, or the item's own error. Same output as
 /// [`AesGcm::seal_in_place`] item by item.
+///
+/// For messages under 512 bytes with a 12-byte nonce, the tag masks
+/// `E(K, J₀)` of up to eight messages (each with its own key), and the
+/// counter blocks of messages of at most 64 bytes, are interleaved in the
+/// multi-key AES kernel; longer bodies use the single-message CTR loop;
+/// GHASH runs on each key's precomputed powers without cloning them. Other
+/// items take the single-message path.
 ///
 /// # Errors (per item)
 ///
@@ -525,17 +640,65 @@ pub fn aes_gcm_seal_many(items: &mut [SealItem<'_, AesGcm>]) -> Vec<Result<[u8; 
     if let Err(e) = gate(Family::Aead) {
         return items.iter().map(|_| Err(e)).collect();
     }
-    items
-        .iter_mut()
-        .map(|it| it.key.seal_in_place(it.nonce, it.aad, it.buf))
-        .collect()
+    let fast: Vec<Option<[u8; 12]>> = items
+        .iter()
+        .map(|it| gcm_nonce(it.key, it.nonce).filter(|_| it.buf.len() <= GCM_SEAL_MAX))
+        .collect();
+    let single = |it: &mut SealItem<'_, AesGcm>| it.key.seal_in_place(it.nonce, it.aad, it.buf);
+    if fast.iter().flatten().count() < GCM_MIN_ITEMS {
+        return items.iter_mut().map(single).collect();
+    }
+    let jobs: Vec<CtrJob<'_>> = items
+        .iter()
+        .zip(&fast)
+        .filter_map(|(it, f)| {
+            let n = (*f)?;
+            let len = it.buf.len();
+            let blocks = if len <= GCM_TINY_MAX {
+                len.div_ceil(16)
+            } else {
+                0
+            };
+            Some((it.key, n, 0, 1 + blocks))
+        })
+        .collect();
+    let Some(mut ks) = gcm_keystream(&jobs) else {
+        return items.iter_mut().map(single).collect();
+    };
+    drop(jobs);
+    let mut blocks = ks.iter();
+    let mut out = Vec::with_capacity(items.len());
+    for (it, f) in items.iter_mut().zip(&fast) {
+        let Some(n) = f else {
+            out.push(single(it));
+            continue;
+        };
+        let mask = blocks.next().copied().unwrap_or_default();
+        if it.buf.len() <= GCM_TINY_MAX {
+            xor_blocks(it.buf, &mut blocks);
+        } else {
+            it.key.batch_ctr(n, it.buf);
+        }
+        let mut tag = it.key.batch_ghash(it.aad, it.buf);
+        for (t, m) in tag.iter_mut().zip(mask) {
+            *t ^= m;
+        }
+        out.push(Ok(tag));
+    }
+    zeroize_bytes(ks.as_flattened_mut());
+    out
 }
 
 /// Verifies and opens every item (AES-GCM, SP 800-38D); returns one result
-/// per item, in order. Each tag ([`crate::aead::GCM_MIN_TAG_LEN`] to 16 bytes) is
-/// compared in constant time before its buffer is decrypted; a failed item
-/// keeps its ciphertext. Same verdicts and plaintexts as
+/// per item, in order. Each tag ([`crate::aead::GCM_MIN_TAG_LEN`] to 16
+/// bytes) is compared in constant time before its buffer is decrypted; a
+/// failed item keeps its ciphertext. Same verdicts and plaintexts as
 /// [`AesGcm::open_in_place`] item by item.
+///
+/// For messages with a 12-byte nonce, the tag masks of every message go
+/// through the multi-key AES kernel first; once the tags are verified, the
+/// counter blocks of the valid messages of at most 64 bytes do too, longer
+/// bodies use the single-message CTR loop.
 ///
 /// # Errors (per item)
 ///
@@ -546,8 +709,85 @@ pub fn aes_gcm_open_many(items: &mut [OpenItem<'_, AesGcm>]) -> Vec<Result<(), E
     if let Err(e) = gate(Family::Aead) {
         return items.iter().map(|_| Err(e)).collect();
     }
-    items
+    let tag_ok = |t: &[u8]| (crate::aead::GCM_MIN_TAG_LEN..=16).contains(&t.len());
+    let fast: Vec<Option<[u8; 12]>> = items
+        .iter()
+        .map(|it| {
+            gcm_nonce(it.key, it.nonce)
+                .filter(|_| tag_ok(it.tag) && AesGcm::batch_len_ok(it.buf.len()))
+        })
+        .collect();
+    let single =
+        |it: &mut OpenItem<'_, AesGcm>| it.key.open_in_place(it.nonce, it.aad, it.buf, it.tag);
+    if fast.iter().flatten().count() < GCM_MIN_ITEMS {
+        return items.iter_mut().map(single).collect();
+    }
+    // 1. Tag masks E(K, J₀), tags compared in constant time.
+    let mask_jobs: Vec<CtrJob<'_>> = items
+        .iter()
+        .zip(&fast)
+        .filter_map(|(it, f)| f.map(|n| (it.key, n, 0, 1)))
+        .collect();
+    let Some(mut masks) = gcm_keystream(&mask_jobs) else {
+        return items.iter_mut().map(single).collect();
+    };
+    drop(mask_jobs);
+    let mut mask_it = masks.iter();
+    let verdicts: Vec<Option<Result<[u8; 12], Error>>> = items
+        .iter()
+        .zip(&fast)
+        .map(|(it, f)| {
+            let n = (*f)?;
+            let mask = mask_it.next().copied().unwrap_or_default();
+            let mut expected = it.key.batch_ghash(it.aad, it.buf);
+            for (t, m) in expected.iter_mut().zip(mask) {
+                *t ^= m;
+            }
+            let ok = crate::ct::eq(expected.get(..it.tag.len()).unwrap_or(&[]), it.tag);
+            zeroize_bytes(&mut expected);
+            Some(if ok {
+                Ok(n)
+            } else {
+                Err(Error::VerificationFailed)
+            })
+        })
+        .collect();
+    zeroize_bytes(masks.as_flattened_mut());
+    // 2. Counter blocks of the verified short messages only.
+    let ctr_jobs: Vec<CtrJob<'_>> = items
+        .iter()
+        .zip(&verdicts)
+        .filter_map(|(it, v)| match v {
+            Some(Ok(n)) if it.buf.len() <= GCM_TINY_MAX => {
+                Some((it.key, *n, 1, it.buf.len().div_ceil(16)))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut ks = gcm_keystream(&ctr_jobs);
+    drop(ctr_jobs);
+    let mut blocks = ks.as_deref().unwrap_or(&[]).iter();
+    let out = items
         .iter_mut()
-        .map(|it| it.key.open_in_place(it.nonce, it.aad, it.buf, it.tag))
-        .collect()
+        .zip(verdicts)
+        .map(|(it, v)| match v {
+            None => single(it),
+            Some(Ok(n)) => {
+                if it.buf.len() > GCM_TINY_MAX {
+                    it.key.batch_ctr(&n, it.buf);
+                } else if ks.is_some() {
+                    xor_blocks(it.buf, &mut blocks);
+                } else {
+                    // Unreachable in practice (same keys as step 1).
+                    it.key.batch_ctr(&n, it.buf);
+                }
+                Ok(())
+            }
+            Some(Err(e)) => Err(e),
+        })
+        .collect();
+    if let Some(k) = ks.as_mut() {
+        zeroize_bytes(k.as_flattened_mut());
+    }
+    out
 }

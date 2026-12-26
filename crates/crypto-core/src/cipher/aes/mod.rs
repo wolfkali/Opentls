@@ -268,6 +268,14 @@ impl Aes {
     }
 }
 
+impl Aes {
+    /// Hardware round keys (instruction layout) and round count, for the
+    /// multi-key batch kernel (`crate::batch`); `None` on the portable core.
+    pub(crate) fn hw_round_keys(&self) -> Option<(&AesRoundKeys, usize)> {
+        (self.imp != AesImpl::Portable).then_some((&self.hw_enc, self.rounds))
+    }
+}
+
 impl BlockCipher<16> for Aes {
     fn encrypt_blocks(&self, _: crate::cipher::RawBlocks, blocks: &mut [[u8; 16]]) {
         self.raw_encrypt(blocks);
