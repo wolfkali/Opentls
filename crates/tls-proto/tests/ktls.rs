@@ -373,10 +373,7 @@ fn throughput() {
     if !kernel_tls_available() {
         return;
     }
-    for suite in [
-        CipherSuite::Tls13Aes128GcmSha256,
-        CipherSuite::Tls13ChaCha20Poly1305Sha256,
-    ] {
+    for suite in ALL {
         for offload in [false, true] {
             let (cc, sc) = configs(suite);
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -388,7 +385,8 @@ fn throughput() {
                 let mut s = Stream::new(ServerConnection::new(sc), tcp);
                 s.handshake().unwrap();
                 if offload {
-                    s.enable_ktls(fd.as_fd()).unwrap();
+                    let st = s.enable_ktls(fd.as_fd()).unwrap();
+                    assert_eq!(st, KtlsStatus { tx: true, rx: true });
                 }
                 let mut buf = vec![0u8; 1 << 16];
                 let mut got = 0;
@@ -401,7 +399,8 @@ fn throughput() {
             let mut c = Stream::new(ClientConnection::new(cc, HOST).unwrap(), tcp);
             c.handshake().unwrap();
             if offload {
-                c.enable_ktls(fd.as_fd()).unwrap();
+                let st = c.enable_ktls(fd.as_fd()).unwrap();
+                assert_eq!(st, KtlsStatus { tx: true, rx: true });
             }
             let chunk = vec![0x5au8; 1 << 16];
             let t = std::time::Instant::now();

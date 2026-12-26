@@ -166,6 +166,7 @@ After the handshake, the record protection of each direction can be handed to th
 - **Secrets**: `KtlsKeys` and the kernel structure (`crypto_core::ktls::CryptoInfo`) are wiped on drop and never printed; the traffic secrets kept for key updates stay in the cold state, as in user space.
 - **Adapters**: `stream::Stream::enable_ktls(fd)` (blocking sockets) completes a partial record, attaches the layer and offloads each direction it can, then reads with `recvmsg` (straight into the caller's buffer when it holds a whole record) and writes with `sendmsg`; `opentls::TlsStream::enable_ktls` and `compat-openssl` (`SSL_OP_ENABLE_KTLS`, `docs/compat-openssl-abi.md`) build on it.
 - **Validation**: `src/ktls_tests.rs` (a user-space stand-in for the kernel rebuilt from the exported state alone, facing a user-space peer: the three AEADs in TLS 1.3 and 1.2, 300 KB each way, `KeyUpdate` both ways, tickets after the offload, `close_notify`, refusals), `ktls::tests::export_matches_the_record_layer` (a record sealed from the exported state equals the record layer's), `tests/ktls.rs` (real kernel over loopback TCP, OpenTLS both sides or one side, `openssl s_server` / `s_client`; skipped without the module), fuzz target `ktls-cmsg`.
+- **Performance**: no throughput gain by itself: on loopback with the kernel's generic AES-GCM / Poly1305 drivers, kTLS is 25 – 45 % slower than OpenTLS's user-space SIMD (`docs/status.md` §2); its use is `sendfile` and NIC crypto offload, hence opt-in.
 
 ## 3. Confidentiality, integrity & tests
 

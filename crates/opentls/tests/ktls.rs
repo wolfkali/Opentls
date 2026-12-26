@@ -29,6 +29,17 @@ fn pattern(len: usize, seed: u8) -> Vec<u8> {
 
 const LEN: usize = 4 << 20;
 
+/// Does the kernel accept the `tls` layer? (Probe on its own loopback
+/// connection, so that a façade that offloads nothing is not taken for a
+/// missing module.)
+fn kernel_accepts_tls() -> bool {
+    use std::os::fd::AsFd;
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let _s = l.accept().unwrap();
+    crypto_core::ktls::enable_ulp(c.as_fd()).is_ok()
+}
+
 #[test]
 fn kernel_tls_round_trip_or_user_space_fallback() {
     let ca = Ca::new("kTLS CA");
@@ -69,7 +80,7 @@ fn kernel_tls_round_trip_or_user_space_fallback() {
     let mut end = [0u8; 1];
     assert_eq!(c.read(&mut end).unwrap(), 0);
     let ks = srv.join().unwrap();
-    if k == KernelTls::default() {
+    if !kernel_accepts_tls() {
         eprintln!("SKIPPED: kernel TLS unavailable (`sudo modprobe tls`); user space checked");
         assert_eq!(ks, KernelTls::default());
     } else {
