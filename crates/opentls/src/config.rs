@@ -16,7 +16,8 @@
 //! A server can hold several identities chosen by the name the client asks
 //! for (SNI, [`ServerConfigBuilder::add_sni_identity`]).
 //!
-//! Raw public keys (RFC 7250, TLS 1.3): a client trusting
+//! Raw public keys (RFC 7250, TLS 1.3 and hardened TLS 1.2, DTLS
+//! included): a client trusting
 //! [`ClientConfigBuilder::trusted_raw_public_keys`] accepts a server
 //! presenting one of these keys without certificate (and, with trust
 //! anchors as well, an X.509 chain as usual); a server built with
@@ -304,7 +305,8 @@ impl ClientConfigBuilder {
     }
 
     /// Accepts a server presenting one of `keys` as a raw public key
-    /// (RFC 7250, TLS 1.3) instead of a certificate chain. With trust
+    /// (RFC 7250, TLS 1.3 and hardened TLS 1.2) instead of a certificate
+    /// chain. With trust
     /// anchors as well, a server may still present an X.509 chain (raw key
     /// preferred); without, [`Self::build`] needs no anchors and only raw
     /// keys are accepted. Replaces any previous list.
@@ -368,8 +370,9 @@ impl ClientConfigBuilder {
     /// directions (`max_fragment_length`, RFC 6066 §4), for memory
     /// constrained clients. A server that does not support the extension
     /// keeps the default (16 KiB) records; the negotiated value is reported
-    /// by [`ClientConnection::max_fragment_length`](crate::ClientConnection::max_fragment_length).
-    /// A server echoing another value fails the handshake.
+    /// by [`ClientConnection::max_fragment_length`](crate::ClientConnection::max_fragment_length)
+    /// (and the DTLS connections' `max_fragment_length`). TLS and DTLS,
+    /// not QUIC. A server echoing another value fails the handshake.
     pub const fn max_fragment_length(mut self, len: MaxFragmentLength) -> Self {
         self.max_fragment_length = Some(len);
         self
@@ -575,7 +578,8 @@ pub enum ClientAuth {
     /// [`Self::RequiredShared`]).
     OptionalShared(SharedTrustStore),
     /// The client must present one of these keys as a raw public key
-    /// (RFC 7250, TLS 1.3); a client without one is refused.
+    /// (RFC 7250, TLS 1.3 and hardened TLS 1.2); a client without one is
+    /// refused.
     RequiredRawPublicKeys(Vec<RawPublicKey>),
     /// As [`Self::RequiredRawPublicKeys`], a client without a key being
     /// accepted.
@@ -702,7 +706,8 @@ impl ServerConfig {
     }
 
     /// Starts a server configuration presenting `identity`'s public key
-    /// alone (raw public key, RFC 7250, TLS 1.3) to clients that accept
+    /// alone (raw public key, RFC 7250, TLS 1.3 and hardened TLS 1.2) to
+    /// clients that accept
     /// one. `identity` may be key-only ([`Identity::from_key_pem`]); if it
     /// holds a certificate, clients that do not accept raw keys get its
     /// chain as usual.

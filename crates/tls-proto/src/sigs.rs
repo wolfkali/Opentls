@@ -523,6 +523,29 @@ pub fn verify_with_raw_public_key(
     )
 }
 
+/// Like [`verify_with_raw_public_key`] for a TLS 1.2 handshake signature
+/// (`ServerKeyExchange` or `CertificateVerify`,
+/// [`SignatureScheme::matches_key_tls12`]).
+///
+/// # Errors
+///
+/// Like [`verify_with_raw_public_key`].
+pub fn verify_with_raw_public_key_tls12(
+    spki: &[u8],
+    scheme: SignatureScheme,
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), Error> {
+    let key = crate::rpk::parse_raw_public_key(spki)?;
+    verify_key_sig(
+        &key,
+        scheme,
+        message,
+        signature,
+        SignatureScheme::matches_key_tls12,
+    )
+}
+
 /// Verifies a TLS 1.3 `CertificateVerify` signature with the public key
 /// `key` (delegated credential key, RFC 9345).
 ///

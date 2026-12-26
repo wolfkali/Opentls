@@ -518,7 +518,7 @@ impl ServerConnection {
                     intermediates: rest.iter().map(Vec::as_slice).collect(),
                 })
             }
-            State::Tls12(s) => s.pending_op(&self.info.peer_certs),
+            State::Tls12(s) => s.pending_op(&self.info.peer_certs, self.info.peer_rpk.as_deref()),
             State::Connected => {
                 let (leaf, rest) = self.pha.verifying_chain()?.split_first()?;
                 Some(PendingOperation::VerifyClientCertificate {
@@ -1141,16 +1141,17 @@ impl ServerConnection {
                 "QUIC: no ALPN protocol selected (RFC 9001 §8.1)",
             ));
         }
-        // record_size_limit: not applicable in QUIC (no records).
+        // record_size_limit: not applicable in QUIC (no records); DTLS
+        // applies it in its record layer (`dtls`).
         let peer_limit = e
             .get(typ::RECORD_SIZE_LIMIT)
             .map(ext::record_size_limit)
             .transpose()?
-            .filter(|_| self.core.quic.is_none());
-        // max_fragment_length: always honoured as OpenSSL does, ignored in
-        // QUIC / DTLS and when record_size_limit is present (RFC 8449 §5).
-        let mfl =
-            crate::config::requested_max_fragment_length(e)?.filter(|_| self.core.quic.is_none());
+            .filter(|_| !self.core.is_quic());
+        // max_fragment_length: always honoured as OpenSSL does (TLS and
+        // DTLS), ignored in QUIC and when record_size_limit is present
+        // (RFC 8449 §5).
+        let mfl = crate::config::requested_max_fragment_length(e)?.filter(|_| !self.core.is_quic());
         let staple = match &certified {
             Some((c, _)) if e.contains(typ::STATUS_REQUEST) && !rpk => {
                 c.staple(self.config.ocsp_responder.as_deref())?
@@ -1777,13 +1778,13 @@ impl ServerConnection {
         }))))
     }
 
-    /// Certificate types of a full TLS 1.3 handshake (RFC 7250, module
+    /// Certificate types of a full handshake (RFC 7250, module
     /// [`crate::rpk`]): `(server, client)` types to answer in
-    /// `EncryptedExtensions`, `None` when the extension is not answered
+    /// `EncryptedExtensions` (TLS 1.3) or the `ServerHello` (TLS 1.2), `None` when the extension is not answered
     /// (X.509). `server_certificate_type`: server preference;
     /// `client_certificate_type`: client preference, answered only when a
     /// certificate is requested (`request_cert`).
-    fn certificate_types(
+    pub(crate) fn certificate_types(
         &self,
         e: &Extensions<'_>,
         request_cert: bool,

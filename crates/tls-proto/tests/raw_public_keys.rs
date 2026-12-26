@@ -3,7 +3,7 @@
 //! `client_certificate_type` (preferences, fallback to X.509 when one side
 //! does not offer, refusal without a common type), verification against the
 //! configured keys, mutual authentication, deferred verification,
-//! resumption, and TLS 1.2 (X.509 only).
+//! resumption. TLS 1.2 and DTLS 1.2: `tests/raw_public_keys_tls12.rs`.
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, missing_docs)]
 
@@ -18,7 +18,6 @@ use tls_proto::rpk::CertificateType::{RawPublicKey, X509};
 use tls_proto::server::ServerConnection;
 use tls_proto::sign::{CertifiedKey, LocalSigningKey, SingleCert};
 use tls_proto::step::{Completion, PendingOperation, Step};
-use tls_proto::suites::ProtocolVersion;
 use tls_proto::verify::{RawPublicKeyVerifier, ServerCertVerifier, WebPkiVerifier};
 use tls_proto::{CertificateError, Error};
 
@@ -422,47 +421,6 @@ fn resumed_session_keeps_the_raw_key() {
     assert!(c.is_resumed());
     assert_eq!(c.peer_raw_public_key(), Some(spki.as_slice()));
     assert_eq!(c.server_certificate_type(), RawPublicKey);
-}
-
-#[test]
-fn tls12_uses_x509_only() {
-    let ca = Ca::new("Test CA");
-    let cert = ca.certified(Kind::P256, &format!("DNS:{HOST}"), "serverAuth");
-    let spki = cert.spki().to_vec();
-    let v12 = [ProtocolVersion::Tls12];
-    let both = [ProtocolVersion::Tls13, ProtocolVersion::Tls12];
-    // TLS 1.2-only client: the extension is not offered, X.509 is used.
-    let client = ClientConfig::new(Arc::new(
-        trusting(&[&spki]).with_x509(WebPkiVerifier::new(ca.store())),
-    ))
-    .with_protocol_versions(&v12)
-    .unwrap()
-    .with_server_certificate_types(&[RawPublicKey, X509])
-    .unwrap();
-    let server = rpk_server(Arc::clone(&cert), &[RawPublicKey, X509])
-        .with_protocol_versions(&both)
-        .unwrap();
-    let (c, _, rc, rs) = connect(client, server);
-    rc.unwrap();
-    rs.unwrap();
-    assert_eq!(c.protocol_version(), Some(ProtocolVersion::Tls12));
-    assert_eq!(c.server_certificate_type(), X509);
-    assert_eq!(c.peer_certificates().len(), 1);
-
-    // A TLS 1.2 server holding only a raw key fails the handshake.
-    let (srv, spki) = raw_key(Kind::P256);
-    let client = rpk_client(&spki, &[RawPublicKey])
-        .with_protocol_versions(&both)
-        .unwrap();
-    let server = rpk_server(srv, &[RawPublicKey])
-        .with_protocol_versions(&v12)
-        .unwrap();
-    let (_, _, rc, rs) = connect(client, server);
-    assert_eq!(
-        rs.unwrap_err().alert(),
-        Some(AlertDescription::HandshakeFailure)
-    );
-    assert!(rc.is_err());
 }
 
 #[test]

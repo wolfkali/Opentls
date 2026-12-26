@@ -408,6 +408,20 @@ impl Core {
         }
     }
 
+    /// Record limits negotiated by `max_fragment_length` (RFC 6066 §4) or
+    /// `record_size_limit` (RFC 8449), for a record layer outside this
+    /// connection (DTLS): largest plaintext to send, largest plaintext of a
+    /// received protected record (TLS 1.3 inner content type not counted),
+    /// and whether the receive limit also binds unprotected records
+    /// (`max_fragment_length` only).
+    pub(crate) const fn record_limits(&self) -> (usize, usize, bool) {
+        (
+            self.max_fragment,
+            self.max_recv_plaintext,
+            self.limit_unprotected,
+        )
+    }
+
     /// Applies the negotiated `max_fragment_length` (RFC 6066 §4) to both
     /// directions, from the next record on.
     pub(crate) fn apply_max_fragment_length(&mut self, l: crate::config::MaxFragmentLength) {

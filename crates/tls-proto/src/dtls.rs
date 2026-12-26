@@ -57,6 +57,14 @@
 //! - Application data: one datagram per record
 //!   ([`DtlsConnection::send`], [`DtlsConnection::recv_datagram`]), no
 //!   reliability (UDP).
+//! - Record limits (decisions.md §1.36): `max_fragment_length` (RFC 6066
+//!   §4) and `record_size_limit` (RFC 8449, with its §5 precedence) are
+//!   negotiated by the TLS side as in TLS; every record sent (handshake
+//!   fragments with their header, data, ACKs) then fits both the limit and
+//!   the MTU, [`DtlsConnection::send`] refuses larger data
+//!   ([`DtlsConnection::max_send_size`]), and a received protected record
+//!   above the limit closes the connection (`record_overflow`) while an
+//!   unprotected one is dropped (`max_fragment_length` binds both).
 //!
 //! - Connection IDs (RFC 9146 for DTLS 1.2, RFC 9147 §9 for DTLS 1.3;
 //!   decisions.md §1.35), opt-in through [`DtlsConfig::connection_id`]:
@@ -79,8 +87,9 @@
 //!   condition for updating the address the application sends to).
 //!
 //! Validation: `tests/dtls.rs` (handshake, losses, reordering,
-//! *cookie*, resumption, replay, tampered records) and
-//! `tests/dtls_cid.rs` (connection IDs).
+//! *cookie*, resumption, replay, tampered records),
+//! `tests/dtls_cid.rs` (connection IDs) and
+//! `tests/dtls_max_fragment_length.rs` (record limits).
 
 use crate::Error;
 use crate::alert::{Alert, AlertDescription};
@@ -885,6 +894,35 @@ impl DtlsConnection {
         }
     }
 
+    /// Record limits negotiated by the handshake (`max_fragment_length`,
+    /// RFC 6066 §4; `record_size_limit`, RFC 8449): largest plaintext to
+    /// send, largest plaintext of a received protected record, and whether
+    /// the latter also binds unprotected records. 2^14 each until then.
+    fn record_limits(&self) -> (usize, usize, bool) {
+        tls!(&self.tls, t => t.core.record_limits())
+    }
+
+    /// Largest application datagram [`Self::send`] accepts: the payload of
+    /// one record within the MTU ([`DtlsConfig::mtu`]) and, once
+    /// negotiated, within the peer's record limit (`max_fragment_length`
+    /// or `record_size_limit`).
+    #[must_use]
+    pub fn max_send_size(&self) -> usize {
+        self.config
+            .mtu
+            .saturating_sub(self.record_overhead())
+            .min(self.record_limits().0)
+    }
+
+    /// Negotiated `max_fragment_length` (RFC 6066 §4), if the client
+    /// requested one and the server accepted it: records then carry at
+    /// most that many plaintext bytes in both directions, whatever the
+    /// MTU.
+    #[must_use]
+    pub fn max_fragment_length(&self) -> Option<crate::config::MaxFragmentLength> {
+        tls!(&self.tls, t => t.info.max_fragment_length)
+    }
+
     /// Application data epoch.
     const fn app_epoch(&self) -> u16 {
         if self.v12 { 1 } else { 3 }
@@ -1271,6 +1309,13 @@ impl DtlsConnection {
         }
         if data.len() + self.record_overhead() > self.config.mtu {
             return Err(Error::InvalidConfig("DTLS: data too large for the MTU"));
+        }
+        if data.len() > self.record_limits().0 {
+            // One record per datagram: no fragmentation of application
+            // data (RFC 6066 §4, RFC 8449 §4).
+            return Err(Error::InvalidConfig(
+                "DTLS: data larger than the negotiated max_fragment_length or record_size_limit",
+            ));
         }
         let mut out = Vec::new();
         self.seal_record(CT_APP, data, &mut out)?;
@@ -1660,6 +1705,23 @@ impl DtlsConnection {
                 return;
             }
             if let Some((typ, epoch, seq, payload)) = rec {
+                let (_, max_recv, unprotected) = self.record_limits();
+                if payload.len() > max_recv {
+                    if epoch == 0 {
+                        // Unauthenticated: dropped rather than letting a
+                        // forged datagram close the connection.
+                        if unprotected {
+                            continue;
+                        }
+                    } else {
+                        self.fail(Error::protocol(
+                            AlertDescription::RecordOverflow,
+                            "record larger than the negotiated max_fragment_length \
+                             or record_size_limit",
+                        ));
+                        return;
+                    }
+                }
                 match self.handle_record(now, typ, epoch, seq, &payload) {
                     Ok(h) => handshake |= h,
                     Err(e) => {
@@ -2436,7 +2498,10 @@ impl DtlsConnection {
             let mut list: Vec<(u16, u64)> = self.ack_list.clone();
             list.sort_unstable();
             list.dedup();
-            let n = list.len().min((self.config.mtu.saturating_sub(64)) / 16);
+            let n = list
+                .len()
+                .min(self.config.mtu.saturating_sub(64) / 16)
+                .min(self.record_limits().0.saturating_sub(2) / 16);
             let _ =
                 crate::codec::Writer::new(&mut body).nested(crate::codec::LenPrefix::U16, |w| {
                     for (e, s) in list.iter().take(n) {
@@ -2459,6 +2524,9 @@ impl DtlsConnection {
     /// messages, fragmented at the MTU).
     fn emit_flight(&mut self) {
         let mtu = self.config.mtu;
+        // Fragment plaintext (handshake header included) within the peer's
+        // limit (`max_fragment_length` binds every record, RFC 6066 §4).
+        let max_frag = self.record_limits().0.saturating_sub(HS_HEADER).max(1);
         let mut datagrams: Vec<Vec<u8>> = Vec::new();
         let mut cur: Vec<u8> = Vec::new();
         let n = self.flight.len();
@@ -2492,7 +2560,7 @@ impl DtlsConnection {
                     datagrams.push(core::mem::take(&mut cur));
                     continue;
                 }
-                let take = (body.len() - off).min(room.max(1));
+                let take = (body.len() - off).min(room.max(1)).min(max_frag);
                 let mut frag = Vec::with_capacity(HS_HEADER + take);
                 frag.push(*msg.first().unwrap_or(&0));
                 frag.extend_from_slice(msg.get(1..4).unwrap_or_default());
@@ -2727,5 +2795,77 @@ mod tests {
         let mut out = Vec::new();
         while c.poll_transmit(now, &mut out).is_some() {}
         assert!(c.is_closed());
+    }
+    /// Client and server-shaped pair sharing the epoch 3 keys of `secret`,
+    /// both established, the receiver bound by `max_fragment_length`.
+    fn limited_pair() -> (DtlsConnection, DtlsConnection, Instant) {
+        let verifier = Arc::new(crate::verify::WebPkiVerifier::new(
+            pki_x509::verify::TrustStore::new(),
+        ));
+        let cfg = Arc::new(ClientConfig::new(verifier));
+        let now = Instant::now();
+        let new = || {
+            DtlsConnection::client(
+                Arc::clone(&cfg),
+                "peer.example",
+                DtlsConfig {
+                    mtu: 1400,
+                    ..DtlsConfig::default()
+                },
+                None,
+                now,
+            )
+            .unwrap()
+        };
+        let (mut tx, mut rx) = (new(), new());
+        let suite = CipherSuite::TLS13[0];
+        tx.tx.insert(3, EpochKeys::derive(suite, &[7; 32]).unwrap());
+        tx.tx_epoch = 3;
+        rx.rx.insert(3, EpochKeys::derive(suite, &[7; 32]).unwrap());
+        for c in [&mut tx, &mut rx] {
+            c.state = DtlsState::Established;
+        }
+        tls!(&mut rx.tls, t => t
+            .core
+            .apply_max_fragment_length(crate::config::MaxFragmentLength::L512));
+        (tx, rx, now)
+    }
+
+    /// RFC 6066 §4: a protected record above the negotiated
+    /// `max_fragment_length` closes the connection (`record_overflow`); an
+    /// unprotected one is dropped; a record within the limit is accepted.
+    #[test]
+    fn max_fragment_length_is_enforced_on_receipt() {
+        let (mut tx, mut rx, now) = limited_pair();
+        let mut out = Vec::new();
+        tx.seal_record(CT_APP, &[0x41; 512], &mut out).unwrap();
+        rx.recv(now, &out);
+        assert!(rx.error().is_none());
+        assert_eq!(rx.recv_datagram().map(|d| d.len()), Some(512));
+
+        // Unprotected record of 513 bytes: ignored.
+        let mut plain = vec![CT_HANDSHAKE, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 9, 0x02, 0x01];
+        plain.extend_from_slice(&[0; 513]);
+        rx.recv(now, &plain);
+        assert!(rx.error().is_none());
+
+        let mut out = Vec::new();
+        tx.seal_record(CT_APP, &[0x41; 513], &mut out).unwrap();
+        rx.recv(now, &out);
+        assert_eq!(
+            rx.error().and_then(Error::alert),
+            Some(AlertDescription::RecordOverflow)
+        );
+        assert!(rx.recv_datagram().is_none());
+    }
+
+    /// The send side honours the limit too: `send` refuses more than the
+    /// negotiated length, `max_send_size` reports it.
+    #[test]
+    fn max_fragment_length_bounds_sending() {
+        let (_, mut rx, _) = limited_pair();
+        assert_eq!(rx.max_send_size(), 512);
+        assert!(rx.send(&[0; 513]).is_err());
+        rx.send(&[0; 512]).unwrap();
     }
 }

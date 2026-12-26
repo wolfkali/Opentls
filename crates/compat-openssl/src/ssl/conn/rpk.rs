@@ -31,8 +31,10 @@
 //!   (the callback sees `ok = 1`), any other with
 //!   `X509_V_ERR_DANE_NO_MATCH`.
 //!
-//! TLS 1.3 only (and DTLS 1.3): in TLS 1.2 the extensions are not sent and
-//! are ignored, so X.509 is used (OpenSSL also negotiates RPK in TLS 1.2).
+//! TLS 1.3 and hardened TLS 1.2 (DTLS 1.3 and 1.2 included), as OpenSSL:
+//! in TLS 1.2 the types are answered in the `ServerHello` and the
+//! `Certificate` message carries the `SubjectPublicKeyInfo` alone (RFC 7250
+//! §3).
 
 use super::{Conn, Inner, Role, Ssl, ssl_ref, ssl_settings};
 use crate::ffi;

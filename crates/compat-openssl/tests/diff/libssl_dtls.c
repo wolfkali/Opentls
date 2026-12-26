@@ -4,7 +4,8 @@
  * bounds, handshake with certificate verification, data (partial
  * read, peek), timers (DTLSv1_get_timeout, DTLSv1_handle_timeout),
  * datagram lost then retransmitted, ALPN, session resumption,
- * shutdown. DTLS 1.3 by default and refusal of DTLS 1.0:
+ * shutdown, max_fragment_length (RFC 6066 §4: negotiated code on both
+ * sides, data within the limit). DTLS 1.3 by default and refusal of DTLS 1.0:
  * policy_libssl_dtls.c.
  */
 #include <stdio.h>
@@ -103,6 +104,13 @@ static void show(struct pair *p)
            SSL_CIPHER_get_name(SSL_get_current_cipher(p->c)), SSL_get_verify_result(p->c),
            SSL_get0_peer_certificate(p->c) != NULL, (int)al, a ? (const char *)a : "",
            SSL_session_reused(p->c), SSL_is_init_finished(p->c));
+}
+
+/* max_fragment_length code of the session of `s`, -1 without session. */
+static int mfl_of(SSL *s)
+{
+    SSL_SESSION *x = SSL_get_session(s);
+    return x ? SSL_SESSION_get_max_fragment_length(x) : -1;
 }
 
 static void close_pair(struct pair *p)
@@ -216,6 +224,26 @@ int main(void)
     printf(" established %d\n", handshake(&p));
     show(&p);
     SSL_shutdown(p.c);
+    close_pair(&p);
+
+    printf("max_fragment_length\n");
+    open_pair(&p, cc, sc);
+    printf("  request %d", SSL_set_tlsext_max_fragment_length(p.c, TLSEXT_max_fragment_length_512));
+    printf(" established %d\n", handshake(&p));
+    printf("  negotiated client %d server %d\n", mfl_of(p.c), mfl_of(p.s));
+    {
+        char big[512], in[600];
+        memset(big, 'm', sizeof big);
+        printf("  write 512 %d", SSL_write(p.c, big, sizeof big));
+        printf(" read %d", SSL_read(p.s, in, sizeof in));
+        printf(" reply 512 %d", SSL_write(p.s, big, sizeof big));
+        printf(" read %d\n", SSL_read(p.c, in, sizeof in));
+    }
+    ERR_clear_error();
+    close_pair(&p);
+    open_pair(&p, cc, sc);
+    printf("  not requested: established %d", handshake(&p));
+    printf(" negotiated %d\n", mfl_of(p.c));
     close_pair(&p);
 
     SSL_SESSION_free(sess);

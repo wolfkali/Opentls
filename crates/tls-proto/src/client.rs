@@ -695,7 +695,11 @@ impl ClientConnection {
                         message,
                     })
             }
-            State::Tls12(s) => s.pending_op(&self.info.peer_certs, &self.server_name),
+            State::Tls12(s) => s.pending_op(
+                &self.info.peer_certs,
+                self.info.peer_rpk.as_deref(),
+                &self.server_name,
+            ),
             State::Connected => self.pha.pending_op(),
             _ => None,
         }
@@ -1051,18 +1055,16 @@ impl ClientConnection {
                 Ok(())
             })?;
         }
-        // Certificate types (RFC 7250): TLS 1.3 only.
-        if tls13 {
-            if let Some(t) = &cfg.client_cert_types {
-                e.push_with(typ::CLIENT_CERTIFICATE_TYPE, |w| {
-                    crate::rpk::write_offer(w, t)
-                })?;
-            }
-            if let Some(t) = &cfg.server_cert_types {
-                e.push_with(typ::SERVER_CERTIFICATE_TYPE, |w| {
-                    crate::rpk::write_offer(w, t)
-                })?;
-            }
+        // Certificate types (RFC 7250): TLS 1.3 and hardened TLS 1.2.
+        if let Some(t) = &cfg.client_cert_types {
+            e.push_with(typ::CLIENT_CERTIFICATE_TYPE, |w| {
+                crate::rpk::write_offer(w, t)
+            })?;
+        }
+        if let Some(t) = &cfg.server_cert_types {
+            e.push_with(typ::SERVER_CERTIFICATE_TYPE, |w| {
+                crate::rpk::write_offer(w, t)
+            })?;
         }
         if cfg.request_scts {
             e.push_empty(typ::SIGNED_CERTIFICATE_TIMESTAMP)?;
@@ -1074,13 +1076,15 @@ impl ClientConnection {
                 Ok(())
             })?;
         }
-        if let Some(l) = cfg.record_size_limit.filter(|_| self.core.quic.is_none()) {
+        // record_size_limit and max_fragment_length: TLS and DTLS, not QUIC
+        // (no records).
+        if let Some(l) = cfg.record_size_limit.filter(|_| !self.core.is_quic()) {
             e.push_with(typ::RECORD_SIZE_LIMIT, |w| {
                 w.u16(l);
                 Ok(())
             })?;
         }
-        if let Some(l) = cfg.max_fragment_length.filter(|_| self.core.quic.is_none()) {
+        if let Some(l) = cfg.max_fragment_length.filter(|_| !self.core.is_quic()) {
             e.push_with(typ::MAX_FRAGMENT_LENGTH, |w| {
                 w.u8(l.code());
                 Ok(())
@@ -1642,7 +1646,7 @@ impl ClientConnection {
         let own_limit = self
             .config
             .record_size_limit
-            .filter(|_| self.core.quic.is_none());
+            .filter(|_| !self.core.is_quic());
         if own_limit.is_some() {
             allowed.push(typ::RECORD_SIZE_LIMIT);
         }
@@ -1655,7 +1659,7 @@ impl ClientConnection {
         let own_mfl = self
             .config
             .max_fragment_length
-            .filter(|_| self.core.quic.is_none());
+            .filter(|_| !self.core.is_quic());
         if own_mfl.is_some() {
             allowed.push(typ::MAX_FRAGMENT_LENGTH);
         }

@@ -352,12 +352,11 @@ impl ClientConfig {
     }
 
     /// Certificate types accepted from the server, by preference
-    /// (`server_certificate_type`, RFC 7250, TLS 1.3; module
-    /// [`crate::rpk`]): with [`CertificateType::RawPublicKey`], the server
-    /// may present a raw public key, checked by
+    /// (`server_certificate_type`, RFC 7250, TLS 1.3 and hardened TLS
+    /// 1.2; module [`crate::rpk`]): with [`CertificateType::RawPublicKey`],
+    /// the server may present a raw public key, checked by
     /// [`ServerCertVerifier::verify_server_raw_public_key`]. A server that
-    /// ignores the extension presents X.509. Not sent when TLS 1.3 is not
-    /// offered.
+    /// ignores the extension presents X.509.
     ///
     /// # Errors
     ///
@@ -371,11 +370,10 @@ impl ClientConfig {
     }
 
     /// Certificate types the client can present, by preference
-    /// (`client_certificate_type`, RFC 7250, TLS 1.3): with
-    /// [`CertificateType::RawPublicKey`] negotiated, the client answers a
-    /// `CertificateRequest` with the raw key of its certificate (or of a
-    /// [`CertifiedKey::raw_public_key`]). Not sent when TLS 1.3 is not
-    /// offered.
+    /// (`client_certificate_type`, RFC 7250, TLS 1.3 and hardened TLS
+    /// 1.2): with [`CertificateType::RawPublicKey`] negotiated, the client
+    /// answers a `CertificateRequest` with the raw key of its certificate
+    /// (or of a [`CertifiedKey::raw_public_key`]).
     ///
     /// # Errors
     ///
@@ -401,8 +399,9 @@ impl ClientConfig {
     /// content type included in TLS 1.3 (64 to 16385). Once the server
     /// acknowledges the extension, a larger received record is refused
     /// (`record_overflow`); the limit advertised by the server is always
-    /// honoured when sending. Not sent in QUIC nor in DTLS (no TLS
-    /// records, the datagram size is bounded by the MTU).
+    /// honoured when sending. TLS and DTLS (applied by the DTLS record
+    /// layer together with the MTU, module [`crate::dtls`]); not sent in
+    /// QUIC (no TLS records).
     ///
     /// # Errors
     ///
@@ -420,9 +419,11 @@ impl ClientConfig {
     /// bytes in both directions (`record_overflow` beyond). A server that
     /// echoes another code, or echoes it together with `record_size_limit`
     /// (RFC 8449 §5), is refused with `illegal_parameter`; a server that
-    /// ignores it leaves the default limit (2^14). Not sent in QUIC nor in
-    /// DTLS. When `record_size_limit` is also configured, both are offered
-    /// and the one the server acknowledges applies.
+    /// ignores it leaves the default limit (2^14). TLS and DTLS (whose
+    /// record layer also fits handshake fragments in it, module
+    /// [`crate::dtls`]); not sent in QUIC. When `record_size_limit` is also
+    /// configured, both are offered and the one the server acknowledges
+    /// applies.
     #[must_use]
     pub const fn with_max_fragment_length(mut self, len: MaxFragmentLength) -> Self {
         self.max_fragment_length = Some(len);
@@ -977,8 +978,9 @@ impl ServerConfig {
     }
 
     /// Certificate types the server can present, by preference
-    /// (`server_certificate_type`, RFC 7250, TLS 1.3; module
-    /// [`crate::rpk`]): the first one the client also offers is used; a
+    /// (`server_certificate_type`, RFC 7250, TLS 1.3 and hardened TLS
+    /// 1.2; module [`crate::rpk`]): the first one the client also offers is
+    /// used; a
     /// client offering none of them is refused (`unsupported_certificate`);
     /// a client without the extension gets X.509. With
     /// [`CertificateType::RawPublicKey`] the server sends the
@@ -997,8 +999,8 @@ impl ServerConfig {
     }
 
     /// Certificate types accepted from the client, by preference
-    /// (`client_certificate_type`, RFC 7250, TLS 1.3): when a certificate
-    /// is requested, the first type of the client's list that is also here
+    /// (`client_certificate_type`, RFC 7250, TLS 1.3 and hardened TLS
+    /// 1.2): when a certificate is requested, the first type of the client's list that is also here
     /// is used (no common type: `unsupported_certificate`); a raw key is
     /// checked by [`ClientCertVerifier::verify_client_raw_public_key`].
     ///

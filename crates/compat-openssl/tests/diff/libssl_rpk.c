@@ -1,7 +1,8 @@
 /*
  * Raw public keys (RFC 7250) through libssl, compared with OpenSSL 4.0:
  * certificate type lists (SSL_CTX_set1_* / SSL_set1_* and get0 readers,
- * OpenSSL's validation), negotiation in TLS 1.3 in both directions (server
+ * OpenSSL's validation), negotiation in TLS 1.3 and TLS 1.2 in both
+ * directions (server
  * and client certificate types, preferences, fallback to X.509 when the
  * peer does not send the extension, no common type), identities with
  * SSL_use_PrivateKey alone, verification without DANE
@@ -71,6 +72,8 @@ static void fingerprint(const char *what, EVP_PKEY *k)
 }
 
 static int cb_ret = 1;
+/* Negotiated version (minimum and maximum of both ends). */
+static int version = TLS1_3_VERSION;
 
 static int verify_cb(int ok, X509_STORE_CTX *x)
 {
@@ -162,7 +165,11 @@ static void run(const struct test *t)
     int ok;
 
     printf("%s\n", t->title);
-    SSL_CTX_set_min_proto_version(cx, TLS1_3_VERSION);
+    /* Both ends bounded: OpenTLS enables TLS 1.2 on explicit request. */
+    SSL_CTX_set_min_proto_version(cx, version);
+    SSL_CTX_set_max_proto_version(cx, version);
+    SSL_CTX_set_min_proto_version(sx, version);
+    SSL_CTX_set_max_proto_version(sx, version);
     c = SSL_new(cx);
     s = SSL_new(sx);
     BIO_up_ref(a);
@@ -325,8 +332,12 @@ int main(void)
     fingerprint("client key", ckey);
     printf("\n");
     lists();
-    for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++)
-        run(&tests[i]);
+    for (int v = 0; v < 2; v++) {
+        version = v == 0 ? TLS1_3_VERSION : TLS1_2_VERSION;
+        printf("== %s\n", v == 0 ? "TLS 1.3" : "TLS 1.2");
+        for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++)
+            run(&tests[i]);
+    }
     X509_free(scert);
     X509_free(ccert);
     EVP_PKEY_free(skey);

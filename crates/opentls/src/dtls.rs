@@ -49,7 +49,7 @@ use crate::config::{ClientConfig, HookSlot, ServerConfig};
 use crate::conn::{EarlyDataStatus, EchStatus, Session};
 use crate::error::{Error, ErrorKind, Facade, Result};
 use crate::info::{ConnectionInfo, PeerIdentity, post_quantum_signature};
-use crate::params::{CipherSuite, KeyExchangeGroup, ProtocolVersion};
+use crate::params::{CipherSuite, KeyExchangeGroup, MaxFragmentLength, ProtocolVersion};
 use crate::pki::{Certificate, RawPublicKey};
 use crate::profile::SecurityProfile;
 use std::net::SocketAddr;
@@ -324,7 +324,8 @@ macro_rules! dtls_api {
             ///
             /// [`ErrorKind::InvalidInput`]
             /// before the end of the handshake, after closure, or when
-            /// `data` does not fit in one datagram.
+            /// `data` does not fit in one datagram or exceeds the
+            /// negotiated record limit ([`Self::max_send_size`]).
             pub fn send(&mut self, data: &[u8]) -> Result<()> {
                 match self.conn_mut() {
                     Some(c) => c.send(data).facade(),
@@ -417,6 +418,29 @@ macro_rules! dtls_api {
             #[must_use]
             pub fn alpn_protocol(&self) -> Option<&[u8]> {
                 self.conn()?.alpn_protocol()
+            }
+
+            /// Negotiated `max_fragment_length` (RFC 6066 §4): the record
+            /// plaintext limit in both directions, if the client requested
+            /// one ([`ClientConfigBuilder::max_fragment_length`](crate::ClientConfigBuilder::max_fragment_length))
+            /// and the server accepted it. Handshake fragments then fit in
+            /// it, and [`Self::send`] refuses larger data
+            /// ([`Self::max_send_size`]).
+            #[must_use]
+            pub fn max_fragment_length(&self) -> Option<MaxFragmentLength> {
+                self.conn()?
+                    .max_fragment_length()
+                    .map(MaxFragmentLength::from_core)
+            }
+
+            /// Largest `data` [`Self::send`] accepts: one record within
+            /// the maximum datagram size and, once negotiated, within the
+            /// peer's record limit (`max_fragment_length`, or
+            /// `record_size_limit` from another implementation); 0 before
+            /// the connection exists.
+            #[must_use]
+            pub fn max_send_size(&self) -> usize {
+                self.conn().map_or(0, DtlsConnection::max_send_size)
             }
 
             /// The peer's certificate chain, end entity first (empty before
