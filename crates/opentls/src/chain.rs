@@ -136,6 +136,18 @@ impl CertificateChain {
         purpose: &Purpose,
         time: Option<SystemTime>,
     ) -> Result<VerifiedChain> {
+        self.verify_with(anchors, purpose, time, false)
+    }
+
+    /// [`Self::verify`]; `experimental_fn_dsa`: accept FN-DSA keys and
+    /// signatures (provisional OIDs, decisions.md §1.36).
+    pub(crate) fn verify_with(
+        &self,
+        anchors: &TrustStore,
+        purpose: &Purpose,
+        time: Option<SystemTime>,
+        experimental_fn_dsa: bool,
+    ) -> Result<VerifiedChain> {
         let core = match purpose {
             Purpose::Server(name) => {
                 if name.is_empty() {
@@ -146,7 +158,7 @@ impl CertificateChain {
             Purpose::Client => pki_x509::verify::Purpose::SslClient,
             Purpose::Any => pki_x509::verify::Purpose::Any,
         };
-        let verified = verify_path(&self.certificates, anchors, core, time)?;
+        let verified = verify_path(&self.certificates, anchors, core, time, experimental_fn_dsa)?;
         if let Purpose::Server(name) = purpose {
             check_host(self.end_entity(), name)?;
         }

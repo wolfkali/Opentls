@@ -408,3 +408,10 @@ path = "fuzz_targets/compat_pkey_raw.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fs-fn-dsa-experimental"
+path = "fuzz_targets/fs_fn_dsa_experimental.rs"
+test = false
+doc = false
+bench = false

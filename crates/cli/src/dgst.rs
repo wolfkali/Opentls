@@ -171,7 +171,9 @@ pub(crate) fn run(argv: Vec<String>) -> CliResult {
                     load_private(path, Form::Pem, secret_str(passin.as_ref()), &mut vault)?
                         .public_key()
                 } else {
-                    PublicKey::from_pem(&read_input(Some(path))?)?
+                    let pk = PublicKey::from_pem(&read_input(Some(path))?)?;
+                    crate::experimental::check_key(&pk)?;
+                    pk
                 };
                 let sig = read_input(Some(
                     sigfile

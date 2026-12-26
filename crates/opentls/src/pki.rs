@@ -613,10 +613,20 @@ impl Identity {
     /// `X509_check_private_key`): a mismatch is
     /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput).
     fn assemble(chain: Vec<Vec<u8>>, key: PrivateKey) -> Result<Self> {
+        Self::assemble_with(chain, key, false)
+    }
+
+    /// [`Self::assemble`]; `experimental`: the key may be an experimental
+    /// one (FN-DSA, decisions.md §1.36) already opted in by the caller.
+    pub(crate) fn assemble_with(
+        chain: Vec<Vec<u8>>,
+        key: PrivateKey,
+        experimental: bool,
+    ) -> Result<Self> {
         if chain.is_empty() {
             return Err(Error::invalid("empty certificate chain"));
         }
-        let (pair, signer) = signing_parts(key)?;
+        let (pair, signer) = signing_parts_with(key, experimental)?;
         let certified = CertifiedKey::new(chain, signer).facade()?;
         Ok(Self {
             certified: Arc::new(certified),
@@ -633,9 +643,12 @@ impl Identity {
     /// Empty chain, invalid certificate, key not matching the end-entity
     /// certificate or without a TLS signature scheme.
     pub fn from_key_pair(chain: &[Certificate], key: &KeyPair) -> Result<Self> {
-        Self::assemble(
+        // A key pair holding an experimental key was opted in when created
+        // (`opentls::experimental::fn_dsa`).
+        Self::assemble_with(
             chain.iter().map(|c| c.der().to_vec()).collect(),
             duplicate(key.core()?)?,
+            true,
         )
     }
 
@@ -822,10 +835,24 @@ impl RawPublicKey {
 /// key, each holding its own copy of the private key (both wiped on
 /// release; the copy goes through protected memory only).
 fn signing_parts(key: PrivateKey) -> Result<(KeyPair, Arc<LocalSigningKey>)> {
+    signing_parts_with(key, false)
+}
+
+/// [`signing_parts`]; `experimental`: accept an experimental key (FN-DSA,
+/// decisions.md §1.36) the caller already opted in.
+fn signing_parts_with(
+    key: PrivateKey,
+    experimental: bool,
+) -> Result<(KeyPair, Arc<LocalSigningKey>)> {
     refuse_pkcs1_v15_composite(&key)?;
     let copy = duplicate(&key)?;
+    let pair = if experimental {
+        KeyPair::from_core_experimental(copy)?
+    } else {
+        KeyPair::from_core(copy)?
+    };
     let signer = LocalSigningKey::new(key).facade()?;
-    Ok((KeyPair::from_core(copy)?, Arc::new(signer)))
+    Ok((pair, Arc::new(signer)))
 }
 
 /// Refuses the RSASSA-PKCS1-v1_5 composite ML-DSA variants (RFC 10073

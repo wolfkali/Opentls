@@ -332,6 +332,17 @@ impl WebPkiVerifier {
         self
     }
 
+    /// **Experimental opt-in** (decisions.md §1.36): accept FN-DSA keys and
+    /// signatures in the peer's chain
+    /// ([`VerifyParams::experimental_fn_dsa`]; provisional private OIDs,
+    /// not interoperable). The FN-DSA TLS schemes must also be configured
+    /// explicitly ([`crate::sigs::FN_DSA_SCHEMES`]).
+    #[must_use]
+    pub fn experimental_fn_dsa(mut self) -> Self {
+        self.params.experimental_fn_dsa = true;
+        self
+    }
+
     /// Server side: client certificate only requested, not required.
     #[must_use]
     pub const fn optional(mut self) -> Self {

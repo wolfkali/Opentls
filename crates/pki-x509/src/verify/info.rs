@@ -420,7 +420,8 @@ pub(crate) fn check_sig_alg_match(
                 | SignatureAlgorithm::Hss
                 | SignatureAlgorithm::Xmss
                 | SignatureAlgorithm::XmssMt
-                | SignatureAlgorithm::CompositeMlDsa(_)),
+                | SignatureAlgorithm::CompositeMlDsa(_)
+                | SignatureAlgorithm::FnDsa(_)),
             ),
             k,
         ) => SignatureAlgorithm::default_for(k).is_ok_and(|d| d == a),
@@ -609,6 +610,19 @@ impl CertInfo {
     /// families). Like OpenSSL, an undecodable key fails the level.
     pub(crate) const fn key_level_ok(&self) -> bool {
         self.key.is_some()
+    }
+
+    /// Whether the certificate's key or signature algorithm is experimental
+    /// (provisional identifiers, FN-DSA: decisions.md §1.36), refused
+    /// unless [`super::VerifyParams::experimental_fn_dsa`] is set.
+    pub(crate) fn is_experimental(&self) -> bool {
+        self.key
+            .as_ref()
+            .is_some_and(formats_store::experimental::is_experimental_key)
+            || matches!(
+                &self.sig_alg,
+                Some(SigAlgKind::Known(a)) if formats_store::experimental::is_experimental_signature(a)
+            )
     }
 
     /// `ku_reject(x, usage)`.

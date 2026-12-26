@@ -42,7 +42,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tls_proto::delegated_credential::{self as dc, DelegationParams, Role};
 use tls_proto::sign::LocalSigningKey;
-use tls_proto::sigs::{COMPOSITE_SCHEMES, SignatureScheme};
+use tls_proto::sigs::{COMPOSITE_SCHEMES, FN_DSA_SCHEMES, SignatureScheme};
 
 /// Side a delegated credential authenticates (it is bound to it by its
 /// signature).
@@ -202,12 +202,20 @@ impl Identity {
 }
 
 /// Signature schemes of a configuration: the core's defaults, plus the
-/// composite schemes when they are enabled (`None`: the defaults).
-pub(crate) fn handshake_schemes(composite: bool) -> Option<Vec<SignatureScheme>> {
-    composite.then(|| {
+/// composite schemes and the experimental FN-DSA schemes when they are
+/// enabled (`None`: the defaults).
+pub(crate) fn handshake_schemes(composite: bool, fn_dsa: bool) -> Option<Vec<SignatureScheme>> {
+    (composite || fn_dsa).then(|| {
+        let composites = if composite {
+            &COMPOSITE_SCHEMES[..]
+        } else {
+            &[]
+        };
+        let fn_dsa_schemes = if fn_dsa { &FN_DSA_SCHEMES[..] } else { &[] };
         SignatureScheme::DEFAULT
             .into_iter()
-            .chain(COMPOSITE_SCHEMES)
+            .chain(composites.iter().copied())
+            .chain(fn_dsa_schemes.iter().copied())
             .collect()
     })
 }
@@ -215,7 +223,7 @@ pub(crate) fn handshake_schemes(composite: bool) -> Option<Vec<SignatureScheme>>
 /// Schemes accepted as `dc_cert_verify_algorithm`: those of the
 /// configuration allowed for credentials.
 pub(crate) fn credential_schemes(composite: bool) -> Vec<SignatureScheme> {
-    handshake_schemes(composite)
+    handshake_schemes(composite, false)
         .unwrap_or_else(|| SignatureScheme::DEFAULT.to_vec())
         .into_iter()
         .filter(|s| dc::dc_scheme_allowed(*s))
@@ -309,8 +317,8 @@ mod tests {
 
     #[test]
     fn scheme_lists() {
-        assert!(handshake_schemes(false).is_none());
-        let all = handshake_schemes(true).unwrap_or_default();
+        assert!(handshake_schemes(false, false).is_none());
+        let all = handshake_schemes(true, false).unwrap_or_default();
         assert!(all.iter().any(|s| s.is_composite()));
         assert!(all.iter().all(|s| s.allowed_in_certificate_verify()));
         let dc = credential_schemes(false);

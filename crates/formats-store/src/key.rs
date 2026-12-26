@@ -13,6 +13,7 @@
 //! | ML-DSA (RFC 9881) | absent | `pk` | seed / expanded / both |
 //! | SLH-DSA (RFC 9909) | absent | `pk` | raw `sk` (4n bytes) |
 //! | Composite ML-DSA (RFC 10073) | absent | `pkML ‖ pkTrad` | raw `seed ‖ skTrad` |
+//! | FN-DSA (**experimental**, provisional OIDs, [`crate::experimental`]) | absent | raw `pk` | raw `f ‖ g ‖ F` |
 //!
 //! ## Guarantees
 //!
@@ -42,9 +43,9 @@ use crypto_core::curve25519::{Ed25519PrivateKey, Ed25519PublicKey, X25519Private
 use crypto_core::ec::{EcCurve, EcPrivateKey, EcPublicKey};
 use crypto_core::pqc::hbs::{HssPublicKey, XmssMtPublicKey, XmssPublicKey};
 use crypto_core::pqc::{
-    CompositeMlDsaParams, CompositeMlDsaPrivateKey, CompositeMlDsaPublicKey, MlDsaParams,
-    MlDsaPrivateKey, MlDsaPublicKey, MlKemDecapsKey, MlKemEncapsKey, MlKemParams, SlhDsaParams,
-    SlhDsaPrivateKey, SlhDsaPublicKey,
+    CompositeMlDsaParams, CompositeMlDsaPrivateKey, CompositeMlDsaPublicKey, FnDsaParams,
+    FnDsaPrivateKey, FnDsaPublicKey, MlDsaParams, MlDsaPrivateKey, MlDsaPublicKey, MlKemDecapsKey,
+    MlKemEncapsKey, MlKemParams, SlhDsaParams, SlhDsaPrivateKey, SlhDsaPublicKey,
 };
 use crypto_core::rsa::{RsaPrivateKey, RsaPublicKey};
 use crypto_core::secret::SecretBytes;
@@ -166,6 +167,9 @@ pub enum PublicKey {
     /// Composite ML-DSA + classical signature (RFC 10073; boxed, the
     /// key carries both components).
     CompositeMlDsa(Box<CompositeMlDsaPublicKey>),
+    /// FN-DSA (Falcon round 3), **experimental**: provisional private OIDs
+    /// ([`crate::experimental`], decisions.md §1.36), not interoperable.
+    FnDsa(FnDsaPublicKey),
 }
 
 /// Private key of one of the supported families. Every
@@ -201,6 +205,9 @@ pub enum PrivateKey {
     SlhDsa(SlhDsaPrivateKey),
     /// Composite ML-DSA + classical signature (RFC 10073; boxed).
     CompositeMlDsa(Box<CompositeMlDsaPrivateKey>),
+    /// FN-DSA (Falcon round 3, boxed), **experimental**: provisional
+    /// private OIDs ([`crate::experimental`], decisions.md §1.36).
+    FnDsa(Box<FnDsaPrivateKey>),
 }
 
 impl fmt::Debug for PublicKey {
@@ -298,6 +305,8 @@ enum Family {
     XmssMt,
     /// Composite ML-DSA (RFC 10073).
     CompositeMlDsa(CompositeMlDsaParams),
+    /// FN-DSA (provisional OIDs, decisions.md §1.36).
+    FnDsa(FnDsaParams),
 }
 
 /// Family designated by `oid`.
@@ -334,6 +343,9 @@ fn family(oid: ObjectIdentifier<'_>) -> Result<Family, Error> {
     if let Some(p) = crate::composite::params_from_oid(oid) {
         return Ok(Family::CompositeMlDsa(p));
     }
+    if let Some(p) = crate::experimental::fn_dsa_from_oid(oid) {
+        return Ok(Family::FnDsa(p));
+    }
     if oid == oid::DSA {
         crypto_core::policy::check_name("DSA")?;
     }
@@ -362,6 +374,7 @@ impl PublicKey {
             Self::Xmss(_) => "XMSS",
             Self::XmssMt(_) => "XMSSMT",
             Self::CompositeMlDsa(k) => k.params().name(),
+            Self::FnDsa(k) => k.params().name(),
         }
     }
 
@@ -439,6 +452,12 @@ impl PublicKey {
                 no_params(alg)?;
                 Self::CompositeMlDsa(Box::new(CompositeMlDsaPublicKey::from_bytes(p, bytes)?))
             }
+            // Provisional encoding (decisions.md §1.36): raw key, parameters
+            // absent.
+            Family::FnDsa(p) => {
+                no_params(alg)?;
+                Self::FnDsa(FnDsaPublicKey::from_bytes(p, bytes)?)
+            }
         })
     }
 
@@ -471,6 +490,7 @@ impl PublicKey {
             Self::Xmss(k) => k.as_bytes().to_vec(),
             Self::XmssMt(k) => k.as_bytes().to_vec(),
             Self::CompositeMlDsa(k) => k.as_bytes().to_vec(),
+            Self::FnDsa(k) => k.as_bytes().to_vec(),
         })
     }
 
@@ -506,6 +526,7 @@ impl PublicKey {
             Self::Xmss(_) => f(&bare(oid::XMSS_HASHSIG)),
             Self::XmssMt(_) => f(&bare(oid::XMSSMT_HASHSIG)),
             Self::CompositeMlDsa(k) => f(&bare(crate::composite::oid_of(k.params()))),
+            Self::FnDsa(k) => f(&bare(crate::experimental::fn_dsa_oid(k.params()))),
         }
     }
 
@@ -644,6 +665,7 @@ impl PrivateKey {
             Self::MlDsa(k) => k.params().name(),
             Self::SlhDsa(k) => k.params().name(),
             Self::CompositeMlDsa(k) => k.params().name(),
+            Self::FnDsa(k) => k.params().name(),
         }
     }
 
@@ -665,6 +687,7 @@ impl PrivateKey {
             Self::MlDsa(k) => PublicKey::MlDsa(k.public_key().clone()),
             Self::SlhDsa(k) => PublicKey::SlhDsa(k.public_key().clone()),
             Self::CompositeMlDsa(k) => PublicKey::CompositeMlDsa(Box::new(k.public_key().clone())),
+            Self::FnDsa(k) => PublicKey::FnDsa(k.public_key().clone()),
         }
     }
 
@@ -764,6 +787,11 @@ impl PrivateKey {
                 no_params(alg)?;
                 Self::CompositeMlDsa(Box::new(CompositeMlDsaPrivateKey::from_bytes(p, sk)?))
             }
+            // Provisional encoding (decisions.md §1.36): raw `f ‖ g ‖ F`.
+            Family::FnDsa(p) => {
+                no_params(alg)?;
+                Self::FnDsa(Box::new(FnDsaPrivateKey::from_bytes(p, sk)?))
+            }
         };
         // Attached public key (v2): must be that of the private key.
         if let Some(bits) = info.public_key {
@@ -838,6 +866,10 @@ impl PrivateKey {
             }
             Self::CompositeMlDsa(k) => {
                 let b = k.to_bytes()?;
+                public.with_alg_id(|alg| f(alg, &Raw(b.expose_secret())))
+            }
+            Self::FnDsa(k) => {
+                let b = k.to_bytes();
                 public.with_alg_id(|alg| f(alg, &Raw(b.expose_secret())))
             }
         }
@@ -1168,6 +1200,9 @@ pub enum KeySpec {
     SlhDsa(SlhDsaParams),
     /// Composite ML-DSA (RFC 10073).
     CompositeMlDsa(CompositeMlDsaParams),
+    /// FN-DSA, **experimental** (provisional identifiers, decisions.md
+    /// §1.36): callers gate it behind an explicit opt-in.
+    FnDsa(FnDsaParams),
 }
 
 impl PrivateKey {
@@ -1197,6 +1232,7 @@ impl PrivateKey {
             KeySpec::CompositeMlDsa(p) => {
                 Self::CompositeMlDsa(Box::new(CompositeMlDsaPrivateKey::generate(p)?))
             }
+            KeySpec::FnDsa(p) => Self::FnDsa(Box::new(FnDsaPrivateKey::generate(p)?)),
         })
     }
 }

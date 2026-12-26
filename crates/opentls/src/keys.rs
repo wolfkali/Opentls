@@ -192,6 +192,14 @@ impl KeyPair {
     /// Wraps a core key; refuses keys that cannot sign (and stateful
     /// hash-based keys, which `formats-store` never yields: §1.35).
     pub(crate) fn from_core(key: CorePrivateKey) -> Result<Self> {
+        refuse_experimental(&key.public_key())?;
+        Self::from_core_experimental(key)
+    }
+
+    /// [`Self::from_core`] also accepting an experimental key (FN-DSA with
+    /// provisional OIDs, decisions.md §1.36): only for the opt-in paths
+    /// (`opentls::experimental::fn_dsa`).
+    pub(crate) fn from_core_experimental(key: CorePrivateKey) -> Result<Self> {
         if SignatureAlgorithm::default_for(&key.public_key()).is_err() {
             return Err(Error::invalid("the key cannot sign"));
         }
@@ -230,6 +238,18 @@ impl KeyPair {
         String::from_utf8(pem.expose_secret().to_vec())
             .map_err(|_| Error::invalid("PEM encoding is not ASCII"))
     }
+}
+
+/// Refuses an experimental key (FN-DSA with provisional private OIDs,
+/// decisions.md §1.36) outside the opt-in paths.
+pub(crate) fn refuse_experimental(key: &CorePublicKey) -> Result<()> {
+    if formats_store::experimental::is_experimental_key(key) {
+        return Err(Error::invalid(
+            "experimental algorithm with provisional, non-interoperable identifiers \
+             (FN-DSA): use opentls::experimental::fn_dsa",
+        ));
+    }
+    Ok(())
 }
 
 /// Refuses an empty export password.
@@ -317,7 +337,9 @@ impl PublicKey {
     /// [`ErrorKind::Prohibited`](crate::ErrorKind::Prohibited) for a
     /// refused algorithm.
     pub fn from_der(der: &[u8]) -> Result<Self> {
-        Ok(Self::from_core(CorePublicKey::from_der(der).facade()?))
+        let key = CorePublicKey::from_der(der).facade()?;
+        refuse_experimental(&key)?;
+        Ok(Self::from_core(key))
     }
 
     /// Key from a PEM `PUBLIC KEY` block (RFC 7468).
@@ -326,7 +348,9 @@ impl PublicKey {
     ///
     /// Invalid PEM; otherwise as [`Self::from_der`].
     pub fn from_pem(text: &[u8]) -> Result<Self> {
-        Ok(Self::from_core(CorePublicKey::from_pem(text).facade()?))
+        let key = CorePublicKey::from_pem(text).facade()?;
+        refuse_experimental(&key)?;
+        Ok(Self::from_core(key))
     }
 
     /// FN-DSA public key from its raw encoding (Falcon round 3: header

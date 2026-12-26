@@ -66,7 +66,7 @@ pub fn verify_server_chain(
     host_name: Option<&str>,
     at: Option<SystemTime>,
 ) -> Result<VerifiedChain> {
-    let verified = verify_path(chain, anchors, Purpose::SslServer, at)?;
+    let verified = verify_path(chain, anchors, Purpose::SslServer, at, false)?;
     if let (Some(name), Some(leaf)) = (host_name, chain.first()) {
         check_host(leaf, name)?;
     }
@@ -103,7 +103,7 @@ pub fn verify_client_chain(
     anchors: &TrustStore,
     at: Option<SystemTime>,
 ) -> Result<VerifiedChain> {
-    verify_path(chain, anchors, Purpose::SslClient, at)
+    verify_path(chain, anchors, Purpose::SslClient, at, false)
 }
 
 /// Path validation for `purpose`.
@@ -112,6 +112,7 @@ pub(crate) fn verify_path(
     anchors: &TrustStore,
     purpose: Purpose,
     at: Option<SystemTime>,
+    experimental_fn_dsa: bool,
 ) -> Result<VerifiedChain> {
     let (leaf, rest) = chain
         .split_first()
@@ -123,6 +124,7 @@ pub(crate) fn verify_path(
         .collect::<Result<Vec<_>>>()?;
     let mut params = VerifyParams {
         purpose: Some(purpose),
+        experimental_fn_dsa,
         ..VerifyParams::default()
     };
     if let Some(t) = at {

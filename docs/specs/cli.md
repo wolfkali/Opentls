@@ -64,6 +64,8 @@ it parses options and calls `crypto-core`, `formats-store` and `pki-x509`
 | `pkey` | `-in`, `-inform`, `-passin`, `-pubin`, `-out`, `-outform`, `-pubout`, `-traditional`, `-aes256`/`-aes128` + `-passout`, `-text`, `-text_pub`, `-noout` |
 | `pkcs8` | `-in`, `-inform`, `-passin`, `-out`, `-outform`, `-topk8`, `-nocrypt`, `-traditional`, `-passout`, `-v2` (`aes-128-cbc`, `aes-192-cbc`, `aes-256-cbc`), `-v2prf` (`hmacWithSHA256/384/512`), `-iter`, `-noiter`, `-saltlen`; refused: `-v1`, `-scrypt`, `-scrypt_N/r/p` (decisions.md §1.26) |
 
+`-experimental` (`genpkey`, `pkey`, `req`, `x509`; decisions.md §1.36): allows FN-DSA (`-algorithm FN-DSA-512` / `FN-DSA-1024` or the provisional OID), whose OIDs are **provisional private values, not interoperable** (`formats_store::experimental`). Without it, every command refuses FN-DSA keys, certificates and requests (`dgst`, `pkcs8`, `pkcs12`, `paseto`, which have no such option, refuse FN-DSA private keys and `dgst` FN-DSA public keys). The switch is per command run.
+
 `dgst -sign` signing: RSA PKCS#1 v1.5 and ECDSA with the chosen digest,
 RSA-PSS per the key's parameters, EdDSA / ML-DSA / SLH-DSA over the whole
 message (like `openssl dgst`, which also refuses an explicit digest for

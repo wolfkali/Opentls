@@ -38,6 +38,8 @@
 //! - [`key`]: public and private keys of every `crypto-core` family,
 //!   read and written in DER and PEM.
 //! - [`composite`]: composite ML-DSA OIDs (RFC 10073).
+//! - [`experimental`]: provisional, non-interoperable identifiers (FN-DSA
+//!   OIDs and TLS code points, decisions.md §1.36), behind opt-ins upstream.
 //!
 //! ## Guarantees
 //!
@@ -69,6 +71,7 @@ pub mod decoder;
 pub mod der;
 pub mod display;
 mod error;
+pub mod experimental;
 pub mod key;
 pub mod oid;
 mod oid_names;

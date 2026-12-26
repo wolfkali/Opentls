@@ -27,13 +27,23 @@
 //! (`mldsa87_ecdsa_secp521r1_sha512`) is not implemented (P-521 removed,
 //! decisions.md §1.12).
 //!
-//! Validation: this module's tests, `tests/composite_tls.rs`.
+//! **FN-DSA — experimental, provisional, non-interoperable** (decisions.md
+//! §1.36): `draft-song-tls-fndsa-00` leaves `fndsa512` / `fndsa1024` as
+//! `TBD`; OpenTLS uses the private-use values `0xFE20` / `0xFE21`, defined
+//! once in [`formats_store::experimental`]. Same rules as the composites:
+//! in no default list, negotiated only when configured explicitly
+//! ([`FN_DSA_SCHEMES`]), TLS 1.3 only, pure FN-DSA over the RFC 8446 §4.4.3
+//! signed content. The peer's FN-DSA certificate chain additionally needs
+//! `VerifyParams::experimental_fn_dsa` (`WebPkiVerifier::experimental_fn_dsa`).
+//!
+//! Validation: this module's tests, `tests/composite_tls.rs`,
+//! `tests/fndsa_tls.rs`.
 
 use crate::Error;
 use crate::alert::AlertDescription;
 use crypto_core::digest::DigestAlgorithm;
 use crypto_core::ec::EcCurve;
-use crypto_core::pqc::{CompositeMlDsaParams, MlDsaParams, SlhDsaParams};
+use crypto_core::pqc::{CompositeMlDsaParams, FnDsaParams, MlDsaParams, SlhDsaParams};
 use formats_store::key::PublicKey;
 use formats_store::signature::{PssParams, SignatureAlgorithm};
 
@@ -72,7 +82,19 @@ pub enum SignatureScheme {
     /// draft-ietf-tls-composite-mldsa-00, **experimental** private-use code
     /// point ([`composite_code_point`]); never in a default list.
     CompositeMlDsa(CompositeMlDsaParams),
+    /// FN-DSA, **experimental** provisional private-use code point
+    /// (`0xFE20` / `0xFE21`, [`formats_store::experimental`],
+    /// decisions.md §1.36); never in a default list.
+    FnDsa(FnDsaParams),
 }
+
+/// Experimental FN-DSA schemes (provisional code points, decisions.md
+/// §1.36). To be added explicitly to the configured lists; never offered by
+/// default.
+pub const FN_DSA_SCHEMES: [SignatureScheme; 2] = [
+    SignatureScheme::FnDsa(FnDsaParams::FnDsa512),
+    SignatureScheme::FnDsa(FnDsaParams::FnDsa1024),
+];
 
 /// First code point of the TLS private-use range (RFC 8446 §4.2.3) used for
 /// the experimental composite schemes: `TBDn` of
@@ -193,6 +215,9 @@ impl SignatureScheme {
     /// configured lists, which hold them only when set explicitly).
     #[must_use]
     pub fn from_u16(v: u16) -> Option<Self> {
+        if let Some(p) = formats_store::experimental::fn_dsa_from_tls_scheme(v) {
+            return Some(Self::FnDsa(p));
+        }
         if v & 0xFF00 == COMPOSITE_BASE {
             return composite_from_u16(v).map(Self::CompositeMlDsa);
         }
@@ -235,6 +260,7 @@ impl SignatureScheme {
                 Some(v) => v,
                 None => 0,
             },
+            Self::FnDsa(p) => formats_store::experimental::fn_dsa_tls_scheme(p),
             Self::EcdsaP256Sha256 => 0x0403,
             Self::EcdsaP384Sha384 => 0x0503,
             Self::RsaPssRsaeSha256 => 0x0804,
@@ -270,7 +296,8 @@ impl SignatureScheme {
             | Self::MlDsa65
             | Self::MlDsa87
             | Self::SlhDsa(_)
-            | Self::CompositeMlDsa(_) => None,
+            | Self::CompositeMlDsa(_)
+            | Self::FnDsa(_) => None,
         }
     }
 
@@ -286,6 +313,7 @@ impl SignatureScheme {
                 | Self::MlDsa87
                 | Self::SlhDsa(_)
                 | Self::CompositeMlDsa(_)
+                | Self::FnDsa(_)
         )
     }
 
@@ -293,6 +321,12 @@ impl SignatureScheme {
     #[must_use]
     pub const fn is_composite(self) -> bool {
         matches!(self, Self::CompositeMlDsa(_))
+    }
+
+    /// Is this an experimental FN-DSA scheme (provisional code point)?
+    #[must_use]
+    pub const fn is_fn_dsa(self) -> bool {
+        matches!(self, Self::FnDsa(_))
     }
 
     /// May the scheme sign a TLS 1.3 `CertificateVerify`? Every scheme but
@@ -325,7 +359,8 @@ impl SignatureScheme {
             | Self::MlDsa65
             | Self::MlDsa87
             | Self::SlhDsa(_)
-            | Self::CompositeMlDsa(_) => None,
+            | Self::CompositeMlDsa(_)
+            | Self::FnDsa(_) => None,
         }
     }
 }
@@ -356,6 +391,8 @@ impl SignatureScheme {
             // Empty context (draft-ietf-tls-composite-mldsa-00 §4), as the
             // X.509 form of `SignatureAlgorithm::CompositeMlDsa`.
             Self::CompositeMlDsa(p) => SignatureAlgorithm::CompositeMlDsa(p),
+            // Pure FN-DSA over the signed content (draft-song-tls-fndsa-00).
+            Self::FnDsa(p) => SignatureAlgorithm::FnDsa(p),
         }
     }
 
@@ -381,6 +418,7 @@ impl SignatureScheme {
             (Self::MlDsa65, PublicKey::MlDsa(k)) => k.params() == MlDsaParams::MlDsa65,
             (Self::MlDsa87, PublicKey::MlDsa(k)) => k.params() == MlDsaParams::MlDsa87,
             (Self::SlhDsa(p), PublicKey::SlhDsa(k)) => k.params() == p,
+            (Self::FnDsa(p), PublicKey::FnDsa(k)) => k.params() == p,
             // Composite: key-type side of `formats-store`
             // (`SignatureAlgorithm::matches_key`), PKCS#1 v1.5 composites
             // excluded from `CertificateVerify`.
@@ -407,13 +445,15 @@ impl SignatureScheme {
 
     /// Schemes accepted for `key`, in the order of [`Self::DEFAULT`], then
     /// the experimental composite scheme of a composite key
-    /// ([`COMPOSITE_SCHEMES`]): a signing key can produce it, but it is
-    /// negotiated only when the peer offers it.
+    /// ([`COMPOSITE_SCHEMES`]) and the experimental FN-DSA scheme of an
+    /// FN-DSA key ([`FN_DSA_SCHEMES`]): a signing key can produce it, but it
+    /// is negotiated only when the peer offers it.
     #[must_use]
     pub fn for_key(key: &PublicKey) -> Vec<Self> {
         Self::DEFAULT
             .into_iter()
             .chain(COMPOSITE_SCHEMES)
+            .chain(FN_DSA_SCHEMES)
             .filter(|s| s.matches_key(key))
             .collect()
     }

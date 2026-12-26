@@ -29,6 +29,8 @@ pub(crate) enum Kind {
     Rsa2048,
     /// Composite ML-DSA (RFC 10073).
     Composite(crypto_core::pqc::CompositeMlDsaParams),
+    /// FN-DSA (experimental, provisional identifiers).
+    FnDsa(crypto_core::pqc::FnDsaParams),
 }
 
 pub(crate) fn key(kind: Kind) -> PrivateKey {
@@ -46,6 +48,7 @@ pub(crate) fn key(kind: Kind) -> PrivateKey {
         Kind::Composite(p) => {
             PrivateKey::generate(formats_store::key::KeySpec::CompositeMlDsa(p)).unwrap()
         }
+        Kind::FnDsa(p) => PrivateKey::generate(formats_store::key::KeySpec::FnDsa(p)).unwrap(),
     }
 }
 
@@ -75,7 +78,12 @@ pub(crate) struct Ca {
 
 impl Ca {
     pub(crate) fn new(name: &str) -> Self {
-        let key = key(Kind::P256);
+        Self::new_with(name, Kind::P256)
+    }
+
+    /// Self-signed CA whose key is of family `kind`.
+    pub(crate) fn new_with(name: &str, kind: Kind) -> Self {
+        let key = key(kind);
         let spki = key.public_key().to_der().unwrap();
         let now = Time::now().unwrap().unix();
         let mut b = CertBuilder {

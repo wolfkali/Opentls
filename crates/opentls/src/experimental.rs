@@ -20,6 +20,14 @@
 //!   timestamped landmark groups (MTC draft-09 §8.2.2,
 //!   [`mtc::TimestampedGroups`]). Not in the C ABI (`opentls-ffi`): hidden
 //!   items carry no ABI.
+//! - [`fn_dsa`]: FN-DSA keys in PKCS#8 / SPKI, certificates, chain
+//!   verification and TLS 1.3 signature schemes (decisions.md §1.36), with
+//!   **provisional, non-interoperable** private OIDs and code points
+//!   (`formats_store::experimental`); off unless the functions of this
+//!   module or [`ClientConfigBuilder::experimental_fn_dsa`] /
+//!   [`ServerConfigBuilder::experimental_fn_dsa`] are used. The stable
+//!   raw-key API (`KeyPair::from_raw_private_key`, `PublicKey::from_raw`)
+//!   is unchanged.
 
 use crate::error::Facade;
 use crate::{
@@ -357,6 +365,180 @@ pub mod mtc {
                 inner: self.inner.with_pattern(p),
             })
         }
+    }
+}
+
+/// FN-DSA with provisional identifiers (experimental, decisions.md §1.36).
+///
+/// The OIDs (`2.25.24361394971048676516136515358588443976.1.1` / `.1.2`)
+/// and TLS code points (`0xFE20` / `0xFE21`) are private values chosen by
+/// OpenTLS while FIPS 206, `draft-ietf-lamps-fn-dsa-certificates` and
+/// `draft-song-tls-fndsa` leave them unassigned: keys, certificates and
+/// handshakes produced here are understood by OpenTLS only, and stop being
+/// recognised once the official values replace them.
+pub mod fn_dsa {
+    use std::time::SystemTime;
+
+    use super::{Error, Identity, Result};
+    use crate::error::Facade;
+    use crate::keys::PublicKey;
+    use crate::{CertificateChain, KeyPair, Purpose, TrustStore, VerifiedChain};
+    use crypto_core::pqc::FnDsaParams;
+    use formats_store::key::{KeySpec, PrivateKey as CorePrivateKey, PublicKey as CorePublicKey};
+
+    /// Provisional OID of FN-DSA-512 (dotted).
+    pub const OID_FN_DSA_512: &str = "2.25.24361394971048676516136515358588443976.1.1";
+    /// Provisional OID of FN-DSA-1024 (dotted).
+    pub const OID_FN_DSA_1024: &str = "2.25.24361394971048676516136515358588443976.1.2";
+    /// Provisional TLS `SignatureScheme` of FN-DSA-512.
+    pub const TLS_FN_DSA_512: u16 = formats_store::experimental::TLS_FN_DSA_512_PROVISIONAL;
+    /// Provisional TLS `SignatureScheme` of FN-DSA-1024.
+    pub const TLS_FN_DSA_1024: u16 = formats_store::experimental::TLS_FN_DSA_1024_PROVISIONAL;
+
+    /// FN-DSA parameter set.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum Variant {
+        /// FN-DSA-512 (NIST category 1).
+        FnDsa512,
+        /// FN-DSA-1024 (NIST category 5).
+        FnDsa1024,
+    }
+
+    impl Variant {
+        const fn core(self) -> FnDsaParams {
+            match self {
+                Self::FnDsa512 => FnDsaParams::FnDsa512,
+                Self::FnDsa1024 => FnDsaParams::FnDsa1024,
+            }
+        }
+    }
+
+    /// Refuses a key that is not FN-DSA.
+    fn only_fn_dsa(key: &CorePublicKey) -> Result<()> {
+        if matches!(key, CorePublicKey::FnDsa(_)) {
+            Ok(())
+        } else {
+            Err(Error::invalid(
+                "not an FN-DSA key (use the stable API for other algorithms)",
+            ))
+        }
+    }
+
+    /// New FN-DSA key pair, exportable as encrypted PKCS#8
+    /// (`KeyPair::to_encrypted_pkcs8_pem`), usable for certificates and
+    /// TLS identities (provisional OIDs).
+    ///
+    /// # Errors
+    ///
+    /// Random generator unavailable.
+    pub fn generate(variant: Variant) -> Result<KeyPair> {
+        KeyPair::from_core_experimental(
+            CorePrivateKey::generate(KeySpec::FnDsa(variant.core())).facade()?,
+        )
+    }
+
+    /// FN-DSA key pair from a PEM `PRIVATE KEY` or, with `password`,
+    /// `ENCRYPTED PRIVATE KEY` (provisional OID).
+    ///
+    /// # Errors
+    ///
+    /// Invalid PEM, wrong password, or not an FN-DSA key.
+    pub fn key_pair_from_pem(text: &[u8], password: Option<&[u8]>) -> Result<KeyPair> {
+        let key = match password {
+            Some(p) => CorePrivateKey::from_pem_with_password(text, p),
+            None => CorePrivateKey::from_pem(text),
+        }
+        .facade()?;
+        only_fn_dsa(&key.public_key())?;
+        KeyPair::from_core_experimental(key)
+    }
+
+    /// FN-DSA key pair from an unencrypted PKCS#8 `PrivateKeyInfo` (DER).
+    ///
+    /// # Errors
+    ///
+    /// Invalid DER or not an FN-DSA key.
+    pub fn key_pair_from_pkcs8_der(der: &[u8]) -> Result<KeyPair> {
+        let key = CorePrivateKey::from_der(der).facade()?;
+        only_fn_dsa(&key.public_key())?;
+        KeyPair::from_core_experimental(key)
+    }
+
+    /// FN-DSA public key from its DER `SubjectPublicKeyInfo` (provisional
+    /// OID).
+    ///
+    /// # Errors
+    ///
+    /// Invalid DER or not an FN-DSA key.
+    pub fn public_key_from_der(der: &[u8]) -> Result<PublicKey> {
+        let key = CorePublicKey::from_der(der).facade()?;
+        only_fn_dsa(&key)?;
+        Ok(PublicKey::from_core(key))
+    }
+
+    /// FN-DSA public key from a PEM `PUBLIC KEY` block.
+    ///
+    /// # Errors
+    ///
+    /// Invalid PEM or not an FN-DSA key.
+    pub fn public_key_from_pem(text: &[u8]) -> Result<PublicKey> {
+        let key = CorePublicKey::from_pem(text).facade()?;
+        only_fn_dsa(&key)?;
+        Ok(PublicKey::from_core(key))
+    }
+
+    /// Identity (chain + key) whose key is FN-DSA: PEM chain, end entity
+    /// first, and PEM private key (`PRIVATE KEY`).
+    ///
+    /// # Errors
+    ///
+    /// Invalid PEM, not an FN-DSA key, key not matching the certificate.
+    pub fn identity_from_pem(chain_pem: &[u8], key_pem: &[u8]) -> Result<Identity> {
+        let key = CorePrivateKey::from_pem(key_pem).facade()?;
+        only_fn_dsa(&key.public_key())?;
+        let chain = pki_x509::X509::all_from_pem(chain_pem).facade()?;
+        Identity::assemble_with(chain.iter().map(|c| c.der().to_vec()).collect(), key, true)
+    }
+
+    /// [`CertificateChain::verify`] also accepting FN-DSA keys and
+    /// signatures anywhere in the chain.
+    ///
+    /// # Errors
+    ///
+    /// As [`CertificateChain::verify`].
+    pub fn verify_chain(
+        chain: &CertificateChain,
+        anchors: &TrustStore,
+        purpose: &Purpose,
+        time: Option<SystemTime>,
+    ) -> Result<VerifiedChain> {
+        chain.verify_with(anchors, purpose, time, true)
+    }
+}
+
+impl ClientConfigBuilder {
+    /// **Experimental, no semver promise** (decisions.md §1.36). Offers the
+    /// FN-DSA TLS 1.3 signature schemes (provisional private-use code
+    /// points `0xFE20` / `0xFE21`, understood by OpenTLS only) and accepts
+    /// FN-DSA keys and signatures in the server's chain; a client FN-DSA
+    /// identity signs only when the server requested the scheme. Off by
+    /// default.
+    #[doc(hidden)]
+    pub fn experimental_fn_dsa(mut self) -> Self {
+        self.experimental_fn_dsa = true;
+        self
+    }
+}
+
+impl ServerConfigBuilder {
+    /// **Experimental, no semver promise.** Requests the FN-DSA schemes
+    /// from authenticating clients and accepts FN-DSA client chains, as
+    /// [`ClientConfigBuilder::experimental_fn_dsa`]. The server's own
+    /// FN-DSA identity is used whenever the client offers the scheme.
+    #[doc(hidden)]
+    pub fn experimental_fn_dsa(mut self) -> Self {
+        self.experimental_fn_dsa = true;
+        self
     }
 }
 

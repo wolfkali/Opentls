@@ -427,6 +427,20 @@ algorithms belongs to a security profile (`profile()` is `None`) and
   `to_encrypted_pkcs8_*`, `PublicKey::to_pem`, CSRs and identities refuse
   them (`InvalidInput`) and `PublicKey::to_der()` is empty. Hedged
   signing only (random salt).
+  **Experimental containers** (decisions.md §1.36, hidden, no semver
+  promise): `opentls::experimental::fn_dsa` (`generate`,
+  `key_pair_from_pem`, `key_pair_from_pkcs8_der`, `public_key_from_der`,
+  `public_key_from_pem`, `identity_from_pem`, `verify_chain`) handles
+  FN-DSA PKCS#8 / SPKI / certificates with **provisional private OIDs**
+  (`2.25.24361394971048676516136515358588443976.1.1` / `.1.2`, not
+  interoperable); such key pairs export encrypted PKCS#8, sign CSRs and
+  form identities. `ClientConfigBuilder::experimental_fn_dsa` /
+  `ServerConfigBuilder::experimental_fn_dsa` (hidden) offer / request the
+  TLS 1.3 schemes `0xFE20` / `0xFE21` and accept FN-DSA peer chains. The
+  stable imports (`KeyPair::from_pem`, `PublicKey::from_der`,
+  `Identity::from_pem`, `Certificate::public_key`, `CertificateChain::verify`…)
+  refuse FN-DSA containers (`InvalidInput` / certificate error). Not in
+  the C ABI (hidden items). Tests: `tests/experimental_fn_dsa.rs`.
 - **Composite ML-DSA** (RFC 10073, fifteen variants, codes `0x0117` to
   `0x0125`, empty context): PKCS#8 keys through the existing `KeyPair`
   imports and encrypted exports, certificates and chains through the PKI
