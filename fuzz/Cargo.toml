@@ -394,3 +394,31 @@ path = "fuzz_targets/x509_chameleon.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "x509-mtc-note"
+path = "fuzz_targets/x509_mtc_note.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "x509-mtc-tlog"
+path = "fuzz_targets/x509_mtc_tlog.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "x509-mtc-witness"
+path = "fuzz_targets/x509_mtc_witness.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "x509-mtc-state"
+path = "fuzz_targets/x509_mtc_state.rs"
+test = false
+doc = false
+bench = false
