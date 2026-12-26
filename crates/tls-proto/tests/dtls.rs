@@ -43,6 +43,8 @@ struct Net {
     ns: usize,
     /// Reverse the order of the datagrams in each burst.
     reorder: bool,
+    /// Largest datagram allowed (the configured MTU).
+    mtu: usize,
 }
 
 impl Net {
@@ -53,6 +55,7 @@ impl Net {
         session: Option<StoredSession>,
     ) -> Self {
         let now = Instant::now();
+        let mtu = dtls.mtu;
         let c = DtlsConnection::client(cc, HOST, dtls.clone(), session, now).unwrap();
         let s = DtlsConnection::server(Arc::new(sc), dtls, now).unwrap();
         Self {
@@ -64,6 +67,7 @@ impl Net {
             nc: 0,
             ns: 0,
             reorder: false,
+            mtu,
         }
     }
 
@@ -73,7 +77,7 @@ impl Net {
         for _ in 0..1000 {
             let mut batch = Vec::new();
             while let Some(n) = self.c.poll_transmit(self.now, &mut buf) {
-                assert!(n <= 1200);
+                assert!(n <= self.mtu);
                 self.nc += 1;
                 if !(self.drop_c)(self.nc, &buf) {
                     batch.push(buf.clone());
@@ -88,7 +92,7 @@ impl Net {
             }
             let mut batch = Vec::new();
             while let Some(n) = self.s.poll_transmit(self.now, &mut buf) {
-                assert!(n <= 1200);
+                assert!(n <= self.mtu);
                 self.ns += 1;
                 if !(self.drop_s)(self.ns, &buf) {
                     batch.push(buf.clone());
@@ -284,6 +288,109 @@ fn dtls13_experimental_hqc_groups() {
         assert_eq!(n.c.key_exchange_group(), Some(g), "HRR {g:?}");
         n.ping(b"hqc after HRR");
     }
+}
+
+/// MTU above 1200: the server packs `ServerHello` and the records it
+/// protects at epoch 2 (`EncryptedExtensions`, `Certificate`...) into one
+/// datagram, and the client its `Finished` (epoch 2) with application data
+/// (epoch 3). Records within a datagram are processed in order, each one
+/// once the keys installed by the previous ones are available (RFC 9147
+/// §4.1, §4.2.1): the handshake completes, and the data arrives, without
+/// any retransmission timer firing.
+#[test]
+fn dtls_large_mtu_completes_without_timer() {
+    let ca = Ca::new("DTLS CA");
+    for (version, cookie) in [
+        (tls_proto::dtls::DtlsVersion::Dtls13, false),
+        (tls_proto::dtls::DtlsVersion::Dtls13, true),
+        (tls_proto::dtls::DtlsVersion::Dtls12, false),
+        (tls_proto::dtls::DtlsVersion::Dtls12, true),
+    ] {
+        let (cc, sc) = if version == tls_proto::dtls::DtlsVersion::Dtls12 {
+            configs12(&ca)
+        } else {
+            configs(&ca, Kind::P256)
+        };
+        for mtu in [1400, 4000] {
+            let dtls = DtlsConfig {
+                version,
+                cookie,
+                mtu,
+                ..DtlsConfig::default()
+            };
+            let mut n = Net::new(Arc::clone(&cc), sc.clone(), dtls, None);
+            n.exchange();
+            assert!(
+                n.c.is_established() && n.s.is_established(),
+                "{version:?} cookie {cookie} MTU {mtu}: client {:?} {:?}, server {:?} {:?}",
+                n.c.state(),
+                n.c.error(),
+                n.s.state(),
+                n.s.error()
+            );
+            n.ping(b"large MTU");
+        }
+    }
+}
+
+/// The client's `Finished` and its first application record in the same
+/// datagram: the server installs the epoch 3 keys and completes the
+/// handshake before the data record, which is delivered, not dropped.
+#[test]
+fn dtls13_finished_and_data_in_one_datagram() {
+    let ca = Ca::new("DTLS CA");
+    let (cc, sc) = configs(&ca, Kind::P256);
+    let dtls = DtlsConfig {
+        cookie: false,
+        mtu: 1400,
+        ..DtlsConfig::default()
+    };
+    let now = Instant::now();
+    let mut c = DtlsConnection::client(cc, HOST, dtls.clone(), None, now).unwrap();
+    let mut s = DtlsConnection::server(Arc::new(sc), dtls, now).unwrap();
+    let mut buf = Vec::new();
+    while c.poll_transmit(now, &mut buf).is_some() {
+        s.recv(now, &buf);
+    }
+    while s.poll_transmit(now, &mut buf).is_some() {
+        c.recv(now, &buf);
+    }
+    assert!(c.is_established());
+    c.send(b"early 1-RTT data").unwrap();
+    let mut datagram = Vec::new();
+    while c.poll_transmit(now, &mut buf).is_some() {
+        datagram.extend_from_slice(&buf);
+    }
+    s.recv(now, &datagram);
+    assert!(s.is_established(), "{:?}", s.error());
+    assert_eq!(s.recv_datagram().as_deref(), Some(&b"early 1-RTT data"[..]));
+}
+
+/// The server's datagrams delivered in reverse order (protected records
+/// before the `ServerHello` that installs their keys): the client buffers
+/// them, bounded, and processes them once the keys are available, so the
+/// handshake completes without a retransmission timer.
+#[test]
+fn dtls13_future_epoch_records_buffered() {
+    let ca = Ca::new("DTLS CA");
+    let (cc, sc) = configs(&ca, Kind::MlDsa65);
+    let dtls = DtlsConfig {
+        cookie: false,
+        ..DtlsConfig::default()
+    };
+    let mut n = Net::new(cc, sc, dtls, None);
+    n.reorder = true;
+    n.exchange();
+    assert!(
+        n.c.is_established() && n.s.is_established(),
+        "client {:?} {:?}, server {:?} {:?}",
+        n.c.state(),
+        n.c.error(),
+        n.s.state(),
+        n.s.error()
+    );
+    n.reorder = false;
+    n.ping(b"reordered");
 }
 
 #[test]
