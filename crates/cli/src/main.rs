@@ -19,6 +19,7 @@
 
 mod args;
 mod dgst;
+mod experimental;
 mod genpkey;
 mod io;
 mod keys;

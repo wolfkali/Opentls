@@ -31,6 +31,10 @@
 //!   written, and only if issuance succeeded;
 //! - `-x509toreq -key k` refuses a key that does not match the certificate
 //!   (OpenSSL silently uses the key's public key).
+//!
+//! `-experimental` (decisions.md §1.36): allows FN-DSA (`FN-DSA-512`,
+//! `FN-DSA-1024`) keys, certificates and requests, whose OIDs are
+//! provisional private values (not interoperable); refused without it.
 
 use crate::args::{self, Form, Item};
 use crate::keys::{self, load_private};
@@ -52,10 +56,28 @@ fn spec(name: &str) -> Option<bool> {
         | "CAform" | "CAkey" | "CAkeyform" | "CAserial" | "set_serial" | "days" | "not_before"
         | "not_after" | "subj" | "set_subject" | "addext" | "copy_extensions" | "nameopt"
         | "ext" | "checkend" => Some(true),
-        "req" | "new" | "x509toreq" | "noout" | "nocert" | "text" | "subject" | "issuer"
-        | "serial" | "startdate" | "enddate" | "dates" | "fingerprint" | "hash"
-        | "subject_hash" | "issuer_hash" | "pubkey" | "CAcreateserial" | "clrext"
-        | "subject_hash_old" | "issuer_hash_old" => Some(false),
+        "req"
+        | "new"
+        | "x509toreq"
+        | "noout"
+        | "nocert"
+        | "text"
+        | "subject"
+        | "issuer"
+        | "serial"
+        | "startdate"
+        | "enddate"
+        | "dates"
+        | "fingerprint"
+        | "hash"
+        | "subject_hash"
+        | "issuer_hash"
+        | "pubkey"
+        | "CAcreateserial"
+        | "clrext"
+        | "subject_hash_old"
+        | "issuer_hash_old"
+        | crate::experimental::OPTION => Some(false),
         n if keys::is_digest_option(n) => Some(false),
         _ => None,
     }
@@ -156,6 +178,8 @@ struct Opts {
     md: Option<String>,
     /// Printing, in order.
     prints: Vec<Print>,
+    /// `-experimental` (FN-DSA, decisions.md §1.36).
+    experimental: bool,
 }
 
 impl Opts {
@@ -202,6 +226,7 @@ impl Opts {
             ("x509toreq", None) => self.x509toreq = true,
             ("noout" | "nocert", None) => self.noout = true,
             ("clrext", None) => self.clrext = true,
+            (crate::experimental::OPTION, None) => self.experimental = true,
             ("text", None) => self.prints.push(Print::Text),
             ("subject", None) => self.prints.push(Print::Subject),
             ("issuer", None) => self.prints.push(Print::Issuer),
@@ -283,6 +308,7 @@ pub(crate) fn run(argv: Vec<String>) -> CliResult {
         }
     }
     check_combinations(&o)?;
+    let _experimental = crate::experimental::enable(o.experimental);
     let mut vault = SecretVault::new()?;
     let cert = if o.req || o.new {
         issue(&o, &mut vault)?
@@ -425,6 +451,14 @@ fn check_combinations(o: &Opts) -> CliResult {
 ///
 /// Unreadable certificate.
 fn read_cert(data: Vec<u8>, form: Option<Form>) -> Result<X509, CliError> {
+    let x = read_cert_any(data, form)?;
+    let c = x.cert()?;
+    crate::experimental::check_signed(c.public_key(), &c.signature_algorithm)?;
+    Ok(x)
+}
+
+/// [`read_cert`] without the experimental-algorithm check.
+fn read_cert_any(data: Vec<u8>, form: Option<Form>) -> Result<X509, CliError> {
     Ok(match form {
         Some(Form::Pem) => X509::from_pem(&data)?,
         Some(Form::Der) => X509::from_der(data)?,
@@ -441,6 +475,14 @@ fn read_cert(data: Vec<u8>, form: Option<Form>) -> Result<X509, CliError> {
 ///
 /// Unreadable CSR.
 fn read_csr(data: Vec<u8>, form: Option<Form>) -> Result<Csr, CliError> {
+    let csr = read_csr_any(data, form)?;
+    let r = csr.request()?;
+    crate::experimental::check_signed(r.public_key(), &r.signature_algorithm)?;
+    Ok(csr)
+}
+
+/// [`read_csr`] without the experimental-algorithm check.
+fn read_csr_any(data: Vec<u8>, form: Option<Form>) -> Result<Csr, CliError> {
     Ok(match form {
         Some(Form::Pem) => Csr::from_pem(&data)?,
         Some(Form::Der) => Csr::from_der(data)?,

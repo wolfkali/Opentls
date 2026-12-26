@@ -21,6 +21,10 @@
 //!   (writing `extensionRequest` is not restored, decisions.md §1.13);
 //! - no interactive prompt: `-subj` and `-keyout` are mandatory, the
 //!   password comes from `-passout` / `-passin`.
+//!
+//! `-experimental` (decisions.md §1.36): allows FN-DSA (`FN-DSA-512`,
+//! `FN-DSA-1024`) keys, certificates and requests, whose OIDs are
+//! provisional private values (not interoperable); refused without it.
 
 use crate::args::{self, Form, Item};
 use crate::io::{SecretArg, secret_str};
@@ -42,8 +46,19 @@ fn spec(name: &str) -> Option<bool> {
         "in" | "inform" | "out" | "outform" | "key" | "keyform" | "passin" | "passout"
         | "newkey" | "pkeyopt" | "keyout" | "subj" | "addext" | "days" | "set_serial"
         | "not_before" | "not_after" | "nameopt" | "copy_extensions" => Some(true),
-        "new" | "x509" | "text" | "noout" | "pubkey" | "subject" | "verify" | "noenc" | "nodes"
-        | "batch" | "quiet" | "utf8" => Some(false),
+        "new"
+        | "x509"
+        | "text"
+        | "noout"
+        | "pubkey"
+        | "subject"
+        | "verify"
+        | "noenc"
+        | "nodes"
+        | "batch"
+        | "quiet"
+        | "utf8"
+        | crate::experimental::OPTION => Some(false),
         n if keys::is_digest_option(n) => Some(false),
         _ => None,
     }
@@ -71,6 +86,7 @@ pub(crate) fn run(argv: Vec<String>) -> CliResult {
         }
     }
     check_combinations(&o)?;
+    let _experimental = crate::experimental::enable(o.experimental);
     let mut vault = SecretVault::new()?;
     // Key: generated (`-newkey`, written to `-keyout` only at the end,
     // once everything else has succeeded) or read (`-key`).
@@ -127,6 +143,8 @@ pub(crate) fn run(argv: Vec<String>) -> CliResult {
             Form::Pem => Csr::from_pem(&data)?,
             Form::Der => Csr::from_der(data)?,
         };
+        let parsed = r.request()?;
+        crate::experimental::check_signed(parsed.public_key(), &parsed.signature_algorithm)?;
         if o.subj.is_some() && !o.x509 {
             return Err(CliError::new("-subj with -in: use -new for a new request"));
         }
@@ -314,6 +332,8 @@ struct Opts {
     noenc: bool,
     /// Signature digest.
     md: Option<DigestAlgorithm>,
+    /// `-experimental` (FN-DSA, decisions.md §1.36).
+    experimental: bool,
 }
 
 impl Default for Opts {
@@ -347,6 +367,7 @@ impl Default for Opts {
             verify: false,
             noenc: false,
             md: None,
+            experimental: false,
         }
     }
 }
@@ -383,6 +404,7 @@ impl Opts {
             ("verify", None) => self.verify = true,
             ("noenc" | "nodes", None) => self.noenc = true,
             ("batch" | "quiet" | "utf8", None) => {}
+            (crate::experimental::OPTION, None) => self.experimental = true,
             (md, None) => self.md = Some(DigestAlgorithm::from_name(md)?),
             (name, Some(_)) => return Err(CliError::new(format!("unknown option: -{name}"))),
         }

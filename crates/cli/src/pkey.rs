@@ -4,6 +4,10 @@
 //! `-outform PEM|DER`, `-pubout`, `-traditional`, `-aes256` / `-aes128`
 //! with `-passout src`, `-text`, `-text_pub`, `-noout`. A private key
 //! written to a file is created with mode `0600`.
+//!
+//! `-experimental` (decisions.md §1.36): allows FN-DSA (`FN-DSA-512`,
+//! `FN-DSA-1024`) keys, certificates and requests, whose OIDs are
+//! provisional private values (not interoperable); refused without it.
 
 use crate::args::{self, Form, Item};
 use crate::io;
@@ -17,7 +21,13 @@ use formats_store::pkcs5::{Cipher, Pbes2Params};
 fn spec(name: &str) -> Option<bool> {
     match name {
         "in" | "inform" | "passin" | "out" | "outform" | "passout" => Some(true),
-        "pubin" | "pubout" | "traditional" | "text" | "text_pub" | "noout" => Some(false),
+        "pubin"
+        | "pubout"
+        | "traditional"
+        | "text"
+        | "text_pub"
+        | "noout"
+        | crate::experimental::OPTION => Some(false),
         n if args::cipher_option(n).is_some() => Some(false),
         _ => None,
     }
@@ -110,6 +120,7 @@ pub(crate) fn run(argv: Vec<String>) -> CliResult {
     let mut cipher = None;
     let (mut pubin, mut pubout, mut traditional, mut text, mut text_pub, mut noout) =
         (false, false, false, false, false, false);
+    let mut experimental = false;
     for item in args::parse(argv, spec)? {
         match item {
             Item::Pos(p) => return Err(CliError::new(format!("unexpected argument: {p}"))),
@@ -126,11 +137,13 @@ pub(crate) fn run(argv: Vec<String>) -> CliResult {
                 ("text", None) => text = true,
                 ("text_pub", None) => text_pub = true,
                 ("noout", None) => noout = true,
+                (crate::experimental::OPTION, None) => experimental = true,
                 (c, None) => cipher = args::cipher_option(c),
                 (name, Some(_)) => return Err(CliError::new(format!("unknown option: -{name}"))),
             },
         }
     }
+    let _experimental = crate::experimental::enable(experimental);
     // Passwords read first (a `stdin` source then precedes the data), as
     // a pair: the same stream gives `-passin` then `-passout`.
     let mut vault = SecretVault::new()?;
@@ -150,10 +163,14 @@ pub(crate) fn run(argv: Vec<String>) -> CliResult {
     )?;
     let key = if pubin {
         let data = io::read_input(input.as_deref())?;
-        Loaded::Public(match inform {
+        let k = Loaded::Public(match inform {
             Form::Pem => PublicKey::from_pem(&data)?,
             Form::Der => PublicKey::from_der(&data)?,
-        })
+        });
+        if let Loaded::Public(p) = &k {
+            crate::experimental::check_key(p)?;
+        }
+        k
     } else {
         Loaded::Private(Box::new(crate::keys::load_private_id(
             input.as_deref(),

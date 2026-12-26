@@ -10,13 +10,17 @@
 //! `-outform PEM|DER`, `-aes256` / `-aes128` with `-pass src` (PBES2,
 //! PBKDF2-HMAC-SHA256 600 000 iterations, decisions.md §1.10), `-text`,
 //! `-quiet` (no effect: nothing is printed during generation).
+//!
+//! `-experimental` (decisions.md §1.36): allows FN-DSA (`FN-DSA-512`,
+//! `FN-DSA-1024`) keys, certificates and requests, whose OIDs are
+//! provisional private values (not interoperable); refused without it.
 
 use crate::args::{self, Form, Item};
 use crate::io::{SecretArg, secret_str, write_parts};
 use crate::pkey::encode_private;
 use crate::{CliError, CliResult};
 use crypto_core::ec::EcCurve;
-use crypto_core::pqc::{CompositeMlDsaParams, MlDsaParams, MlKemParams, SlhDsaParams};
+use crypto_core::pqc::{CompositeMlDsaParams, FnDsaParams, MlDsaParams, MlKemParams, SlhDsaParams};
 use crypto_core::secret::SecretBytes;
 use formats_store::key::{KeySpec, PrivateKey};
 
@@ -24,7 +28,7 @@ use formats_store::key::{KeySpec, PrivateKey};
 fn spec(name: &str) -> Option<bool> {
     match name {
         "algorithm" | "pkeyopt" | "out" | "outform" | "pass" => Some(true),
-        "text" | "quiet" => Some(false),
+        "text" | "quiet" | crate::experimental::OPTION => Some(false),
         n if args::cipher_option(n).is_some() => Some(false),
         _ => None,
     }
@@ -127,11 +131,31 @@ pub(crate) fn key_spec(
                 KeySpec::SlhDsa(p)
             } else if let Ok(p) = CompositeMlDsaParams::from_name(name) {
                 KeySpec::CompositeMlDsa(p)
+            } else if let Some(p) = fn_dsa_by_name(name) {
+                // Experimental (provisional identifiers, §1.36).
+                if !crate::experimental::enabled() {
+                    return Err(CliError::new(format!(
+                        "{name}: experimental algorithm with provisional, non-interoperable \
+                         identifiers (decisions.md §1.36); add -experimental to use it"
+                    )));
+                }
+                KeySpec::FnDsa(p)
             } else {
                 return Err(CliError::new(format!("unknown algorithm: {name}")));
             }
         }
     })
+}
+
+/// FN-DSA parameter set named `name` (`FN-DSA-512`, `FN-DSA-1024`, or the
+/// provisional OID in dotted form).
+fn fn_dsa_by_name(name: &str) -> Option<FnDsaParams> {
+    [FnDsaParams::FnDsa512, FnDsaParams::FnDsa1024]
+        .into_iter()
+        .find(|p| {
+            p.name().eq_ignore_ascii_case(name)
+                || formats_store::experimental::fn_dsa_oid(*p).to_string() == name
+        })
 }
 
 /// Runs `genpkey`.
@@ -148,6 +172,7 @@ pub(crate) fn run(argv: Vec<String>) -> CliResult {
     let mut cipher = None;
     let mut pass: Option<SecretArg> = None;
     let mut text = false;
+    let mut experimental = false;
     for item in args::parse(argv, spec)? {
         match item {
             Item::Pos(p) => return Err(CliError::new(format!("unexpected argument: {p}"))),
@@ -158,12 +183,14 @@ pub(crate) fn run(argv: Vec<String>) -> CliResult {
                 ("outform", Some(f)) => form = Form::parse(&f)?,
                 ("pass", Some(p)) => pass = Some(SecretArg::new(p)),
                 ("text", None) => text = true,
+                (crate::experimental::OPTION, None) => experimental = true,
                 ("quiet", None) => {}
                 (c, None) => cipher = args::cipher_option(c),
                 (name, Some(_)) => return Err(CliError::new(format!("unknown option: -{name}"))),
             },
         }
     }
+    let _experimental = crate::experimental::enable(experimental);
     let name = algorithm.ok_or_else(|| CliError::new("-algorithm required"))?;
     let key = PrivateKey::generate(key_spec(&name, bits, curve)?)?;
     let enc = encode_private(&key, form, cipher, secret_str(pass.as_ref()), false)?;

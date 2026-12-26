@@ -343,7 +343,9 @@ fn nids(s: SignatureScheme) -> Option<(c_int, c_int)> {
         SignatureScheme::MlDsa44 => (1457, 0),
         SignatureScheme::MlDsa65 => (1458, 0),
         SignatureScheme::MlDsa87 => (1459, 0),
-        SignatureScheme::SlhDsa(_) | SignatureScheme::CompositeMlDsa(_) => return None,
+        SignatureScheme::SlhDsa(_)
+        | SignatureScheme::CompositeMlDsa(_)
+        | SignatureScheme::FnDsa(_) => return None,
     })
 }
 

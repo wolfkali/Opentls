@@ -39,20 +39,23 @@ pub(crate) fn load_private_id(
 ) -> Result<PrivateKey, CliError> {
     let data = io::read_secret_input(path)?;
     let raw = data.expose_secret();
-    match passin {
+    let key = match passin {
         Some(id) => {
             let r = vault.with_secret(id, |pw| match form {
                 Form::Pem => PrivateKey::from_pem_with_password(raw, pw),
                 Form::Der => PrivateKey::from_encrypted_der(raw, pw),
             })?;
             vault.remove(id)?;
-            Ok(r?)
+            r?
         }
-        None => Ok(match form {
+        None => match form {
             Form::Pem => PrivateKey::from_pem(raw)?,
             Form::Der => PrivateKey::from_der(raw)?,
-        }),
-    }
+        },
+    };
+    // Experimental algorithms (FN-DSA, §1.36): `-experimental` only.
+    crate::experimental::check_key(&key.public_key())?;
+    Ok(key)
 }
 
 /// Signature algorithm for key `pk` and the requested digest (`-sha256`…):
