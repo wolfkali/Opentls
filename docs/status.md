@@ -23,7 +23,7 @@ Legend: ✅ done · 🟡 partial · ❌ not done · ⛔ refused by design
 | Item | Status | Detail |
 |---|---|---|
 | Per-thread pool of locked memory for secrets | ✅ | decisions.md §1.33 |
-| Dedicated P-256 | 🟡 | sign 1.08, verify 1.21, ECDH 0.82 (2026-12-26, machine not fully quiet; the same-cycle comparison gives 1.10 / 1.19 / 0.84). Wave 3: `a = −3` complete formulas, new MULX/ADX product and square, halving in assembly: sign −4.7 % cycles, ECDH −2.4 % cycles (−7.4 % instructions), verify unchanged. Complete formulas kept (§1.7); `docs/performance-x86_64.md` wave 3 |
+| Dedicated P-256 | 🟡 | cycles (hardware counters, OpenSSL 4.0.4 same counters): sign ≈ 1.15, verify ≈ 1.21, ECDH ≈ 0.85; wall clock `bench_vs_openssl.py p256` on a loaded machine 1.06 / 1.11 / 0.85. Wave 3: `a = −3` complete formulas, MULX/ADX product and square, halving in assembly. Wave 4: inversion by packed divsteps (row value and coefficients in one word, `CMOV` assembly, last batch trimmed), −20 % cycles per inversion, sign −4.3 %, verify −1.0 % (variable-time inversion of the public `s`), ECDH −1.2 %; Fermat measured 2.1 / 4 times slower. Left: ECDH behind `ecp_nistz256` (complete formulas kept, §1.7). `docs/performance-x86_64.md` waves 3 and 4 |
 | PBKDF2 | ✅ | 1.56 |
 | SLH-DSA-SHA2 | ✅ | single thread, SHA2-128f: sign 2.23 – 2.54, verify 2.05 – 2.20 (SHAKE-128f: 5.61 – 5.96 / 5.16 – 6.00); multi-buffer SHA-256 ×16 / SHA-512 ×8 (AVX-512) and Keccak ×8, `docs/performance-x86_64.md` |
 | Certificate and key cached per `SSL_CTX` | ✅ | wave 2 |
@@ -35,7 +35,7 @@ Legend: ✅ done · 🟡 partial · ❌ not done · ⛔ refused by design
 | Parallelism inside one handshake (X.509 chain, X25519 ∥ ML-KEM) | ✅ | §1.37: scoped threads, `Auto` by default (cost estimate ≥ 150 µs saved), `Sequential` / `Parallel` settings in `tls-proto`, `pki-x509` and `opentls`; chain signatures: P-384 -40 %, SLH-DSA -42 to -45 %, P-256 -21 % (two links); hybrid halves: no gain possible on the ML-KEM hybrids (ML-KEM half < thread cost, kept sequential), split only for HQC + X448 (gain within noise); `compat-openssl` stays sequential |
 | Linux kTLS | ❌ | `SSL_OP_ENABLE_KTLS` accepted with no effect |
 | aarch64 (NEON / SVE2 / Crypto Extensions) | ❌ | deferred to v2 / v3 (§1.27) |
-| PGO / BOLT | 🟡 | optional build, never the default: `scripts/build-pgo.sh` (instrumented build, training with the CLI, `scripts/pgo/workload.c` on libssl / libcrypto and the `opentls-ffi` C tests, `-Cprofile-use`, then BOLT if `llvm-bolt` is present), `OPENTLS_PGO=1` for the packages; bit-reproducible with a pinned profile (`--profile`, checked). Measured: no gain (ratios 0.86 – 1.08, Ed25519 0.86 – 0.92); BOLT path written but not run (`llvm-bolt` absent). docs/packaging.md §9 |
+| PGO / BOLT | 🟡 | optional build, never the default: `scripts/build-pgo.sh` (instrumented build, training with the CLI, `scripts/pgo/workload.c` on libssl / libcrypto and the `opentls-ffi` C tests, `-Cprofile-use`, then BOLT: `--emit-relocs` link, `llvm-bolt -instrument`, same training, `ext-tsp` / `cdsort` / hot-cold splitting / safe ICF; `--bolt-check` checks the prerequisites and prints the install command), `OPENTLS_PGO=1` for the packages; bit-reproducible with a pinned profile (`--profile`, checked). Measured (best of 6, shared machine): PGO alone no gain (0.92 – 1.11); PGO + BOLT: handshakes 1.02 – 1.21 (X25519MLKEM768 + ECDSA 1.21), X.509 chain verification 1.20, resumption 1.07, primitives within noise (0.96 – 1.14); taken branches −13 to −22 %. docs/packaging.md §9 |
 
 ## 3. Standards
 

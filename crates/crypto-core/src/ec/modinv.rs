@@ -17,7 +17,7 @@
 //!   the three 20-step matrices are multiplied together (entries below
 //!   `2⁶⁰`). Compared with the former one-register-per-entry loop (59
 //!   steps, about 38 instructions per step), a step is 18 instructions:
-//!   −36 % instructions and −30 % to −35 % cycles per inversion
+//!   −37 % instructions and about −20 % cycles per inversion
 //!   (`docs/performance-x86_64.md`, wave 4);
 //! - the matrix is then applied **once** to the big integers `f, g`
 //!   (exact division by `2⁶²`) and to the Bézout coefficients `d, e`
