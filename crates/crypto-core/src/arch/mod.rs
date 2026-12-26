@@ -100,6 +100,21 @@ pub(crate) fn sha256_mb_preferred() -> bool {
     }
 }
 
+/// Minimum number of useful lanes for which one [`sha256_x16`] call beats
+/// one compression per block (measured on an AVX-512F CPU with SHA-NI: a
+/// 16-lane call costs about six SHA-NI blocks; without SHA-NI, the portable
+/// compression costs more than half an AVX2 call).
+pub(crate) fn sha256_mb_breakeven() -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if x86_64::has_sha_ni() {
+        return match sha256_mb() {
+            Sha256Mb::Avx512 => 6,
+            _ => 9,
+        };
+    }
+    2
+}
+
 /// One SHA-256 block for each of 16 independent messages (word-interleaved
 /// layout: `state[i][l]` = state word `i` of lane `l`, `w[j][l]` = message
 /// word `j`, decoded big-endian, of lane `l`), with the backend `imp`. Same

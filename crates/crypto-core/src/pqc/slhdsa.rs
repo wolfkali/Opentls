@@ -576,24 +576,32 @@ impl Ctx<'_> {
         }
     }
 
-    /// The `cnt` first lanes of `lz`: `out[l] = T(adrs[l], inp[l][..ilen])`
-    /// (`ilen = n`: F or PRF; `ilen = 2n`: H). Multi-buffer backends
-    /// compute every lane (the extra lanes are ignored); the SHA-512 H of
-    /// the `n > 16` sets stays one call per lane.
-    fn run(&self, lz: &mut Lanes, cnt: usize, ilen: usize) {
+    /// The lanes `l` of `lz` set in the mask `act`: `out[l] = T(adrs[l],
+    /// inp[l][..ilen])` (`ilen = n`: F or PRF; `ilen = 2n`: H).
+    /// Multi-buffer backends compute every lane (the others are ignored),
+    /// unless too few lanes are useful (then one call per useful lane, see
+    /// [`arch::sha256_mb_breakeven`]); the SHA-512 H of the `n > 16` sets
+    /// stays one call per lane.
+    fn run(&self, lz: &mut Lanes, act: u32, ilen: usize) {
         let n = self.p.n;
         let big = ilen > n;
+        let useful = act.count_ones() as usize;
         match self.mb {
-            Mb::Sha256(imp) if !(big && n > 16) => self.run_sha256(imp, lz, ilen),
-            Mb::Keccak => self.run_keccak(lz, ilen),
+            Mb::Sha256(imp) if !(big && n > 16) && useful >= arch::sha256_mb_breakeven() => {
+                self.run_sha256(imp, lz, ilen);
+            }
+            // Eight permutations cost about two single ones.
+            Mb::Keccak if useful >= 2 => self.run_keccak(lz, ilen),
             _ => {
-                for ((a, i), o) in lz.adrs.iter().zip(&lz.inp).zip(&mut lz.out).take(cnt) {
-                    self.thash(
-                        a,
-                        &[i.get(..ilen).unwrap_or(&[])],
-                        big,
-                        o.get_mut(..n).unwrap_or(&mut []),
-                    );
+                for (l, ((a, i), o)) in lz.adrs.iter().zip(&lz.inp).zip(&mut lz.out).enumerate() {
+                    if (act >> l) & 1 == 1 {
+                        self.thash(
+                            a,
+                            &[i.get(..ilen).unwrap_or(&[])],
+                            big,
+                            o.get_mut(..n).unwrap_or(&mut []),
+                        );
+                    }
                 }
             }
         }
@@ -703,7 +711,7 @@ impl Ctx<'_> {
             for (l, (a, i)) in lz.adrs.iter_mut().zip(&mut lz.inp).enumerate().take(cnt) {
                 setup(state, base + l, a, i.get_mut(..ilen).unwrap_or(&mut []));
             }
-            self.run(lz, cnt, ilen);
+            self.run(lz, (1u32 << cnt) - 1, ilen);
             for (l, o) in lz.out.iter().enumerate().take(cnt) {
                 finish(state, base + l, o.get(..n).unwrap_or(&[]));
             }
@@ -756,7 +764,7 @@ impl Ctx<'_> {
     /// chain `c` (value `vals[c·n..]`) belongs to the WOTS+ pair
     /// `bases[c / len]` (type WOTS_HASH, key pair set) with chain index
     /// `c mod len`, starts at `start[c]` and takes `steps[c]` steps. Each
-    /// lane takes the next pending chain as soon as its own is done, so the
+    /// lane takes the next pending chain (longest first) as soon as its own is done, so the
     /// lanes stay busy whatever the chain lengths. The values never leave
     /// `vals` and `lz` (wiped if secret).
     fn chains(
@@ -773,29 +781,34 @@ impl Ctx<'_> {
         let n = self.p.n;
         let lanes = self.mb.lanes();
         let count = start.len().min(steps.len());
+        // Longest chains first (LPT order): the lanes finish together. The
+        // lengths are public (they are the digits of the signed message).
+        let mut order: Vec<usize> = (0..count).collect();
+        order.sort_by_key(|&c| core::cmp::Reverse(steps.get(c).copied().unwrap_or(0)));
         // (chain, current step, end step) per lane.
         let mut slot = [(IDLE, 0u32, 0u32); MAXL];
         let mut next = 0;
         loop {
-            let mut active = 0;
+            let mut act = 0u32;
             for (l, s) in slot.iter_mut().enumerate().take(lanes) {
                 while s.0 == IDLE && next < count {
+                    let ci = order.get(next).copied().unwrap_or(0);
                     let (s0, st) = (
-                        start.get(next).copied().unwrap_or(0),
-                        steps.get(next).copied().unwrap_or(0),
+                        start.get(ci).copied().unwrap_or(0),
+                        steps.get(ci).copied().unwrap_or(0),
                     );
                     if st > 0 {
-                        *s = (next, s0, s0 + st);
+                        *s = (ci, s0, s0 + st);
                         if let Some(i) = lz.inp.get_mut(l) {
                             i.get_mut(..n)
                                 .unwrap_or(&mut [])
-                                .copy_clamped(vals.get(next * n..(next + 1) * n).unwrap_or(&[]));
+                                .copy_clamped(vals.get(ci * n..(ci + 1) * n).unwrap_or(&[]));
                         }
                     }
                     next += 1;
                 }
                 if s.0 != IDLE {
-                    active = l + 1;
+                    act |= 1 << l;
                     if let Some(a) = lz.adrs.get_mut(l) {
                         *a = bases.get(s.0 / len.max(1)).copied().unwrap_or_default();
                         a.set_chain((s.0 % len.max(1)) as u32);
@@ -803,10 +816,10 @@ impl Ctx<'_> {
                     }
                 }
             }
-            if active == 0 {
+            if act == 0 {
                 break;
             }
-            self.run(lz, active, n);
+            self.run(lz, act, n);
             for (s, (i, o)) in slot
                 .iter_mut()
                 .zip(lz.inp.iter_mut().zip(&lz.out))
