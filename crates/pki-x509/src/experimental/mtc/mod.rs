@@ -76,6 +76,8 @@ pub mod verify;
 pub mod witness;
 
 #[cfg(test)]
+mod log_tests;
+#[cfg(test)]
 mod tests;
 
 use core::fmt;
