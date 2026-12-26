@@ -588,14 +588,19 @@ fn sample_in_ball(seed: &[u8], tau: usize) -> Poly {
     let mut x = Shake256::new();
     x.update(seed);
     let mut rd = x.finalize_xof();
+    sample_in_ball_from(|b| rd.read(b), tau)
+}
+
+/// SampleInBall on an already positioned SHAKE256 stream `read`.
+fn sample_in_ball_from(mut read: impl FnMut(&mut [u8]), tau: usize) -> Poly {
     let mut signs = [0u8; 8];
-    rd.read(&mut signs);
+    read(&mut signs);
     let mut h = u64::from_le_bytes(signs);
     let mut c = [0u32; N];
     for i in N - tau..N {
         let mut j = [0u8; 1];
         loop {
-            rd.read(&mut j);
+            read(&mut j);
             if usize::from(j[0]) <= i {
                 break;
             }
@@ -1340,16 +1345,28 @@ fn sign_internal(
     }
 }
 
-/// ML-DSA.Verify_internal (algorithm 8).
-fn verify_internal(ps: MlDsaParams, x: &PubExp, input: Input<'_>, sig: &[u8]) -> bool {
+/// Signature decoded for verification: `c̃`, `z`, `h` (sigDecode and
+/// HintBitUnpack with their format checks, and the norm bound on `z`, of
+/// algorithm 8); `None` if any check fails.
+struct ParsedSig<'a> {
+    /// Commitment hash `c̃`.
+    ctilde: &'a [u8],
+    /// Response `z` (`l` polynomials).
+    z: Vec<Poly>,
+    /// Hint `h` (`k` polynomials).
+    h: Vec<[bool; N]>,
+}
+
+/// Decodes and checks `sig` (see [`ParsedSig`]).
+fn parse_sig(ps: MlDsaParams, sig: &[u8]) -> Option<ParsedSig<'_>> {
     let p = ps.p();
     if sig.len() != ps.sig_len() {
-        return false;
+        return None;
     }
     let ctilde_len = p.lambda / 4;
     let zbits = ps.z_bits();
     let zstep = 32 * zbits as usize;
-    let ctilde = sig.get(..ctilde_len).unwrap_or(&[]);
+    let ctilde = sig.get(..ctilde_len)?;
     let z: Vec<Poly> = (0..p.l)
         .map(|i| {
             let at = ctilde_len + zstep * i;
@@ -1363,13 +1380,13 @@ fn verify_internal(ps: MlDsaParams, x: &PubExp, input: Input<'_>, sig: &[u8]) ->
     for (i, hi) in h.iter_mut().enumerate() {
         let end = usize::from(hb.get(p.omega + i).copied().unwrap_or(0));
         if end < index || end > p.omega {
-            return false;
+            return None;
         }
         let first = index;
         while index < end {
             let pos = usize::from(hb.get(index).copied().unwrap_or(0));
             if index > first && usize::from(hb.get(index - 1).copied().unwrap_or(0)) >= pos {
-                return false;
+                return None;
             }
             if let Some(slot) = hi.get_mut(pos) {
                 *slot = true;
@@ -1378,22 +1395,33 @@ fn verify_internal(ps: MlDsaParams, x: &PubExp, input: Input<'_>, sig: &[u8]) ->
         }
     }
     if hb.iter().take(p.omega).skip(index).any(|&b| b != 0) {
-        return false;
+        return None;
     }
     let beta = (p.tau as u32) * p.eta;
     if z.iter().any(|zi| inf_norm(zi) >= p.gamma1 - beta) {
-        return false;
+        return None;
     }
-    let mu = compute_mu(&x.tr, input);
-    let mut ch = sample_in_ball(ctilde, p.tau);
+    Some(ParsedSig { ctilde, z, h })
+}
+
+/// `w1Encode(UseHint(h, Â·ẑ − ĉ·t̂₁·2ᵈ))` (algorithm 8, steps 9–12) for the
+/// challenge `c` (normal form).
+fn w1_prime(ps: MlDsaParams, x: &PubExp, c: &Poly, sg: &ParsedSig<'_>) -> Vec<u8> {
+    let p = ps.p();
+    let mut ch = *c;
     ntt(&mut ch);
     let mut zh = [[0u32; N]; MAXV];
-    for (d, s) in zh.iter_mut().zip(&z) {
+    for (d, s) in zh.iter_mut().zip(&sg.z) {
         *d = *s;
         ntt(d);
     }
     let mut w1 = [[0u32; N]; MAXV];
-    for (((w, row), t), hi) in w1.iter_mut().zip(x.a.chunks_exact(p.l)).zip(&x.t1d).zip(&h) {
+    for (((w, row), t), hi) in w1
+        .iter_mut()
+        .zip(x.a.chunks_exact(p.l))
+        .zip(&x.t1d)
+        .zip(&sg.h)
+    {
         let mut acc = inner(row, zh.get(..p.l).unwrap_or(&[]));
         let ct = pointwise(&ch, t);
         for (a, c) in acc.iter_mut().zip(&ct) {
@@ -1408,10 +1436,114 @@ fn verify_internal(ps: MlDsaParams, x: &PubExp, input: Input<'_>, sig: &[u8]) ->
             )
         });
     }
-    let w1 = w1.get(..p.k).unwrap_or(&[]);
-    let mut c2 = vec![0u8; ctilde_len];
-    shake256(&[&mu, &w1_encode(ps, w1)], &mut c2);
-    crate::ct::eq(&c2, ctilde)
+    w1_encode(ps, w1.get(..p.k).unwrap_or(&[]))
+}
+
+/// ML-DSA.Verify_internal (algorithm 8).
+fn verify_internal(ps: MlDsaParams, x: &PubExp, input: Input<'_>, sig: &[u8]) -> bool {
+    let Some(sg) = parse_sig(ps, sig) else {
+        return false;
+    };
+    let mu = compute_mu(&x.tr, input);
+    let c = sample_in_ball(sg.ctilde, ps.p().tau);
+    let w1 = w1_prime(ps, x, &c, &sg);
+    let mut c2 = vec![0u8; sg.ctilde.len()];
+    shake256(&[&mu, &w1], &mut c2);
+    crate::ct::eq(&c2, sg.ctilde)
+}
+
+/// One item of [`mldsa_verify_batch`]: public key, message, signature
+/// ("pure" ML-DSA, empty context).
+pub type MlDsaBatchItem<'a> = (&'a MlDsaPublicKey, &'a [u8], &'a [u8]);
+
+/// Verifies a batch of "pure" ML-DSA signatures with an empty context
+/// (any mix of ML-DSA-44 / 65 / 87) and returns one verdict per item, in
+/// order: exactly the result of [`MlDsaPublicKey::verify`]`(msg, &[], sig)`
+/// for each item (`docs/specs/decisions.md` §1.38). The computation is the
+/// same as one-by-one verification, regrouped across items:
+///
+/// - each distinct key (by parameter set and encoding, whatever the key
+///   object) is expanded once (`Â`, `NTT(t₁·2ᵈ)`, `tr`) and shared by its
+///   items;
+/// - μ = SHAKE256(tr ‖ M′), the SampleInBall streams and the final
+///   SHAKE256(μ ‖ w1Encode(w′₁)) are computed 8 items per permutation
+///   (`arch::keccak_f1600_x8`, AVX-512 if available), messages grouped by
+///   length;
+/// - the NTT part (`Â·ẑ − ĉ·t̂₁·2ᵈ`, UseHint) stays per item.
+///
+/// Public data only. An empty batch gives an empty vector.
+///
+/// ```
+/// use crypto_core::pqc::{MlDsaParams, MlDsaPrivateKey, mldsa_verify_batch};
+///
+/// let k = MlDsaPrivateKey::from_seed(MlDsaParams::MlDsa44, &[1; 32]);
+/// let sig = k.sign(b"m", &[], true)?;
+/// let items = [(k.public_key(), &b"m"[..], sig.as_slice()), (k.public_key(), &b"x"[..], sig.as_slice())];
+/// assert_eq!(mldsa_verify_batch(&items)?, [true, false]);
+/// # Ok::<(), crypto_core::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// [`Error::SelfTestFailed`] if the ML-DSA self-test failed (no verdict).
+pub fn mldsa_verify_batch(items: &[MlDsaBatchItem<'_>]) -> Result<Vec<bool>, Error> {
+    crate::selftest::gate(crate::selftest::Family::MlDsa)?;
+    let mut out = vec![false; items.len()];
+    // One expansion per distinct key.
+    let mut cache: std::collections::HashMap<(MlDsaParams, &[u8]), &PubExp> =
+        std::collections::HashMap::new();
+    let mut live: Vec<(usize, &PubExp, ParsedSig<'_>)> = Vec::with_capacity(items.len());
+    for (i, &(key, _, sig)) in items.iter().enumerate() {
+        let x = *cache
+            .entry((key.params, key.pk.as_slice()))
+            .or_insert_with(|| key.expanded());
+        if let Some(sg) = parse_sig(key.params, sig) {
+            live.push((i, x, sg));
+        }
+    }
+    // Groups of 8 items (one 8-way permutation per block, small working
+    // set).
+    for group in live.chunks(8) {
+        // μ = SHAKE256(tr ‖ 0 ‖ 0 ‖ M).
+        let hdr = [0u8, 0u8];
+        let mu_parts: Vec<[&[u8]; 3]> = group
+            .iter()
+            .map(|(i, x, _)| {
+                let msg = items.get(*i).map_or(&[][..], |it| it.1);
+                [&x.tr[..], &hdr[..], msg]
+            })
+            .collect();
+        let refs: Vec<&[&[u8]]> = mu_parts.iter().map(|p| p.as_slice()).collect();
+        let mut mus = [[0u8; 64]; 8];
+        crate::digest::sha3::shake_many::<136, 64>(&refs, &mut mus);
+        // SampleInBall streams (first block batched).
+        let seeds: Vec<&[u8]> = group.iter().map(|(_, _, sg)| sg.ctilde).collect();
+        let mut xofs = crate::digest::sha3::shake_batch::<136>(&seeds, 1);
+        let w1s: Vec<Vec<u8>> = group
+            .iter()
+            .zip(xofs.iter_mut())
+            .map(|((i, x, sg), xof)| {
+                let ps = items.get(*i).map_or(MlDsaParams::MlDsa44, |it| it.0.params);
+                let c = sample_in_ball_from(|b| xof.read(b), ps.p().tau);
+                w1_prime(ps, x, &c, sg)
+            })
+            .collect();
+        // c̃′ = SHAKE256(μ ‖ w1Encode(w′₁)).
+        let c_parts: Vec<[&[u8]; 2]> = mus
+            .iter()
+            .zip(&w1s)
+            .map(|(m, w)| [&m[..], w.as_slice()])
+            .collect();
+        let refs: Vec<&[&[u8]]> = c_parts.iter().map(|p| p.as_slice()).collect();
+        let mut c2 = [[0u8; 64]; 8];
+        crate::digest::sha3::shake_many::<136, 64>(&refs, &mut c2);
+        for ((i, _, sg), c) in group.iter().zip(&c2) {
+            if let Some(o) = out.get_mut(*i) {
+                *o = crate::ct::eq(c.get(..sg.ctilde.len()).unwrap_or(&[]), sg.ctilde);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// `M' = 0 ‖ |ctx| ‖ ctx ‖ M` ("pure" ML-DSA, algorithm 2).

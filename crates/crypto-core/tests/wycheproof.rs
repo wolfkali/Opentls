@@ -602,3 +602,111 @@ fn mldsa_65_sign_from_seed() {
     });
     assert_eq!(skipped, 1);
 }
+
+// ---------------------------------------------------------------------------
+// Batch verification (decisions.md §1.38): every vector through the batch
+// path, verdicts identical to single verification and to Wycheproof.
+// ---------------------------------------------------------------------------
+
+/// `(expected result, single verdict, batch verdict)` must agree: valid ⇒
+/// accepted, invalid ⇒ refused, acceptable ⇒ as single verification.
+fn check_batch(file: &str, expected: &[String], single: &[bool], batch: &[bool]) {
+    assert_eq!(single.len(), batch.len());
+    for (i, ((e, s), b)) in expected.iter().zip(single).zip(batch).enumerate() {
+        assert_eq!(s, b, "{file}: item {i} ({e}): single {s}, batch {b}");
+        match e.as_str() {
+            "valid" => assert!(b, "{file}: item {i} valid but refused"),
+            "invalid" => assert!(!b, "{file}: item {i} invalid but accepted"),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn ed25519_batch() {
+    use crypto_core::curve25519::{ed25519_verify_batch, ed25519_verify_batch_with};
+    let doc = json::load(&data("ed25519_test.json"));
+    let mut rows = Vec::new();
+    for g in doc.arr("testGroups") {
+        let Ok(pk) = <[u8; 32]>::try_from(&g.at("publicKey").hex("pk")[..]) else {
+            continue;
+        };
+        for t in g.arr("tests") {
+            let Ok(sig) = <[u8; 64]>::try_from(&t.hex("sig")[..]) else {
+                continue;
+            };
+            rows.push((
+                Ed25519PublicKey::from_bytes(&pk),
+                t.hex("msg"),
+                sig,
+                t.str("result").to_string(),
+            ));
+        }
+    }
+    assert!(rows.len() > 100);
+    // Repeated four times, so every key reaches the batch equation.
+    let items: Vec<_> = (0..4)
+        .flat_map(|_| rows.iter().map(|(k, m, s, _)| (k, m.as_slice(), s)))
+        .collect();
+    let expected: Vec<String> = (0..4)
+        .flat_map(|_| rows.iter().map(|r| r.3.clone()))
+        .collect();
+    let single: Vec<bool> = items
+        .iter()
+        .map(|(k, m, s)| k.verify(m, s, Ed25519Variant::Pure).is_ok())
+        .collect();
+    check_batch(
+        "ed25519",
+        &expected,
+        &single,
+        &ed25519_verify_batch(&items).unwrap(),
+    );
+    for comb in [false, true] {
+        check_batch(
+            "ed25519",
+            &expected,
+            &single,
+            &ed25519_verify_batch_with(&items, comb).unwrap(),
+        );
+    }
+}
+
+#[test]
+fn mldsa_44_verify_batch() {
+    use crypto_core::pqc::mldsa_verify_batch;
+    let doc = json::load(&data("mldsa_44_verify_test.json"));
+    let mut rows = Vec::new();
+    for g in doc.arr("testGroups") {
+        let Ok(pk) = MlDsaPublicKey::from_bytes(MlDsaParams::MlDsa44, &g.hex("publicKey")) else {
+            continue;
+        };
+        for t in g.arr("tests") {
+            // The batch API verifies with an empty context.
+            if !t.hex_opt("ctx").unwrap_or_default().is_empty() {
+                continue;
+            }
+            rows.push((
+                pk.clone(),
+                t.hex("msg"),
+                t.hex("sig"),
+                t.str("result").to_string(),
+            ));
+        }
+    }
+    assert!(rows.len() > 10);
+    let items: Vec<_> = rows
+        .iter()
+        .map(|(k, m, s, _)| (k, m.as_slice(), s.as_slice()))
+        .collect();
+    let expected: Vec<String> = rows.iter().map(|r| r.3.clone()).collect();
+    let single: Vec<bool> = items
+        .iter()
+        .map(|(k, m, s)| k.verify(m, &[], s).is_ok())
+        .collect();
+    check_batch(
+        "mldsa44",
+        &expected,
+        &single,
+        &mldsa_verify_batch(&items).unwrap(),
+    );
+}
