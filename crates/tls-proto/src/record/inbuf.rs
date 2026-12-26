@@ -67,6 +67,14 @@ impl core::fmt::Debug for InBuffer {
     }
 }
 
+impl Drop for InBuffer {
+    /// Decrypted application data may remain in the buffer: wiped, with the
+    /// rest of it (received records), before the memory is freed.
+    fn drop(&mut self) {
+        crypto_core::ct::wipe(&mut self.buf);
+    }
+}
+
 impl InBuffer {
     /// Start of the first byte still needed (unread plaintext, otherwise
     /// the unprocessed bytes).

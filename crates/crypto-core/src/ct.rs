@@ -12,6 +12,13 @@
 
 use core::hint::black_box;
 
+/// Overwrites `buf` with zeros in a way the compiler cannot elide (volatile
+/// writes and a compiler fence), for buffers outside [`crate::secret`] that
+/// held sensitive data (decrypted plaintext, intermediate values).
+pub fn wipe(buf: &mut [u8]) {
+    crate::sys::zeroize_bytes(buf);
+}
+
 /// Compares two slices in constant time.
 ///
 /// Returns `false` immediately if the lengths differ (length is not
@@ -69,6 +76,13 @@ pub fn cswap_u64(mask: u64, a: &mut [u64], b: &mut [u64]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wipe_zeroes_every_byte() {
+        let mut b = [0xA5u8; 21];
+        super::wipe(&mut b);
+        assert_eq!(b, [0u8; 21]);
+    }
 
     #[test]
     fn eq_semantics() {
