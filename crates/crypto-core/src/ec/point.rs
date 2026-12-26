@@ -836,7 +836,7 @@ impl<const L: usize> Curve<L> {
             *pre = acc;
             acc = f.mul(&acc, &q.z);
         }
-        let mut inv = f.inv(&acc);
+        let mut inv = f.inv_vartime(&acc);
         let mut out = [Affine::default(); N];
         for ((q, pre), o) in proj.iter().zip(&prefix).zip(out.iter_mut()).rev() {
             let zi = f.mul(&inv, pre);

@@ -262,7 +262,8 @@ nothing it needs is required elsewhere.
 ```sh
 rustup component add llvm-tools-preview    # llvm-profdata of rustc's LLVM
 scripts/build-pgo.sh                       # train, then PGO (+ BOLT if found)
-scripts/build-pgo.sh --compare             # also measure release vs PGO
+scripts/build-pgo.sh --compare             # also measure release vs PGO (vs PGO + BOLT)
+scripts/build-pgo.sh --bolt-check          # BOLT prerequisites, install hint
 scripts/build-pgo.sh --profile p.profdata  # pinned profile, no training
 OPENTLS_PGO=1 scripts/build-packages.sh    # packages from the PGO build
 OPENTLS_PGO=1 OPENTLS_PGO_PROFILE=p.profdata scripts/build-packages.sh
@@ -296,8 +297,15 @@ git, `*.profraw` / `*.profdata` too: profile data is never committed):
    `--emit-relocs`, `opentls`, `libcrypto.so.4` and `libopentls.so.0` are
    instrumented by `llvm-bolt -instrument` (no `perf` needed), trained with
    the same workload, then rewritten (`-reorder-blocks=ext-tsp
-   -reorder-functions=cdsort -split-functions -split-all-cold`).
-   `libssl.so.4` only holds trampolines and is left as is.
+   -reorder-functions=cdsort -split-functions -split-all-cold -split-eh
+   -icf=safe`). `libssl.so.4` only holds trampolines and is left as is. The
+   PGO-only artefacts are kept in `target/pgo/pgo-only/` and `--compare`
+   measures them as a third variant. On Fedora the tools come from the
+   `llvm-bolt` package (`sudo dnf install llvm-bolt`: `llvm-bolt`,
+   `merge-fdata`, `perf2bolt` and the instrumentation runtime
+   `libbolt_rt_instr.a`); `--bolt-check` verifies them, the options used and
+   a test link with `--emit-relocs`, and prints that command if something
+   is missing.
 
 Tools: `llvm-profdata` must come from the LLVM version of rustc (raw
 profiles are not portable across LLVM versions); the script looks in the
@@ -318,8 +326,7 @@ optimised), but the result is then a different, equally pinned, build.
 
 Measured gain (2026-12-26, rustc 1.96.1 / LLVM 22, Fedora 45, x86_64 with
 AVX-512, `--compare`, two series of 3 alternated runs of 1 s per measure,
-medians, PGO only: `llvm-bolt` is not installed on the build machine, so
-the BOLT path has not been run): **no gain**. Ratios PGO / release, first
+medians, PGO only, before `llvm-bolt` was installed): **no gain**. Ratios PGO / release, first
 and second series (same binaries): handshakes 0.98 – 1.00 and 0.88 – 0.97
 (X25519MLKEM768 + ECDSA P-256: 0.99, 0.92), bulk TLS 1.00 – 1.04 and
 0.93 – 0.98, EVP AES-GCM / ChaCha20-Poly1305 0.98 – 1.00 and 0.91 – 0.98,
@@ -333,6 +340,38 @@ built with fat LTO and one codegen unit, where block layout and inlining
 hints change little. The build therefore stays optional and off; it can be
 measured on the target machine with `--compare` (or `scripts/bench-e2e.sh
 --no-build` with `CARGO_TARGET_DIR=target/pgo/optimized`).
+
+BOLT measured (2026-12-26, llvm-bolt 23.1.8 from Fedora's `llvm-bolt`,
+same machine shared with other builds; `scripts/build-pgo.sh --bolt
+--compare`, then 6 alternated runs of the workload's bench mode on the same
+artefacts, best of 6 per measure because the medians of the 3-run
+`--compare` moved by up to a factor 4 with the load). BOLT's own counts on
+the training: taken branches −22 % (`libopentls.so.0`), −21 %
+(`libcrypto.so.4`), −13 % (`opentls`), executed instructions unchanged;
+21 % of `libcrypto.so.4` functions have a profile.
+
+| Measure | Release | PGO | PGO + BOLT | PGO / Release | PGO + BOLT / Release |
+|---|---:|---:|---:|---:|---:|
+| handshake ECDSA P-256, X25519MLKEM768 (hs/s) | 2 418 | 2 397 | 2 937 | 0.99 | 1.21 |
+| resumption X25519MLKEM768 (hs/s) | 4 363 | 4 159 | 4 663 | 0.95 | 1.07 |
+| handshake ECDSA P-256, X25519 (hs/s) | 3 262 | 3 229 | 3 437 | 0.99 | 1.05 |
+| handshake ECDSA P-256, P-256 (hs/s) | 2 496 | 2 537 | 2 546 | 1.02 | 1.02 |
+| handshake ML-DSA-65, X25519MLKEM768 (hs/s) | 1 895 | 1 901 | 1 954 | 1.00 | 1.03 |
+| bulk TLS AES-128-GCM / AES-256-GCM / ChaCha20 (MB/s) | 1 401 / 1 338 / 958 | 1 377 / 1 345 / 1 037 | 1 388 / 1 507 / 1 038 | 0.98 – 1.08 | 0.99 – 1.13 |
+| EVP AES-128-GCM / ChaCha20-Poly1305 / SHA-256 / SHA3-256 | | | | 0.98 – 1.04 | 0.98 – 1.05 |
+| ECDSA P-256 sign / verify (op/s) | 50 055 / 17 261 | 46 172 / 17 830 | 47 997 / 17 940 | 0.92 / 1.03 | 0.96 / 1.04 |
+| Ed25519 sign / verify | | | | 0.94 / 0.96 | 0.98 / 1.01 |
+| ML-DSA-65 sign / verify | | | | 1.10 / 1.11 | 1.08 / 1.14 |
+| ML-KEM-768 encaps / decaps | | | | 1.04 / 0.92 | 1.12 / 1.02 |
+| X.509 chain verification, ECDSA P-256 (op/s) | 13 642 | 13 642 | 16 328 | 1.00 | 1.20 |
+
+Reading: BOLT helps the branchy, call-heavy paths (handshake state
+machine, X.509 parsing and verification), where block layout and hot /
+cold splitting cut front-end stalls; the hand-written straight-line
+kernels gain nothing, as with PGO. The handshake and X.509 gains (1.20 –
+1.21) are above the noise of the primitives (about ±5 – 10 % on this
+machine) but should be confirmed on a quiet machine before the build is
+recommended; it stays optional and off.
 
 Pinned profile check (same day): `--profile` with the profile of the first
 run, from another `PGO_DIR` and another profile path, gave SHA-256

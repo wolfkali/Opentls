@@ -1294,6 +1294,11 @@ pub(crate) fn opaque_u64(mut x: u64) -> u64 {
 #[cfg(target_arch = "x86_64")]
 pub(crate) use x86_64::p256_adx::{add as p256_add, half as p256_half, sub as p256_sub};
 
+/// 20 packed divsteps of the 256-bit constant-time inversion
+/// (`ec::modinv`), `CMOV` selections (base x86_64 instructions).
+#[cfg(target_arch = "x86_64")]
+pub(crate) use x86_64::divsteps::divsteps_20 as divsteps_20_packed;
+
 /// Does the CPU have MULX and ADCX/ADOX (detected once)?
 pub(crate) fn adx_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();

@@ -8,6 +8,9 @@ pub(crate) mod aes_ni;
 pub(crate) mod chacha20_simd;
 #[allow(unsafe_code)]
 pub(crate) mod ct_select;
+/// Packed Bernstein–Yang divsteps (`CMOV`) for the P-256 inversions.
+#[allow(unsafe_code)]
+pub(crate) mod divsteps;
 #[allow(unsafe_code)]
 pub(crate) mod fe25519_adx;
 #[allow(unsafe_code)]

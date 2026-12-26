@@ -460,7 +460,7 @@ fn ecdsa_verify<const L: usize>(
     }
     let q = validated_point(c, qx, qy).map_err(|_| fail)?;
     let e = digest_scalar(c, digest)?;
-    let w = fnn.inv(&fnn.enter(&s));
+    let w = fnn.inv_vartime(&fnn.enter(&s));
     let u1 = fnn.leave(&fnn.mul(&w, &fnn.enter(&e)));
     let u2 = fnn.leave(&fnn.mul(&w, &fnn.enter(&r)));
     // Public data: variable-time interleaved NAFs, projective comparison.

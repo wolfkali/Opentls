@@ -2005,6 +2005,77 @@ from the wave-2 figure (0.73) is measurement conditions, not this wave.
   GCD). Blinded variable-time inversion was rejected: every operation on
   a secret stays constant time (CLAUDE.md §0.1).
 
+## Wave 4 — P-256 inversion (2026-12-26)
+
+**Method.** As in wave 3: user-mode cycles and instructions retired per
+operation (`perf_event_open`, `exclude_kernel`), difference between runs of
+3000 operations and of 0, minimum of 3, previous `main` (`bb7367ef`) and
+this branch built side by side and run alternately (load ≈ 1 – 4). The
+inversion alone was timed with the TSC (minimum over 3000 runs) in the same
+conditions.
+
+| Operation | before (cycles) | after (cycles) | Δ cycles | before (instr.) | after (instr.) | Δ instr. |
+|---|---:|---:|---:|---:|---:|---:|
+| inversion mod `p` or `n` (alone) | ≈ 7 450 | ≈ 5 950 | ≈ −20 % | 27 842 | ≈ 17 600 | −37 % |
+| ECDSA signature | 67 029 | 64 122 | −4.3 % | 214 154 | 193 641 | −9.6 % |
+| ECDSA verification | 190 384 | 188 525 | −1.0 % | 587 324 | 572 993 | −2.4 % |
+| ECDH | 210 406 | 207 949 | −1.2 % | 633 948 | 623 692 | −1.6 % |
+
+### What was implemented
+
+- **Packed divsteps** (`ec::modinv::divsteps_20`). The 60-divstep batch
+  is three runs of 20 divsteps whose rows `(f, u, v)` and `(g, q, r)` each
+  fit in one 64-bit word, `x + a·2²⁰ + b·2⁴¹`. The step is written in its
+  halving form (the `g` row becomes `(g ± f)/2` as a whole, the `f` row is
+  only replaced by a former `g` row, coefficients start at `2²⁰`): every
+  divstep matrix has rows of ℓ₁ norm at most 1, so the value fields stay in
+  `[−2¹⁹, 2¹⁹)`, the coefficients in `(−2²⁰, 2²⁰]` and the arithmetic shift
+  divides every field exactly. One divstep is then 18 instructions instead
+  of about 38. The three 20-step matrices are multiplied (entries below
+  `2⁶⁰`, then scaled to `2⁶²`) and the existing `d, e` and `f, g` updates
+  run once per 60 divsteps (10 batches, 600 ≥ 590 divsteps).
+- **`CMOV` kernel** (`arch/x86_64/divsteps.rs`, base x86-64): `±f` picked
+  from a carried `−f` row by the sign of `ζ`, the addend zeroed by the
+  parity of `g`, the swap as three `CMOVS`. The `g` dependency chain drops
+  from six operations to four: −7 % on the 600 divsteps against the same
+  packed loop with masks (kept as the portable version and test
+  reference).
+- **Last batch**: only `d` is updated; the sign of the final `f = ±1` is
+  read from `f mod 4` (64 low bits of `u·f + v·g`), with no `f, g` update.
+- **Verification**: `inv256_vartime` (stops once `g = 0`, same result) for
+  the public `s` and the public odd-multiple tables: about −8 % on that
+  inversion.
+- Tests: `packed_divsteps_match_reference` (packed batches, assembly and
+  masks, and their product against a per-step reference, 200 000 random
+  inputs and extreme words), `inverse_random_and_edges` (200 000 random
+  values per modulus, `0`, `1`, `2`, `m − 1`, `m − 2`, constant-time and
+  variable-time versions equal), `matches_fermat`; Wycheproof ECDH / ECDSA
+  P-256 pass.
+
+### Measured and rejected
+
+- **Fermat** with the MULX/ADX squaring (`p − 2`: 255 squarings and
+  12 products, latency-bound): 2.1 times slower than the new GCD for `p`;
+  for `n` (255 squarings and about 40 products with the generic Montgomery
+  kernel) 4 times slower. Not kept.
+- **Pornin's binary GCD** (31-bit packed update factors, 511 iterations of
+  about 17 instructions on 64-bit approximations): each iteration is a
+  dependency chain of about ten operations (compare, swap, subtract,
+  shift), so its cycle count is latency-bound near the packed safegcd's,
+  with extra approximation code per round; the packing idea was taken into
+  the divsteps instead.
+- **Interleaving the two inversions of a signature**: the packed kernel is
+  already near its throughput limit (18 instructions for a four-cycle chain),
+  two interleaved chains would not overlap.
+
+### Still open
+
+- The `d, e` and `f, g` updates (signed 62-bit limbs, `i128` products) are
+  now about a third of an inversion; an assembly version would save a few
+  hundred cycles per inversion.
+- ECDH stays behind `ecp_nistz256` (complete formulas, §1.7, see wave 3):
+  the inversion is about 3 % of an ECDH.
+
 ## Per-thread pool of locked memory — nginx end to end (2026-12-23, quiet machine)
 
 After decisions.md §1.33 (commit c4c3e5a7; the table header shows the previous HEAD because the run started from the uncommitted tree). `BENCH_SECTIONS="handshake groups resume" scripts/bench-e2e.sh`, 3 repetitions, server CPUs 0,1. The kernel share of OpenTLS handshakes fell from 58 – 62 % to 16 – 22 % (OpenSSL 13 – 17 %); every handshake measure is now ahead of OpenSSL per server CPU second (1.30 – 1.78; wave 2: 0.64 – 0.89).
