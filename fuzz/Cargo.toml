@@ -394,3 +394,10 @@ path = "fuzz_targets/x509_chameleon.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "tls-key-share"
+path = "fuzz_targets/tls_key_share.rs"
+test = false
+doc = false
+bench = false

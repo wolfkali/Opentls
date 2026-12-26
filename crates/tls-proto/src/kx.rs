@@ -17,6 +17,21 @@
 //!   modulus check), ciphertext from the server, 32-byte shared secret.
 //!   Never offered by default: only when configured.
 //!
+//! - **Experimental HQC groups** (decisions.md §1.36): the nine groups of
+//!   draft-preussmattsson-tls-hqckem-03 (`HQCKEM128`, `HQCKEM192`,
+//!   `HQCKEM256`, `HQCKEM192X25519`, `HQCKEM256X448`, `HQCKEM192MLKEM768`,
+//!   `HQCKEM256MLKEM1024`, `HQCKEM192MLKEM768X25519`,
+//!   `HQCKEM256MLKEM1024X448`). The draft leaves the code points TBD:
+//!   OpenTLS uses **private-use, provisional** values `0xFE30`–`0xFE38`
+//!   (RFC 8446 §4.2.7 private-use range `0xFE00`–`0xFEFF`), listed in
+//!   [`HQC_GROUPS`] only, **not interoperable** with any other
+//!   implementation and replaced by the IANA values once assigned. Layout
+//!   per the draft: client share, server share and shared secret are the
+//!   concatenations of the components **in the order of the name** (HQC
+//!   first, then ML-KEM, then X25519 / X448); HQC per `crypto-core`
+//!   (specification v5.1, FIPS 207 unpublished). Never in
+//!   [`NamedGroup::DEFAULT`], never in TLS 1.2: used only when configured.
+//!
 //! Finite-field groups (`ffdhe*`) and all other values are
 //! unknown (CLAUDE.md §0.2, decisions.md §1.12).
 //!
@@ -29,6 +44,7 @@ use crate::alert::AlertDescription;
 use crypto_core::curve448::X448PrivateKey;
 use crypto_core::curve25519::X25519PrivateKey;
 use crypto_core::ec::{EcCurve, EcPrivateKey, EcPublicKey};
+use crypto_core::pqc::hqc::{HqcDecapsKey, HqcEncapsKey, HqcParams};
 use crypto_core::pqc::hybrid::{HybridDecapsKey, HybridEncapsKey, HybridKemParams};
 use crypto_core::pqc::mlkem::{MlKemDecapsKey, MlKemEncapsKey, MlKemParams};
 use crypto_core::secret::SecretBytes;
@@ -58,6 +74,87 @@ pub enum NamedGroup {
     MlKem768,
     /// `MLKEM1024` (`0x0202`, draft-ietf-tls-mlkem).
     MlKem1024,
+    /// Experimental `HQCKEM128` (private-use `0xFE30`, provisional).
+    HqcKem128,
+    /// Experimental `HQCKEM192` (private-use `0xFE31`, provisional).
+    HqcKem192,
+    /// Experimental `HQCKEM256` (private-use `0xFE32`, provisional).
+    HqcKem256,
+    /// Experimental `HQCKEM192X25519` (private-use `0xFE33`, provisional).
+    HqcKem192X25519,
+    /// Experimental `HQCKEM256X448` (private-use `0xFE34`, provisional).
+    HqcKem256X448,
+    /// Experimental `HQCKEM192MLKEM768` (private-use `0xFE35`,
+    /// provisional).
+    HqcKem192MlKem768,
+    /// Experimental `HQCKEM256MLKEM1024` (private-use `0xFE36`,
+    /// provisional).
+    HqcKem256MlKem1024,
+    /// Experimental `HQCKEM192MLKEM768X25519` (private-use `0xFE37`,
+    /// provisional).
+    HqcKem192MlKem768X25519,
+    /// Experimental `HQCKEM256MLKEM1024X448` (private-use `0xFE38`,
+    /// provisional).
+    HqcKem256MlKem1024X448,
+}
+
+/// Experimental HQC groups of draft-preussmattsson-tls-hqckem-03 and their
+/// **private-use, provisional** code points (decisions.md §1.36): the one
+/// place these values are defined. The draft's code points are TBD; these
+/// values interoperate with no other implementation.
+pub const HQC_GROUPS: [(NamedGroup, u16); 9] = [
+    (NamedGroup::HqcKem128, 0xfe30),
+    (NamedGroup::HqcKem192, 0xfe31),
+    (NamedGroup::HqcKem256, 0xfe32),
+    (NamedGroup::HqcKem192X25519, 0xfe33),
+    (NamedGroup::HqcKem256X448, 0xfe34),
+    (NamedGroup::HqcKem192MlKem768, 0xfe35),
+    (NamedGroup::HqcKem256MlKem1024, 0xfe36),
+    (NamedGroup::HqcKem192MlKem768X25519, 0xfe37),
+    (NamedGroup::HqcKem256MlKem1024X448, 0xfe38),
+];
+
+/// Component of an HQC group, in share / secret order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Component {
+    /// HQC-KEM.
+    Hqc(HqcParams),
+    /// ML-KEM.
+    MlKem(MlKemParams),
+    /// X25519.
+    X25519,
+    /// X448.
+    X448,
+}
+
+impl Component {
+    /// Client share size (encapsulation key or public key).
+    const fn client_len(self) -> usize {
+        match self {
+            Self::Hqc(p) => p.ek_len(),
+            Self::MlKem(p) => p.ek_len(),
+            Self::X25519 => 32,
+            Self::X448 => 56,
+        }
+    }
+
+    /// Server share size (ciphertext or ephemeral public key).
+    const fn server_len(self) -> usize {
+        match self {
+            Self::Hqc(p) => p.ct_len(),
+            Self::MlKem(p) => p.ct_len(),
+            Self::X25519 => 32,
+            Self::X448 => 56,
+        }
+    }
+
+    /// Shared secret size.
+    const fn secret_len(self) -> usize {
+        match self {
+            Self::Hqc(_) | Self::MlKem(_) | Self::X25519 => 32,
+            Self::X448 => 56,
+        }
+    }
 }
 
 impl NamedGroup {
@@ -87,6 +184,15 @@ impl NamedGroup {
             0x0200 => Self::MlKem512,
             0x0201 => Self::MlKem768,
             0x0202 => Self::MlKem1024,
+            0xfe30 => Self::HqcKem128,
+            0xfe31 => Self::HqcKem192,
+            0xfe32 => Self::HqcKem256,
+            0xfe33 => Self::HqcKem192X25519,
+            0xfe34 => Self::HqcKem256X448,
+            0xfe35 => Self::HqcKem192MlKem768,
+            0xfe36 => Self::HqcKem256MlKem1024,
+            0xfe37 => Self::HqcKem192MlKem768X25519,
+            0xfe38 => Self::HqcKem256MlKem1024X448,
             _ => return None,
         })
     }
@@ -106,14 +212,52 @@ impl NamedGroup {
             Self::MlKem512 => 0x0200,
             Self::MlKem768 => 0x0201,
             Self::MlKem1024 => 0x0202,
+            // Private-use, provisional values: see `HQC_GROUPS`.
+            Self::HqcKem128 => 0xfe30,
+            Self::HqcKem192 => 0xfe31,
+            Self::HqcKem256 => 0xfe32,
+            Self::HqcKem192X25519 => 0xfe33,
+            Self::HqcKem256X448 => 0xfe34,
+            Self::HqcKem192MlKem768 => 0xfe35,
+            Self::HqcKem256MlKem1024 => 0xfe36,
+            Self::HqcKem192MlKem768X25519 => 0xfe37,
+            Self::HqcKem256MlKem1024X448 => 0xfe38,
         }
     }
 
-    /// Post-quantum group, hybrid or pure ML-KEM? (forbidden in TLS 1.2,
-    /// which only negotiates classical ECDHE.)
+    /// Post-quantum group, hybrid or pure (ML-KEM or experimental HQC)?
+    /// (forbidden in TLS 1.2, which only negotiates classical ECDHE.)
     #[must_use]
     pub const fn is_hybrid(self) -> bool {
-        self.hybrid().is_some() || self.mlkem().is_some()
+        self.hybrid().is_some() || self.mlkem().is_some() || self.is_hqc()
+    }
+
+    /// Experimental HQC group (decisions.md §1.36, private-use code point)?
+    #[must_use]
+    pub const fn is_hqc(self) -> bool {
+        self.hqc().is_some()
+    }
+
+    /// Components of an HQC group, in the order of its name
+    /// (draft-preussmattsson-tls-hqckem-03 §3).
+    const fn hqc(self) -> Option<&'static [Component]> {
+        const H1: Component = Component::Hqc(HqcParams::Hqc1);
+        const H3: Component = Component::Hqc(HqcParams::Hqc3);
+        const H5: Component = Component::Hqc(HqcParams::Hqc5);
+        const M768: Component = Component::MlKem(MlKemParams::MlKem768);
+        const M1024: Component = Component::MlKem(MlKemParams::MlKem1024);
+        Some(match self {
+            Self::HqcKem128 => &[H1],
+            Self::HqcKem192 => &[H3],
+            Self::HqcKem256 => &[H5],
+            Self::HqcKem192X25519 => &[H3, Component::X25519],
+            Self::HqcKem256X448 => &[H5, Component::X448],
+            Self::HqcKem192MlKem768 => &[H3, M768],
+            Self::HqcKem256MlKem1024 => &[H5, M1024],
+            Self::HqcKem192MlKem768X25519 => &[H3, M768, Component::X25519],
+            Self::HqcKem256MlKem1024X448 => &[H5, M1024, Component::X448],
+            _ => return None,
+        })
     }
 
     /// ML-KEM parameters of a pure post-quantum group, if any.
@@ -173,6 +317,131 @@ enum Ephemeral {
     Hybrid(Box<HybridDecapsKey>),
     /// Pure ML-KEM: decapsulation key.
     MlKem(Box<MlKemDecapsKey>),
+    /// Experimental HQC group: one secret per component, in order.
+    Hqc(Vec<ComponentSecret>),
+}
+
+/// Ephemeral secret of one component of an HQC group (wiped on release by
+/// `crypto-core`).
+enum ComponentSecret {
+    /// HQC decapsulation key.
+    Hqc(Box<HqcDecapsKey>),
+    /// ML-KEM decapsulation key.
+    MlKem(Box<MlKemDecapsKey>),
+    /// X25519 scalar.
+    X25519(X25519PrivateKey),
+    /// X448 scalar.
+    X448(X448PrivateKey),
+}
+
+impl ComponentSecret {
+    /// Generates the secret of `c`.
+    fn generate(c: Component) -> Result<Self, Error> {
+        Ok(match c {
+            Component::Hqc(p) => Self::Hqc(Box::new(HqcDecapsKey::generate(p)?)),
+            Component::MlKem(p) => Self::MlKem(Box::new(MlKemDecapsKey::generate(p)?)),
+            Component::X25519 => Self::X25519(X25519PrivateKey::generate()?),
+            Component::X448 => Self::X448(X448PrivateKey::generate()?),
+        })
+    }
+
+    /// Appends the public value to `out`.
+    fn public(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Hqc(k) => out.extend_from_slice(k.encaps_key().as_bytes()),
+            Self::MlKem(k) => out.extend_from_slice(k.encaps_key().as_bytes()),
+            Self::X25519(k) => out.extend_from_slice(&k.public_key()),
+            Self::X448(k) => out.extend_from_slice(&k.public_key()),
+        }
+    }
+
+    /// Completes the component with the peer's part, writing the secret
+    /// into `out` (its slot, of the component's secret size).
+    fn complete(&self, peer: &[u8], out: &mut [u8]) -> Result<(), Error> {
+        match self {
+            Self::Hqc(k) => {
+                let ss = k.decapsulate(peer).map_err(|_| bad_share())?;
+                put(out, ss.expose_secret());
+            }
+            Self::MlKem(k) => {
+                let ss = k.decapsulate(peer).map_err(|_| bad_share())?;
+                put(out, ss.expose_secret());
+            }
+            Self::X25519(k) => {
+                let p = <&[u8; 32]>::try_from(peer).map_err(|_| bad_share())?;
+                let ss = k.diffie_hellman(p).map_err(|_| bad_share())?;
+                put(out, ss.expose_secret());
+            }
+            Self::X448(k) => {
+                let p = <&[u8; 56]>::try_from(peer).map_err(|_| bad_share())?;
+                let ss = k.diffie_hellman(p).map_err(|_| bad_share())?;
+                put(out, ss.expose_secret());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Server side of one component: encapsulates to (or agrees with) the
+/// client's part, appends the server part to `share` and writes the secret
+/// into `out`.
+fn respond_component(
+    c: Component,
+    client: &[u8],
+    share: &mut Vec<u8>,
+    out: &mut [u8],
+) -> Result<(), Error> {
+    match c {
+        Component::Hqc(p) => {
+            let ek = HqcEncapsKey::from_bytes(p, client).map_err(|_| bad_share())?;
+            let (ct, ss) = ek.encapsulate().map_err(|_| bad_share())?;
+            share.extend_from_slice(&ct);
+            put(out, ss.expose_secret());
+        }
+        Component::MlKem(p) => {
+            let ek = MlKemEncapsKey::from_bytes(p, client).map_err(|_| bad_share())?;
+            let (ct, ss) = ek.encapsulate().map_err(|_| bad_share())?;
+            share.extend_from_slice(&ct);
+            put(out, ss.expose_secret());
+        }
+        Component::X25519 | Component::X448 => {
+            let local = ComponentSecret::generate(c)?;
+            local.public(share);
+            local.complete(client, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// Splits `bytes` into consecutive parts of the given sizes (exact total).
+fn split_parts<'a>(
+    mut bytes: &'a [u8],
+    parts: &[Component],
+    len: fn(Component) -> usize,
+) -> Result<Vec<&'a [u8]>, Error> {
+    let mut out = Vec::with_capacity(parts.len());
+    for &c in parts {
+        let (a, b) = bytes.split_at_checked(len(c)).ok_or_else(bad_share)?;
+        out.push(a);
+        bytes = b;
+    }
+    if bytes.is_empty() {
+        Ok(out)
+    } else {
+        Err(bad_share())
+    }
+}
+
+/// Copies `v` into the slot `out` (same size by construction).
+fn put(out: &mut [u8], v: &[u8]) {
+    for (o, i) in out.iter_mut().zip(v) {
+        *o = *i;
+    }
+}
+
+/// Total shared secret size of an HQC group.
+fn secret_len(parts: &[Component]) -> usize {
+    parts.iter().map(|c| c.secret_len()).sum()
 }
 
 /// Local ephemeral key share: private secret and public value to send.
@@ -198,7 +467,13 @@ impl KeyShare {
     ///
     /// Random generator error.
     pub fn generate(group: NamedGroup) -> Result<Self, Error> {
-        let secret = if let Some(h) = group.hybrid() {
+        let secret = if let Some(parts) = group.hqc() {
+            let secrets = parts
+                .iter()
+                .map(|&c| ComponentSecret::generate(c))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ephemeral::Hqc(secrets)
+        } else if let Some(h) = group.hybrid() {
             Ephemeral::Hybrid(Box::new(HybridDecapsKey::generate(h)?))
         } else if let Some(p) = group.mlkem() {
             Ephemeral::MlKem(Box::new(MlKemDecapsKey::generate(p)?))
@@ -232,6 +507,13 @@ impl KeyShare {
             Ephemeral::Ec(k) => k.public_key().to_sec1(false),
             Ephemeral::Hybrid(k) => k.encaps_key()?.as_bytes().to_vec(),
             Ephemeral::MlKem(k) => k.encaps_key().as_bytes().to_vec(),
+            Ephemeral::Hqc(parts) => {
+                let mut out = Vec::new();
+                for p in parts {
+                    p.public(&mut out);
+                }
+                out
+            }
         };
         Ok(Self {
             group,
@@ -280,6 +562,22 @@ impl KeyShare {
                 let ss = k.decapsulate(peer).map_err(|_| bad_share())?;
                 Ok(SecretBytes::from_slice(ss.expose_secret()))
             }
+            Ephemeral::Hqc(secrets) => {
+                let parts = self.group.hqc().ok_or_else(bad_share)?;
+                let peers = split_parts(peer, parts, Component::server_len)?;
+                let mut ss = SecretBytes::zeroed(secret_len(parts));
+                let mut at = 0;
+                for ((s, c), p) in secrets.iter().zip(parts).zip(peers) {
+                    let end = at + c.secret_len();
+                    let slot = ss
+                        .expose_secret_mut()
+                        .get_mut(at..end)
+                        .ok_or_else(bad_share)?;
+                    s.complete(p, slot)?;
+                    at = end;
+                }
+                Ok(ss)
+            }
         }
     }
 }
@@ -292,6 +590,22 @@ impl KeyShare {
 /// `illegal_parameter` for an invalid client share; random
 /// generator error.
 pub fn respond(group: NamedGroup, client_share: &[u8]) -> Result<(Vec<u8>, SecretBytes), Error> {
+    if let Some(parts) = group.hqc() {
+        let clients = split_parts(client_share, parts, Component::client_len)?;
+        let mut share = Vec::with_capacity(parts.iter().map(|c| c.server_len()).sum());
+        let mut ss = SecretBytes::zeroed(secret_len(parts));
+        let mut at = 0;
+        for (&c, p) in parts.iter().zip(clients) {
+            let end = at + c.secret_len();
+            let slot = ss
+                .expose_secret_mut()
+                .get_mut(at..end)
+                .ok_or_else(bad_share)?;
+            respond_component(c, p, &mut share, slot)?;
+            at = end;
+        }
+        return Ok((share, ss));
+    }
     if let Some(h) = group.hybrid() {
         let ek = HybridEncapsKey::from_bytes(h, client_share).map_err(|_| bad_share())?;
         return ek.encapsulate().map_err(|_| bad_share());
@@ -430,5 +744,110 @@ mod tests {
         let c = KeyShare::generate(NamedGroup::X25519MlKem768).unwrap();
         assert_eq!(alert(c.complete(&[0; 100])), illegal);
         assert!(respond(NamedGroup::X25519MlKem768, &[0; 10]).is_err());
+    }
+
+    #[test]
+    fn hqc_groups_follow_the_draft_sizes() {
+        // draft-preussmattsson-tls-hqckem-03 §3 table: (client share,
+        // server share, shared secret).
+        let sizes = [
+            (NamedGroup::HqcKem128, 2241, 4433, 32),
+            (NamedGroup::HqcKem192, 4514, 8978, 32),
+            (NamedGroup::HqcKem256, 7237, 14421, 32),
+            (NamedGroup::HqcKem192X25519, 4546, 9010, 64),
+            (NamedGroup::HqcKem256X448, 7293, 14477, 88),
+            (NamedGroup::HqcKem192MlKem768, 5698, 10066, 64),
+            (NamedGroup::HqcKem256MlKem1024, 8805, 15989, 64),
+            (NamedGroup::HqcKem192MlKem768X25519, 5730, 10098, 96),
+            (NamedGroup::HqcKem256MlKem1024X448, 8861, 16045, 120),
+        ];
+        assert_eq!(sizes.len(), HQC_GROUPS.len());
+        for ((g, c, s, k), (hg, code)) in sizes.into_iter().zip(HQC_GROUPS) {
+            assert_eq!(g, hg);
+            assert_eq!(g.to_u16(), code);
+            assert_eq!(NamedGroup::from_u16(code), Some(g));
+            assert!((0xfe00..=0xfeff).contains(&code), "private use");
+            assert!(g.is_hqc() && g.is_hybrid(), "{g:?} refused in TLS 1.2");
+            assert!(!NamedGroup::DEFAULT.contains(&g));
+            let client = KeyShare::generate(g).unwrap();
+            assert_eq!(client.public().len(), c, "{g:?}");
+            let (server_share, s_ss) = respond(g, client.public()).unwrap();
+            assert_eq!(server_share.len(), s, "{g:?}");
+            assert_eq!(s_ss.expose_secret().len(), k, "{g:?}");
+            let c_ss = client.complete(&server_share).unwrap();
+            assert_eq!(c_ss.expose_secret(), s_ss.expose_secret(), "{g:?}");
+        }
+        assert!(!NamedGroup::X25519MlKem768.is_hqc());
+    }
+
+    #[test]
+    fn hqc_hybrid_concatenates_in_name_order() {
+        // HQCKEM192MLKEM768X25519 server side by hand: HQC, then ML-KEM,
+        // then X25519, in the shares and in the secret.
+        let g = NamedGroup::HqcKem192MlKem768X25519;
+        let client = KeyShare::generate(g).unwrap();
+        let (hqc_ek, rest) = client.public().split_at(HqcParams::Hqc3.ek_len());
+        let (mlkem_ek, x_pub) = rest.split_at(MlKemParams::MlKem768.ek_len());
+        let (c1, k1) = HqcEncapsKey::from_bytes(HqcParams::Hqc3, hqc_ek)
+            .unwrap()
+            .encapsulate()
+            .unwrap();
+        let (c2, k2) = MlKemEncapsKey::from_bytes(MlKemParams::MlKem768, mlkem_ek)
+            .unwrap()
+            .encapsulate()
+            .unwrap();
+        let eph = X25519PrivateKey::generate().unwrap();
+        let z = eph
+            .diffie_hellman(<&[u8; 32]>::try_from(x_pub).unwrap())
+            .unwrap();
+        let mut share = c1;
+        share.extend_from_slice(&c2);
+        share.extend_from_slice(&eph.public_key());
+        let ss = client.complete(&share).unwrap();
+        let mut expected = k1.expose_secret().to_vec();
+        expected.extend_from_slice(k2.expose_secret());
+        expected.extend_from_slice(z.expose_secret());
+        assert_eq!(ss.expose_secret(), expected.as_slice());
+    }
+
+    #[test]
+    fn invalid_hqc_shares_are_refused() {
+        let illegal = Some(AlertDescription::IllegalParameter);
+        let alert = |r: Result<SecretBytes, Error>| r.err().and_then(|e| e.alert());
+        for g in [NamedGroup::HqcKem128, NamedGroup::HqcKem256X448] {
+            let client = KeyShare::generate(g).unwrap();
+            // Wrong client share lengths (short, long).
+            let short = &client.public()[1..];
+            assert_eq!(respond(g, short).err().and_then(|e| e.alert()), illegal);
+            let mut long = client.public().to_vec();
+            long.push(0);
+            assert_eq!(respond(g, &long).err().and_then(|e| e.alert()), illegal);
+            // Non-zero unused high bits of `s` (one encoding per key).
+            let mut bad = client.public().to_vec();
+            let hqc_len = match g {
+                NamedGroup::HqcKem128 => HqcParams::Hqc1.ek_len(),
+                _ => HqcParams::Hqc5.ek_len(),
+            };
+            bad[hqc_len - 1] |= 0x80;
+            assert_eq!(respond(g, &bad).err().and_then(|e| e.alert()), illegal);
+            // Wrong server share length.
+            let (share, _) = respond(g, client.public()).unwrap();
+            assert_eq!(alert(client.complete(&share[1..])), illegal);
+        }
+        // Zero X448 point in the hybrid's server share.
+        let g = NamedGroup::HqcKem256X448;
+        let client = KeyShare::generate(g).unwrap();
+        let (mut share, _) = respond(g, client.public()).unwrap();
+        let n = share.len();
+        share[n - 56..].fill(0);
+        assert_eq!(alert(client.complete(&share)), illegal);
+        // A corrupted HQC ciphertext is not an error (implicit rejection):
+        // the secrets simply differ.
+        let g = NamedGroup::HqcKem128;
+        let client = KeyShare::generate(g).unwrap();
+        let (mut share, s_ss) = respond(g, client.public()).unwrap();
+        share[0] ^= 1;
+        let c_ss = client.complete(&share).unwrap();
+        assert_ne!(c_ss.expose_secret(), s_ss.expose_secret());
     }
 }

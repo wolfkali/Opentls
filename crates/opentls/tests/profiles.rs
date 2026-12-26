@@ -319,6 +319,19 @@ fn contradictory_settings_are_configuration_errors() {
         .build()
         .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Config);
+    // Experimental HQC groups are outside both post-quantum profiles.
+    for profile in [
+        SecurityProfile::PostQuantumHybrid,
+        SecurityProfile::SovereignPqc,
+    ] {
+        let e = ClientConfig::builder()
+            .trust_anchors(ca.anchors())
+            .security_profile(profile)
+            .key_exchange_groups(&[KeyExchangeGroup::HqcKem256X448])
+            .build()
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Config, "HQC outside {profile:?}");
+    }
     // Narrowing within the profile is accepted and negotiated.
     let narrow = ServerConfig::builder(ca.server())
         .security_profile(SecurityProfile::SovereignPqc)

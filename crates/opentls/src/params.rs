@@ -228,7 +228,9 @@ impl core::fmt::Display for CipherSuite {
 /// (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`), then
 /// `X25519`, `secp256r1`, `secp384r1`, `X448`. Pure ML-KEM groups and
 /// `MLKEM1024X448` are used only when configured. Post-quantum groups are
-/// never used with TLS 1.2.
+/// never used with TLS 1.2. Hidden variants are the experimental HQC
+/// groups (decisions.md §1.36): private-use, provisional code points that
+/// interoperate with no other implementation, no semver promise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum KeyExchangeGroup {
@@ -254,6 +256,42 @@ pub enum KeyExchangeGroup {
     Secp256r1,
     /// `secp384r1` (classical).
     Secp384r1,
+    /// Experimental `HQCKEM128` (draft-preussmattsson-tls-hqckem-03, private-use
+    /// provisional code point, decisions.md §1.36; no semver promise).
+    #[doc(hidden)]
+    HqcKem128,
+    /// Experimental `HQCKEM192` (draft-preussmattsson-tls-hqckem-03, private-use
+    /// provisional code point, decisions.md §1.36; no semver promise).
+    #[doc(hidden)]
+    HqcKem192,
+    /// Experimental `HQCKEM256` (draft-preussmattsson-tls-hqckem-03, private-use
+    /// provisional code point, decisions.md §1.36; no semver promise).
+    #[doc(hidden)]
+    HqcKem256,
+    /// Experimental `HQCKEM192X25519` (draft-preussmattsson-tls-hqckem-03, private-use
+    /// provisional code point, decisions.md §1.36; no semver promise).
+    #[doc(hidden)]
+    HqcKem192X25519,
+    /// Experimental `HQCKEM256X448` (draft-preussmattsson-tls-hqckem-03, private-use
+    /// provisional code point, decisions.md §1.36; no semver promise).
+    #[doc(hidden)]
+    HqcKem256X448,
+    /// Experimental `HQCKEM192MLKEM768` (draft-preussmattsson-tls-hqckem-03, private-use
+    /// provisional code point, decisions.md §1.36; no semver promise).
+    #[doc(hidden)]
+    HqcKem192MlKem768,
+    /// Experimental `HQCKEM256MLKEM1024` (draft-preussmattsson-tls-hqckem-03, private-use
+    /// provisional code point, decisions.md §1.36; no semver promise).
+    #[doc(hidden)]
+    HqcKem256MlKem1024,
+    /// Experimental `HQCKEM192MLKEM768X25519` (draft-preussmattsson-tls-hqckem-03, private-use
+    /// provisional code point, decisions.md §1.36; no semver promise).
+    #[doc(hidden)]
+    HqcKem192MlKem768X25519,
+    /// Experimental `HQCKEM256MLKEM1024X448` (draft-preussmattsson-tls-hqckem-03, private-use
+    /// provisional code point, decisions.md §1.36; no semver promise).
+    #[doc(hidden)]
+    HqcKem256MlKem1024X448,
 }
 
 impl KeyExchangeGroup {
@@ -281,6 +319,15 @@ impl KeyExchangeGroup {
             Self::X448 => "x448",
             Self::Secp256r1 => "secp256r1",
             Self::Secp384r1 => "secp384r1",
+            Self::HqcKem128 => "HQCKEM128",
+            Self::HqcKem192 => "HQCKEM192",
+            Self::HqcKem256 => "HQCKEM256",
+            Self::HqcKem192X25519 => "HQCKEM192X25519",
+            Self::HqcKem256X448 => "HQCKEM256X448",
+            Self::HqcKem192MlKem768 => "HQCKEM192MLKEM768",
+            Self::HqcKem256MlKem1024 => "HQCKEM256MLKEM1024",
+            Self::HqcKem192MlKem768X25519 => "HQCKEM192MLKEM768X25519",
+            Self::HqcKem256MlKem1024X448 => "HQCKEM256MLKEM1024X448",
         }
     }
 
@@ -304,7 +351,7 @@ impl KeyExchangeGroup {
         }
     }
 
-    /// Post-quantum group (hybrid or pure ML-KEM)?
+    /// Post-quantum group (hybrid, pure ML-KEM or experimental HQC)?
     #[must_use]
     pub const fn is_post_quantum(self) -> bool {
         self.to_core().is_hybrid()
@@ -324,6 +371,15 @@ impl KeyExchangeGroup {
             NamedGroup::X448 => Self::X448,
             NamedGroup::Secp256r1 => Self::Secp256r1,
             NamedGroup::Secp384r1 => Self::Secp384r1,
+            NamedGroup::HqcKem128 => Self::HqcKem128,
+            NamedGroup::HqcKem192 => Self::HqcKem192,
+            NamedGroup::HqcKem256 => Self::HqcKem256,
+            NamedGroup::HqcKem192X25519 => Self::HqcKem192X25519,
+            NamedGroup::HqcKem256X448 => Self::HqcKem256X448,
+            NamedGroup::HqcKem192MlKem768 => Self::HqcKem192MlKem768,
+            NamedGroup::HqcKem256MlKem1024 => Self::HqcKem256MlKem1024,
+            NamedGroup::HqcKem192MlKem768X25519 => Self::HqcKem192MlKem768X25519,
+            NamedGroup::HqcKem256MlKem1024X448 => Self::HqcKem256MlKem1024X448,
         }
     }
 
@@ -341,6 +397,15 @@ impl KeyExchangeGroup {
             Self::X448 => NamedGroup::X448,
             Self::Secp256r1 => NamedGroup::Secp256r1,
             Self::Secp384r1 => NamedGroup::Secp384r1,
+            Self::HqcKem128 => NamedGroup::HqcKem128,
+            Self::HqcKem192 => NamedGroup::HqcKem192,
+            Self::HqcKem256 => NamedGroup::HqcKem256,
+            Self::HqcKem192X25519 => NamedGroup::HqcKem192X25519,
+            Self::HqcKem256X448 => NamedGroup::HqcKem256X448,
+            Self::HqcKem192MlKem768 => NamedGroup::HqcKem192MlKem768,
+            Self::HqcKem256MlKem1024 => NamedGroup::HqcKem256MlKem1024,
+            Self::HqcKem192MlKem768X25519 => NamedGroup::HqcKem192MlKem768X25519,
+            Self::HqcKem256MlKem1024X448 => NamedGroup::HqcKem256MlKem1024X448,
         }
     }
 }
@@ -447,6 +512,19 @@ mod tests {
         assert_eq!(
             KeyExchangeGroup::defaults().first(),
             Some(&KeyExchangeGroup::X25519MlKem768)
+        );
+        // Experimental HQC groups: private-use code points, never default.
+        for (g, code) in tls_proto::kx::HQC_GROUPS {
+            let own = KeyExchangeGroup::from_core(g);
+            assert_eq!(own.to_core(), g);
+            assert_eq!(KeyExchangeGroup::from_code(code), Some(own));
+            assert!(own.is_post_quantum());
+            assert!(own.name().starts_with("HQCKEM"));
+            assert!(!KeyExchangeGroup::defaults().contains(&own));
+        }
+        assert_eq!(
+            KeyExchangeGroup::HqcKem256MlKem1024X448.name(),
+            "HQCKEM256MLKEM1024X448"
         );
         assert!(KeyExchangeGroup::MlKem768.is_post_quantum());
         assert!(!KeyExchangeGroup::X25519.is_post_quantum());
