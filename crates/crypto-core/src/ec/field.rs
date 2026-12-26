@@ -315,6 +315,12 @@ impl<const L: usize> Field<L> {
     /// over `64·L + 1` bits; the parity mask is opaque to the optimiser.
     #[inline(always)]
     pub(crate) fn half(&self, a: &Fe<L>) -> Fe<L> {
+        #[cfg(target_arch = "x86_64")]
+        if matches!(self.kind, Kind::P256 | Kind::P256Adx(_))
+            && let Some(r) = p256_hw(a, a, |a, _| crate::arch::p256_half(a))
+        {
+            return r;
+        }
         let mask = crate::arch::opaque_u64((a.first().copied().unwrap_or(0) & 1).wrapping_neg());
         let mut s = [0u64; L];
         let mut c = 0;
@@ -770,8 +776,8 @@ mod tests {
         check(&c::P384.n);
     }
 
-    /// P-256 MULX/ADX product and square (operand scanning then reduction)
-    /// against the generic Montgomery kernel on 200 000 random operands, the
+    /// P-256 MULX/ADX product and square (operand scanning then reduction),
+    /// and assembly halving, against the generic kernels on 200 000 random operands, the
     /// first factor of the product ranging over all of `[0, 2²⁵⁶)` (as in
     /// [`Field::enter`]), plus words saturated at `0` and `2⁶⁴ − 1`.
     #[test]
@@ -812,6 +818,7 @@ mod tests {
             assert_eq!(f.mul(&a, &b), g.mul(&a, &b));
             if f.lt_modulus(&a) != 0 {
                 assert_eq!(f.sqr(&a), g.mul(&a, &a));
+                assert_eq!(f.half(&a), g.half(&a));
             }
         }
     }

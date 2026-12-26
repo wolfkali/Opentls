@@ -452,6 +452,46 @@ pub(crate) fn sub(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
     [d0, d1, d2, d3]
 }
 
+/// `a/2 mod p` (input < p): `(a + (p if a is odd))/2` over 257 bits. The
+/// parity mask comes from `NEG` (0 or 2⁶⁴ − 1), the carry is folded into the
+/// shifted top word: no branch, no memory access.
+#[inline(always)]
+pub(crate) fn half(a: &[u64; 4]) -> [u64; 4] {
+    let [mut d0, mut d1, mut d2, mut d3] = *a;
+    // SAFETY: no memory access, no stack; all registers declared;
+    // flags clobbered. Base x86_64 instructions only.
+    unsafe {
+        asm!(
+            "mov {m}, {d0}",
+            "and {m}, 1",
+            "neg {m}",
+            "mov {t1:e}, 0xffffffff",
+            "and {t1}, {m}",
+            "mov {t3}, 0xffffffff00000001",
+            "and {t3}, {m}",
+            "add {d0}, {m}",
+            "adc {d1}, {t1}",
+            "adc {d2}, 0",
+            "adc {d3}, {t3}",
+            "mov {m:e}, 0",
+            "adc {m}, 0",
+            "shrd {d0}, {d1}, 1",
+            "shrd {d1}, {d2}, 1",
+            "shrd {d2}, {d3}, 1",
+            "shrd {d3}, {m}, 1",
+            d0 = inout(reg) d0,
+            d1 = inout(reg) d1,
+            d2 = inout(reg) d2,
+            d3 = inout(reg) d3,
+            m = out(reg) _,
+            t1 = out(reg) _,
+            t3 = out(reg) _,
+            options(pure, nomem, nostack),
+        );
+    }
+    [d0, d1, d2, d3]
+}
+
 /// Montgomery product for an **arbitrary** 4-limb modulus (odd, `n < 2²⁵⁶`),
 /// CIOS in MULX/ADCX/ADOX: `nn = [n₀, n[0], …, n[3]]` with
 /// `n₀ = −n⁻¹ mod 2⁶⁴`. Same structure as [`mul`] (6-register sliding window,
