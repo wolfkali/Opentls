@@ -368,6 +368,30 @@ FFI (`otls_connection_peek_plaintext`, `otls_connection_consume_plaintext`,
 `otls_connection_read_buffer`, `otls_connection_commit_read`). Benchmark:
 `cargo bench -p opentls`.
 
+### 3.10 Batch API (decisions.md §1.38)
+
+Module `opentls::batch`: many independent messages in one call, the
+SIMD lanes of the core running across messages (`crypto_core::batch`).
+
+- `AeadKey::new(AeadAlgorithm, key)` (`Aes128Gcm`, `Aes256Gcm`,
+  `ChaCha20Poly1305`; `#[non_exhaustive]`), `algorithm()`.
+- `seal_many(&mut [SealRequest]) -> Vec<Result<[u8; TAG_LEN]>>` and
+  `open_many(&mut [OpenRequest]) -> Vec<Result<()>>`: each request borrows
+  its key, a 12-byte nonce, its AAD and a buffer encrypted or decrypted in
+  place; keys and algorithms may be mixed in one call. One result per
+  request, in order. Opening verifies every tag in constant time first and
+  decrypts only the requests whose tag is valid: a failed request
+  (`Error::Decryption`) keeps its ciphertext.
+- `hash_many(HashAlgorithm, &[&[u8]], output_len) -> Result<Vec<u8>>`
+  (SHA-256 / 384 / 512, SHA3-256 / 384 / 512, SHAKE128 / 256): digests
+  concatenated, `output_len` fixed by the algorithm except for SHAKE.
+
+Outputs are byte-identical to one-by-one calls (differential tests,
+`crypto-core/tests/batch.rs`); below a measured number of messages the
+core just loops. Gains and break-evens: `docs/performance-x86_64.md`
+(Batch API). C ABI: `otls_aead_seal_many`, `otls_aead_open_many`,
+`otls_hash_many` (`docs/specs/opentls-ffi.md`).
+
 ## 4. Not exposed yet (existing in the core)
 
 Kept out of the first version to stay small; each can be added without a
@@ -390,7 +414,7 @@ As decided in §1.38: a feature that needs a new API (Exported
 Authenticators RFC 9261 (done, §3.7), Raw Public Keys RFC 7250 (done, §3.4), certificate compression
 RFC 8879, Delegated Credentials RFC 9345 (done, §3.7), PSK importer RFC 9258 and DTLS
 connection IDs (done, §3.7), LMS / XMSS (verification done, §6.2.2), DANE / TLSA without I/O (done, §3.5),
-Certificate Transparency (done, §3.6), batch APIs, named validation profiles) is promoted
+Certificate Transparency (done, §3.6), batch APIs (AEAD and hashing done, §3.10), named validation profiles) is promoted
 by its own entry in `decisions.md`, implemented in the core crate that owns
 it, then exposed **first** in `opentls` (new builder method or type, the
 façade's own types only). It reaches the C ABI only if OpenSSL has the same

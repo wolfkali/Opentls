@@ -443,3 +443,10 @@ path = "fuzz_targets/x509_mtc_state.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ffi-batch-open"
+path = "fuzz_targets/ffi_batch_open.rs"
+test = false
+doc = false
+bench = false
