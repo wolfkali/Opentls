@@ -18,3 +18,11 @@ tls-proto = { path = "../tls-proto" }
 
 [lints]
 workspace = true
+
+# Dependency-free benchmarks (std::time): `cargo bench -p opentls [filter]`.
+[lib]
+bench = false
+
+[[bench]]
+name = "facade"
+harness = false

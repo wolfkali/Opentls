@@ -1068,6 +1068,14 @@ impl Core {
     pub(crate) fn pending_plaintext(&self) -> usize {
         self.received.len()
     }
+
+    /// Heap capacity of the record buffers.
+    pub(crate) fn buffer_capacity(&self) -> usize {
+        self.incoming.capacity()
+            + self.outgoing.capacity()
+            + self.received.capacity()
+            + self.early_received.capacity()
+    }
 }
 
 /// Public methods common to [`crate::client::ClientConnection`] and
@@ -1365,6 +1373,15 @@ macro_rules! connection_api {
             #[must_use]
             pub fn pending_plaintext(&self) -> usize {
                 self.core.pending_plaintext()
+            }
+
+            /// Bytes of heap capacity held by the record buffers (input,
+            /// output, received plaintext): memory measurement of the
+            /// benchmarks, not a stable API.
+            #[doc(hidden)]
+            #[must_use]
+            pub fn buffer_capacity(&self) -> usize {
+                self.core.buffer_capacity()
             }
 
             /// Has the peer closed the connection (`close_notify`)?
