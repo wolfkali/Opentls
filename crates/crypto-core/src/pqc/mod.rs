@@ -31,7 +31,7 @@ pub use mceliece::{McElieceDecapsKey, McElieceEncapsKey, McElieceParams};
 pub use mlkem::{MlKemDecapsKey, MlKemEncapsKey, MlKemParams};
 pub mod mldsa;
 
-pub use mldsa::{MlDsaParams, MlDsaPrivateKey, MlDsaPublicKey};
+pub use mldsa::{MlDsaBatchItem, MlDsaParams, MlDsaPrivateKey, MlDsaPublicKey, mldsa_verify_batch};
 pub mod slhdsa;
 
 pub use slhdsa::{SlhDsaParams, SlhDsaPrivateKey, SlhDsaPublicKey};

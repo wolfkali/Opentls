@@ -472,6 +472,80 @@ pub(crate) fn shake_batch_until<const RATE: usize>(
     }
 }
 
+/// SHAKE (rate `RATE`) of each message of `inputs` (a message is the
+/// concatenation of its parts, of any length), **8 messages per
+/// permutation** (`arch::keccak_f1600_x8`), writing the first `OUT` bytes
+/// of each output (`OUT ≤ RATE`: a single squeezed block) to `out`, in
+/// order. Messages are grouped by padded length (fewest idle lanes); a lane
+/// whose message is fully absorbed keeps permuting with its group and its
+/// output is taken right after its last absorb permutation. Same bytes as
+/// separate XOFs. **Public inputs only** (copies are not wiped): batch
+/// signature verification (ML-DSA μ and challenge hashes, §1.38).
+pub(crate) fn shake_many<const RATE: usize, const OUT: usize>(
+    inputs: &[&[&[u8]]],
+    out: &mut [[u8; OUT]],
+) {
+    let words = RATE / 8;
+    let len = |m: &[&[u8]]| m.iter().map(|p| p.len()).sum::<usize>();
+    let mut order: Vec<usize> = (0..inputs.len().min(out.len())).collect();
+    order.sort_by_key(|&i| inputs.get(i).map_or(0, |m| len(m) / RATE));
+    for group in order.chunks(8) {
+        // Padded messages (pad10*1 with the SHAKE suffix).
+        let padded: Vec<Vec<u8>> = group
+            .iter()
+            .map(|&i| {
+                let parts = inputs.get(i).copied().unwrap_or(&[]);
+                let l = len(parts);
+                let mut v = Vec::with_capacity((l / RATE + 1) * RATE);
+                for p in parts {
+                    v.extend_from_slice(p);
+                }
+                v.resize((l / RATE + 1) * RATE, 0);
+                if let Some(b) = v.get_mut(l) {
+                    *b ^= DOMAIN_SHAKE;
+                }
+                if let Some(b) = v.last_mut() {
+                    *b ^= 0x80;
+                }
+                v
+            })
+            .collect();
+        let blocks = padded.iter().map(|v| v.len() / RATE).max().unwrap_or(0);
+        let mut st = [[0u64; 8]; 25];
+        for b in 0..blocks {
+            for (lane, v) in padded.iter().enumerate() {
+                let Some(blk) = v.get(b * RATE..(b + 1) * RATE) else {
+                    continue;
+                };
+                for (w, ch) in st.iter_mut().zip(blk.as_chunks::<8>().0) {
+                    if let Some(x) = w.get_mut(lane) {
+                        *x ^= u64::from_le_bytes(*ch);
+                    }
+                }
+            }
+            crate::arch::keccak_f1600_x8(&mut st);
+            for ((lane, v), &i) in padded.iter().enumerate().zip(group) {
+                if v.len() / RATE != b + 1 {
+                    continue;
+                }
+                let Some(o) = out.get_mut(i) else {
+                    continue;
+                };
+                let mut blk = [0u8; RATE];
+                for (d, w) in blk
+                    .as_chunks_mut::<8>()
+                    .0
+                    .iter_mut()
+                    .zip(st.iter().take(words))
+                {
+                    *d = w.get(lane).copied().unwrap_or(0).to_le_bytes();
+                }
+                o.copy_clamped(blk.get(..OUT).unwrap_or(&[]));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod batch_tests {
     use super::*;
@@ -501,6 +575,43 @@ mod batch_tests {
                 }
             }
         }
+    }
+
+    /// `shake_many` matches separate SHAKE256 / SHAKE128 outputs for 0 to 19
+    /// messages of mixed lengths (empty, one block, several blocks, exact
+    /// multiples of the rate) given in several parts.
+    #[test]
+    fn shake_many_matches_scalar() {
+        fn check<const RATE: usize>() {
+            for count in [0usize, 1, 5, 8, 9, 19] {
+                let msgs: Vec<Vec<u8>> = (0..count)
+                    .map(|i| {
+                        let l = [0, 1, RATE - 1, RATE, RATE + 1, 3 * RATE, 1000][i % 7] + i;
+                        (0..l).map(|b| (b * 31 + i) as u8).collect()
+                    })
+                    .collect();
+                let split: Vec<Vec<&[u8]>> = msgs
+                    .iter()
+                    .map(|m| {
+                        let (a, b) = m.split_at(m.len() / 3);
+                        vec![a, &[][..], b]
+                    })
+                    .collect();
+                let refs: Vec<&[&[u8]]> = split.iter().map(Vec::as_slice).collect();
+                let mut out = vec![[0u8; 64]; count];
+                shake_many::<RATE, 64>(&refs, &mut out);
+                for (m, o) in msgs.iter().zip(&out) {
+                    let mut s = Sponge::<RATE>::new();
+                    s.absorb(m);
+                    s.pad(DOMAIN_SHAKE);
+                    let mut e = [0u8; 64];
+                    s.squeeze(&mut e);
+                    assert_eq!(&e, o);
+                }
+            }
+        }
+        check::<136>();
+        check::<168>();
     }
 
     /// Batched XOFs match separate XOFs (SHAKE128 and SHAKE256), for 1 to 17

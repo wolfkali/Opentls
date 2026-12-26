@@ -216,6 +216,31 @@ class KeysAndSealing(unittest.TestCase):
                 opentls.KeyPair.from_pem(enc.encode(), b"bad")
             self.assertEqual(e.exception.status, opentls.ERR_DECRYPTION)
 
+    def test_verify_many(self):
+        ed = bytes.fromhex("302e020100300506032b657004220420") + bytes([5]) * 32
+        keys = [opentls.KeyPair.from_pkcs8_der(ed),
+                opentls.KeyPair.generate(opentls.PROFILE_POST_QUANTUM_HYBRID),
+                opentls.KeyPair.generate(opentls.PROFILE_STANDARD)]
+        pks = [k.public_key() for k in keys]
+        msgs = [bytes([i]) * (i + 1) for i in range(12)]
+        items = [(pks[i % 3], m, keys[i % 3].sign(m)) for i, m in enumerate(msgs)]
+        self.assertEqual(opentls.verify_many(items), [opentls.OK] * 12)
+        self.assertEqual(opentls.verify_many([]), [])
+        for bad in range(12):
+            it = list(items)
+            it[bad] = (it[bad][0], b"other", it[bad][2])
+            want = [opentls.OK] * 12
+            want[bad] = opentls.ERR_BAD_SIGNATURE
+            self.assertEqual(opentls.verify_many(it), want)
+        it = list(items)
+        it[3] = (it[3][0], it[3][1], b"junk")
+        it[4] = (pks[0], it[4][1], it[4][2])
+        v = opentls.verify_many(it)
+        self.assertEqual(v[3], opentls.ERR_INVALID_INPUT)
+        self.assertEqual(v[4], opentls.ERR_BAD_SIGNATURE)
+        with self.assertRaises(TypeError):
+            opentls.verify_many([(b"not a key", b"m", items[0][2])])
+
     def test_identity_pkcs12(self):
         chain = opentls.CertificateChain.from_pem(read("server.pem"))
         key = opentls.KeyPair.from_pem(read("server.key"))

@@ -49,6 +49,7 @@ impl !panic::RefUnwindSafe for opentls::QuicTlsServer
 impl !panic::RefUnwindSafe for opentls::ServerConfig
 impl !panic::RefUnwindSafe for opentls::ServerConfigBuilder
 impl !panic::RefUnwindSafe for opentls::ServerConnection
+impl !panic::RefUnwindSafe for opentls::batch::BatchVerdict
 impl !panic::UnwindSafe for opentls::ClientConfig
 impl !panic::UnwindSafe for opentls::ClientConfigBuilder
 impl !panic::UnwindSafe for opentls::ClientConnection
@@ -62,6 +63,7 @@ impl !panic::UnwindSafe for opentls::QuicTlsServer
 impl !panic::UnwindSafe for opentls::ServerConfig
 impl !panic::UnwindSafe for opentls::ServerConfigBuilder
 impl !panic::UnwindSafe for opentls::ServerConnection
+impl !panic::UnwindSafe for opentls::batch::BatchVerdict
 impl clone::Clone for opentls::Certificate
 impl clone::Clone for opentls::CertificateChain
 impl clone::Clone for opentls::CertificateError
@@ -323,6 +325,7 @@ impl fmt::Debug for opentls::TlsaSelector
 impl fmt::Debug for opentls::TlsaUsage
 impl fmt::Debug for opentls::TrustStore
 impl fmt::Debug for opentls::VerifiedChain
+impl fmt::Debug for opentls::batch::BatchVerdict
 impl fmt::Display for opentls::CertificateError
 impl fmt::Display for opentls::CipherSuite
 impl fmt::Display for opentls::Error
@@ -470,6 +473,7 @@ impl marker::Send for opentls::TlsaSelector
 impl marker::Send for opentls::TlsaUsage
 impl marker::Send for opentls::TrustStore
 impl marker::Send for opentls::VerifiedChain
+impl marker::Send for opentls::batch::BatchVerdict
 impl marker::Sync for opentls::Certificate
 impl marker::Sync for opentls::CertificateChain
 impl marker::Sync for opentls::CertificateError
@@ -546,6 +550,7 @@ impl marker::Sync for opentls::TlsaSelector
 impl marker::Sync for opentls::TlsaUsage
 impl marker::Sync for opentls::TrustStore
 impl marker::Sync for opentls::VerifiedChain
+impl marker::Sync for opentls::batch::BatchVerdict
 impl marker::Unpin for opentls::Certificate
 impl marker::Unpin for opentls::CertificateChain
 impl marker::Unpin for opentls::CertificateError
@@ -622,6 +627,7 @@ impl marker::Unpin for opentls::TlsaSelector
 impl marker::Unpin for opentls::TlsaUsage
 impl marker::Unpin for opentls::TrustStore
 impl marker::Unpin for opentls::VerifiedChain
+impl marker::Unpin for opentls::batch::BatchVerdict
 impl opentls::Signer for opentls::Identity
 impl opentls::Signer for opentls::KeyPair
 impl opentls::Verifier for opentls::Certificate
@@ -1301,7 +1307,16 @@ pub fn opentls::VerifiedChain::anchor(&self) -> option::Option<&opentls::Certifi
 pub fn opentls::VerifiedChain::certificates(&self) -> &[opentls::Certificate]
 pub fn opentls::VerifiedChain::end_entity(&self) -> option::Option<&opentls::Certificate>
 pub fn opentls::Verifier::verify(&self, data: &[u8], signature: &opentls::Signature) -> opentls::Result<()> [required]
+pub fn opentls::batch::BatchVerdict::all_valid(&self) -> bool
+pub fn opentls::batch::BatchVerdict::error(&self, index: usize) -> option::Option<&opentls::Error>
+pub fn opentls::batch::BatchVerdict::into_results(self) -> vec::Vec<opentls::Result<()>>
+pub fn opentls::batch::BatchVerdict::invalid_indices(&self) -> vec::Vec<usize>
+pub fn opentls::batch::BatchVerdict::is_empty(&self) -> bool
+pub fn opentls::batch::BatchVerdict::is_valid(&self, index: usize) -> bool
+pub fn opentls::batch::BatchVerdict::len(&self) -> usize
+pub fn opentls::batch::verify_many(items: &[(&opentls::PublicKey, &[u8], &opentls::Signature)]) -> opentls::batch::BatchVerdict
 pub mod opentls
+pub mod opentls::batch
 pub mod opentls::verify
 pub opentls::CertificateError::BadStatusResponse
 pub opentls::CertificateError::BadUsage
@@ -1526,6 +1541,7 @@ pub struct opentls::TlsStream<T> { .. }
 pub struct opentls::TlsaRecord { .. }
 pub struct opentls::TrustStore { .. }
 pub struct opentls::VerifiedChain { .. }
+pub struct opentls::batch::BatchVerdict { .. }
 pub struct opentls::verify::VerifiedChain { .. }
 pub trait opentls::AsyncTransport
 pub trait opentls::AuditHook: marker::Send + marker::Sync

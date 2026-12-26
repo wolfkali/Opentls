@@ -1992,3 +1992,79 @@ All twelve sets, single thread (one-off `#[ignore]` timing of `sign` /
 | SHAKE-192f | 88.7 / 1 578 | 16.5 / 302 | 5.4 / 5.2 |
 | SHAKE-256s | 4.5 / 2 773 | 0.8 / 604 | 5.6 / 4.6 |
 | SHAKE-256f | 41.6 / 1 447 | 8.0 / 300 | 5.2 / 4.8 |
+
+## Batch signature verification (2026-12-26)
+
+Decision §1.38 (`docs/specs/crypto-core.md` §3, `opentls-api.md` §6.6):
+`crypto_core::curve25519::ed25519_verify_batch`,
+`crypto_core::pqc::mldsa_verify_batch`, exposed as
+`opentls::batch::verify_many` and `otls_verify_many`. Verdicts are those
+of single verification, item by item.
+
+Measurement: `cargo run --release -p crypto-core --example
+batch_verify_speed`, pinned to one core (`taskset`), best of 7 rounds of
+**on-CPU time** of the thread (`/proc/thread-self/schedstat`), because
+other builds were running (load 0.4 to 10 during the runs): ratios between
+columns of one row are reliable, absolute values less so (they are above
+the quiet-machine figures of the tables above). µs per signature, 64-byte
+messages, i7-11390H.
+
+### Ed25519
+
+| Batch | single | batch (default: shared) | gain | random linear combination |
+|---|---:|---:|---:|---:|
+| 8, one key | 33.6 | 27.3 | +23 % | 40.4 |
+| 64, one key | 35.0 | 27.7 | +26 % | 33.6 |
+| 256, one key | 36.0 | 28.2 | +27 % | 32.2 |
+| 8, distinct keys | 34.0 | 30.7 | +11 % | 31.7 |
+| 64, distinct keys | 35.1 | 31.2 | +12 % | 32.2 |
+| 256, distinct keys | 36.0 | 32.2 | +12 % | 31.7 |
+
+The default batch is one-by-one verification with shared work: each
+distinct key decoded once (a square root, about 10 % of a verification),
+and the final inversions merged into one by Montgomery's trick (another
+inversion per item, about 10 %). The random linear combination is
+implemented (Straus / Pippenger multi-scalar multiplication, 128-bit
+coefficients, bisection) but slower: to keep OpenSSL's strict
+cofactorless verdicts it must prove every `R` (and every key) free of
+small torsion (`[L]R = O`, about 250 doublings per item), which costs
+about what the combination saves; a plain batch equation would accept an
+`R` with an order-2 component with probability 1/2. With distinct keys it
+falls back to the shared method (a key torsion check per item would cost
+more), hence the equal figures. Ed448: no batch path (same obstacle).
+
+### ML-DSA (keys already expanded)
+
+| Set | 8 items | 64 items | 256 items |
+|---|---:|---:|---:|
+| ML-DSA-44, one key | 23.6 → 19.9 (+19 %) | 22.6 → 19.7 (+14 %) | 23.2 → 20.6 (+13 %) |
+| ML-DSA-44, 16 keys | 22.9 → 18.3 (+25 %) | 21.9 → 18.6 (+18 %) | 20.7 → 19.0 (+9 %) |
+| ML-DSA-65, one key | 27.0 → 25.2 (+7 %) | 29.1 → 27.2 (+7 %) | 29.2 → 27.2 (+7 %) |
+| ML-DSA-65, 16 keys | 29.1 → 27.2 (+7 %) | 29.1 → 27.2 (+7 %) | 29.1 → 27.2 (+7 %) |
+| ML-DSA-87, one key | 38.8 → 34.9 (+11 %) | 38.9 → 34.9 (+11 %) | 36.9 → 35.0 (+5 %) |
+| ML-DSA-87, 16 keys | 38.9 → 36.9 (+5 %) | 38.9 → 36.9 (+5 %) | 40.8 → 36.9 (+11 %) |
+
+Gain from the hashes only (μ, SampleInBall, final hash 8 items per
+Keccak ×8 permutation); the NTT part, most of the cost, is unchanged.
+Items are processed in groups of 8 (decoding a whole large batch first
+cost 4 % at 256 items: cache). **Cold keys** (a key object built from its
+bytes for every item, as when keys arrive with the data; 64 items, one
+key): the batch expands each distinct key once:
+
+| Set | single (cold) | batch | gain |
+|---|---:|---:|---:|
+| ML-DSA-44 | 51.7 | 23.3 | ×2.2 |
+| ML-DSA-65 | 77.7 | 27.2 | ×2.9 |
+| ML-DSA-87 | 119.1 | 38.9 | ×3.1 |
+
+Reference, OpenSSL 4.0.4 single verification in the same session
+(`openssl speed -seconds 2`, pinned, wall-clock under load 10): Ed25519
+8 995 /s (111 µs), ML-DSA-44 / 65 / 87 8 065 / 3 580 / 2 871 /s (124 /
+279 / 348 µs). Quiet-machine single-verification ratios against OpenSSL
+are in the tables at the top of this file.
+
+Validation: verdicts identical to single verification (unit tests with
+torsion components and non-canonical encodings, random batches, RFC 8032
+and Wycheproof vectors through the batch, fuzz target `batch-verify`
+differential, 60 s clean). `cargo bench -p crypto-core --bench primitives
+-- batch64` gives the per-batch figure of 64 items, one key.
