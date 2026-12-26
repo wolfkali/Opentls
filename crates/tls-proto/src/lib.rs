@@ -54,6 +54,8 @@
 //! - `trust_anchors` (hidden, experimental): trust anchor IDs and Merkle
 //!   Tree certificates in TLS 1.3 (`draft-ietf-tls-trust-anchor-ids-08`,
 //!   `draft-ietf-plants-merkle-tree-certs-09` §8), off by default.
+//! - [`ktls`]: export of an established connection to Linux kernel TLS
+//!   (decisions.md §1.38).
 //! - [`kx`]: key exchange groups, classical and hybrid.
 //! - [`key_schedule`], [`transcript`]: TLS 1.3 key schedule and
 //!   transcript digest.
@@ -84,6 +86,9 @@ pub mod handshake;
 pub mod hooks;
 pub mod key_schedule;
 pub mod keylog;
+pub mod ktls;
+#[cfg(test)]
+mod ktls_tests;
 pub mod kx;
 pub mod psk;
 pub mod quic;

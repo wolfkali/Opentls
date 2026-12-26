@@ -25,7 +25,9 @@
 //! asynchronous with a minimal executor); `tests/openssl_interop.rs`.
 
 use crate::Error;
-use crate::record::{HEADER_LEN, MAX_CIPHERTEXT_LEN_TLS13};
+use crate::alert::AlertDescription;
+use crate::ktls::{KtlsDirection, KtlsKeys, KtlsStatus, KtlsTx};
+use crate::record::{HEADER_LEN, MAX_CIPHERTEXT_LEN_TLS13, MAX_PLAINTEXT_LEN};
 use crate::step::{Completion, PendingOperation};
 use core::task::{Context, Poll, ready};
 use std::io::{self, BufRead, Read, Write};
@@ -101,6 +103,65 @@ pub trait Connection {
     ///
     /// Unexpected operation or fatal error.
     fn complete_operation(&mut self, completion: Completion) -> Result<(), Error>;
+    /// See `ClientConnection::ktls_export` (default: kernel TLS not
+    /// supported).
+    ///
+    /// # Errors
+    ///
+    /// Direction that cannot be handed over.
+    fn ktls_export(&self, dir: KtlsDirection) -> Result<KtlsKeys, Error> {
+        let _ = dir;
+        Err(Error::InvalidConfig(
+            "kernel TLS not supported by this connection",
+        ))
+    }
+    /// See `ClientConnection::ktls_commit`.
+    ///
+    /// # Errors
+    ///
+    /// Direction that cannot be handed over.
+    fn ktls_commit(&mut self, dir: KtlsDirection) -> Result<(), Error> {
+        let _ = dir;
+        Err(Error::InvalidConfig(
+            "kernel TLS not supported by this connection",
+        ))
+    }
+    /// See `ClientConnection::ktls_next_tx`.
+    fn ktls_next_tx(&mut self) -> Option<KtlsTx> {
+        None
+    }
+    /// See `ClientConnection::take_ktls_rx_rekey`.
+    fn take_ktls_rx_rekey(&mut self) -> Option<KtlsKeys> {
+        None
+    }
+    /// See `ClientConnection::ktls_receive_record`.
+    ///
+    /// # Errors
+    ///
+    /// Fatal error.
+    fn ktls_receive_record(&mut self, content_type: u8, data: &[u8]) -> Result<(), Error> {
+        let _ = (content_type, data);
+        Err(Error::InvalidConfig(
+            "kernel TLS not supported by this connection",
+        ))
+    }
+    /// See `ClientConnection::ktls_receive_failed`.
+    fn ktls_receive_failed(&mut self, alert: AlertDescription) -> Error {
+        Error::protocol(alert, "record refused by kernel TLS")
+    }
+    /// See `ClientConnection::ktls_record_boundary_gap`.
+    fn ktls_record_boundary_gap(&self) -> usize {
+        0
+    }
+    /// See `ClientConnection::ktls_sent`.
+    ///
+    /// # Errors
+    ///
+    /// Exhausted key.
+    fn ktls_sent(&mut self, bytes: usize) -> Result<(), Error> {
+        let _ = bytes;
+        Ok(())
+    }
 }
 
 /// TLS error seen as an I/O error.
@@ -139,7 +200,31 @@ pub struct Stream<C, T> {
     tx: Vec<u8>,
     /// Driver for deferred operations.
     driver: Option<SyncDriver>,
+    /// Kernel TLS ([`Stream::enable_ktls`]).
+    #[cfg(unix)]
+    ktls: Option<Box<KtlsIo>>,
 }
+
+/// Kernel TLS state of a blocking stream.
+#[cfg(unix)]
+struct KtlsIo {
+    /// Duplicate of the socket's descriptor (same socket).
+    fd: std::os::fd::OwnedFd,
+    /// Directions in the kernel.
+    status: KtlsStatus,
+    /// Application data received into the stream's buffer (when the
+    /// caller's was smaller than a record), not read yet: `rbuf[rpos..]`.
+    rbuf: Vec<u8>,
+    /// Read position in `rbuf`.
+    rpos: usize,
+}
+
+/// `EBADMSG` (Linux): record not authenticated by the kernel.
+#[cfg(unix)]
+const EBADMSG: i32 = 74;
+/// `EMSGSIZE` (Linux): record too long for the kernel.
+#[cfg(unix)]
+const EMSGSIZE: i32 = 90;
 
 impl<C, T> core::fmt::Debug for Stream<C, T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -156,6 +241,8 @@ impl<C: Connection, T: Read + Write> Stream<C, T> {
             rx: Vec::new(),
             tx: Vec::new(),
             driver: None,
+            #[cfg(unix)]
+            ktls: None,
         }
     }
 
@@ -181,9 +268,278 @@ impl<C: Connection, T: Read + Write> Stream<C, T> {
         &mut self.io
     }
 
-    /// Separates connection and transport.
+    /// Separates connection and transport. After [`Self::enable_ktls`], the
+    /// directions handed to the kernel stay there: the connection no longer
+    /// has their keys.
     pub fn into_parts(self) -> (C, T) {
         (self.conn, self.io)
+    }
+
+    /// Directions handed to the kernel by `Self::enable_ktls`.
+    #[must_use]
+    pub fn ktls_status(&self) -> KtlsStatus {
+        #[cfg(unix)]
+        if let Some(k) = &self.ktls {
+            return k.status;
+        }
+        KtlsStatus::default()
+    }
+
+    /// Receiving direction in the kernel?
+    #[cfg(unix)]
+    fn ktls_rx(&self) -> bool {
+        self.ktls_status().rx
+    }
+
+    /// Hands the record protection of the established connection to Linux
+    /// kernel TLS (decisions.md §1.38) on `fd`, the descriptor of the
+    /// transport's TCP socket: completes the handshake, finishes reading a
+    /// partial record, attaches the `tls` layer and offloads each direction
+    /// the kernel accepts (AES-128/256-GCM, ChaCha20-Poly1305, TLS 1.3 and
+    /// 1.2). Returns the directions offloaded; nothing offloaded (no `tls`
+    /// module, unsupported system…) leaves the stream working in user space,
+    /// unchanged. Afterwards reads and writes of the offloaded directions go
+    /// to the socket through a duplicate of `fd` (the transport `T` is no
+    /// longer used for them); `NewSessionTicket`, `KeyUpdate` (both
+    /// directions, the kernel is rekeyed), post-handshake authentication and
+    /// alerts keep working. Blocking sockets only.
+    ///
+    /// # Errors
+    ///
+    /// Handshake or transport error; a failure after the kernel took a key
+    /// (the connection is then unusable).
+    #[cfg(unix)]
+    pub fn enable_ktls(&mut self, fd: std::os::fd::BorrowedFd<'_>) -> io::Result<KtlsStatus> {
+        use std::os::fd::AsFd;
+        self.handshake()?;
+        if let Some(k) = &self.ktls {
+            return Ok(k.status);
+        }
+        let rx_possible = self.rx.is_empty() && self.complete_record()?;
+        let fd = fd.try_clone_to_owned()?;
+        if crypto_core::ktls::enable_ulp(fd.as_fd()).is_err() {
+            return Ok(KtlsStatus::default());
+        }
+        let tx = self.offload(fd.as_fd(), KtlsDirection::Tx)?;
+        let rx = rx_possible && self.offload(fd.as_fd(), KtlsDirection::Rx)?;
+        let status = KtlsStatus { tx, rx };
+        if tx || rx {
+            self.ktls = Some(Box::new(KtlsIo {
+                fd,
+                status,
+                rbuf: Vec::new(),
+                rpos: 0,
+            }));
+        }
+        Ok(status)
+    }
+
+    /// Reads exactly what completes the partial record held by the
+    /// connection (the kernel must start at a record boundary); `false` if
+    /// that is not possible (the receiving direction then stays in user
+    /// space).
+    #[cfg(unix)]
+    fn complete_record(&mut self) -> io::Result<bool> {
+        loop {
+            let gap = self.conn.ktls_record_boundary_gap();
+            if gap == 0 {
+                return Ok(true);
+            }
+            let Some(space) = self.conn.tls_read_buffer().and_then(|b| b.get_mut(..gap)) else {
+                return Ok(false);
+            };
+            let n = loop {
+                match self.io.read(space) {
+                    Ok(n) => break n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            };
+            if n == 0 {
+                return Err(truncated());
+            }
+            self.conn.commit_tls_read(n);
+            let r = self.conn.process();
+            self.flush_tls()?;
+            r.map_err(tls_error)?;
+        }
+    }
+
+    /// Hands `dir` to the kernel; `false` if the connection or the kernel
+    /// refuses (nothing changed).
+    #[cfg(unix)]
+    fn offload(&mut self, fd: std::os::fd::BorrowedFd<'_>, dir: KtlsDirection) -> io::Result<bool> {
+        use crypto_core::ktls::Direction;
+        let Ok(keys) = self.conn.ktls_export(dir) else {
+            return Ok(false);
+        };
+        let info = keys.crypto_info().map_err(tls_error)?;
+        drop(keys);
+        let d = match dir {
+            KtlsDirection::Tx => Direction::Tx,
+            KtlsDirection::Rx => Direction::Rx,
+        };
+        if crypto_core::ktls::set_crypto(fd, d, &info).is_err() {
+            return Ok(false);
+        }
+        drop(info);
+        // Nothing happened in between: the commit cannot fail; if it did, the
+        // kernel would hold a key the connection no longer matches.
+        self.conn.ktls_commit(dir).map_err(tls_error)?;
+        Ok(true)
+    }
+
+    /// Kernel TLS: sends the queued handshake records and alerts, installs
+    /// the queued sending keys, in order.
+    #[cfg(unix)]
+    fn flush_ktls(&mut self) -> io::Result<()> {
+        use std::os::fd::AsFd;
+        let Some(k) = self.ktls.as_ref().filter(|k| k.status.tx) else {
+            return Ok(());
+        };
+        while let Some(ev) = self.conn.ktls_next_tx() {
+            match ev {
+                KtlsTx::Record { content_type, data } => {
+                    let mut rest = data.as_slice();
+                    while !rest.is_empty() {
+                        let n = crypto_core::ktls::send_record(
+                            k.fd.as_fd(),
+                            content_type.to_u8(),
+                            rest,
+                        )?;
+                        if n == 0 {
+                            return Err(io::ErrorKind::WriteZero.into());
+                        }
+                        rest = rest.get(n..).unwrap_or_default();
+                    }
+                }
+                KtlsTx::Rekey(keys) => {
+                    let info = keys.crypto_info().map_err(tls_error)?;
+                    drop(keys);
+                    crypto_core::ktls::set_crypto(
+                        k.fd.as_fd(),
+                        crypto_core::ktls::Direction::Tx,
+                        &info,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Kernel TLS: application data straight to the socket.
+    #[cfg(unix)]
+    fn write_ktls(&mut self, buf: &[u8]) -> io::Result<usize> {
+        use std::os::fd::AsFd;
+        self.flush_ktls()?;
+        let n = match self.ktls.as_ref() {
+            Some(k) => crypto_core::ktls::send_record(
+                k.fd.as_fd(),
+                crypto_core::ktls::RECORD_APPLICATION_DATA,
+                buf,
+            )?,
+            None => return Err(io::Error::other("kernel TLS not enabled")),
+        };
+        self.conn.ktls_sent(n).map_err(tls_error)?;
+        self.flush_ktls()?;
+        Ok(n)
+    }
+
+    /// Kernel TLS: application data already received into the stream's
+    /// buffer.
+    #[cfg(unix)]
+    fn ktls_buffered(&self) -> &[u8] {
+        self.ktls
+            .as_ref()
+            .and_then(|k| k.rbuf.get(k.rpos..))
+            .unwrap_or_default()
+    }
+
+    /// Kernel TLS: receives one read from the socket, into `direct` when it
+    /// can hold a whole record, otherwise into the stream's buffer. Returns
+    /// the application data bytes written to `direct`; `None` when the read
+    /// went to the stream's buffer or carried another record (handed to the
+    /// connection; key installed after a `KeyUpdate`).
+    #[cfg(unix)]
+    fn read_ktls(&mut self, direct: Option<&mut [u8]>) -> io::Result<Option<usize>> {
+        use std::os::fd::AsFd;
+        let Some(mut k) = self.ktls.take() else {
+            return Err(io::Error::other("kernel TLS not enabled"));
+        };
+        let r = self.read_ktls_with(&mut k, direct);
+        self.ktls = Some(k);
+        let r = r?;
+        // Answers (`KeyUpdate`, post-handshake authentication, alerts), then
+        // the next receive key after a `KeyUpdate` received.
+        self.flush_tls()?;
+        if let Some(keys) = self.conn.take_ktls_rx_rekey()
+            && let Some(k) = &self.ktls
+        {
+            let info = keys.crypto_info().map_err(tls_error)?;
+            drop(keys);
+            crypto_core::ktls::set_crypto(k.fd.as_fd(), crypto_core::ktls::Direction::Rx, &info)?;
+        }
+        r.map_or(Ok(None), |r| r.map(Some))
+    }
+
+    /// See [`Self::read_ktls`] (`k` taken out of the stream); the inner
+    /// result is the data read, or the connection's verdict on a record the
+    /// kernel refused or delivered.
+    #[cfg(unix)]
+    fn read_ktls_with(
+        &mut self,
+        k: &mut KtlsIo,
+        direct: Option<&mut [u8]>,
+    ) -> io::Result<Option<io::Result<usize>>> {
+        use std::os::fd::AsFd;
+        let (target, is_direct) = match direct.filter(|b| b.len() >= MAX_PLAINTEXT_LEN) {
+            Some(b) => (b, true),
+            None => {
+                k.rbuf.clear();
+                k.rbuf.resize(MAX_PLAINTEXT_LEN, 0);
+                k.rpos = 0;
+                (k.rbuf.as_mut_slice(), false)
+            }
+        };
+        let got = crypto_core::ktls::recv_record(k.fd.as_fd(), target);
+        let (typ, n) = match got {
+            Ok(v) => v,
+            Err(e) => {
+                if !is_direct {
+                    k.rbuf.clear();
+                }
+                let alert = match e.raw_os_error() {
+                    Some(EBADMSG) => AlertDescription::BadRecordMac,
+                    Some(EMSGSIZE) => AlertDescription::RecordOverflow,
+                    _ => return Err(e),
+                };
+                let err = self.conn.ktls_receive_failed(alert);
+                return Ok(Some(Err(tls_error(err))));
+            }
+        };
+        if n == 0 {
+            if !is_direct {
+                k.rbuf.clear();
+            }
+            return Err(truncated());
+        }
+        if typ == crypto_core::ktls::RECORD_APPLICATION_DATA {
+            if is_direct {
+                return Ok(Some(Ok(n)));
+            }
+            k.rbuf.truncate(n);
+            return Ok(None);
+        }
+        let verdict = self
+            .conn
+            .ktls_receive_record(typ, target.get(..n).unwrap_or_default());
+        if !is_direct {
+            k.rbuf.clear();
+        }
+        match verdict {
+            Ok(()) => Ok(None),
+            Err(e) => Ok(Some(Err(tls_error(e)))),
+        }
     }
 
     /// Drives the handshake to completion.
@@ -223,6 +579,8 @@ impl<C: Connection, T: Read + Write> Stream<C, T> {
             self.tx.clear();
             r?;
         }
+        #[cfg(unix)]
+        self.flush_ktls()?;
         self.io.flush()
     }
 
@@ -298,6 +656,27 @@ impl<C: Connection, T: Read + Write> Read for Stream<C, T> {
             if n > 0 {
                 return Ok(n);
             }
+            #[cfg(unix)]
+            if self.ktls_rx() {
+                let held = self.ktls_buffered();
+                if !held.is_empty() {
+                    let n = held.len().min(buf.len());
+                    if let (Some(d), Some(s)) = (buf.get_mut(..n), held.get(..n)) {
+                        d.copy_from_slice(s);
+                    }
+                    if let Some(k) = self.ktls.as_mut() {
+                        k.rpos += n;
+                    }
+                    return Ok(n);
+                }
+                if self.conn.peer_has_closed() {
+                    return Ok(0);
+                }
+                if let Some(n) = self.read_ktls(Some(&mut *buf))? {
+                    return Ok(n);
+                }
+                continue;
+            }
             if self.conn.peer_has_closed() {
                 return Ok(0);
             }
@@ -313,6 +692,21 @@ impl<C: Connection, T: Read + Write> Read for Stream<C, T> {
 impl<C: Connection, T: Read + Write> BufRead for Stream<C, T> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         self.handshake()?;
+        #[cfg(unix)]
+        if self.ktls_rx() {
+            loop {
+                if !self.conn.peek_plaintext().is_empty() {
+                    return Ok(self.conn.peek_plaintext());
+                }
+                if !self.ktls_buffered().is_empty() {
+                    return Ok(self.ktls_buffered());
+                }
+                if self.conn.peer_has_closed() {
+                    return Ok(&[]);
+                }
+                self.read_ktls(None)?;
+            }
+        }
         while self.conn.peek_plaintext().is_empty() {
             if self.conn.peer_has_closed() {
                 return Ok(&[]);
@@ -325,6 +719,13 @@ impl<C: Connection, T: Read + Write> BufRead for Stream<C, T> {
     }
 
     fn consume(&mut self, amt: usize) {
+        #[cfg(unix)]
+        if self.conn.peek_plaintext().is_empty()
+            && let Some(k) = self.ktls.as_mut()
+        {
+            k.rpos = k.rpos.saturating_add(amt).min(k.rbuf.len());
+            return;
+        }
         self.conn.consume_plaintext(amt);
     }
 }
@@ -332,6 +733,10 @@ impl<C: Connection, T: Read + Write> BufRead for Stream<C, T> {
 impl<C: Connection, T: Read + Write> Write for Stream<C, T> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.handshake()?;
+        #[cfg(unix)]
+        if self.ktls_status().tx {
+            return self.write_ktls(buf);
+        }
         self.conn.send(buf).map_err(tls_error)?;
         self.flush_tls()?;
         Ok(buf.len())

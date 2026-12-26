@@ -1,12 +1,18 @@
 //! Low-level interactions. With `arch`, the only module where `unsafe` is allowed
 //! (decisions.md §1.4); every block is justified by a `SAFETY` comment.
 //!
-//! Validation: test `zeroize_clears_all_words`; see also `entropy` and
-//! `locked`.
+//! Validation: test `zeroize_clears_all_words`; see also `entropy`,
+//! `ktls` and `locked`.
 
 #![allow(unsafe_code)]
 
 pub(crate) mod entropy;
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
+pub(crate) mod ktls;
 pub(crate) mod locked;
 
 use core::sync::atomic::{Ordering, compiler_fence};

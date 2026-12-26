@@ -9,7 +9,6 @@
 //! - compression (`SSL_get_current_compression`,
 //!   `SSL_COMP_get_compression_methods`, `SSL_CTX_compress_certs`): none;
 //! - finite-field DH (`SSL_CTX_set0_tmp_dh_pkey`): removed (§1.12);
-//! - kernel TLS (`SSL_sendfile`): not provided.
 //!
 //! Validation: `tests/diff/policy_libssl_v1w1_refused.c`.
 
@@ -155,25 +154,5 @@ pub extern "C" fn SSL_CTX_set0_tmp_dh_pkey(_c: *mut SslCtx, _dh: *mut EvpPkey) -
              (X25519, P-256, hybrids) are used",
         );
         0
-    })
-}
-
-/// `SSL_sendfile`: refused (-1, kernel TLS not provided); the caller falls
-/// back to `SSL_write`.
-#[unsafe(export_name = "opentls_libssl_SSL_sendfile")]
-pub extern "C" fn SSL_sendfile(
-    _s: *mut Ssl,
-    _fd: c_int,
-    _offset: i64,
-    _size: usize,
-    _flags: c_int,
-) -> isize {
-    ffi::guard(-1, || {
-        refuse(
-            reason::UNSUPPORTED_PROTOCOL,
-            c"SSL_sendfile",
-            "SSL_sendfile is not provided by OpenTLS (no kernel TLS): use SSL_write",
-        );
-        -1
     })
 }

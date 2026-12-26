@@ -857,4 +857,44 @@ impl tls_proto::stream::Connection for Driver {
             c.after(r)
         })
     }
+    fn ktls_export(
+        &self,
+        dir: tls_proto::ktls::KtlsDirection,
+    ) -> core::result::Result<tls_proto::ktls::KtlsKeys, tls_proto::Error> {
+        either!(&self.0, c => c.inner.ktls_export(dir))
+    }
+    fn ktls_commit(
+        &mut self,
+        dir: tls_proto::ktls::KtlsDirection,
+    ) -> core::result::Result<(), tls_proto::Error> {
+        either!(&mut self.0, c => c.inner.ktls_commit(dir))
+    }
+    fn ktls_next_tx(&mut self) -> Option<tls_proto::ktls::KtlsTx> {
+        either!(&mut self.0, c => c.inner.ktls_next_tx())
+    }
+    fn take_ktls_rx_rekey(&mut self) -> Option<tls_proto::ktls::KtlsKeys> {
+        either!(&mut self.0, c => c.inner.take_ktls_rx_rekey())
+    }
+    fn ktls_receive_record(
+        &mut self,
+        content_type: u8,
+        data: &[u8],
+    ) -> core::result::Result<(), tls_proto::Error> {
+        either!(&mut self.0, c => {
+            let r = c.inner.ktls_receive_record(content_type, data);
+            c.after(r)
+        })
+    }
+    fn ktls_receive_failed(
+        &mut self,
+        alert: tls_proto::alert::AlertDescription,
+    ) -> tls_proto::Error {
+        either!(&mut self.0, c => c.inner.ktls_receive_failed(alert))
+    }
+    fn ktls_record_boundary_gap(&self) -> usize {
+        either!(&self.0, c => c.inner.ktls_record_boundary_gap())
+    }
+    fn ktls_sent(&mut self, bytes: usize) -> core::result::Result<(), tls_proto::Error> {
+        either!(&mut self.0, c => c.inner.ktls_sent(bytes))
+    }
 }

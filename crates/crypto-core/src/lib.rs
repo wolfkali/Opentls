@@ -24,6 +24,7 @@
 //! - [`hpke`]: HPKE (RFC 9180), `base` mode, reserved for ECH (§1.20).
 //! - [`rand`]: kernel entropy and SP 800-90A DRBG (`RAND_bytes`).
 //! - [`secret`]: secret containers wiped on free.
+//! - `ktls`: Linux kernel TLS offload (system calls in `sys`, §1.38).
 //! - [`ct`]: constant-time tools.
 //! - `arch`: picks (once) the fastest implementation for the current CPU;
 //!   the only place, with `sys`, where `unsafe` is allowed.
@@ -64,6 +65,8 @@ pub mod ec;
 mod error;
 pub mod hpke;
 pub mod kdf;
+#[cfg(unix)]
+pub mod ktls;
 pub mod mac;
 #[cfg(test)]
 mod mathref_dump;
