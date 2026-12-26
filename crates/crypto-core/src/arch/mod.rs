@@ -185,6 +185,41 @@ pub(crate) fn sha256_x16_blocks(
     crate::sys::zeroize(st.as_flattened_mut());
 }
 
+/// Is the 8-lane SHA-512 kernel ([`sha512_x8_blocks`]) available (AVX-512F
+/// and AVX-512BW)?
+pub(crate) fn sha512_mb_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            x86_64::has_avx512bw()
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    })
+}
+
+/// One SHA-512 block for each of 8 independent messages, all starting from
+/// the state `init`, blocks given as bytes; `out[l]` = new state of lane `l`.
+/// AVX-512F/BW kernel if [`sha512_mb_available`], else eight calls of the
+/// selected compression (same result).
+#[allow(unsafe_code)]
+pub(crate) fn sha512_x8_blocks(init: &[u64; 8], blocks: &[[u8; 128]; 8], out: &mut [[u64; 8]; 8]) {
+    #[cfg(target_arch = "x86_64")]
+    if sha512_mb_available() {
+        // SAFETY: AVX-512F and AVX-512BW detected (`sha512_mb_available`).
+        unsafe { x86_64::sha512_mb::compress_x8_blocks(init, blocks, out) };
+        return;
+    }
+    let c = sha512_compress();
+    for (o, b) in out.iter_mut().zip(blocks) {
+        *o = *init;
+        c(o, core::slice::from_ref(b));
+    }
+}
+
 /// Portable twin of [`sha256_x16`]: sixteen calls of the portable
 /// compression.
 pub(crate) fn sha256_x16_portable(state: &mut [[u32; 16]; 8], w: &[[u32; 16]; 16]) {
@@ -1373,6 +1408,29 @@ mod tests {
                 super::sha256_x16_blocks(imp, &init, &blocks, &mut out);
                 assert_eq!(out, expect, "blocks {imp:?}");
             }
+        }
+    }
+
+    /// Multi-buffer SHA-512 ≡ eight portable compressions.
+    #[test]
+    fn sha512_multibuffer_matches_portable() {
+        for seed in 1..20u64 {
+            let bytes = test_blocks(17, seed);
+            let flat: Vec<u8> = bytes.iter().flatten().copied().collect();
+            let init: [u64; 8] = core::array::from_fn(|i| {
+                u64::from_be_bytes(flat[8 * i..8 * i + 8].try_into().unwrap())
+            });
+            let blocks: [[u8; 128]; 8] = core::array::from_fn(|l| {
+                flat[64 + 128 * l..64 + 128 * (l + 1)].try_into().unwrap()
+            });
+            let expect: [[u64; 8]; 8] = core::array::from_fn(|l| {
+                let mut st = init;
+                sha512::compress(&mut st, &[blocks[l]]);
+                st
+            });
+            let mut out = [[0u64; 8]; 8];
+            super::sha512_x8_blocks(&init, &blocks, &mut out);
+            assert_eq!(out, expect);
         }
     }
 

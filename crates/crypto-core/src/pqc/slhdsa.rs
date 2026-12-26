@@ -364,6 +364,10 @@ struct Lanes {
     blocks: [[u8; 64]; MAXL],
     /// SHA-256 state of each lane after its block.
     res: [[u32; 8]; MAXL],
+    /// SHA-512 blocks of eight lanes.
+    blocks512: [[u8; 128]; 8],
+    /// SHA-512 states of eight lanes after their block.
+    res512: [[u64; 8]; 8],
     /// Keccak states (`ks[j][l]`).
     ks: [[u64; 8]; 25],
     /// SHAKE block being built.
@@ -380,6 +384,8 @@ impl Lanes {
             out: [[0; 32]; MAXL],
             blocks: [[0; 64]; MAXL],
             res: [[0; 8]; MAXL],
+            blocks512: [[0; 128]; 8],
+            res512: [[0; 8]; 8],
             ks: [[0; 8]; 25],
             kblk: [0; 136],
         }
@@ -393,6 +399,8 @@ impl Drop for Lanes {
             crate::sys::zeroize(self.out.as_flattened_mut());
             crate::sys::zeroize(self.blocks.as_flattened_mut());
             crate::sys::zeroize(self.res.as_flattened_mut());
+            crate::sys::zeroize(self.blocks512.as_flattened_mut());
+            crate::sys::zeroize(self.res512.as_flattened_mut());
             crate::sys::zeroize(self.ks.as_flattened_mut());
             crate::sys::zeroize(&mut self.kblk);
         }
@@ -586,6 +594,11 @@ impl Ctx<'_> {
             Mb::Sha256(imp) if !(big && n > 16) && useful >= arch::sha256_mb_breakeven() => {
                 self.run_sha256(imp, lz, ilen);
             }
+            // H with SHA-512 (`n > 16`): eight lanes per call, which costs
+            // about as much as one or two single compressions.
+            Mb::Sha256(_) if big && n > 16 && useful >= 2 && arch::sha512_mb_available() => {
+                self.run_sha512(lz, act);
+            }
             // Eight permutations cost about two single ones.
             Mb::Keccak if useful >= 2 => self.run_keccak(lz, ilen),
             _ => {
@@ -654,6 +667,62 @@ impl Ctx<'_> {
         for (o, r) in out.iter_mut().zip(res.iter()) {
             for (ob, x) in o.as_chunks_mut::<4>().0.iter_mut().zip(r).take(N / 4) {
                 *ob = x.to_be_bytes();
+            }
+        }
+    }
+
+    /// [`Ctx::run`] for H with SHA-512 (`n > 16`, input `2n`): one block
+    /// per lane (`22 + 2n ≤ 86` bytes) from the precomputed state, eight
+    /// lanes per call (calls whose eight lanes are all idle are skipped).
+    fn run_sha512(&self, lz: &mut Lanes, act: u32) {
+        match self.p.n {
+            24 => self.run_sha512_n::<24>(lz, act),
+            _ => self.run_sha512_n::<32>(lz, act),
+        }
+    }
+
+    /// [`Ctx::run_sha512`] for `n = N` (fixed-size copies).
+    fn run_sha512_n<const N: usize>(&self, lz: &mut Lanes, act: u32) {
+        let len_bits = (((128 + 22 + 2 * N) as u128) * 8).to_be_bytes();
+        let Lanes {
+            adrs,
+            inp,
+            out,
+            blocks512,
+            res512,
+            ..
+        } = lz;
+        for (g, ((ad, ip), op)) in adrs
+            .chunks(8)
+            .zip(inp.chunks(8))
+            .zip(out.chunks_mut(8))
+            .enumerate()
+        {
+            if (act >> (8 * g)) & 0xff == 0 {
+                continue;
+            }
+            for ((a, i), b) in ad.iter().zip(ip).zip(blocks512.iter_mut()) {
+                let a = &a.0;
+                b[0] = a[3];
+                b[1..9].copy_from_slice(&a[8..16]);
+                b[9] = a[19];
+                b[10..22].copy_from_slice(&a[20..32]);
+                if let (Some(d), Some(x)) = (b.get_mut(22..22 + 2 * N), i.get(..2 * N)) {
+                    d.copy_from_slice(x);
+                }
+                if let Some(t) = b.get_mut(22 + 2 * N..112) {
+                    t.fill(0);
+                }
+                if let Some(x) = b.get_mut(22 + 2 * N) {
+                    *x = 0x80;
+                }
+                b[112..].copy_from_slice(&len_bits);
+            }
+            arch::sha512_x8_blocks(&self.st512, blocks512, res512);
+            for (o, r) in op.iter_mut().zip(res512.iter()) {
+                for (ob, x) in o.as_chunks_mut::<8>().0.iter_mut().zip(r).take(N / 8) {
+                    *ob = x.to_be_bytes();
+                }
             }
         }
     }

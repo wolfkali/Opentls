@@ -51,6 +51,9 @@ pub(crate) mod sha256_shani;
 pub(crate) mod sha512_avx2;
 #[allow(unsafe_code)]
 pub(crate) mod sha512_avx512;
+/// Multi-buffer SHA-512 (8 lanes AVX-512F/BW).
+#[allow(unsafe_code)]
+pub(crate) mod sha512_mb;
 #[allow(unsafe_code)]
 pub(crate) mod x25519_ifma;
 
