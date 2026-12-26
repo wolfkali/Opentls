@@ -32,7 +32,7 @@ Legend: ✅ done · 🟡 partial · ❌ not done · ⛔ refused by design
 | Hot / cold split of connection state (SoA) | ❌ | |
 | Multi-buffer SIMD (8 – 16 sessions per register) | ❌ | needs a batch API (§1.31) |
 | Batch signature verification (Ed25519 / ML-DSA) | ❌ | needs a batch API (§1.31) |
-| Parallelism inside one handshake (X.509 chain, X25519 ∥ ML-KEM) | ❌ | only SLH-DSA is multi-threaded |
+| Parallelism inside one handshake (X.509 chain, X25519 ∥ ML-KEM) | ✅ | §1.37: scoped threads, `Auto` by default (cost estimate ≥ 150 µs saved), `Sequential` / `Parallel` settings in `tls-proto`, `pki-x509` and `opentls`; chain signatures: P-384 -40 %, SLH-DSA -42 to -45 %, P-256 -21 % (two links); hybrid halves: no gain possible on the ML-KEM hybrids (ML-KEM half < thread cost, kept sequential), split only for HQC + X448 (gain within noise); `compat-openssl` stays sequential |
 | Linux kTLS | ❌ | `SSL_OP_ENABLE_KTLS` accepted with no effect |
 | aarch64 (NEON / SVE2 / Crypto Extensions) | ❌ | deferred to v2 / v3 (§1.27) |
 | PGO / BOLT | ❌ | |
