@@ -71,6 +71,36 @@ impl<'a> Certificate12<'a> {
     }
 }
 
+/// TLS 1.2 `Certificate` carrying a raw public key (RFC 7250 §3): the body
+/// is `opaque ASN.1_subjectPublicKeyInfo<1..2^24-1>`, without the outer
+/// list of the X.509 form; `None` writes a zero length (a client without a
+/// key, as OpenSSL's `tls_output_rpk` does).
+///
+/// # Errors
+///
+/// `internal_error` for a key too long.
+pub fn encode_raw_public_key_certificate(
+    spki: Option<&[u8]>,
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
+    encode_message(HandshakeType::Certificate, out, |w| {
+        w.vec(LenPrefix::U24, spki.unwrap_or_default())
+    })
+}
+
+/// Decodes a TLS 1.2 raw public key `Certificate` (RFC 7250 §3): the DER
+/// `SubjectPublicKeyInfo`, `None` for a zero length (no key).
+///
+/// # Errors
+///
+/// `decode_error` for a malformed message.
+pub fn decode_raw_public_key_certificate(body: &[u8]) -> Result<Option<&[u8]>, Error> {
+    let mut r = Reader::new(body);
+    let spki = r.bytes(LenPrefix::U24, 0, 0xff_ffff)?;
+    r.finish()?;
+    Ok((!spki.is_empty()).then_some(spki))
+}
+
 /// `CertificateStatus` (OCSP): the DER response.
 ///
 /// # Errors
@@ -324,6 +354,24 @@ mod tests {
             Certificate12::decode(b).unwrap().certs,
             [&[1u8, 2][..], &[3]]
         );
+
+        // RFC 7250 §3, TLS 1.2: the SPKI alone, without the outer list.
+        let mut out = Vec::new();
+        encode_raw_public_key_certificate(Some(&[0x30, 1, 2]), &mut out).unwrap();
+        let (t, b) = split_message(&out).unwrap();
+        assert_eq!(t, HandshakeType::Certificate);
+        assert_eq!(b, [0, 0, 3, 0x30, 1, 2]);
+        assert_eq!(
+            decode_raw_public_key_certificate(b).unwrap(),
+            Some(&[0x30u8, 1, 2][..])
+        );
+        let mut out = Vec::new();
+        encode_raw_public_key_certificate(None, &mut out).unwrap();
+        let (_, b) = split_message(&out).unwrap();
+        assert_eq!(b, [0, 0, 0]);
+        assert_eq!(decode_raw_public_key_certificate(b).unwrap(), None);
+        assert!(decode_raw_public_key_certificate(&[0, 0, 3, 0x30]).is_err());
+        assert!(decode_raw_public_key_certificate(&[0, 0, 1, 0x30, 0]).is_err());
 
         let params = encode_ecdh_params(0x1d, &[9; 32]).unwrap();
         let mut out = Vec::new();

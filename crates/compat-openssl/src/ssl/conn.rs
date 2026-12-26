@@ -1392,11 +1392,13 @@ impl Inner {
         Ok(cfg)
     }
 
-    /// `max_fragment_length` negotiated by the connection.
-    fn negotiated_mfl(&self) -> Option<tls_proto::config::MaxFragmentLength> {
-        self.conn
-            .as_ref()
-            .and_then(|c| on_conn!(c, |x| x.max_fragment_length()))
+    /// `max_fragment_length` negotiated by the connection (TLS or DTLS).
+    pub(super) fn negotiated_mfl(&self) -> Option<tls_proto::config::MaxFragmentLength> {
+        match (&self.conn, self.dtls_conn()) {
+            (Some(c), _) => on_conn!(c, |x| x.max_fragment_length()),
+            (None, Some(d)) => d.max_fragment_length(),
+            (None, None) => None,
+        }
     }
 
     /// Server connection.

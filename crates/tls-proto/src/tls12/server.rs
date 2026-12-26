@@ -17,6 +17,11 @@
 //! enabled (RFC 8446 §4.1.3). Renegotiation refused: a `ClientHello`
 //! after the handshake receives the `no_renegotiation` warning.
 //!
+//! Raw public keys (RFC 7250, module [`crate::rpk`]): certificate types
+//! answered in the `ServerHello` (full handshakes), `Certificate` carrying
+//! the `SubjectPublicKeyInfo` alone, client raw key checked by
+//! `verify_client_raw_public_key` and its `CertificateVerify` with the key.
+//!
 //! Resumption: RFC 5077 ticket encrypted by the configuration's
 //! [`Ticketer`](crate::ticket::Ticketer) (master secret, suite, SNI, client
 //! certificates), accepted only for the same suite, if it has not expired,
@@ -40,6 +45,7 @@ use crate::handshake::msgs12::{
 };
 use crate::kx::{KeyShare, NamedGroup};
 use crate::record::RecordCipher;
+use crate::rpk::CertificateType;
 use crate::server::{ServerConnection, State, no_common};
 use crate::sign::CertifiedKey;
 use crate::sigs::SignatureScheme;
@@ -124,6 +130,7 @@ impl State12 {
     pub(crate) fn pending_op<'a>(
         &'a self,
         peer_certs: &'a [Vec<u8>],
+        peer_rpk: Option<&'a [u8]>,
     ) -> Option<PendingOperation<'a>> {
         match self {
             Self::Signing(h) => {
@@ -133,6 +140,9 @@ impl State12 {
                         scheme: *scheme,
                         message,
                     })
+            }
+            Self::VerifyingClientCert(_) if peer_rpk.is_some() => {
+                Some(PendingOperation::VerifyClientRawPublicKey { spki: peer_rpk? })
             }
             Self::VerifyingClientCert(_) => {
                 let (leaf, rest) = peer_certs.split_first()?;
@@ -256,6 +266,15 @@ impl ServerConnection {
         } else {
             None
         };
+        // Certificate types (RFC 7250 §4.2), full handshake only: answered
+        // in the ServerHello.
+        let request_cert = resumed.is_none() && cfg.client_verifier.is_some();
+        let (server_type, client_type) = if resumed.is_none() {
+            self.certificate_types(e, request_cert)?
+        } else {
+            (None, None)
+        };
+        let rpk = server_type == Some(CertificateType::RawPublicKey);
         let (suite, full) = match &resumed {
             Some(state) => (state.suite, None),
             None => {
@@ -269,8 +288,8 @@ impl ServerConnection {
                 let certified = cfg
                     .resolver
                     .resolve_checked(self.server_name.as_deref(), &usable)?;
-                if !certified.has_certificate() {
-                    // Raw public keys are TLS 1.3 only (module `rpk`).
+                if !rpk && !certified.has_certificate() {
+                    // Raw key alone and X.509 negotiated.
                     return Err(no_common("no certificate for this client"));
                 }
                 let scheme = certified
@@ -303,10 +322,11 @@ impl ServerConnection {
             .map(ext::record_size_limit)
             .transpose()?;
         // max_fragment_length (RFC 6066 §4), unless record_size_limit is
-        // present (RFC 8449 §5); not in DTLS (bounded by the MTU).
-        let mfl = crate::config::requested_max_fragment_length(e)?.filter(|_| !self.core.is_dtls());
+        // present (RFC 8449 §5); TLS and DTLS 1.2 (applied by the DTLS
+        // record layer, `dtls`).
+        let mfl = crate::config::requested_max_fragment_length(e)?;
         let staple = match &full {
-            Some(f) if e.contains(typ::STATUS_REQUEST) => {
+            Some(f) if e.contains(typ::STATUS_REQUEST) && !rpk => {
                 f.certified.staple(cfg.ocsp_responder.as_deref())?
             }
             _ => None,
@@ -342,6 +362,7 @@ impl ServerConnection {
         }
         // SCTs (RFC 6962 §3.3.1): full handshakes only, if requested.
         if let Some(f) = &full
+            && !rpk
             && e.contains(typ::SIGNED_CERTIFICATE_TIMESTAMP)
             && let Some((list, d)) = f.certified.sct_list()
             && d.tls12_server_hello
@@ -363,6 +384,20 @@ impl ServerConnection {
                 w.u8(l.code());
                 Ok(())
             })?;
+        }
+        if let Some(t) = server_type {
+            x.push_with(typ::SERVER_CERTIFICATE_TYPE, |w| {
+                w.u8(t.to_u8());
+                Ok(())
+            })?;
+            self.info.server_cert_type = t;
+        }
+        if let Some(t) = client_type {
+            x.push_with(typ::CLIENT_CERTIFICATE_TYPE, |w| {
+                w.u8(t.to_u8());
+                Ok(())
+            })?;
+            self.info.client_cert_type = t;
         }
         // connection_id (RFC 9146 §3): DTLS 1.2, if accepted.
         if let Some(own) = self.core.answer_client_cid(e.get(typ::CONNECTION_ID))? {
@@ -400,7 +435,6 @@ impl ServerConnection {
         self.info.suite = Some(suite);
         self.info.alpn = alpn;
 
-        let request_cert = full.is_some() && cfg.client_verifier.is_some();
         let mut transcript =
             Transcript12::new(suite.hash(), msg, request_cert, self.core.dtls12_seq())?;
         transcript.add(&sh)?;
@@ -432,12 +466,17 @@ impl ServerConnection {
             return Ok(State12::Finished(h));
         };
 
-        // Certificate, [CertificateStatus], ServerKeyExchange (signed).
+        // Certificate (the chain, or the raw key alone: RFC 7250 §3),
+        // [CertificateStatus], ServerKeyExchange (signed).
         let mut m = Vec::new();
-        Certificate12 {
-            certs: full.certified.chain().iter().map(Vec::as_slice).collect(),
+        if rpk {
+            msgs12::encode_raw_public_key_certificate(Some(full.certified.spki()), &mut m)?;
+        } else {
+            Certificate12 {
+                certs: full.certified.chain().iter().map(Vec::as_slice).collect(),
+            }
+            .encode(&mut m)?;
         }
-        .encode(&mut m)?;
         self.send12(&mut h, &m)?;
         if let Some(resp) = staple.as_deref() {
             let mut m = Vec::new();
@@ -615,20 +654,27 @@ impl ServerConnection {
             .client_verifier
             .clone()
             .ok_or(Error::internal("client verifier absent"))?;
+        if self.info.client_cert_type == CertificateType::RawPublicKey {
+            // RFC 7250 §3: the SubjectPublicKeyInfo alone (zero length: no
+            // key).
+            let spki = msgs12::decode_raw_public_key_certificate(body)?;
+            h.transcript.add(msg)?;
+            let Some(spki) = spki else {
+                return Self::no_client_cert12(h, verifier.mandatory());
+            };
+            crate::rpk::parse_raw_public_key(spki)?;
+            let step = verifier.verify_client_raw_public_key(spki)?;
+            self.info.peer_rpk = Some(spki.to_vec());
+            h.client_cert = true;
+            return Ok(match step {
+                Step::Ready(()) => State12::KeyExchange(h),
+                Step::Deferred => State12::VerifyingClientCert(h),
+            });
+        }
         let cert = Certificate12::decode(body)?;
         h.transcript.add(msg)?;
         let Some((leaf, rest)) = cert.certs.split_first() else {
-            if verifier.mandatory() {
-                // TLS 1.2 has no certificate_required alert.
-                // `handshake_failure` (RFC 5246 §7.4.6), typed reason kept.
-                return Err(Error::certificate(
-                    AlertDescription::HandshakeFailure,
-                    crate::CertificateError::Required,
-                    "client certificate required",
-                ));
-            }
-            h.transcript.raw = None;
-            return Ok(State12::KeyExchange(h));
+            return Self::no_client_cert12(h, verifier.mandatory());
         };
         let step = verifier.verify_client_cert(leaf, rest)?;
         self.info.peer_certs = cert.certs.iter().map(|c| c.to_vec()).collect();
@@ -637,6 +683,21 @@ impl ServerConnection {
             Step::Ready(()) => State12::KeyExchange(h),
             Step::Deferred => State12::VerifyingClientCert(h),
         })
+    }
+
+    /// Empty client `Certificate`: refused if a certificate is mandatory.
+    fn no_client_cert12(mut h: Box<Srv12>, mandatory: bool) -> Result<State12, Error> {
+        if mandatory {
+            // TLS 1.2 has no certificate_required alert.
+            // `handshake_failure` (RFC 5246 §7.4.6), typed reason kept.
+            return Err(Error::certificate(
+                AlertDescription::HandshakeFailure,
+                crate::CertificateError::Required,
+                "client certificate required",
+            ));
+        }
+        h.transcript.raw = None;
+        Ok(State12::KeyExchange(h))
     }
 
     /// `ClientKeyExchange`: master secret (EMS) and keys.
@@ -685,17 +746,21 @@ impl ServerConnection {
         let scheme = SignatureScheme::from_u16(cv.scheme)
             .filter(|s| s.allowed_in_tls12() && self.config.client_schemes.contains(s))
             .ok_or(Error::illegal("signature scheme not offered"))?;
-        let leaf = self
-            .info
-            .peer_certs
-            .first()
-            .ok_or(Error::internal("client certificate absent"))?;
         let raw = h
             .transcript
             .raw
             .take()
             .ok_or(Error::internal("plaintext transcript"))?;
-        verifier.verify_signature_tls12(leaf, scheme, &raw, cv.signature)?;
+        if let Some(spki) = &self.info.peer_rpk {
+            crate::sigs::verify_with_raw_public_key_tls12(spki, scheme, &raw, cv.signature)?;
+        } else {
+            let leaf = self
+                .info
+                .peer_certs
+                .first()
+                .ok_or(Error::internal("client certificate absent"))?;
+            verifier.verify_signature_tls12(leaf, scheme, &raw, cv.signature)?;
+        }
         self.info.peer_signature = Some(scheme);
         h.transcript.add(msg)?;
         Ok(State12::Finished(h))

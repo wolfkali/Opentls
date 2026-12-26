@@ -1,7 +1,8 @@
 //! TLS server fed arbitrary "client" records (ClientHello and extensions,
 //! TLS 1.3 and hardened TLS 1.2, subsequent messages, alerts): no panic.
 //! Configuration with tickets and 0-RTT, external PSK store, ECH key and
-//! OCSP stapling, so that those parsers are reached.
+//! OCSP stapling, and a raw public key configuration, so that those
+//! parsers are reached.
 #![no_main]
 
 #[path = "../../crates/tls-proto/tests/common/mod.rs"]
@@ -18,6 +19,7 @@ use tls_proto::verify::WebPkiVerifier;
 use crypto_core::digest::DigestAlgorithm;
 use tls_proto::ech::EchKey;
 use tls_proto::psk::ExternalPsk;
+use tls_proto::rpk::CertificateType;
 use tls_proto::sign::{CertifiedKey, OcspResponder};
 use tls_proto::ticket::{AeadTicketer, StrikeRegister};
 
@@ -30,8 +32,8 @@ impl OcspResponder for FixedOcsp {
     }
 }
 
-fn configs() -> &'static [Arc<ServerConfig>; 2] {
-    static C: OnceLock<[Arc<ServerConfig>; 2]> = OnceLock::new();
+fn configs() -> &'static [Arc<ServerConfig>; 3] {
+    static C: OnceLock<[Arc<ServerConfig>; 3]> = OnceLock::new();
     C.get_or_init(|| {
         let ca = pki::Ca::new("AC fuzz");
         let cert = ca.certified(pki::Kind::P256, "DNS:serveur.example", "serverAuth");
@@ -53,7 +55,14 @@ fn configs() -> &'static [Arc<ServerConfig>; 2] {
             .clone()
             .with_protocol_versions(&[ProtocolVersion::Tls13, ProtocolVersion::Tls12])
             .unwrap();
-        [Arc::new(base), Arc::new(both)]
+        // Raw public keys both ways (RFC 7250, TLS 1.3 and 1.2).
+        let rpk = both
+            .clone()
+            .with_server_certificate_types(&[CertificateType::RawPublicKey, CertificateType::X509])
+            .unwrap()
+            .with_client_certificate_types(&[CertificateType::RawPublicKey, CertificateType::X509])
+            .unwrap();
+        [Arc::new(base), Arc::new(both), Arc::new(rpk)]
     })
 }
 
@@ -61,7 +70,7 @@ fuzz_target!(|data: &[u8]| {
     let Some((&sel, mut rest)) = data.split_first() else {
         return;
     };
-    let mut s = ServerConnection::new(configs()[usize::from(sel & 1)].clone());
+    let mut s = ServerConnection::new(configs()[usize::from(sel % 3)].clone());
     while !rest.is_empty() {
         let n = s.read_tls(rest);
         if s.process().is_err() || n == 0 {

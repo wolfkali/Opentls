@@ -1,4 +1,4 @@
-//! Raw public keys (RFC 7250) in TLS 1.3.
+//! Raw public keys (RFC 7250) in TLS 1.3 and hardened TLS 1.2.
 //!
 //! The `client_certificate_type` (19) and `server_certificate_type` (20)
 //! extensions negotiate what each side presents in its `Certificate`
@@ -21,14 +21,18 @@
 //!   only when the server sends a `CertificateRequest`; no common type
 //!   then: `unsupported_certificate` (ignored when no certificate is
 //!   requested);
-//! - the answer (one type) travels in `EncryptedExtensions` and must be
-//!   one of those offered (`illegal_parameter` otherwise).
+//! - the answer (one type) travels in `EncryptedExtensions` (TLS 1.3) or
+//!   the `ServerHello` (TLS 1.2, RFC 7250 §4.2) and must be one of those
+//!   offered (`illegal_parameter` otherwise).
 //!
-//! TLS 1.3 only (DTLS 1.3 and the QUIC interface included): hardened TLS 1.2
-//! neither sends nor answers these extensions (a TLS 1.2-only client does
-//! not offer them, a TLS 1.2 server ignores them and uses X.509).
+//! TLS 1.3 (DTLS 1.3 and the QUIC interface included) and hardened TLS 1.2
+//! (DTLS 1.2 included, decisions.md §1.36). In TLS 1.2 the `Certificate`
+//! message is `opaque ASN.1_subjectPublicKeyInfo<1..2^24-1>` alone (RFC
+//! 7250 §3), and the `ServerKeyExchange` and `CertificateVerify` signatures
+//! are checked with the raw key.
 //!
-//! Validation: this module's tests; `tests/raw_public_keys.rs`.
+//! Validation: this module's tests; `tests/raw_public_keys.rs`,
+//! `tests/raw_public_keys_tls12.rs`.
 //!
 //! [`ClientConfig::with_server_certificate_types`]: crate::config::ClientConfig::with_server_certificate_types
 //! [`ServerConfig::with_server_certificate_types`]: crate::config::ServerConfig::with_server_certificate_types

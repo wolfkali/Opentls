@@ -477,6 +477,11 @@ impl Inner {
                                 new_session(Some(offer), self.cipher_suite(), self.verify_result);
                         }
                     }
+                    // Negotiated max_fragment_length (RFC 6066 §4), as in
+                    // TLS.
+                    let mfl = self.negotiated_mfl();
+                    crate::ssl::mfl::stamp(self.session, mfl);
+                    crate::ssl::mfl::stamp(self.sh().v1.session(), mfl);
                     self.resume_offer = None;
                     self.events.push((CB_HANDSHAKE_DONE, 1));
                 }

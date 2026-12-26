@@ -975,6 +975,8 @@ pub fn opentls::DtlsClientConnection::key_exchange_group(&self) -> option::Optio
 pub fn opentls::DtlsClientConnection::key_update(&mut self, request_peer: bool) -> opentls::Result<()>
 pub fn opentls::DtlsClientConnection::last_datagram_is_newest(&self) -> bool
 pub fn opentls::DtlsClientConnection::local_connection_ids(&self) -> vec::Vec<vec::Vec<u8>>
+pub fn opentls::DtlsClientConnection::max_fragment_length(&self) -> option::Option<opentls::MaxFragmentLength>
+pub fn opentls::DtlsClientConnection::max_send_size(&self) -> usize
 pub fn opentls::DtlsClientConnection::new(config: &opentls::ClientConfig, server_name: &str, now: time::Instant) -> opentls::Result<Self>
 pub fn opentls::DtlsClientConnection::new_hardened_dtls12(config: &opentls::ClientConfig, server_name: &str, now: time::Instant) -> opentls::Result<Self>
 pub fn opentls::DtlsClientConnection::next_timeout(&self) -> option::Option<time::Instant>
@@ -1011,6 +1013,8 @@ pub fn opentls::DtlsServerConnection::key_exchange_group(&self) -> option::Optio
 pub fn opentls::DtlsServerConnection::key_update(&mut self, request_peer: bool) -> opentls::Result<()>
 pub fn opentls::DtlsServerConnection::last_datagram_is_newest(&self) -> bool
 pub fn opentls::DtlsServerConnection::local_connection_ids(&self) -> vec::Vec<vec::Vec<u8>>
+pub fn opentls::DtlsServerConnection::max_fragment_length(&self) -> option::Option<opentls::MaxFragmentLength>
+pub fn opentls::DtlsServerConnection::max_send_size(&self) -> usize
 pub fn opentls::DtlsServerConnection::new(config: &opentls::ServerConfig) -> Self
 pub fn opentls::DtlsServerConnection::next_timeout(&self) -> option::Option<time::Instant>
 pub fn opentls::DtlsServerConnection::peer_certificates(&self) -> vec::Vec<opentls::Certificate>

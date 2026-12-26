@@ -404,6 +404,105 @@ fn hardened_dtls12_only_on_opt_in() {
     assert!(net.c.protocol_version().is_none());
 }
 
+/// `max_fragment_length` (RFC 6066 §4) in DTLS 1.3 and DTLS 1.2: reported
+/// on both sides, and `send` bounded by it.
+#[test]
+fn dtls_max_fragment_length() {
+    let ca = Ca::new("DTLS CA");
+    let both = ProtocolVersions::Tls13AndHardenedTls12;
+    let cc = ClientConfig::builder()
+        .trust_anchors(ca.anchors())
+        .protocol_versions(both)
+        .max_fragment_length(opentls::MaxFragmentLength::Bytes512)
+        .build()
+        .unwrap();
+    let sc = server_config(&ca, both);
+    for dtls12 in [false, true] {
+        let now = Instant::now();
+        let c = if dtls12 {
+            DtlsClientConnection::new_hardened_dtls12(&cc, HOST, now).unwrap()
+        } else {
+            DtlsClientConnection::new(&cc, HOST, now).unwrap()
+        };
+        let mut net = Net::new(c, DtlsServerConnection::new(&sc), now);
+        net.run(10);
+        assert!(net.established(), "{:?} {:?}", net.ec, net.es);
+        let want = Some(opentls::MaxFragmentLength::Bytes512);
+        assert_eq!(net.c.max_fragment_length(), want);
+        assert_eq!(net.s.max_fragment_length(), want);
+        assert_eq!(net.c.max_send_size(), 512);
+        assert_eq!(net.s.max_send_size(), 512);
+        assert_eq!(
+            net.c.send(&[0; 513]).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        net.c.send(&[7; 512]).unwrap();
+        net.exchange();
+        assert_eq!(net.s.recv().map(|d| d.len()), Some(512));
+    }
+    // Not requested: no limit but the datagram size.
+    let mut net = Net::pair(&client_config(&ca, both), &sc);
+    net.run(10);
+    assert!(net.established());
+    assert_eq!(net.c.max_fragment_length(), None);
+    assert!(net.c.max_send_size() > 1100);
+}
+
+/// Raw public keys (RFC 7250) in hardened DTLS 1.2, both directions.
+#[test]
+fn dtls12_raw_public_keys() {
+    let ca = Ca::new("DTLS CA");
+    let both = ProtocolVersions::Tls13AndHardenedTls12;
+    let key_only = || {
+        let p = ca.issue("DNS:unused.example", "serverAuth");
+        opentls::Identity::from_key_pem(p.key.as_bytes()).unwrap()
+    };
+    let (server_id, client_id) = (key_only(), key_only());
+    let sc = ServerConfig::builder_raw_public_key(server_id.clone())
+        .client_auth(opentls::ClientAuth::RequiredRawPublicKeys(vec![
+            client_id.raw_public_key().unwrap(),
+        ]))
+        .protocol_versions(both)
+        .build()
+        .unwrap();
+    let cc = ClientConfig::builder()
+        .trusted_raw_public_keys([server_id.raw_public_key().unwrap()])
+        .client_identity(client_id.clone())
+        .protocol_versions(both)
+        .build()
+        .unwrap();
+    let now = Instant::now();
+    let c = DtlsClientConnection::new_hardened_dtls12(&cc, HOST, now).unwrap();
+    let mut net = Net::new(c, DtlsServerConnection::new(&sc), now);
+    net.run(10);
+    assert!(net.established(), "{:?} {:?}", net.ec, net.es);
+    assert_eq!(net.c.protocol_version(), Some(ProtocolVersion::Dtls12));
+    assert_eq!(
+        net.c.peer_raw_public_key(),
+        Some(server_id.raw_public_key().unwrap())
+    );
+    assert_eq!(
+        net.s.peer_raw_public_key(),
+        Some(client_id.raw_public_key().unwrap())
+    );
+    // An untrusted client key is refused.
+    let stranger = ClientConfig::builder()
+        .trusted_raw_public_keys([server_id.raw_public_key().unwrap()])
+        .client_identity(key_only())
+        .protocol_versions(both)
+        .build()
+        .unwrap();
+    let now = Instant::now();
+    let c = DtlsClientConnection::new_hardened_dtls12(&stranger, HOST, now).unwrap();
+    let mut net = Net::new(c, DtlsServerConnection::new(&sc), now);
+    net.run(10);
+    assert!(!net.established());
+    assert_eq!(
+        net.es.and_then(|e| e.certificate_error()),
+        Some(CertificateError::UntrustedRawPublicKey)
+    );
+}
+
 #[test]
 fn dtls_refuses_ech_and_bad_names() {
     let ca = Ca::new("DTLS CA");

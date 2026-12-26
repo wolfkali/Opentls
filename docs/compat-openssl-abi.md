@@ -1603,8 +1603,8 @@ OpenSSL 3.2+ API, OpenSSL 4.0 semantics (decisions.md §1.31: the feature
 reaches the C ABI because OpenSSL has the same functions). Negotiation in
 `tls-proto` (module `rpk`), C layer in `crates/compat-openssl/src/ssl/conn/rpk.rs`.
 Differential test `libssl_rpk.c` (both endpoints in-process over memory BIOs,
-26 handshake cases plus list handling): output identical to OpenSSL 4.0.4,
-error reasons included.
+26 handshake cases in TLS 1.3 and again in TLS 1.2, plus list handling):
+output identical to OpenSSL 4.0.4, error reasons included.
 
 | Function | Symbols | Notes |
 |---|---|---|
@@ -1616,11 +1616,12 @@ error reasons included.
 | expected keys | `SSL_add_expected_rpk` | OpenSSL's wrapper around `SSL_dane_tlsa_add(3, 1, 0)`: 0 without a queued error while DANE is not enabled on the connection (`SSL_CTX_dane_enable` + `SSL_dane_enable`), otherwise 1; a raw key matching one of these records is then verified with `X509_V_OK` (callback `ok = 1`, depth 0), any other with `X509_V_ERR_DANE_NO_MATCH` (65); see the DANE section |
 | identity | `SSL_use_PrivateKey`, `SSL_CTX_use_PrivateKey` | without a certificate, the key alone is the identity when the role's list contains RPK (server: `server_cert_type`, client: `client_cert_type`); a server holding only a key fails when X.509 is negotiated ("no suitable signature algorithm", alert `handshake_failure`), a client without a certificate sends an empty `Certificate` |
 
-Deviation: TLS 1.3 (and DTLS 1.3) only. In TLS 1.2 the extensions are
-neither sent nor answered, so X.509 is used; OpenSSL also negotiates raw keys
-in TLS 1.2. The server ticket does not carry the client's raw key: a
-resumption under a configuration that requires client authentication falls
-back to a full handshake.
+TLS 1.3 and hardened TLS 1.2 (DTLS 1.3 and 1.2 included, decisions.md
+§1.36), as OpenSSL: in TLS 1.2 the types are answered in the `ServerHello`
+and the `Certificate` message carries the key alone. Deviation: the server
+ticket does not carry the client's raw key: a resumption under a
+configuration that requires client authentication falls back to a full
+handshake.
 
 ## libssl: DANE TLSA (RFC 6698, RFC 7671) (2026-12-23)
 
@@ -1662,9 +1663,11 @@ OpenSSL 4.0.4: setters, negotiated code on both sides, record lengths of
 Negotiation and record limits are `tls-proto`'s (`docs/specs/tls-proto.md`
 §1.4). A refused code is reported as OpenSSL: the side that detects it gets
 `SSL_R_TLS_EXT_INVALID_MAX_FRAGMENT_LENGTH`, the peer
-`SSL_R_TLSV1_ALERT_ILLEGAL_PARAMETER`. Deviations: no DTLS (OpenSSL applies
-the extension to DTLS too; OpenTLS bounds DTLS records by the MTU); a
-resumed session does not impose its original value (OpenSSL's server echoes
+`SSL_R_TLSV1_ALERT_ILLEGAL_PARAMETER`. DTLS (decisions.md §1.36): the
+extension is negotiated and applied as in OpenSSL (records and handshake
+fragments within the limit and the MTU, `SSL_write` of more than the limit
+fails), `SSL_SESSION_get_max_fragment_length` reports it (`libssl_dtls.c`,
+identical to OpenSSL 4.0.4). Deviations: a resumed session does not impose its original value (OpenSSL's server echoes
 the session's code on a TLS 1.3 resumption and refuses a different code on a
 TLS 1.2 one; OpenTLS negotiates again from the client's setting).
 `SSL_CTX_set_max_send_fragment` / `SSL_CTX_set_split_send_fragment` are not
