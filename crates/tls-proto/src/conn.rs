@@ -128,6 +128,15 @@ pub(crate) struct CoreCold {
     pub(crate) finished_sent: Vec<u8>,
     /// `verify_data` of the last `Finished` received.
     pub(crate) finished_received: Vec<u8>,
+    /// Sending direction in the kernel: records and key changes to hand to
+    /// the socket, in order (`crate::ktls`).
+    ktls_out: VecDeque<crate::ktls::KtlsTx>,
+    /// Receiving direction in the kernel: next receive key to install
+    /// (`KeyUpdate` received).
+    ktls_rx_rekey: Option<crate::ktls::KtlsKeys>,
+    /// Sending direction in the kernel: AEAD and upper bound of the records
+    /// sealed by the kernel under the current key (confidentiality limit).
+    ktls_tx_records: Option<(AeadAlgorithm, u64)>,
 }
 
 /// Common state of a connection: the fields of the record path (hot); the
@@ -188,6 +197,10 @@ pub(crate) struct Core {
     /// Our `update_requested` not yet followed by a `KeyUpdate` of the
     /// peer (RFC 9846 §4.7.3: no second request meanwhile).
     key_update_requested: bool,
+    /// Sending direction handed to the kernel (`crate::ktls`).
+    ktls_tx: bool,
+    /// Receiving direction handed to the kernel.
+    ktls_rx: bool,
 }
 
 impl Core {
@@ -329,6 +342,8 @@ impl Core {
             skip_early: 0,
             key_updates_sent: 0,
             key_update_requested: false,
+            ktls_tx: false,
+            ktls_rx: false,
             peer_closed: false,
             local_closed: false,
             failed: None,
@@ -356,6 +371,9 @@ impl Core {
     /// Accepts at most what fits in the input buffer; returns the
     /// number of bytes taken.
     pub(crate) fn read_tls(&mut self, data: &[u8]) -> usize {
+        if self.ktls_rx {
+            return 0;
+        }
         self.input.push(data)
     }
 
@@ -363,6 +381,9 @@ impl Core {
     /// bytes directly (then [`Self::commit_tls_read`]): no intermediate
     /// copy. Empty when unprocessed records fill the buffer.
     pub(crate) fn tls_read_buffer(&mut self) -> &mut [u8] {
+        if self.ktls_rx {
+            return &mut [];
+        }
         self.input.spare()
     }
 
@@ -656,12 +677,28 @@ impl Core {
         if !self.joiner.is_empty() {
             return Err(Error::unexpected("handshake message split by a key change"));
         }
+        if self.ktls_rx {
+            // Key update received: the kernel waits for the next key.
+            let c = RecordCipher::tls13(keys)?;
+            self.cold.ktls_rx_rekey = Some(c.ktls_keys()?);
+            return Ok(());
+        }
         self.read = Some(RecordCipher::tls13(keys)?);
         Ok(())
     }
 
     /// Installs the write protection.
     pub(crate) fn set_write(&mut self, keys: &TrafficKeys) -> Result<(), Error> {
+        if self.ktls_tx {
+            // Key update sent: the kernel takes the next key after the
+            // `KeyUpdate` record already queued.
+            let c = RecordCipher::tls13(keys)?;
+            self.cold.ktls_tx_records = Some((c.algorithm(), 0));
+            self.cold
+                .ktls_out
+                .push_back(crate::ktls::KtlsTx::Rekey(c.ktls_keys()?));
+            return Ok(());
+        }
         self.write = Some(RecordCipher::tls13(keys)?);
         Ok(())
     }
@@ -798,6 +835,18 @@ impl Core {
 
     /// Emits `payload` of type `typ`, fragmented.
     fn send(&mut self, typ: ContentType, payload: &[u8]) -> Result<(), Error> {
+        if self.ktls_tx {
+            if self.local_closed {
+                return Err(Error::ConnectionClosed);
+            }
+            for chunk in payload.chunks(MAX_PLAINTEXT_LEN) {
+                self.cold.ktls_out.push_back(crate::ktls::KtlsTx::Record {
+                    content_type: typ,
+                    data: chunk.to_vec(),
+                });
+            }
+            return Ok(());
+        }
         match self.write.as_mut() {
             Some(w) => {
                 for chunk in payload.chunks(self.max_fragment.max(1)) {
@@ -855,6 +904,11 @@ impl Core {
         }
         if !self.app_write {
             return Err(Error::InvalidConfig("handshake not finished"));
+        }
+        if self.ktls_tx {
+            return Err(Error::InvalidConfig(
+                "kernel TLS: application data is written to the socket",
+            ));
         }
         // One reservation for all the records (header, inner type, tag,
         // TLS 1.2 explicit nonce: at most 30 bytes each): each record is
@@ -1084,6 +1138,182 @@ impl Core {
             self.cold.pending_read = None;
         }
         over
+    }
+
+    /// Exports the record protection state of `dir` for the kernel
+    /// (`crate::ktls`), without changing anything.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`] when the direction cannot be handed over
+    /// exactly (see the `crate::ktls` module).
+    pub(crate) fn ktls_export(
+        &self,
+        dir: crate::ktls::KtlsDirection,
+    ) -> Result<crate::ktls::KtlsKeys, Error> {
+        use crate::ktls::KtlsDirection;
+        if let Some(e) = self.failed {
+            return Err(e);
+        }
+        if self.quic.is_some() {
+            return Err(Error::InvalidConfig("kernel TLS: not with DTLS or QUIC"));
+        }
+        let cipher = match dir {
+            KtlsDirection::Tx => {
+                if self.ktls_tx {
+                    return Err(Error::InvalidConfig("kernel TLS: already sending"));
+                }
+                if !self.app_write || self.early_write.is_some() {
+                    return Err(Error::InvalidConfig("kernel TLS: handshake not finished"));
+                }
+                if self.local_closed {
+                    return Err(Error::ConnectionClosed);
+                }
+                if !self.outgoing.is_empty() {
+                    return Err(Error::InvalidConfig("kernel TLS: bytes still to emit"));
+                }
+                if self.max_fragment < MAX_PLAINTEXT_LEN {
+                    return Err(Error::InvalidConfig(
+                        "kernel TLS: negotiated record size limit below 2^14 bytes",
+                    ));
+                }
+                self.write.as_ref()
+            }
+            KtlsDirection::Rx => {
+                if self.ktls_rx {
+                    return Err(Error::InvalidConfig("kernel TLS: already receiving"));
+                }
+                if !self.app_read || self.early_read.is_some() || self.skip_early > 0 {
+                    return Err(Error::InvalidConfig("kernel TLS: handshake not finished"));
+                }
+                if self.peer_closed {
+                    return Err(Error::ConnectionClosed);
+                }
+                if !self.input.unprocessed().is_empty()
+                    || !self.joiner.is_empty()
+                    || self.cold.pending_read.is_some()
+                {
+                    return Err(Error::InvalidConfig(
+                        "kernel TLS: received records not processed yet",
+                    ));
+                }
+                self.read.as_ref()
+            }
+        };
+        cipher
+            .ok_or(Error::InvalidConfig("kernel TLS: no traffic keys"))?
+            .ktls_keys()
+    }
+
+    /// The kernel took the state exported for `dir`: the connection drops its
+    /// own key for that direction (wiped by `crypto-core`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::ktls_export`] (the state must not have changed since).
+    pub(crate) fn ktls_commit(&mut self, dir: crate::ktls::KtlsDirection) -> Result<(), Error> {
+        use crate::ktls::KtlsDirection;
+        let keys = self.ktls_export(dir)?;
+        match dir {
+            KtlsDirection::Tx => {
+                self.write = None;
+                self.ktls_tx = true;
+                self.cold.ktls_tx_records = Some((keys.aead(), keys.sequence()));
+            }
+            KtlsDirection::Rx => {
+                self.read = None;
+                self.ktls_rx = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Direction `dir` in the kernel?
+    pub(crate) const fn ktls_offloaded(&self, dir: crate::ktls::KtlsDirection) -> bool {
+        match dir {
+            crate::ktls::KtlsDirection::Tx => self.ktls_tx,
+            crate::ktls::KtlsDirection::Rx => self.ktls_rx,
+        }
+    }
+
+    /// Next action for the kernel's sending direction.
+    pub(crate) fn ktls_next_tx(&mut self) -> Option<crate::ktls::KtlsTx> {
+        self.cold.ktls_out.pop_front()
+    }
+
+    /// Next receive key for the kernel (after a `KeyUpdate` received).
+    pub(crate) fn take_ktls_rx_rekey(&mut self) -> Option<crate::ktls::KtlsKeys> {
+        self.cold.ktls_rx_rekey.take()
+    }
+
+    /// A non-data record of type `content_type` delivered by the kernel.
+    ///
+    /// # Errors
+    ///
+    /// Receiving direction not in the kernel, invalid type, malformed alert,
+    /// fatal alert received, handshake message too long.
+    pub(crate) fn ktls_receive(&mut self, content_type: u8, data: &[u8]) -> Result<(), Error> {
+        if !self.ktls_rx {
+            return Err(Error::InvalidConfig("kernel TLS: not receiving"));
+        }
+        match ContentType::from_u8(content_type) {
+            Some(ContentType::Handshake) if !self.tls12 => self.joiner.push(data),
+            // TLS 1.2: no renegotiation, nothing after the handshake.
+            Some(ContentType::Handshake) => Err(Error::unexpected(
+                "TLS 1.2 handshake message after the handshake",
+            )),
+            Some(ContentType::Alert) => {
+                if let Some(o) = &self.cold.observer {
+                    o.message(false, crate::hooks::CONTENT_ALERT, data);
+                }
+                let alert = Alert::decode(data)?;
+                self.handle_alert(alert)
+            }
+            _ => Err(Error::unexpected("unexpected record type from the kernel")),
+        }
+    }
+
+    /// Bytes still to read from the transport to complete the partial record
+    /// held in the input buffer (0: at a record boundary, or a complete
+    /// record still to process).
+    pub(crate) fn ktls_record_boundary_gap(&self) -> usize {
+        let buf = self.input.unprocessed();
+        match buf.get(3..5) {
+            None => HEADER_LEN.saturating_sub(buf.len()) % HEADER_LEN,
+            Some(l) => {
+                let len = usize::from(u16::from_be_bytes([
+                    l.first().copied().unwrap_or(0),
+                    l.get(1).copied().unwrap_or(0),
+                ]));
+                (HEADER_LEN + len).saturating_sub(buf.len())
+            }
+        }
+    }
+
+    /// The kernel took `bytes` of application data: counts an upper bound of
+    /// its records (one per write and per 2^14 bytes, plus one) and updates
+    /// the sending key at 7/8 of its confidentiality limit (TLS 1.3); a TLS
+    /// 1.2 key fails at the limit (fail-closed, as in user space).
+    ///
+    /// # Errors
+    ///
+    /// Exhausted TLS 1.2 key, failure to queue the key update.
+    pub(crate) fn ktls_sent(&mut self, bytes: usize) -> Result<(), Error> {
+        let Some((aead, records)) = self.cold.ktls_tx_records.as_mut() else {
+            return Ok(());
+        };
+        let n = u64::try_from(bytes.div_ceil(MAX_PLAINTEXT_LEN)).unwrap_or(u64::MAX);
+        *records = records.saturating_add(n).saturating_add(1);
+        let limit = aead.confidentiality_limit();
+        let used = *records;
+        if self.tls12 {
+            if used >= limit {
+                return Err(self.fail(Error::internal("traffic key exhausted")));
+            }
+        } else if used >= limit - (limit >> 3) && self.key_updates_sent < MAX_KEY_UPDATES {
+            self.update_write_keys(false)?;
+        }
+        Ok(())
     }
 
     /// Received application data not yet read.
@@ -1475,6 +1705,122 @@ macro_rules! connection_api {
                     })
             }
 
+            /// Kernel TLS: record protection state of `dir` to hand to the
+            /// kernel (`crate::ktls`); changes nothing. Once the kernel took
+            /// it, call [`Self::ktls_commit`]; if it refused, keep going in
+            /// user space.
+            ///
+            /// # Errors
+            ///
+            /// [`Error::InvalidConfig`] when the direction cannot be handed
+            /// over exactly (handshake not finished, bytes still to emit,
+            /// received records not processed, DTLS / QUIC, small record
+            /// limit…), the fatal error, [`Error::ConnectionClosed`].
+            pub fn ktls_export(
+                &self,
+                dir: crate::ktls::KtlsDirection,
+            ) -> Result<crate::ktls::KtlsKeys, Error> {
+                if !self.is_connected() {
+                    return Err(Error::InvalidConfig("kernel TLS: handshake not finished"));
+                }
+                self.core.ktls_export(dir)
+            }
+
+            /// Kernel TLS: the kernel took the state of `dir` exported by
+            /// [`Self::ktls_export`]; the connection drops its own key for
+            /// that direction. Sending: handshake messages and alerts then
+            /// come out of [`Self::ktls_next_tx`], application data is written
+            /// to the socket ([`Self::send`] refuses it) and reported with
+            /// [`Self::ktls_sent`]. Receiving: non-data records go through
+            /// [`Self::ktls_receive_record`].
+            ///
+            /// # Errors
+            ///
+            /// As [`Self::ktls_export`] (nothing changed since).
+            pub fn ktls_commit(&mut self, dir: crate::ktls::KtlsDirection) -> Result<(), Error> {
+                if !self.is_connected() {
+                    return Err(Error::InvalidConfig("kernel TLS: handshake not finished"));
+                }
+                self.core.ktls_commit(dir)
+            }
+
+            /// Kernel TLS: is `dir` in the kernel?
+            #[must_use]
+            pub const fn ktls_offloaded(&self, dir: crate::ktls::KtlsDirection) -> bool {
+                self.core.ktls_offloaded(dir)
+            }
+
+            /// Kernel TLS (sending in the kernel): next record to send with
+            /// its content type, or next key to install, in order.
+            pub fn ktls_next_tx(&mut self) -> Option<crate::ktls::KtlsTx> {
+                self.core.ktls_next_tx()
+            }
+
+            /// Kernel TLS (receiving in the kernel): next receive key, after a
+            /// `KeyUpdate` received (the kernel pauses reception until it is
+            /// installed).
+            pub fn take_ktls_rx_rekey(&mut self) -> Option<crate::ktls::KtlsKeys> {
+                self.core.take_ktls_rx_rekey()
+            }
+
+            /// Kernel TLS (receiving in the kernel): a record other than
+            /// application data, delivered by the kernel with its content
+            /// type (`NewSessionTicket`, `KeyUpdate`, post-handshake
+            /// authentication, alerts); processed at once.
+            ///
+            /// # Errors
+            ///
+            /// Fatal error (its alert is queued), as [`Self::process`].
+            pub fn ktls_receive_record(
+                &mut self,
+                content_type: u8,
+                data: &[u8],
+            ) -> Result<(), Error> {
+                if let Some(e) = self.core.failure() {
+                    return Err(e);
+                }
+                if let Err(e) = self.core.ktls_receive(content_type, data) {
+                    let e = self.core.fail(e);
+                    self.wipe_closed_secrets();
+                    return Err(e);
+                }
+                self.process()
+            }
+
+            /// Kernel TLS (receiving in the kernel): the kernel refused a
+            /// record (`EBADMSG`: `bad_record_mac`, `EMSGSIZE`:
+            /// `record_overflow`); the connection fails and queues the alert.
+            pub fn ktls_receive_failed(&mut self, alert: crate::alert::AlertDescription) -> Error {
+                let e = self
+                    .core
+                    .fail(Error::protocol(alert, "record refused by kernel TLS"));
+                self.wipe_closed_secrets();
+                e
+            }
+
+            /// Kernel TLS: bytes still to read from the transport to complete
+            /// the partial record in the input buffer, before exporting the
+            /// receiving direction (0 at a record boundary). Read exactly that
+            /// many bytes, pass them, [`Self::process`], and ask again.
+            #[must_use]
+            pub fn ktls_record_boundary_gap(&self) -> usize {
+                self.core.ktls_record_boundary_gap()
+            }
+
+            /// Kernel TLS (sending in the kernel): `bytes` of application data
+            /// written to the socket in one call; may queue a key update
+            /// near the key's confidentiality limit (TLS 1.3).
+            ///
+            /// # Errors
+            ///
+            /// Exhausted TLS 1.2 key (fatal), as [`Self::key_update`].
+            pub fn ktls_sent(&mut self, bytes: usize) -> Result<(), Error> {
+                if let Some(e) = self.core.failure() {
+                    return Err(e);
+                }
+                self.core.ktls_sent(bytes)
+            }
+
             /// Negotiated protocol version.
             #[must_use]
             pub const fn protocol_version(&self) -> Option<crate::suites::ProtocolVersion> {
@@ -1633,6 +1979,33 @@ macro_rules! connection_api {
                 completion: crate::step::Completion,
             ) -> Result<(), Error> {
                 Self::complete_operation(self, completion)
+            }
+            fn ktls_export(
+                &self,
+                dir: crate::ktls::KtlsDirection,
+            ) -> Result<crate::ktls::KtlsKeys, Error> {
+                Self::ktls_export(self, dir)
+            }
+            fn ktls_commit(&mut self, dir: crate::ktls::KtlsDirection) -> Result<(), Error> {
+                Self::ktls_commit(self, dir)
+            }
+            fn ktls_next_tx(&mut self) -> Option<crate::ktls::KtlsTx> {
+                Self::ktls_next_tx(self)
+            }
+            fn take_ktls_rx_rekey(&mut self) -> Option<crate::ktls::KtlsKeys> {
+                Self::take_ktls_rx_rekey(self)
+            }
+            fn ktls_receive_record(&mut self, content_type: u8, data: &[u8]) -> Result<(), Error> {
+                Self::ktls_receive_record(self, content_type, data)
+            }
+            fn ktls_receive_failed(&mut self, alert: crate::alert::AlertDescription) -> Error {
+                Self::ktls_receive_failed(self, alert)
+            }
+            fn ktls_record_boundary_gap(&self) -> usize {
+                Self::ktls_record_boundary_gap(self)
+            }
+            fn ktls_sent(&mut self, bytes: usize) -> Result<(), Error> {
+                Self::ktls_sent(self, bytes)
             }
         }
     };
