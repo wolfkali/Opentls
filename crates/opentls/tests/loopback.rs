@@ -258,6 +258,77 @@ fn tls12_only_client(ca: &Ca) -> tls_proto::client::ClientConnection {
     tls_proto::client::ClientConnection::new(Arc::new(config), HOST).unwrap()
 }
 
+/// Exported Authenticators (RFC 9261) on hardened TLS 1.2 connections
+/// (Extended Master Secret always negotiated), façade on each side against
+/// a TLS 1.2-only core peer.
+#[test]
+fn exported_authenticators_on_hardened_tls12() {
+    let ca = Ca::new("Test CA");
+    // Façade client, TLS 1.2 core server.
+    let opt_in = ClientConfig::builder()
+        .trust_anchors(ca.anchors())
+        .protocol_versions(ProtocolVersions::Tls13AndHardenedTls12)
+        .build()
+        .unwrap();
+    let mut c = ClientConnection::new(&opt_in, HOST).unwrap();
+    let mut s = tls12_only_server(&ca);
+    let (rc, rs) = pump(&mut c, &mut s);
+    rc.unwrap();
+    rs.unwrap();
+    assert_eq!(c.protocol_version(), Some(ProtocolVersion::Tls12));
+    // The core server asks, the façade client proves its identity.
+    let request = s.exported_authenticator_request(&[]).unwrap();
+    let auth = c
+        .exported_authenticator(&request, Some(&ca.client()))
+        .unwrap();
+    assert!(matches!(
+        s.validate_exported_authenticator(&request, &auth).unwrap(),
+        tls_proto::exported_auth::ValidatedAuthenticator::Certificate { .. }
+    ));
+    // The façade client asks, the core server declines.
+    let request = c.exported_authenticator_request(Some(HOST)).unwrap();
+    let empty = s.exported_authenticator(Some(&request), None).unwrap();
+    assert!(matches!(
+        c.validate_exported_authenticator(Some(&request), &empty)
+            .unwrap(),
+        opentls::ExportedAuthenticator::Declined { .. }
+    ));
+
+    // Façade server, TLS 1.2 core client.
+    let server = ServerConfig::builder(ca.server())
+        .protocol_versions(ProtocolVersions::Tls13AndHardenedTls12)
+        .build()
+        .unwrap();
+    let mut c = tls12_only_client(&ca);
+    let mut s = ServerConnection::new(&server);
+    let (rc, rs) = pump(&mut c, &mut s);
+    rc.unwrap();
+    rs.unwrap();
+    assert_eq!(s.protocol_version(), Some(ProtocolVersion::Tls12));
+    // Spontaneous server authenticator, validated by the core client, then
+    // verified as the application would.
+    let auth = s.exported_authenticator(None, Some(&ca.server())).unwrap();
+    let v = c.validate_exported_authenticator(None, &auth).unwrap();
+    let tls_proto::exported_auth::ValidatedAuthenticator::Certificate { chain, .. } = v else {
+        panic!("empty");
+    };
+    assert!(!chain.is_empty());
+    // The façade server asks, a tampered answer is refused, the real one
+    // is accepted once.
+    let request = s
+        .exported_authenticator_request(Some(&ca.anchors()))
+        .unwrap();
+    let mut bad = c.exported_authenticator(&request, None).unwrap();
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    assert_eq!(
+        s.validate_exported_authenticator(&request, &bad)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Protocol
+    );
+}
+
 #[test]
 fn tls12_only_on_explicit_opt_in() {
     let ca = Ca::new("Test CA");

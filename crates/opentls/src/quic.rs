@@ -396,7 +396,7 @@ macro_rules! quic_api {
 /// ```
 pub struct QuicTlsClient {
     /// Connection of the core (QUIC mode).
-    inner: tls_proto::client::ClientConnection,
+    pub(crate) inner: tls_proto::client::ClientConnection,
     /// Profile and audit hook of the configuration.
     audit: Audit,
     /// Secrets not yet taken.
@@ -497,7 +497,7 @@ impl QuicTlsClient {
 /// Server side of the TLS handshake of a QUIC connection.
 pub struct QuicTlsServer {
     /// Connection of the core (QUIC mode).
-    inner: tls_proto::server::ServerConnection,
+    pub(crate) inner: tls_proto::server::ServerConnection,
     /// Profile and audit hook of the configuration.
     audit: Audit,
     /// Secrets not yet taken.
