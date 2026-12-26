@@ -12,8 +12,11 @@
 //! [`MtcCa::allocate_landmark`] and [`MtcCa::landmark_certificate`] follow
 //! §6.4.
 //!
-//! Persistence, the log serving protocol and the cosigner request protocol
-//! are out of scope (the draft does not prescribe them). The CA adds no
+//! The CA keeps the log entries themselves (served as entry bundles,
+//! [`super::tlog`]) and the latest checkpoint with every cosignature
+//! collected on it, as signed-note lines ([`super::note`]); the serving
+//! formats are in [`super::tlog`], the cosigner request protocol in
+//! [`super::witness`], persistence in [`super::state`]. The CA adds no
 //! entry extension: none is defined, and a CA must not certify what it does
 //! not recognise (§5.4).
 
@@ -23,9 +26,10 @@ use formats_store::signature::SignatureAlgorithm;
 
 use super::entry::{self, encode_extensions};
 use super::landmark::LandmarkSequence;
+use super::note::{self, Checkpoint, Note, NoteSignature};
 use super::proof::{Cosignature, CosignerKey, MtcProof, cosign};
 use super::tai::TrustAnchorId;
-use super::tree::{MerkleTree, Subtree, covering_subtrees};
+use super::tree::{Hash, MerkleTree, Subtree, covering_subtrees};
 use super::verify::CheckpointSignature;
 use super::{ID_PE_MTC_CA_SHA256, MAX_INDEX, MTC_PROOF_ALGORITHM_DER, MtcError};
 use crate::experimental::raw::RawTbs;
@@ -66,27 +70,66 @@ pub struct SignedSubtree {
     pub cosignatures: Vec<Cosignature>,
 }
 
+/// The latest checkpoint of the log, with every checkpoint cosignature
+/// collected on it (the CA's first), as signed-note signature lines.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishedCheckpoint {
+    /// Tree size.
+    pub tree_size: u64,
+    /// Root hash.
+    pub root_hash: Hash,
+    /// Note signature lines (CA cosignature first, distinct name and key ID
+    /// pairs).
+    pub signatures: Vec<NoteSignature>,
+}
+
+impl PublishedCheckpoint {
+    /// Checkpoint body for the log `log_id`.
+    #[must_use]
+    pub fn checkpoint(&self, log_id: &TrustAnchorId) -> Checkpoint {
+        Checkpoint {
+            origin: log_id.origin(),
+            tree_size: self.tree_size,
+            root_hash: self.root_hash,
+            extensions: Vec::new(),
+        }
+    }
+
+    /// Signed note of this checkpoint (C2SP tlog-checkpoint).
+    ///
+    /// # Errors
+    ///
+    /// [`MtcError::Malformed`] (no signature, invalid line).
+    pub fn to_note(&self, log_id: &TrustAnchorId) -> Result<Note, MtcError> {
+        Note::new(self.checkpoint(log_id).to_text()?, self.signatures.clone())
+    }
+}
+
 /// A Merkle Tree CA with one issuance log.
 #[derive(Debug)]
 pub struct MtcCa {
     /// CA ID (also the CA cosigner ID).
-    ca_id: TrustAnchorId,
+    pub(super) ca_id: TrustAnchorId,
     /// Log number of the current log.
-    log_number: u16,
+    pub(super) log_number: u16,
     /// Log ID.
-    log_id: TrustAnchorId,
+    pub(super) log_id: TrustAnchorId,
     /// CA cosigner key.
-    key: PrivateKey,
+    pub(super) key: PrivateKey,
     /// CA cosigner algorithm.
-    algorithm: SignatureAlgorithm,
+    pub(super) algorithm: SignatureAlgorithm,
     /// The issuance log.
-    tree: MerkleTree,
+    pub(super) tree: MerkleTree,
+    /// The `MTCLogEntry` values, `entries[i]` hashing to leaf `i`.
+    pub(super) entries: Vec<Vec<u8>>,
     /// Tree size at the last checkpoint.
-    checkpoint_size: u64,
+    pub(super) checkpoint_size: u64,
     /// Subtrees signed at checkpoints.
-    signed: Vec<SignedSubtree>,
+    pub(super) signed: Vec<SignedSubtree>,
     /// Landmark sequence of the log.
-    landmarks: LandmarkSequence,
+    pub(super) landmarks: LandmarkSequence,
+    /// Latest checkpoint and its cosignatures.
+    pub(super) latest: Option<PublishedCheckpoint>,
 }
 
 /// Certificate `{ tbs, id-alg-mtcProof, proof }` (§6.2: the `MTCProof`
@@ -132,10 +175,77 @@ impl MtcCa {
             key,
             algorithm,
             tree: MerkleTree::new(),
+            entries: Vec::new(),
             checkpoint_size: 0,
             signed: Vec::new(),
             landmarks: LandmarkSequence::new(),
+            latest: None,
         })
+    }
+
+    /// The log entries (`MTCLogEntry` encodings), in index order.
+    #[must_use]
+    pub fn entries(&self) -> &[Vec<u8>] {
+        &self.entries
+    }
+
+    /// Latest checkpoint, if any was signed.
+    #[must_use]
+    pub const fn latest_checkpoint(&self) -> Option<&PublishedCheckpoint> {
+        self.latest.as_ref()
+    }
+
+    /// Signed note of the latest checkpoint, as served at
+    /// `<prefix>/checkpoint` (C2SP tlog-tiles).
+    ///
+    /// # Errors
+    ///
+    /// [`MtcError::Issuance`] (no checkpoint yet); encoding error.
+    pub fn checkpoint_note(&self) -> Result<Vec<u8>, MtcError> {
+        self.latest
+            .as_ref()
+            .ok_or(MtcError::Issuance)?
+            .to_note(&self.log_id)?
+            .encode()
+    }
+
+    /// Attaches the checkpoint cosignature `sig` of `cosigner` to the
+    /// latest checkpoint after verifying it (C2SP tlog-witness
+    /// `add-checkpoint` response). Returns `false` if that cosigner's line
+    /// is already present.
+    ///
+    /// # Errors
+    ///
+    /// [`MtcError::Issuance`] (no checkpoint, zero timestamp, cosigner ID
+    /// mismatch, too many signatures); signature verification error.
+    pub fn add_checkpoint_cosignature(
+        &mut self,
+        cosigner: &CosignerKey,
+        sig: &super::verify::CheckpointSignature,
+    ) -> Result<bool, Error> {
+        let latest = self.latest.as_mut().ok_or(MtcError::Issuance)?;
+        if sig.timestamp == 0 || sig.cosigner_id != cosigner.id {
+            return Err(MtcError::Issuance.into());
+        }
+        let root = Subtree {
+            start: 0,
+            end: latest.tree_size,
+            hash: latest.root_hash,
+        };
+        cosigner.verify(sig.timestamp, &self.log_id, &root, &sig.signature)?;
+        let line = note::cosignature_line(cosigner, sig)?;
+        if latest
+            .signatures
+            .iter()
+            .any(|l| l.name == line.name && l.key_id == line.key_id)
+        {
+            return Ok(false);
+        }
+        if latest.signatures.len() >= note::MAX_NOTE_SIGNATURES {
+            return Err(MtcError::Issuance.into());
+        }
+        latest.signatures.push(line);
+        Ok(true)
     }
 
     /// CA ID.
@@ -282,6 +392,7 @@ impl MtcCa {
         if pushed != index {
             return Err(MtcError::Issuance.into());
         }
+        self.entries.push(log_entry);
         Ok(PendingCertificate { index, tbs })
     }
 
@@ -291,7 +402,10 @@ impl MtcCa {
     ///
     /// Log full.
     pub fn add_null_entry(&mut self) -> Result<u64, MtcError> {
-        self.tree.push(&entry::null_log_entry())
+        let e = entry::null_log_entry();
+        let index = self.tree.push(&e)?;
+        self.entries.push(e.to_vec());
+        Ok(index)
     }
 
     /// Signs a checkpoint of the current tree at `timestamp` (non-zero) and
@@ -334,14 +448,17 @@ impl MtcCa {
             });
         }
         self.checkpoint_size = size;
-        Ok((
-            root,
-            CheckpointSignature {
-                cosigner_id: c.cosigner_id,
-                timestamp,
-                signature: c.signature,
-            },
-        ))
+        let sig = CheckpointSignature {
+            cosigner_id: c.cosigner_id,
+            timestamp,
+            signature: c.signature,
+        };
+        self.latest = Some(PublishedCheckpoint {
+            tree_size: size,
+            root_hash: root.hash,
+            signatures: vec![note::cosignature_line(&self.cosigner_key(), &sig)?],
+        });
+        Ok((root, sig))
     }
 
     /// Attaches an external cosignature to the signed subtree `[start,

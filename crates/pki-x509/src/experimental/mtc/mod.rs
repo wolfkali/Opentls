@@ -29,14 +29,25 @@
 //!   ranges (§7.5).
 //! - [`issue`]: CA side: issuance log, checkpoints with CA cosignatures,
 //!   standalone and landmark-relative certificates.
+//! - [`note`]: signed notes and checkpoints (C2SP `signed-note`,
+//!   `tlog-checkpoint`), MTC cosignatures as note signatures.
+//! - [`tlog`]: serving the log as a tiled transparency log (C2SP
+//!   `tlog-tiles`, `mtc-tlog`: checkpoint, tiles, entry bundles, landmarks
+//!   document), as a pure request → response function.
+//! - [`witness`]: cosigner request protocol (C2SP `tlog-witness`
+//!   `add-checkpoint` / `sign-subtree`): messages, witness state machine,
+//!   CA-side request building and response absorption.
+//! - [`state`]: versioned persistence of the CA and witness states
+//!   (private keys excluded).
 //!
 //! ## Scope and limits
 //!
 //! - Only SHA-256 trees (`id-pe-mtcCertificationAuthority-SHA256`, the one
 //!   extension type the draft defines).
-//! - No network access (fetching logs, landmarks or cosignatures belongs to
-//!   the application) and no TLS integration (draft §8, trust anchor IDs in
-//!   the handshake): follow-up work, decisions.md §1.35 wave C/D.
+//! - No network access (decisions.md §1.36): serving, cosigner requests
+//!   and persistence are encoders, decoders and state machines; the
+//!   application does HTTP and storage. TLS integration (trust anchor IDs)
+//!   is in `tls-proto`'s experimental `trust_anchors` module.
 //! - The draft's code points (`id-alg-mtcProof` = `1.3.6.1.5.5.7.6.67`,
 //!   `id-pe-mtcCertificationAuthority-SHA256` = `1.3.6.1.5.5.7.1.38`,
 //!   `id-rdna-trustAnchorID` = `1.3.6.1.5.5.7.25.3`) are those printed in the
@@ -57,11 +68,17 @@
 pub mod entry;
 pub mod issue;
 pub mod landmark;
+pub mod note;
 pub mod proof;
+pub mod state;
 pub mod tai;
+pub mod tlog;
 pub mod tree;
 pub mod verify;
+pub mod witness;
 
+#[cfg(test)]
+mod log_tests;
 #[cfg(test)]
 mod tests;
 
@@ -129,6 +146,9 @@ pub enum MtcError {
     /// CA-side operation impossible: log full, entry already covered,
     /// no checkpoint covering the entry, unrecognised entry content (§5.4).
     Issuance,
+    /// Persisted state whose digest, recomputed hashes or CA signatures do
+    /// not match, or loaded with another key.
+    Integrity,
 }
 
 impl fmt::Display for MtcError {
@@ -146,6 +166,7 @@ impl fmt::Display for MtcError {
             Self::InvalidCaCertificate => "invalid Merkle Tree CA",
             Self::InvalidLandmark => "invalid landmark",
             Self::Issuance => "issuance impossible",
+            Self::Integrity => "state integrity check failed",
         })
     }
 }
