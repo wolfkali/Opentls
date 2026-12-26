@@ -147,6 +147,9 @@ pub struct AuthenticatorRequest {
     authorities: Vec<Vec<u8>>,
     /// `server_name` (host name), if present.
     server_name: Option<String>,
+    /// Experimental: requested trust anchor IDs (`trust_anchors`,
+    /// draft-ietf-tls-trust-anchor-ids-08 §5), if present.
+    trust_anchors: Option<Vec<Vec<u8>>>,
 }
 
 impl AuthenticatorRequest {
@@ -195,12 +198,19 @@ impl AuthenticatorRequest {
             .map(ext::server_name)
             .transpose()?
             .map(|n| String::from_utf8_lossy(n).into_owned());
+        let trust_anchors = cr
+            .extensions
+            .get(crate::trust_anchors::TRUST_ANCHORS_EXT)
+            .map(crate::trust_anchors::parse_requested)
+            .transpose()?
+            .map(|l| l.into_iter().map(<[u8]>::to_vec).collect());
         Ok(Self {
             from_client,
             context: cr.context.to_vec(),
             schemes,
             authorities,
             server_name,
+            trust_anchors,
         })
     }
 
@@ -233,6 +243,14 @@ impl AuthenticatorRequest {
     pub fn server_name(&self) -> Option<&str> {
         self.server_name.as_deref()
     }
+
+    /// **Experimental** (module [`crate::trust_anchors`]): requested trust
+    /// anchor IDs (`trust_anchors`), if the request carries them.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn trust_anchors(&self) -> Option<&[Vec<u8>]> {
+        self.trust_anchors.as_deref()
+    }
 }
 
 /// Outcome of a valid authenticator.
@@ -248,6 +266,10 @@ pub enum ValidatedAuthenticator {
         chain: Vec<Vec<u8>>,
         /// Scheme of the verified signature.
         scheme: SignatureScheme,
+        /// Experimental (module [`crate::trust_anchors`]): the peer marked
+        /// the path as matching our request's `trust_anchors` (empty
+        /// extension in its first `CertificateEntry`, §5.5).
+        trust_anchor_matched: bool,
     },
     /// Empty authenticator (RFC 9261 §6): the peer declined the request
     /// (authenticated refusal).
@@ -432,6 +454,68 @@ fn push_schemes(e: &mut Extensions<'_>, schemes: &[SignatureScheme]) -> Result<(
     })
 }
 
+/// Experimental `trust_anchors` extension with `trust`'s requested IDs.
+fn push_trust_anchors(
+    e: &mut Extensions<'_>,
+    trust: &crate::trust_anchors::MtcClientTrust,
+) -> Result<(), Error> {
+    let ids = trust.requested();
+    e.push_with(crate::trust_anchors::TRUST_ANCHORS_EXT, |w| {
+        crate::trust_anchors::write_list(w, &ids)
+    })
+    .map_err(|_| Error::InvalidConfig("trust_anchors too long"))
+}
+
+/// First candidate the request's `trust_anchors` matches with a scheme it
+/// accepts (draft-ietf-tls-trust-anchor-ids-08 §5.4).
+fn choose_candidate<'c>(
+    candidates: Option<&'c [crate::trust_anchors::TrustAnchorCandidate]>,
+    r: &AuthenticatorRequest,
+) -> Option<&'c crate::trust_anchors::TrustAnchorCandidate> {
+    let (candidates, requested) = (candidates?, r.trust_anchors.as_ref()?);
+    let requested: Vec<&[u8]> = requested.iter().map(Vec::as_slice).collect();
+    crate::trust_anchors::select(candidates, &requested, &r.schemes).0
+}
+
+/// Trust anchor ID checks of a validated authenticator (see
+/// `verify_authenticator_trust_anchors`): `verify_mtc` for a Merkle Tree
+/// end entity, the strict path check for a marked X.509 chain.
+fn check_trust_anchors(
+    trust: Option<&crate::trust_anchors::MtcClientTrust>,
+    validated: &ValidatedAuthenticator,
+    verify_mtc: impl FnOnce(&crate::trust_anchors::MtcClientTrust, &[u8]) -> Result<(), Error>,
+) -> Result<bool, Error> {
+    let (
+        Some(m),
+        ValidatedAuthenticator::Certificate {
+            chain,
+            trust_anchor_matched,
+            ..
+        },
+    ) = (trust, validated)
+    else {
+        return Ok(false);
+    };
+    let Some(leaf) = chain.first() else {
+        return Ok(false);
+    };
+    if crate::trust_anchors::is_mtc_certificate(leaf) {
+        // MTC draft-09 §7.2: issued directly by the CA, alone.
+        if chain.len() != 1 {
+            return Err(Error::illegal(
+                "Merkle Tree certificate with extra certificates",
+            ));
+        }
+        verify_mtc(m, leaf)?;
+        return Ok(true);
+    }
+    if *trust_anchor_matched {
+        let c: Vec<&[u8]> = chain.iter().map(Vec::as_slice).collect();
+        m.check_strict_path(&c)?;
+    }
+    Ok(false)
+}
+
 /// Creates a request of type `t` and records it.
 fn create_request(
     info: &mut Negotiated,
@@ -461,6 +545,7 @@ fn create_authenticator(
     client: bool,
     request: Option<(&[u8], &AuthenticatorRequest)>,
     cert: Option<&CertifiedKey>,
+    mark: bool,
 ) -> Result<Vec<u8>, Error> {
     let keys = Keys::export(info, client)?;
     let (raw, context, schemes): (&[u8], Vec<u8>, &[SignatureScheme]) = match request {
@@ -487,9 +572,16 @@ fn create_authenticator(
         ));
     }
     let mut transcript = keys.transcript(raw)?;
-    let entries = chosen
+    let mut entries = chosen
         .map(|(c, _)| crate::sign::certificate_entries(c, false))
         .unwrap_or_default();
+    if let (true, Some(first)) = (mark, entries.first_mut()) {
+        // draft-ietf-tls-trust-anchor-ids-08 §5.1, §5.5: the path matched
+        // the request's `trust_anchors`.
+        first
+            .extensions
+            .push_empty(crate::trust_anchors::TRUST_ANCHORS_EXT)?;
+    }
     let mut certificate = Vec::new();
     Certificate {
         context: &context,
@@ -601,12 +693,30 @@ fn validate(
                 .entries
                 .first()
                 .ok_or(Error::illegal("authenticator Certificate without entry"))?;
-            for e in &cert.entries {
+            let requested_anchors = req.as_ref().is_some_and(|r| r.trust_anchors.is_some());
+            for (i, e) in cert.entries.iter().enumerate() {
                 // Only what a request or ClientHello may ask for (§5.2.1);
                 // the content is left to the application's verifier.
-                e.extensions
-                    .check_only(&[typ::STATUS_REQUEST, typ::SIGNED_CERTIFICATE_TIMESTAMP])?;
+                // `trust_anchors` only on the leaf, if our request had it.
+                let allowed: &[u16] = if i == 0 && requested_anchors {
+                    &[
+                        typ::STATUS_REQUEST,
+                        typ::SIGNED_CERTIFICATE_TIMESTAMP,
+                        crate::trust_anchors::TRUST_ANCHORS_EXT,
+                    ]
+                } else {
+                    &[typ::STATUS_REQUEST, typ::SIGNED_CERTIFICATE_TIMESTAMP]
+                };
+                e.extensions.check_only(allowed)?;
             }
+            let trust_anchor_matched =
+                match leaf.extensions.get(crate::trust_anchors::TRUST_ANCHORS_EXT) {
+                    Some(d) => {
+                        ext::expect_empty(d)?;
+                        true
+                    }
+                    None => false,
+                };
             transcript.add(cert_msg)?;
             let cv = CertificateVerify::decode(cv_body)?;
             let scheme = SignatureScheme::from_u16(cv.scheme)
@@ -625,6 +735,7 @@ fn validate(
                     context: cert.context.to_vec(),
                     chain: cert.entries.iter().map(|e| e.cert.to_vec()).collect(),
                     scheme,
+                    trust_anchor_matched,
                 },
                 *fin,
             )
@@ -676,6 +787,9 @@ impl crate::client::ClientConnection {
                 ext::write_server_name(w, name.as_bytes())
             })?;
         }
+        if let Some(t) = &self.config.mtc {
+            push_trust_anchors(&mut e, t)?;
+        }
         create_request(&mut self.info, true, &e)
     }
 
@@ -694,7 +808,59 @@ impl crate::client::ClientConnection {
         cert: Option<&CertifiedKey>,
     ) -> Result<Vec<u8>, Error> {
         let r = AuthenticatorRequest::parse(request)?;
-        create_authenticator(&mut self.info, true, Some((request, &r)), cert)
+        create_authenticator(&mut self.info, true, Some((request, &r)), cert, false)
+    }
+
+    /// **Experimental** (module [`crate::trust_anchors`]): answers the
+    /// server's request like [`Self::exported_authenticator`], choosing
+    /// first among the configured client trust anchor candidates
+    /// ([`crate::config::ClientConfig::with_client_trust_anchor_candidates`])
+    /// the first one the request's `trust_anchors` matches (marked with an
+    /// empty `trust_anchors` in its first `CertificateEntry`), otherwise
+    /// `fallback`. Returns the authenticator and the trust anchor ID of the
+    /// candidate sent (`None`: `fallback` or empty authenticator).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::exported_authenticator`].
+    #[doc(hidden)]
+    pub fn trust_anchor_exported_authenticator(
+        &mut self,
+        request: &[u8],
+        fallback: Option<&CertifiedKey>,
+    ) -> Result<(Vec<u8>, Option<Vec<u8>>), Error> {
+        let r = AuthenticatorRequest::parse(request)?;
+        let candidates = self.config.client_trust_anchor_candidates.clone();
+        let chosen = choose_candidate(candidates.as_deref(), &r);
+        let (cert, mark) = chosen.map_or((fallback, false), |t| (Some(&**t.certified()), true));
+        let out = create_authenticator(&mut self.info, true, Some((request, &r)), cert, mark)?;
+        Ok((out, chosen.map(|t| t.id().as_bytes().to_vec())))
+    }
+
+    /// **Experimental** (module [`crate::trust_anchors`]): checks the chain
+    /// of a validated server authenticator against the trust anchor ID
+    /// settings ([`crate::config::ClientConfig::with_mtc_trust`]): a Merkle
+    /// Tree end entity is verified through the configured CAs for
+    /// `server_name` (as in the handshake: alone, dates, `serverAuth`,
+    /// name) and `Ok(true)` is returned, nothing else to check; for an
+    /// X.509 chain marked as matching, the strict path check runs when on
+    /// (§5.5), then `Ok(false)`: the application still verifies the chain
+    /// with its X.509 verifier. Empty authenticators and configurations
+    /// without trust anchor IDs give `Ok(false)`.
+    ///
+    /// # Errors
+    ///
+    /// The certificate error of the failed check.
+    #[doc(hidden)]
+    pub fn verify_authenticator_trust_anchors(
+        &self,
+        validated: &ValidatedAuthenticator,
+        server_name: &str,
+    ) -> Result<bool, Error> {
+        let now = (self.config.clock)() / 1000;
+        check_trust_anchors(self.config.mtc.as_deref(), validated, |m, der| {
+            m.verify_server(der, server_name, now)
+        })
     }
 
     /// Validates the server's authenticator `authenticator`, given in
@@ -745,6 +911,9 @@ impl crate::server::ServerConnection {
             })
             .map_err(|_| Error::InvalidConfig("certificate_authorities too long"))?;
         }
+        if let Some(t) = &self.config.client_mtc {
+            push_trust_anchors(&mut e, t)?;
+        }
         create_request(&mut self.info, false, &e)
     }
 
@@ -770,10 +939,56 @@ impl crate::server::ServerConnection {
         match request {
             Some(raw) => {
                 let r = AuthenticatorRequest::parse(raw)?;
-                create_authenticator(&mut self.info, false, Some((raw, &r)), cert)
+                create_authenticator(&mut self.info, false, Some((raw, &r)), cert, false)
             }
-            None => create_authenticator(&mut self.info, false, None, cert),
+            None => create_authenticator(&mut self.info, false, None, cert, false),
         }
+    }
+
+    /// **Experimental** (module [`crate::trust_anchors`]): answers the
+    /// client's `ClientCertificateRequest` like
+    /// [`Self::exported_authenticator`], choosing first among the configured
+    /// trust anchor candidates
+    /// ([`crate::config::ServerConfig::with_trust_anchor_candidates`]) the
+    /// first one the request's `trust_anchors` matches (marked), otherwise
+    /// `fallback`. Returns the authenticator and the trust anchor ID of the
+    /// candidate sent.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::exported_authenticator`].
+    #[doc(hidden)]
+    pub fn trust_anchor_exported_authenticator(
+        &mut self,
+        request: &[u8],
+        fallback: Option<&CertifiedKey>,
+    ) -> Result<(Vec<u8>, Option<Vec<u8>>), Error> {
+        let r = AuthenticatorRequest::parse(request)?;
+        let candidates = self.config.trust_anchor_candidates.clone();
+        let chosen = choose_candidate(candidates.as_deref(), &r);
+        let (cert, mark) = chosen.map_or((fallback, false), |t| (Some(&**t.certified()), true));
+        let out = create_authenticator(&mut self.info, false, Some((request, &r)), cert, mark)?;
+        Ok((out, chosen.map(|t| t.id().as_bytes().to_vec())))
+    }
+
+    /// **Experimental**: server side of
+    /// `ClientConnection::verify_authenticator_trust_anchors`, with the
+    /// client trust settings
+    /// ([`crate::config::ServerConfig::with_client_mtc_trust`]): a Merkle
+    /// Tree client end entity is verified (`clientAuth`, no name).
+    ///
+    /// # Errors
+    ///
+    /// The certificate error of the failed check.
+    #[doc(hidden)]
+    pub fn verify_authenticator_trust_anchors(
+        &self,
+        validated: &ValidatedAuthenticator,
+    ) -> Result<bool, Error> {
+        let now = (self.config.clock)() / 1000;
+        check_trust_anchors(self.config.client_mtc.as_deref(), validated, |m, der| {
+            m.verify_client(der, now)
+        })
     }
 
     /// Validates the client's authenticator `authenticator`, given in

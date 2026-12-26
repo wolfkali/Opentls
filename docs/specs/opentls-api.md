@@ -305,7 +305,26 @@ a refusal per feature), unit tests of each module.
   `experimental_peer_is_merkle_tree_certificate`,
   `experimental_selected_trust_anchor`,
   `experimental_selected_client_trust_anchor`,
-  `experimental_client_is_merkle_tree_certificate`. Validation:
+  `experimental_client_is_merkle_tree_certificate`,
+  `experimental_trust_anchor_matched`. Completion (2026-12-26,
+  decisions.md §1.36): `MerkleTreeTrust::with_x509_anchor` (names an X.509
+  anchor by its trust anchor ID) and `with_strict_paths` (§5.5);
+  `TrustAnchorCandidate::x509` (an X.509 path announced under its anchor's
+  ID), `with_timestamped_standalone_groups` and
+  `with_timestamped_landmark_group` with `TimestampedGroups`
+  (`relying_party_id`, MTC §8.2.2); recovery (§5.6):
+  `ClientConnection::experimental_trust_anchor_retry(&config)` (the
+  configuration requesting one trusted ID of the server's list, at most
+  once) and `TlsStream::experimental_connect_with_trust_anchor_retry(config,
+  name, open_transport)`, which retries once, over a second transport the
+  application's closure opens, after a connection error or an untrusted
+  certificate (`UnknownIssuer`, `Invalid`, or any certificate error on a
+  refused Merkle Tree certificate); Exported Authenticators on both sides:
+  `experimental_trust_anchor_authenticator(request, fallback)` and
+  `experimental_validate_trust_anchor_authenticator` returning
+  `TrustAnchorAuthenticator { authenticator, trust_anchor_matched,
+  merkle_tree_verified }`. Post-handshake requests need no façade item
+  (post-handshake authentication is not exposed, §4). Validation:
   `tests/experimental_mtc.rs`.
 
 ## 4. Not exposed yet (existing in the core)

@@ -2,7 +2,9 @@
 //! façade (hidden `opentls::experimental`, decisions.md §1.35), in memory:
 //! landmark-relative and standalone certificates selected by the client's
 //! trust anchor IDs, X.509 fallback, opt-in off; the same for client
-//! certificates (`trust_anchors` in the `CertificateRequest`).
+//! certificates (`trust_anchors` in the `CertificateRequest`); the §5.6
+//! retry (helper and blocking connect over loopback TCP), strict paths,
+//! timestamped landmark groups and Exported Authenticators.
 
 #![allow(
     clippy::unwrap_used,
@@ -18,15 +20,18 @@ use common::{Ca, HOST, p256, pump};
 use formats_store::der::Time;
 use formats_store::key::{KeySpec, PrivateKey};
 use formats_store::signature::SignatureAlgorithm;
-use opentls::experimental::mtc::{MerkleTreeCa, MerkleTreeTrust, TrustAnchorCandidate};
+use opentls::experimental::mtc::{
+    MerkleTreeCa, MerkleTreeTrust, TimestampedGroups, TrustAnchorCandidate,
+};
 use opentls::{
-    Certificate, ClientAuth, ClientConfig, ClientConnection, Identity, ServerConfig,
-    ServerConnection,
+    Certificate, CertificateError, ClientAuth, ClientConfig, ClientConnection, ErrorKind, Identity,
+    ServerConfig, ServerConnection, TlsStream,
 };
 use pki_x509::experimental::mtc::issue::{MtcCa, TbsTemplate};
 use pki_x509::experimental::mtc::tai::TrustAnchorId;
 use pki_x509::issue::CertBuilder;
 use pki_x509::ocsp::OwnedExtension;
+use std::net::{TcpListener, TcpStream};
 
 const CA_ID: &str = "32473.1";
 
@@ -271,4 +276,251 @@ fn client_certificate_selection() {
     let (c, srv) = connect(&client_cfg, &server_cfg(&["32473.99"]));
     assert_eq!(c.experimental_selected_client_trust_anchor(), None);
     assert!(!srv.experimental_client_is_merkle_tree_certificate());
+}
+
+/// Group of the landmark the client claims without holding it.
+fn unheld_landmark_client(x509: &Ca, s: &Setup) -> ClientConfig {
+    let ca = s.trusted_ca(false);
+    let group = ca.landmark_group_id(1, 1).unwrap();
+    let trust = MerkleTreeTrust::new()
+        .with_ca(ca)
+        .unwrap()
+        .with_requested(&[&group])
+        .unwrap();
+    client(x509, Some(trust))
+}
+
+#[test]
+fn retry_helper() {
+    let x509 = Ca::new("X509 CA");
+    let s = setup();
+    let cc = unheld_landmark_client(&x509, &s);
+    let sc = s.server(&x509, true);
+    let mut c = ClientConnection::new(&cc, HOST).unwrap();
+    let mut srv = ServerConnection::new(&sc);
+    let (rc, _) = pump(&mut c, &mut srv);
+    // The landmark-relative certificate does not verify.
+    assert!(rc.is_err());
+    let retry = c.experimental_trust_anchor_retry(&cc).unwrap();
+    let (c2, srv2) = connect(&retry, &sc);
+    assert!(c2.experimental_peer_is_merkle_tree_certificate());
+    assert_eq!(
+        srv2.experimental_selected_trust_anchor().as_deref(),
+        Some(CA_ID)
+    );
+    // At most once.
+    assert!(c2.experimental_trust_anchor_retry(&retry).is_none());
+    // Nothing to retry without trust anchor IDs.
+    let (c3, _) = connect(&client(&x509, None), &sc);
+    assert!(c3.experimental_trust_anchor_retry(&cc).is_none());
+}
+
+#[test]
+fn blocking_connect_retries_once() {
+    let x509 = Ca::new("X509 CA");
+    let s = setup();
+    let cc = unheld_landmark_client(&x509, &s);
+    let sc = s.server(&x509, true);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let h = std::thread::spawn(move || {
+        (0..2)
+            .map(|_| {
+                let (tcp, _) = listener.accept().unwrap();
+                TlsStream::accept(&sc, tcp).map(|t| {
+                    t.connection()
+                        .as_server()
+                        .unwrap()
+                        .experimental_selected_trust_anchor()
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut opened = 0;
+    let tls = TlsStream::experimental_connect_with_trust_anchor_retry(&cc, HOST, || {
+        opened += 1;
+        TcpStream::connect(("127.0.0.1", port))
+    })
+    .unwrap();
+    assert_eq!(opened, 2);
+    let c = tls.connection().as_client().unwrap();
+    assert!(c.experimental_peer_is_merkle_tree_certificate());
+    drop(tls);
+    let results = h.join().unwrap();
+    assert!(results[0].is_err());
+    assert_eq!(results[1].as_ref().unwrap().as_deref(), Some(CA_ID));
+}
+
+#[test]
+fn blocking_connect_without_retry() {
+    // A name mismatch on a trusted CA's certificate is not retried.
+    let x509 = Ca::new("X509 CA");
+    let s = setup();
+    let trust = MerkleTreeTrust::new().with_ca(s.trusted_ca(false)).unwrap();
+    let cc = client(&x509, Some(trust));
+    let sc = s.server(&x509, true);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let h = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let _ = TlsStream::accept(&sc, tcp);
+    });
+    let mut opened = 0;
+    let e = TlsStream::experimental_connect_with_trust_anchor_retry(&cc, "other.example", || {
+        opened += 1;
+        TcpStream::connect(("127.0.0.1", port))
+    })
+    .unwrap_err();
+    assert_eq!(
+        e.kind(),
+        ErrorKind::Certificate(CertificateError::NameMismatch)
+    );
+    assert_eq!(opened, 1);
+    h.join().unwrap();
+}
+
+#[test]
+fn strict_paths_and_x509_candidates() {
+    let x509 = Ca::new("X509 CA");
+    let anchor = Certificate::from_pem(x509.pem().as_bytes()).unwrap();
+    let trust = |strict| {
+        MerkleTreeTrust::new()
+            .with_x509_anchor("32473.50", &anchor)
+            .unwrap()
+            .with_strict_paths(strict)
+    };
+    let sc = ServerConfig::builder(x509.server())
+        .experimental_trust_anchor_candidates(vec![
+            TrustAnchorCandidate::x509(&x509.server(), "32473.50").unwrap(),
+        ])
+        .build()
+        .unwrap();
+    let (c, srv) = connect(&client(&x509, Some(trust(true))), &sc);
+    assert!(c.experimental_trust_anchor_matched());
+    assert!(!c.experimental_peer_is_merkle_tree_certificate());
+    assert_eq!(
+        srv.experimental_selected_trust_anchor().as_deref(),
+        Some("32473.50")
+    );
+    // Refusals.
+    assert!(trust(false).with_x509_anchor("32473.50", &anchor).is_err());
+    assert!(
+        MerkleTreeTrust::new()
+            .with_x509_anchor("x", &anchor)
+            .is_err()
+    );
+    assert!(TrustAnchorCandidate::x509(&x509.server(), "").is_err());
+}
+
+#[test]
+fn timestamped_groups() {
+    let x509 = Ca::new("X509 CA");
+    let s = setup();
+    let now = u64::try_from(Time::now().unwrap().unix()).unwrap();
+    let groups = TimestampedGroups::new("32473.900", now - 10 * 3600, 3600).unwrap();
+    assert!(TimestampedGroups::new("32473.900", 0, 0).is_err());
+    let sc = ServerConfig::builder(x509.server())
+        .experimental_trust_anchor_candidates(vec![
+            TrustAnchorCandidate::landmark_relative(&s.landmark, CA_ID, 1, 1)
+                .unwrap()
+                .with_timestamped_landmark_group(&groups, 1, None, now - 3600, u64::MAX)
+                .unwrap(),
+            TrustAnchorCandidate::standalone(&s.standalone, CA_ID)
+                .unwrap()
+                .with_timestamped_standalone_groups(&groups, 1, None)
+                .unwrap(),
+        ])
+        .build()
+        .unwrap();
+    let fresh = groups.relying_party_id(2, Some(now)).unwrap();
+    assert_eq!(fresh, "32473.900.2.10");
+    for (id, ca, expected) in [
+        (fresh, s.trusted_ca(true), "32473.1.1.1.1"),
+        (
+            groups.relying_party_id(2, None).unwrap(),
+            s.trusted_ca(false),
+            CA_ID,
+        ),
+    ] {
+        let trust = MerkleTreeTrust::new()
+            .with_ca(ca)
+            .unwrap()
+            .with_requested(&[&id])
+            .unwrap();
+        let (c, srv) = connect(&client(&x509, Some(trust)), &sc);
+        assert!(c.experimental_peer_is_merkle_tree_certificate());
+        assert_eq!(
+            srv.experimental_selected_trust_anchor().as_deref(),
+            Some(expected)
+        );
+    }
+    assert!(
+        TrustAnchorCandidate::standalone(&s.standalone, CA_ID)
+            .unwrap()
+            .with_timestamped_standalone_groups(&groups, 3, Some(1))
+            .is_err()
+    );
+    assert!(
+        TrustAnchorCandidate::standalone(&s.standalone, CA_ID)
+            .unwrap()
+            .with_timestamped_landmark_group(&groups, 1, None, 5, 6)
+            .is_err()
+    );
+}
+
+#[test]
+fn exported_authenticators() {
+    let x509 = Ca::new("X509 CA");
+    let s = setup();
+    let trust = MerkleTreeTrust::new().with_ca(s.trusted_ca(false)).unwrap();
+    let (mut c, mut srv) = connect(&client(&x509, Some(trust)), &s.server(&x509, true));
+    // Client request carrying the CA ID; the server answers with its
+    // standalone candidate, verified through the CA.
+    let req = c.exported_authenticator_request(Some(HOST)).unwrap();
+    let (auth, id) = srv
+        .experimental_trust_anchor_authenticator(&req, None)
+        .unwrap();
+    assert_eq!(id.as_deref(), Some(CA_ID));
+    let v = c
+        .experimental_validate_trust_anchor_authenticator(Some(&req), &auth, HOST)
+        .unwrap();
+    assert!(v.trust_anchor_matched);
+    assert!(v.merkle_tree_verified);
+    // Wrong expected name.
+    let req = c.exported_authenticator_request(None).unwrap();
+    let (auth, _) = srv
+        .experimental_trust_anchor_authenticator(&req, None)
+        .unwrap();
+    let e = c
+        .experimental_validate_trust_anchor_authenticator(Some(&req), &auth, "other.example")
+        .unwrap_err();
+    assert_eq!(
+        e.kind(),
+        ErrorKind::Certificate(CertificateError::NameMismatch)
+    );
+
+    // Server request to a client holding a Merkle Tree candidate.
+    let cc = ClientConfig::builder()
+        .trust_anchors(x509.anchors())
+        .experimental_client_trust_anchor_candidates(vec![
+            TrustAnchorCandidate::standalone(&s.standalone, CA_ID).unwrap(),
+        ])
+        .build()
+        .unwrap();
+    let sc = ServerConfig::builder(x509.server())
+        .experimental_client_merkle_tree_trust(
+            MerkleTreeTrust::new().with_ca(s.trusted_ca(false)).unwrap(),
+        )
+        .build()
+        .unwrap();
+    let (mut c, mut srv) = connect(&cc, &sc);
+    let req = srv.exported_authenticator_request(None).unwrap();
+    let (auth, id) = c
+        .experimental_trust_anchor_authenticator(&req, Some(&x509.client()))
+        .unwrap();
+    assert_eq!(id.as_deref(), Some(CA_ID));
+    let v = srv
+        .experimental_validate_trust_anchor_authenticator(&req, &auth)
+        .unwrap();
+    assert!(v.trust_anchor_matched && v.merkle_tree_verified);
 }

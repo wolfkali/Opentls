@@ -10,18 +10,28 @@
 //!   called; client certificates the same way in the other direction
 //!   ([`ServerConfigBuilder::experimental_client_merkle_tree_trust`] /
 //!   [`ClientConfigBuilder::experimental_client_trust_anchor_candidates`],
-//!   `trust_anchors` in the `CertificateRequest`). Not in the C ABI
-//!   (`opentls-ffi`): hidden items carry no ABI.
+//!   `trust_anchors` in the `CertificateRequest`). The same settings apply
+//!   to post-handshake requests and to Exported Authenticators
+//!   (`experimental_trust_anchor_authenticator`,
+//!   `experimental_validate_trust_anchor_authenticator`); strict
+//!   certification paths (§5.5, [`mtc::MerkleTreeTrust::with_strict_paths`]);
+//!   the §5.6 retry ([`ClientConnection::experimental_trust_anchor_retry`],
+//!   [`crate::TlsStream::experimental_connect_with_trust_anchor_retry`]);
+//!   timestamped landmark groups (MTC draft-09 §8.2.2,
+//!   [`mtc::TimestampedGroups`]). Not in the C ABI (`opentls-ffi`): hidden
+//!   items carry no ABI.
 
+use crate::error::Facade;
 use crate::{
-    Certificate, ClientConfigBuilder, ClientConnection, Error, Identity, Result,
-    ServerConfigBuilder, ServerConnection,
+    Certificate, ClientConfig, ClientConfigBuilder, ClientConnection, Error, ExportedAuthenticator,
+    Identity, Result, ServerConfigBuilder, ServerConnection,
 };
+use std::sync::Arc;
 
 /// Merkle Tree certificates and trust anchor IDs (experimental).
 pub mod mtc {
-    use super::{Certificate, Error, Identity, Result};
-    use pki_x509::experimental::mtc::tai::TrustAnchorId;
+    use super::{Certificate, Error, ExportedAuthenticator, Identity, Result};
+    use pki_x509::experimental::mtc::tai::{TimestampedLandmarkGroups, TrustAnchorId};
     use pki_x509::experimental::mtc::tree::Subtree;
     use pki_x509::experimental::mtc::verify::{MtcTrustAnchor, TrustedSubtree};
 
@@ -130,7 +140,8 @@ pub mod mtc {
                 .map_err(|e| Error::tls(e).into_config())
         }
 
-        /// Replaces the requested IDs (dotted: CA IDs, landmark groups).
+        /// Replaces the requested IDs (dotted: CA IDs, landmark groups,
+        /// timestamped groups).
         ///
         /// # Errors
         ///
@@ -142,6 +153,88 @@ pub mod mtc {
                 .map(|inner| Self { inner })
                 .map_err(|e| Error::tls(e).into_config())
         }
+
+        /// Names the X.509 trust anchor `anchor` with the trust anchor ID
+        /// `anchor_id` (dotted, assigned by its PKI): requested by default,
+        /// trusted by the §5.6 retry, and the anchor a strict path must end
+        /// at. The configuration's X.509 anchors must still contain it.
+        ///
+        /// # Errors
+        ///
+        /// Invalid ID, ID already used, unreadable certificate.
+        pub fn with_x509_anchor(self, anchor_id: &str, anchor: &Certificate) -> Result<Self> {
+            self.inner
+                .with_x509_anchor(id(anchor_id)?, anchor.der())
+                .map(|inner| Self { inner })
+                .map_err(|e| Error::tls(e).into_config())
+        }
+
+        /// draft-ietf-tls-trust-anchor-ids-08 §5.5: an X.509 path the peer
+        /// marks as matching must be complete and ordered, ending at an
+        /// anchor named by [`Self::with_x509_anchor`] whose ID was
+        /// requested (no path building); the usual verification follows.
+        #[must_use]
+        pub fn with_strict_paths(self, strict: bool) -> Self {
+            Self {
+                inner: self.inner.with_strict_paths(strict),
+            }
+        }
+    }
+
+    /// A family of timestamped landmark groups (draft-09 §8.2.2): groups
+    /// `base.V` (standalone certificates of the CAs of version `V`) and
+    /// `base.V.T` (plus landmark-relative certificates whose landmark was
+    /// active at tick `T`, `start_time + T * tick_duration`).
+    #[derive(Debug, Clone)]
+    pub struct TimestampedGroups {
+        /// Core family.
+        inner: TimestampedLandmarkGroups,
+    }
+
+    impl TimestampedGroups {
+        /// Family `base` (dotted), tick zero at `start_time` (seconds since
+        /// the Epoch), one tick every `tick_duration` seconds.
+        ///
+        /// # Errors
+        ///
+        /// Invalid base, zero tick duration.
+        pub fn new(base: &str, start_time: u64, tick_duration: u64) -> Result<Self> {
+            TimestampedLandmarkGroups::new(id(base)?, start_time, tick_duration)
+                .map(|inner| Self { inner })
+                .map_err(|_| Error::invalid("invalid timestamped landmark groups"))
+        }
+
+        /// ID a relying party requests: `base.V.T` with `T` the tick of
+        /// `landmarks_as_of` (the time up to which its landmarks are
+        /// complete), `base.V` without landmark state.
+        ///
+        /// # Errors
+        ///
+        /// ID too long.
+        pub fn relying_party_id(
+            &self,
+            version: u64,
+            landmarks_as_of: Option<u64>,
+        ) -> Result<String> {
+            self.inner
+                .relying_party_id(version, landmarks_as_of)
+                .map(|i| i.to_string())
+                .map_err(|_| Error::invalid("invalid timestamped landmark group"))
+        }
+    }
+
+    /// A validated Exported Authenticator with its trust anchor ID checks.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub struct TrustAnchorAuthenticator {
+        /// The validated authenticator.
+        pub authenticator: ExportedAuthenticator,
+        /// The peer marked its path as matching our request's IDs.
+        pub trust_anchor_matched: bool,
+        /// A Merkle Tree end entity verified through the configured CAs:
+        /// nothing else to check. `false`: verify the X.509 chain as usual
+        /// ([`ExportedAuthenticator::verify`]).
+        pub merkle_tree_verified: bool,
     }
 
     /// A server certification path selected by the client's trust anchor
@@ -199,6 +292,69 @@ pub mod mtc {
                     lid,
                 )
                 .with_pattern(pattern),
+            })
+        }
+
+        /// X.509 certification path of `identity` announced under the
+        /// trust anchor ID `anchor_id` (dotted) of its anchor (§5.3).
+        ///
+        /// # Errors
+        ///
+        /// Invalid ID.
+        pub fn x509(identity: &Identity, anchor_id: &str) -> Result<Self> {
+            Ok(Self {
+                inner: tls_proto::trust_anchors::TrustAnchorCandidate::new(
+                    std::sync::Arc::clone(&identity.certified),
+                    id(anchor_id)?,
+                ),
+            })
+        }
+
+        /// Adds the timestamped group patterns of a standalone certificate
+        /// whose CA joined `groups` in version `v_min` and left after
+        /// `v_max` (`None`: still in): `base.{V_min-V_max}` and
+        /// `base.{V_min-V_max}.{0-}` (draft-09 §8.2.2).
+        ///
+        /// # Errors
+        ///
+        /// `v_max < v_min`.
+        pub fn with_timestamped_standalone_groups(
+            self,
+            groups: &TimestampedGroups,
+            v_min: u64,
+            v_max: Option<u64>,
+        ) -> Result<Self> {
+            let [a, b] = groups
+                .inner
+                .standalone_patterns(v_min, v_max)
+                .map_err(|_| Error::invalid("invalid group versions"))?;
+            Ok(Self {
+                inner: self.inner.with_pattern(a).with_pattern(b),
+            })
+        }
+
+        /// Adds the timestamped group pattern of a landmark-relative
+        /// certificate whose landmark is active from `active_from` to
+        /// `active_until` (excluded, seconds since the Epoch):
+        /// `base.{V_min-V_max}.{T_min-T_max}`.
+        ///
+        /// # Errors
+        ///
+        /// `v_max < v_min`, no tick inside the interval.
+        pub fn with_timestamped_landmark_group(
+            self,
+            groups: &TimestampedGroups,
+            v_min: u64,
+            v_max: Option<u64>,
+            active_from: u64,
+            active_until: u64,
+        ) -> Result<Self> {
+            let p = groups
+                .inner
+                .landmark_pattern(v_min, v_max, active_from, active_until)
+                .map_err(|_| Error::invalid("invalid landmark activity"))?;
+            Ok(Self {
+                inner: self.inner.with_pattern(p),
             })
         }
     }
@@ -277,6 +433,82 @@ impl ClientConnection {
         self.inner.peer_is_merkle_tree_certificate()
     }
 
+    /// **Experimental.** Did the server mark its path as matching our
+    /// trust anchor IDs (§5.5)?
+    #[doc(hidden)]
+    #[must_use]
+    pub fn experimental_trust_anchor_matched(&self) -> bool {
+        self.inner.trust_anchor_matched()
+    }
+
+    /// **Experimental.** Recovery (draft-ietf-tls-trust-anchor-ids-08
+    /// §5.6) after this connection failed or its certificate was not
+    /// trusted: `config` (the configuration this connection was opened
+    /// with) requesting exactly one trust anchor ID the server listed and
+    /// the client trusts, for a new connection to the same endpoint made by
+    /// the application. `None`: nothing to retry with, or this connection
+    /// was already a retry.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn experimental_trust_anchor_retry(&self, config: &ClientConfig) -> Option<ClientConfig> {
+        let inner = self.inner.trust_anchor_retry_config()?;
+        Some(ClientConfig {
+            inner: Arc::new(inner),
+            ..config.clone()
+        })
+    }
+
+    /// **Experimental.** Answers the server's authenticator request like
+    /// [`Self::exported_authenticator`], first with the configured client
+    /// trust anchor candidates its `trust_anchors` matches, otherwise
+    /// `fallback`; returns the authenticator and the trust anchor ID
+    /// (dotted) of the candidate sent.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::exported_authenticator`].
+    #[doc(hidden)]
+    pub fn experimental_trust_anchor_authenticator(
+        &mut self,
+        request: &[u8],
+        fallback: Option<&Identity>,
+    ) -> Result<(Vec<u8>, Option<String>)> {
+        let cert = fallback.map(|i| &*i.certified);
+        let (out, id) = self
+            .inner
+            .trust_anchor_exported_authenticator(request, cert)
+            .facade()?;
+        Ok((out, id.as_deref().map(mtc::display)))
+    }
+
+    /// **Experimental.** [`Self::validate_exported_authenticator`], then
+    /// the trust anchor ID checks: a Merkle Tree end entity is verified
+    /// for `server_name` through the configured CAs; a marked X.509 path
+    /// passes the strict check when it is on.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::validate_exported_authenticator`];
+    /// [`ErrorKind::Certificate`](crate::ErrorKind::Certificate) for a
+    /// failed check.
+    #[doc(hidden)]
+    pub fn experimental_validate_trust_anchor_authenticator(
+        &mut self,
+        request: Option<&[u8]>,
+        authenticator: &[u8],
+        server_name: &str,
+    ) -> Result<mtc::TrustAnchorAuthenticator> {
+        let v = self
+            .inner
+            .validate_exported_authenticator(request, authenticator)
+            .facade()?;
+        let merkle_tree_verified = self
+            .inner
+            .verify_authenticator_trust_anchors(&v, server_name)
+            .facade()?;
+        authenticator_outcome(v, merkle_tree_verified)
+    }
+
     /// **Experimental.** Trust anchor ID (dotted) of the client candidate
     /// path sent because it matched the server's `CertificateRequest`
     /// (`None`: ordinary client identity).
@@ -302,6 +534,86 @@ impl ServerConnection {
     #[must_use]
     pub fn experimental_client_is_merkle_tree_certificate(&self) -> bool {
         self.inner.client_is_merkle_tree_certificate()
+    }
+
+    /// **Experimental.** Answers the client's authenticator request like
+    /// [`Self::exported_authenticator`], first with the configured trust
+    /// anchor candidates its `trust_anchors` matches, otherwise `fallback`;
+    /// returns the authenticator and the trust anchor ID (dotted) of the
+    /// candidate sent.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::exported_authenticator`].
+    #[doc(hidden)]
+    pub fn experimental_trust_anchor_authenticator(
+        &mut self,
+        request: &[u8],
+        fallback: Option<&Identity>,
+    ) -> Result<(Vec<u8>, Option<String>)> {
+        let cert = fallback.map(|i| &*i.certified);
+        let (out, id) = self
+            .inner
+            .trust_anchor_exported_authenticator(request, cert)
+            .facade()?;
+        Ok((out, id.as_deref().map(mtc::display)))
+    }
+
+    /// **Experimental.** [`Self::validate_exported_authenticator`], then
+    /// the trust anchor ID checks with the client Merkle Tree trust
+    /// (`clientAuth`, no name).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::validate_exported_authenticator`];
+    /// [`ErrorKind::Certificate`](crate::ErrorKind::Certificate) for a
+    /// failed check.
+    #[doc(hidden)]
+    pub fn experimental_validate_trust_anchor_authenticator(
+        &mut self,
+        request: &[u8],
+        authenticator: &[u8],
+    ) -> Result<mtc::TrustAnchorAuthenticator> {
+        let v = self
+            .inner
+            .validate_exported_authenticator(request, authenticator)
+            .facade()?;
+        let merkle_tree_verified = self.inner.verify_authenticator_trust_anchors(&v).facade()?;
+        authenticator_outcome(v, merkle_tree_verified)
+    }
+}
+
+/// Façade outcome of a validated authenticator.
+fn authenticator_outcome(
+    v: tls_proto::exported_auth::ValidatedAuthenticator,
+    merkle_tree_verified: bool,
+) -> Result<mtc::TrustAnchorAuthenticator> {
+    let trust_anchor_matched = matches!(
+        v,
+        tls_proto::exported_auth::ValidatedAuthenticator::Certificate {
+            trust_anchor_matched: true,
+            ..
+        }
+    );
+    Ok(mtc::TrustAnchorAuthenticator {
+        authenticator: ExportedAuthenticator::from_core(v)?,
+        trust_anchor_matched,
+        merkle_tree_verified,
+    })
+}
+
+/// May a failed handshake be retried (draft-ietf-tls-trust-anchor-ids-08
+/// §5.6: "a connection error or an untrusted certificate")? A certificate
+/// refused for another reason is retried only when it was a Merkle Tree
+/// certificate of a configured CA, whose IDs the retry then avoids (for an
+/// X.509 path the anchor it chained to is not known).
+pub(crate) fn retry_allowed(error: &Error, refused_merkle_tree: bool) -> bool {
+    use crate::{CertificateError, ErrorKind};
+    match error.kind() {
+        ErrorKind::Certificate(CertificateError::UnknownIssuer | CertificateError::Invalid) => true,
+        ErrorKind::Certificate(_) => refused_merkle_tree,
+        ErrorKind::Io | ErrorKind::Protocol | ErrorKind::AlertReceived => true,
+        _ => false,
     }
 }
 

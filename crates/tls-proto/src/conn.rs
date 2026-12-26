@@ -1690,6 +1690,10 @@ pub(crate) struct Negotiated {
     /// Experimental, client side: trust anchor ID of the client candidate
     /// path sent because it matched the `CertificateRequest`.
     pub(crate) local_client_trust_anchor: Option<Vec<u8>>,
+    /// Experimental, client side: trust anchor IDs a §5.6 retry must not
+    /// select (the server's Merkle Tree certificate chained to a trusted
+    /// CA but was refused).
+    pub(crate) trust_anchor_exclusions: Vec<pki_x509::experimental::mtc::tai::TrustAnchorIdPattern>,
 }
 
 #[cfg(test)]

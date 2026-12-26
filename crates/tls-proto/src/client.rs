@@ -771,6 +771,45 @@ impl ClientConnection {
         &self.info.peer_trust_anchors
     }
 
+    /// **Experimental** (module [`crate::trust_anchors`]): recovery of
+    /// `draft-ietf-tls-trust-anchor-ids-08` §5.6, to call after this
+    /// connection failed or its certificate was not trusted. The trust
+    /// settings requesting exactly one ID of
+    /// [`Self::server_trust_anchors`] that the client trusts
+    /// ([`crate::trust_anchors::MtcClientTrust::retry`]), avoiding the CA of
+    /// a Merkle Tree certificate refused for another reason than an
+    /// unverifiable landmark. `None`: no trust anchor IDs configured,
+    /// server list absent, no trusted ID, or this connection was already
+    /// a retry.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn trust_anchor_retry(&self) -> Option<crate::trust_anchors::MtcClientTrust> {
+        self.config.mtc.as_ref()?.retry(
+            &self.info.peer_trust_anchors,
+            &self.info.trust_anchor_exclusions,
+        )
+    }
+
+    /// **Experimental** (module [`crate::trust_anchors`]): was the server's
+    /// Merkle Tree certificate, issued by a configured CA, refused (§5.6:
+    /// a path chaining to a trusted anchor but rejected; the retry then
+    /// avoids that CA's IDs)?
+    #[doc(hidden)]
+    #[must_use]
+    pub fn refused_merkle_tree_certificate(&self) -> bool {
+        !self.info.trust_anchor_exclusions.is_empty()
+    }
+
+    /// **Experimental**: [`Self::trust_anchor_retry`] as a whole client
+    /// configuration (this connection's, with the new trust settings), for
+    /// the application's new connection to the same endpoint.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn trust_anchor_retry_config(&self) -> Option<crate::config::ClientConfig> {
+        let t = self.trust_anchor_retry()?;
+        Some((*self.config).clone().with_mtc_trust(t))
+    }
+
     /// **Experimental**: did the server signal that its path matched our
     /// `trust_anchors` request (§5.5)?
     #[doc(hidden)]
@@ -1810,11 +1849,28 @@ impl ClientConnection {
                     "delegated credential with a Merkle Tree certificate",
                 ));
             }
-            m.verify_server(leaf.cert, &self.server_name, (self.config.clock)() / 1000)?;
+            if let Err(e) =
+                m.verify_server(leaf.cert, &self.server_name, (self.config.clock)() / 1000)
+            {
+                // §5.6: a retry must avoid the refused CA's IDs.
+                self.info.trust_anchor_exclusions = m.exclusions(leaf.cert, &e);
+                return Err(e);
+            }
             self.info.peer_certs = vec![leaf.cert.to_vec()];
             self.info.peer_mtc = true;
             h.transcript.add(msg)?;
             return Ok(State::CertificateVerify(h));
+        }
+        if let Some(m) = self
+            .config
+            .mtc
+            .as_ref()
+            .filter(|_| self.info.trust_anchor_matched)
+        {
+            // Experimental §5.5: the marked path must be complete and
+            // ordered (opt-in), before the X.509 verifier.
+            let chain: Vec<&[u8]> = cert.entries.iter().map(|e| e.cert).collect();
+            m.check_strict_path(&chain)?;
         }
         let intermediates: Vec<&[u8]> = rest.iter().map(|e| e.cert).collect();
         let step = self.config.verifier.verify_server_cert(

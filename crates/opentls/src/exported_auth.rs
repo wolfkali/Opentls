@@ -101,7 +101,7 @@ pub enum ExportedAuthenticator {
 
 impl ExportedAuthenticator {
     /// From the core's outcome.
-    fn from_core(v: ValidatedAuthenticator) -> Result<Self> {
+    pub(crate) fn from_core(v: ValidatedAuthenticator) -> Result<Self> {
         Ok(match v {
             ValidatedAuthenticator::Certificate { context, chain, .. } => {
                 let certificates = chain

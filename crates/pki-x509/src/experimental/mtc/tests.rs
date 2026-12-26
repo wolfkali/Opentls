@@ -14,7 +14,9 @@ use super::entry::{self, EntryExtension, LogEntry};
 use super::issue::{MtcCa, PendingCertificate, TbsTemplate};
 use super::landmark::{Landmark, LandmarkSequence};
 use super::proof::{Cosignature, CosignerKey, MtcProof, cosign};
-use super::tai::{TrustAnchorId, TrustAnchorIdPattern, pattern_contains};
+use super::tai::{
+    TimestampedLandmarkGroups, TrustAnchorId, TrustAnchorIdPattern, pattern_contains,
+};
 use super::tree::Subtree;
 use super::verify::{
     Authentication, CheckpointSignature, CosignerPolicy, ExtendingCheckpoint, MtcTrustAnchor,
@@ -834,4 +836,88 @@ fn reference_checkpoint_through_consistency_proof() {
         ),
         MtcError::Malformed
     );
+}
+
+#[test]
+fn timestamped_landmark_groups() {
+    // MTC draft-09 §8.2.2: base 32473.7, tick zero at 1_000_000, one hour.
+    let base = TrustAnchorId::from_dotted("32473.7").unwrap();
+    assert!(TimestampedLandmarkGroups::new(base.clone(), 0, 0).is_err());
+    let g = TimestampedLandmarkGroups::new(base, 1_000_000, 3600).unwrap();
+    assert_eq!(g.tick_at(999_999), None);
+    assert_eq!(g.tick_at(1_000_000), Some(0));
+    assert_eq!(g.tick_at(1_000_000 + 3 * 3600 + 5), Some(3));
+    assert_eq!(g.version_group_id(4).unwrap().to_string(), "32473.7.4");
+    assert_eq!(g.group_id(4, 10).unwrap().to_string(), "32473.7.4.10");
+    assert_eq!(
+        g.relying_party_id(4, Some(1_000_000 + 10 * 3600 + 1))
+            .unwrap()
+            .to_string(),
+        "32473.7.4.10"
+    );
+    assert_eq!(
+        g.relying_party_id(4, None).unwrap().to_string(),
+        "32473.7.4"
+    );
+    assert_eq!(
+        g.relying_party_id(4, Some(10)).unwrap().to_string(),
+        "32473.7.4"
+    );
+
+    // CA added in version 2, still present.
+    let [sa, sa_t] = g.standalone_patterns(2, None).unwrap();
+    for (id, inside) in [
+        ("32473.7.2", true),
+        ("32473.7.9", true),
+        ("32473.7.1", false),
+        ("32473.7.2.0", false),
+    ] {
+        let id = TrustAnchorId::from_dotted(id).unwrap();
+        assert_eq!(sa.contains(id.as_bytes()), inside, "{id}");
+    }
+    for (id, inside) in [
+        ("32473.7.2.0", true),
+        ("32473.7.5.123456", true),
+        ("32473.7.1.3", false),
+        ("32473.7.2", false),
+    ] {
+        let id = TrustAnchorId::from_dotted(id).unwrap();
+        assert_eq!(sa_t.contains(id.as_bytes()), inside, "{id}");
+    }
+    // CA removed after version 5.
+    let [sa_old, _] = g.standalone_patterns(2, Some(5)).unwrap();
+    assert!(!sa_old.contains(TrustAnchorId::from_dotted("32473.7.6").unwrap().as_bytes()));
+    assert!(g.standalone_patterns(5, Some(2)).is_err());
+
+    // Landmark active from 1h30 after tick zero to 5h after (excluded):
+    // ticks 2, 3 and 4.
+    let lp = g
+        .landmark_pattern(2, None, 1_000_000 + 5400, 1_000_000 + 5 * 3600)
+        .unwrap();
+    for (id, inside) in [
+        ("32473.7.2.1", false),
+        ("32473.7.2.2", true),
+        ("32473.7.3.4", true),
+        ("32473.7.3.5", false),
+        ("32473.7.1.3", false),
+        ("32473.7.3", false),
+    ] {
+        let id = TrustAnchorId::from_dotted(id).unwrap();
+        assert_eq!(lp.contains(id.as_bytes()), inside, "{id}");
+    }
+    // Active exactly from a tick, and from before tick zero.
+    let exact = g
+        .landmark_pattern(0, None, 1_000_000 + 3600, 1_000_000 + 3601)
+        .unwrap();
+    assert!(exact.contains(g.group_id(0, 1).unwrap().as_bytes()));
+    assert!(!exact.contains(g.group_id(0, 2).unwrap().as_bytes()));
+    let early = g.landmark_pattern(0, None, 0, 1_000_001).unwrap();
+    assert!(early.contains(g.group_id(0, 0).unwrap().as_bytes()));
+    // No tick inside: refused.
+    assert!(
+        g.landmark_pattern(0, None, 1_000_000 + 1, 1_000_000 + 3600)
+            .is_err()
+    );
+    assert!(g.landmark_pattern(0, None, 0, 1_000_000).is_err());
+    assert!(g.landmark_pattern(0, None, 5, 5).is_err());
 }

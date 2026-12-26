@@ -1909,6 +1909,17 @@ impl ServerConnection {
             self.info.peer_mtc = true;
             return Ok(State::CertificateVerify(w));
         }
+        if let Some(m) = self
+            .config
+            .client_mtc
+            .as_ref()
+            .filter(|_| self.info.client_trust_anchor_matched)
+        {
+            // Experimental §5.5: the marked path must be complete and
+            // ordered (opt-in), before the client verifier.
+            let chain: Vec<&[u8]> = cert.entries.iter().map(|e| e.cert).collect();
+            m.check_strict_path(&chain)?;
+        }
         let intermediates: Vec<&[u8]> = rest.iter().map(|e| e.cert).collect();
         let step = verifier.verify_client_cert(leaf.cert, &intermediates)?;
         if let (Some(dc), Some(dc_schemes)) = (&dc, &self.config.client_dc_schemes) {

@@ -67,6 +67,47 @@ impl<T: Read + Write> TlsStream<T> {
         )
     }
 
+    /// **Experimental, no semver promise** (draft-ietf-tls-trust-anchor-ids-08
+    /// §5.6): like [`Self::connect`] over a transport opened by
+    /// `open_transport`; when the handshake fails with a connection error
+    /// or an untrusted certificate and the server listed a trust anchor ID
+    /// the client trusts, retries **once** over a new transport, requesting
+    /// only that ID (see
+    /// [`ClientConnection::experimental_trust_anchor_retry`]). The
+    /// application opens the transports; nothing is retried without the
+    /// trust anchor IDs of
+    /// [`crate::ClientConfigBuilder::experimental_merkle_tree_trust`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::connect`] (the first error when no retry is possible,
+    /// otherwise the retry's), or the transport opener's error.
+    #[doc(hidden)]
+    pub fn experimental_connect_with_trust_anchor_retry(
+        config: &ClientConfig,
+        server_name: &str,
+        mut open_transport: impl FnMut() -> io::Result<T>,
+    ) -> Result<Self> {
+        let connection = Connection::Client(ClientConnection::new(config, server_name)?);
+        let strict = connection.strict_profile();
+        let mut s = Self {
+            inner: tls_proto::stream::Stream::new(Driver(connection), open_transport()?),
+        };
+        let Err(e) = s.inner.handshake() else {
+            return Ok(s);
+        };
+        let error = Error::from(e).under_profile(strict);
+        let retry = s.connection().as_client().and_then(|c| {
+            crate::experimental::retry_allowed(&error, c.inner.refused_merkle_tree_certificate())
+                .then(|| c.experimental_trust_anchor_retry(config))
+                .flatten()
+        });
+        match retry {
+            Some(retry) => Self::connect(&retry, server_name, open_transport()?),
+            None => Err(error),
+        }
+    }
+
     /// Accepts a client over `transport` and completes the handshake.
     ///
     /// # Errors

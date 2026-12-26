@@ -6,7 +6,10 @@
 //! the opt-in being off on either side. Client certificates: MTC client
 //! certificates selected by the `trust_anchors` of the server's
 //! `CertificateRequest`, X.509 fallback, unknown CA, unverifiable proof,
-//! `clientAuth` usage, opt-in off on either side.
+//! `clientAuth` usage, opt-in off on either side. After the handshake:
+//! `trust_anchors` in post-handshake `CertificateRequest`s and Exported
+//! Authenticator requests; strict certification paths (§5.5); the §5.6
+//! retry; timestamped landmark groups (MTC draft-09 §8.2.2).
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, missing_docs)]
 
@@ -651,4 +654,635 @@ fn client_mtc_wrong_usage_refused() {
         AlertDescription::UnsupportedCertificate,
         CertificateError::BadUsage,
     );
+}
+
+// ---------------------------------------------------------------------------
+// Post-handshake CertificateRequest
+// ---------------------------------------------------------------------------
+
+/// Established connection whose client offers post-handshake
+/// authentication with an X.509 client identity and `candidates`.
+fn pha_connect(
+    x509: &Ca,
+    candidates: Vec<TrustAnchorCandidate>,
+    trust: Option<MtcClientTrust>,
+) -> (ClientConnection, ServerConnection) {
+    let c = client_auth(x509, candidates).with_post_handshake_auth();
+    let s = match trust {
+        Some(t) => server(x509, Vec::new()).with_client_mtc_trust(t),
+        None => server(x509, Vec::new()),
+    };
+    let (c, s, rc, rs) = connect(c, s);
+    rc.unwrap();
+    rs.unwrap();
+    (c, s)
+}
+
+fn x509_verifier(x509: &Ca) -> Arc<dyn tls_proto::verify::ClientCertVerifier> {
+    Arc::new(WebPkiVerifier::new(x509.store()))
+}
+
+#[test]
+fn pha_client_mtc_selected() {
+    let x509 = Ca::new("X509 CA");
+    let m = mtc("32473.1", 2, "client.example");
+    let trust = MtcClientTrust::new().with_anchor(m.anchor()).unwrap();
+    let (mut c, mut s) = pha_connect(&x509, vec![m.standalone_candidate(1)], Some(trust));
+    assert!(s.peer_certificates().is_empty());
+    s.request_client_auth(x509_verifier(&x509), &[]).unwrap();
+    let (rc, rs) = pump(&mut c, &mut s);
+    rc.unwrap();
+    rs.unwrap();
+    assert_eq!(s.post_handshake_auth_answers(), 1);
+    assert_eq!(c.selected_client_trust_anchor(), Some(m.id().as_bytes()));
+    assert!(s.client_is_merkle_tree_certificate());
+    assert!(s.client_trust_anchor_matched());
+    assert_eq!(s.peer_certificates(), [m.standalone(1).der().to_vec()]);
+    assert!(s.peer_signature_scheme().is_some());
+}
+
+#[test]
+fn pha_client_falls_back_to_x509() {
+    let x509 = Ca::new("X509 CA");
+    let m = mtc("32473.1", 1, "client.example");
+    // Requested ID the candidate does not match: ordinary identity.
+    let trust = MtcClientTrust::new()
+        .with_anchor(m.anchor())
+        .unwrap()
+        .with_requested(vec![TrustAnchorId::from_dotted("32473.99").unwrap()])
+        .unwrap();
+    let (mut c, mut s) = pha_connect(&x509, vec![m.standalone_candidate(0)], Some(trust));
+    s.request_client_auth(x509_verifier(&x509), &[]).unwrap();
+    let (rc, rs) = pump(&mut c, &mut s);
+    rc.unwrap();
+    rs.unwrap();
+    assert_eq!(c.selected_client_trust_anchor(), None);
+    assert!(!s.client_is_merkle_tree_certificate());
+    assert!(!s.client_trust_anchor_matched());
+    let peer = pki_x509::Certificate::parse(&s.peer_certificates()[0]).unwrap();
+    assert_eq!(peer.issuer.raw, x509.cert.cert().unwrap().subject.raw);
+
+    // Client without candidates: the extension is ignored, X.509 sent.
+    let m2 = mtc("32473.1", 1, "client.example");
+    let trust = MtcClientTrust::new().with_anchor(m2.anchor()).unwrap();
+    let (mut c, mut s) = pha_connect(&x509, Vec::new(), Some(trust));
+    s.request_client_auth(x509_verifier(&x509), &[]).unwrap();
+    let (rc, rs) = pump(&mut c, &mut s);
+    rc.unwrap();
+    rs.unwrap();
+    assert!(!s.client_is_merkle_tree_certificate());
+    assert_eq!(s.peer_certificates().len(), 1);
+}
+
+#[test]
+fn pha_client_mtc_unknown_ca_refused() {
+    let x509 = Ca::new("X509 CA");
+    let m = mtc("32473.1", 1, "client.example");
+    let other = mtc("32473.2", 1, "client.example");
+    // The server requests the right ID but only trusts another CA.
+    let trust = MtcClientTrust::new()
+        .with_anchor(other.anchor())
+        .unwrap()
+        .with_requested(vec![m.id()])
+        .unwrap();
+    let (mut c, mut s) = pha_connect(&x509, vec![m.standalone_candidate(0)], Some(trust));
+    s.request_client_auth(x509_verifier(&x509), &[]).unwrap();
+    let (_, rs) = pump(&mut c, &mut s);
+    refused(
+        rs,
+        AlertDescription::UnknownCa,
+        CertificateError::UnknownIssuer,
+    );
+    assert!(s.peer_certificates().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Strict certification paths (trust-anchor-ids-08 §5.5)
+// ---------------------------------------------------------------------------
+
+/// Candidate: an X.509 end entity of `issuer` for `san` with `extra`
+/// certificates after it, announced under trust anchor ID `id`.
+fn x509_candidate(
+    issuer: &Ca,
+    id: &TrustAnchorId,
+    san: &str,
+    eku: &str,
+    extra: &[&Ca],
+) -> TrustAnchorCandidate {
+    let (cert, key) = issuer.issue(Kind::P256, san, eku, (-60, 86_400));
+    let mut chain = vec![cert.der().to_vec()];
+    chain.extend(extra.iter().map(|c| c.cert.der().to_vec()));
+    let k: Arc<LocalSigningKey> = Arc::new(LocalSigningKey::new(key).unwrap());
+    TrustAnchorCandidate::new(Arc::new(CertifiedKey::new(chain, k).unwrap()), id.clone())
+}
+
+/// Client trusting `roots` (X.509), naming `named` by `id`, strict or not.
+fn strict_client(roots: &[&Ca], named: &Ca, id: &TrustAnchorId, strict: bool) -> ClientConfig {
+    let mut store = pki_x509::verify::TrustStore::new();
+    for r in roots {
+        store.add(r.cert.clone());
+    }
+    let trust = MtcClientTrust::new()
+        .with_x509_anchor(id.clone(), named.cert.der())
+        .unwrap()
+        .with_strict_paths(strict);
+    assert!(trust.strict_paths() == strict);
+    ClientConfig::new(Arc::new(WebPkiVerifier::new(store))).with_mtc_trust(trust)
+}
+
+#[test]
+fn strict_path_accepted() {
+    let a = Ca::new("Root A");
+    let id = TrustAnchorId::from_dotted("32473.50").unwrap();
+    let cand = x509_candidate(&a, &id, &format!("DNS:{HOST}"), "serverAuth", &[]);
+    let (c, s, rc, rs) = connect(strict_client(&[&a], &a, &id, true), server(&a, vec![cand]));
+    rc.unwrap();
+    rs.unwrap();
+    assert!(c.trust_anchor_matched());
+    assert!(!c.peer_is_merkle_tree_certificate());
+    assert_eq!(s.selected_trust_anchor(), Some(id.as_bytes()));
+}
+
+#[test]
+fn strict_path_refuses_extraneous_certificates() {
+    let a = Ca::new("Root A");
+    let other = Ca::new("Unrelated");
+    let id = TrustAnchorId::from_dotted("32473.50").unwrap();
+    let cand = || x509_candidate(&a, &id, &format!("DNS:{HOST}"), "serverAuth", &[&other]);
+    // Path building ignores the extra certificate.
+    let (c, _, rc, rs) = connect(
+        strict_client(&[&a], &a, &id, false),
+        server(&a, vec![cand()]),
+    );
+    rc.unwrap();
+    rs.unwrap();
+    assert!(c.trust_anchor_matched());
+    // The strict option does not.
+    let (_, _, rc, _) = connect(
+        strict_client(&[&a], &a, &id, true),
+        server(&a, vec![cand()]),
+    );
+    refused(
+        rc,
+        AlertDescription::BadCertificate,
+        CertificateError::Invalid,
+    );
+}
+
+#[test]
+fn strict_path_refuses_another_anchor() {
+    // The server announces A's ID with a path to B, which the client also
+    // trusts: accepted by path building, refused by the strict option.
+    let a = Ca::new("Root A");
+    let b = Ca::new("Root B");
+    let id = TrustAnchorId::from_dotted("32473.50").unwrap();
+    let cand = || x509_candidate(&b, &id, &format!("DNS:{HOST}"), "serverAuth", &[]);
+    let (_, _, rc, rs) = connect(
+        strict_client(&[&a, &b], &a, &id, false),
+        server(&a, vec![cand()]),
+    );
+    rc.unwrap();
+    rs.unwrap();
+    let (_, _, rc, _) = connect(
+        strict_client(&[&a, &b], &a, &id, true),
+        server(&a, vec![cand()]),
+    );
+    refused(
+        rc,
+        AlertDescription::UnknownCa,
+        CertificateError::UnknownIssuer,
+    );
+    // A server that does not mark the path (no match) is not affected.
+    let other_id = TrustAnchorId::from_dotted("32473.51").unwrap();
+    let cand = x509_candidate(&b, &other_id, &format!("DNS:{HOST}"), "serverAuth", &[]);
+    let s = ServerConfig::new(Arc::new(SingleCert(b.certified(
+        Kind::P256,
+        &format!("DNS:{HOST}"),
+        "serverAuth",
+    ))))
+    .with_trust_anchor_candidates(vec![cand])
+    .unwrap();
+    let (c, _, rc, rs) = connect(strict_client(&[&a, &b], &a, &id, true), s);
+    rc.unwrap();
+    rs.unwrap();
+    assert!(!c.trust_anchor_matched());
+}
+
+#[test]
+fn strict_client_certificate_paths() {
+    let x509 = Ca::new("X509 CA");
+    let other = Ca::new("Unrelated");
+    let id = TrustAnchorId::from_dotted("32473.60").unwrap();
+    let trust = |strict| {
+        MtcClientTrust::new()
+            .with_x509_anchor(id.clone(), x509.cert.der())
+            .unwrap()
+            .with_strict_paths(strict)
+    };
+    let cand =
+        |extra: &[&Ca]| x509_candidate(&x509, &id, "DNS:client.example", "clientAuth", extra);
+    // In the handshake.
+    let (_, s, rc, rs) = connect(
+        client_auth(&x509, vec![cand(&[])]),
+        server_auth(&x509, Some(trust(true))),
+    );
+    rc.unwrap();
+    rs.unwrap();
+    assert!(s.client_trust_anchor_matched());
+    let (_, _, _, rs) = connect(
+        client_auth(&x509, vec![cand(&[&other])]),
+        server_auth(&x509, Some(trust(true))),
+    );
+    refused(
+        rs,
+        AlertDescription::BadCertificate,
+        CertificateError::Invalid,
+    );
+    // After the handshake.
+    let (mut c, mut s) = pha_connect(&x509, vec![cand(&[&other])], Some(trust(true)));
+    s.request_client_auth(x509_verifier(&x509), &[]).unwrap();
+    let (_, rs) = pump(&mut c, &mut s);
+    refused(
+        rs,
+        AlertDescription::BadCertificate,
+        CertificateError::Invalid,
+    );
+    let (mut c, mut s) = pha_connect(&x509, vec![cand(&[&other])], Some(trust(false)));
+    s.request_client_auth(x509_verifier(&x509), &[]).unwrap();
+    let (rc, rs) = pump(&mut c, &mut s);
+    rc.unwrap();
+    rs.unwrap();
+    assert!(s.client_trust_anchor_matched());
+    assert!(!s.client_is_merkle_tree_certificate());
+}
+
+#[test]
+fn x509_anchor_configuration() {
+    let a = Ca::new("Root A");
+    let m = mtc("32473.1", 1, HOST);
+    let id = TrustAnchorId::from_dotted("32473.50").unwrap();
+    let t = MtcClientTrust::new()
+        .with_anchor(m.anchor())
+        .unwrap()
+        .with_x509_anchor(id.clone(), a.cert.der())
+        .unwrap();
+    // Requested by default after the CA IDs.
+    assert_eq!(t.requested(), [m.id().as_bytes(), id.as_bytes()]);
+    assert!(t.trusts_id(id.as_bytes()));
+    // Same ID twice, the CA's ID, unreadable certificate.
+    assert!(
+        t.clone()
+            .with_x509_anchor(id.clone(), a.cert.der())
+            .is_err()
+    );
+    assert!(t.clone().with_x509_anchor(m.id(), a.cert.der()).is_err());
+    assert!(MtcClientTrust::new().with_x509_anchor(id, b"junk").is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Recovery (trust-anchor-ids-08 §5.6)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn retry_after_unheld_landmark() {
+    // The client claims landmark 1 without holding it: the landmark-relative
+    // certificate fails, the retry requests the CA ID alone and gets the
+    // standalone certificate.
+    let x509 = Ca::new("X509 CA");
+    let m = mtc("32473.1", 3, HOST);
+    let candidates = || vec![m.landmark_candidate(2), m.standalone_candidate(2)];
+    let trust = MtcClientTrust::new()
+        .with_anchor(m.anchor())
+        .unwrap()
+        .with_requested(vec![m.id().landmark_group_id(LOG, 1).unwrap()])
+        .unwrap();
+    // The landmark ID is trusted (covered by the requested group).
+    assert!(trust.trusts_id(m.id().landmark_id(LOG, 1).unwrap().as_bytes()));
+    assert!(!trust.trusts_id(m.id().landmark_id(LOG, 2).unwrap().as_bytes()));
+    assert!(!trust.trusts_id(m.id().landmark_id(LOG + 1, 1).unwrap().as_bytes()));
+    let (c, _, rc, _) = connect(client(&x509, Some(trust)), server(&x509, candidates()));
+    assert!(rc.is_err());
+    let retry = c.trust_anchor_retry().unwrap();
+    assert!(retry.is_retry());
+    assert_eq!(retry.requested(), [m.id().as_bytes()]);
+    let config = c.trust_anchor_retry_config().unwrap();
+    let (c2, s2, rc, rs) = connect(config, server(&x509, candidates()));
+    rc.unwrap();
+    rs.unwrap();
+    assert!(c2.peer_is_merkle_tree_certificate());
+    assert_eq!(s2.selected_trust_anchor(), Some(m.id().as_bytes()));
+    // At most one retry.
+    assert!(c2.trust_anchor_retry().is_none());
+}
+
+#[test]
+fn retry_after_untrusted_fallback() {
+    // The client requests an ID the server lacks; the X.509 fallback comes
+    // from a CA it does not trust. The server's list names the Merkle Tree
+    // CA, which the client trusts: the retry gets the MTC certificate.
+    let trusted = Ca::new("Trusted X509");
+    let untrusted = Ca::new("Untrusted X509");
+    let m = mtc("32473.1", 1, HOST);
+    let trust = MtcClientTrust::new()
+        .with_anchor(m.anchor())
+        .unwrap()
+        .with_requested(vec![TrustAnchorId::from_dotted("32473.99").unwrap()])
+        .unwrap();
+    let (c, _, rc, _) = connect(
+        client(&trusted, Some(trust)),
+        server(&untrusted, vec![m.standalone_candidate(0)]),
+    );
+    refused(
+        rc,
+        AlertDescription::UnknownCa,
+        CertificateError::UnknownIssuer,
+    );
+    assert_eq!(c.server_trust_anchors(), [m.id().as_bytes().to_vec()]);
+    let (c2, _, rc, rs) = connect(
+        c.trust_anchor_retry_config().unwrap(),
+        server(&untrusted, vec![m.standalone_candidate(0)]),
+    );
+    rc.unwrap();
+    rs.unwrap();
+    assert!(c2.peer_is_merkle_tree_certificate());
+}
+
+#[test]
+fn no_retry_to_a_refused_ca() {
+    // Name mismatch on a certificate of a trusted CA: §5.6 forbids
+    // retrying with that CA's ID, and it is the only one offered.
+    let x509 = Ca::new("X509 CA");
+    let m = mtc("32473.1", 1, "other.example");
+    let trust = MtcClientTrust::new().with_anchor(m.anchor()).unwrap();
+    let (c, _, rc, _) = connect(
+        client(&x509, Some(trust.clone())),
+        server(&x509, vec![m.standalone_candidate(0)]),
+    );
+    assert!(rc.is_err());
+    assert!(c.trust_anchor_retry().is_none());
+    // An unknown ID in the server's list is never selected either.
+    assert!(
+        trust
+            .retry(
+                &[TrustAnchorId::from_dotted("32473.77")
+                    .unwrap()
+                    .as_bytes()
+                    .to_vec()],
+                &[]
+            )
+            .is_none()
+    );
+    // Without trust anchor IDs configured: nothing.
+    let (c, _, _, _) = connect(client(&x509, None), server(&x509, Vec::new()));
+    assert!(c.trust_anchor_retry().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Timestamped landmark groups (MTC draft-09 §8.2.2)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn timestamped_landmark_groups_select() {
+    use pki_x509::experimental::mtc::tai::TimestampedLandmarkGroups;
+    let x509 = Ca::new("X509 CA");
+    let mut m = mtc("32473.1", 2, HOST);
+    let rp = m.anchor_with_landmark();
+    let now = u64::try_from(Time::now().unwrap().unix()).unwrap();
+    let groups = TimestampedLandmarkGroups::new(
+        TrustAnchorId::from_dotted("32473.900").unwrap(),
+        now - 10 * 3600,
+        3600,
+    )
+    .unwrap();
+    // The CA joined in version 3; its landmark 1 became active an hour
+    // ago and never expires.
+    let [sa, sa_t] = groups.standalone_patterns(3, None).unwrap();
+    let standalone = TrustAnchorCandidate::new(m.certified(&m.standalone(1), 1), m.id())
+        .with_pattern(sa)
+        .with_pattern(sa_t);
+    let lp = groups
+        .landmark_pattern(3, None, now - 3600, u64::MAX)
+        .unwrap();
+    let landmark = TrustAnchorCandidate::new(
+        m.certified(&m.landmark(1), 1),
+        m.id().landmark_id(LOG, 1).unwrap(),
+    )
+    .with_pattern(lp);
+    let candidates = || vec![landmark.clone(), standalone.clone()];
+
+    // Up to date: base.4.10 → the landmark-relative certificate.
+    let fresh = groups.relying_party_id(4, Some(now)).unwrap();
+    let trust = MtcClientTrust::new()
+        .with_anchor(rp.clone())
+        .unwrap()
+        .with_requested(vec![fresh])
+        .unwrap();
+    let (c, s, rc, rs) = connect(client(&x509, Some(trust)), server(&x509, candidates()));
+    rc.unwrap();
+    rs.unwrap();
+    assert_eq!(c.peer_certificates(), [m.landmark(1).der().to_vec()]);
+    assert_eq!(
+        s.selected_trust_anchor(),
+        Some(m.id().landmark_id(LOG, 1).unwrap().as_bytes())
+    );
+
+    // Landmark information older than the landmark (tick 7): standalone.
+    let stale = groups.relying_party_id(4, Some(now - 3 * 3600)).unwrap();
+    let trust = MtcClientTrust::new()
+        .with_anchor(rp.clone())
+        .unwrap()
+        .with_requested(vec![stale])
+        .unwrap();
+    let (c, s, rc, rs) = connect(client(&x509, Some(trust)), server(&x509, candidates()));
+    rc.unwrap();
+    rs.unwrap();
+    assert_eq!(c.peer_certificates(), [m.standalone(1).der().to_vec()]);
+    assert_eq!(s.selected_trust_anchor(), Some(m.id().as_bytes()));
+
+    // No landmark state (base.V) → standalone; a version before the CA
+    // joined → X.509 fallback.
+    for (id, mtc_expected) in [
+        (groups.relying_party_id(5, None).unwrap(), true),
+        (groups.relying_party_id(2, Some(now)).unwrap(), false),
+    ] {
+        let trust = MtcClientTrust::new()
+            .with_anchor(rp.clone())
+            .unwrap()
+            .with_requested(vec![id])
+            .unwrap();
+        let (c, _, rc, rs) = connect(client(&x509, Some(trust)), server(&x509, candidates()));
+        rc.unwrap();
+        rs.unwrap();
+        assert_eq!(c.peer_is_merkle_tree_certificate(), mtc_expected);
+        if mtc_expected {
+            assert_eq!(c.peer_certificates(), [m.standalone(1).der().to_vec()]);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported Authenticators (RFC 9261)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn exported_authenticator_client_mtc() {
+    use tls_proto::exported_auth::{AuthenticatorRequest, ValidatedAuthenticator};
+    let x509 = Ca::new("X509 CA");
+    let m = mtc("32473.1", 2, "client.example");
+    let trust = MtcClientTrust::new().with_anchor(m.anchor()).unwrap();
+    let c = client(&x509, None)
+        .with_client_trust_anchor_candidates(vec![m.standalone_candidate(1)])
+        .unwrap();
+    let s = server(&x509, Vec::new()).with_client_mtc_trust(trust);
+    let (mut c, mut s, rc, rs) = connect(c, s);
+    rc.unwrap();
+    rs.unwrap();
+    let req = s.exported_authenticator_request(&[]).unwrap();
+    assert_eq!(
+        AuthenticatorRequest::parse(&req).unwrap().trust_anchors(),
+        Some(&[m.id().as_bytes().to_vec()][..])
+    );
+    let (auth, id) = c.trust_anchor_exported_authenticator(&req, None).unwrap();
+    assert_eq!(id.as_deref(), Some(m.id().as_bytes()));
+    let v = s.validate_exported_authenticator(&req, &auth).unwrap();
+    assert!(matches!(
+        &v,
+        ValidatedAuthenticator::Certificate { trust_anchor_matched: true, chain, .. }
+            if *chain == [m.standalone(1).der().to_vec()]
+    ));
+    assert!(s.verify_authenticator_trust_anchors(&v).unwrap());
+}
+
+#[test]
+fn exported_authenticator_server_mtc() {
+    use tls_proto::exported_auth::ValidatedAuthenticator;
+    let x509 = Ca::new("X509 CA");
+    let m = mtc("32473.1", 2, HOST);
+    let other = mtc("32473.2", 1, HOST);
+    let trust = MtcClientTrust::new().with_anchor(m.anchor()).unwrap();
+    let (mut c, mut s, rc, rs) = connect(
+        client(&x509, Some(trust)),
+        server(
+            &x509,
+            vec![other.standalone_candidate(0), m.standalone_candidate(0)],
+        ),
+    );
+    rc.unwrap();
+    rs.unwrap();
+    // The handshake already used the matching MTC certificate; the
+    // authenticator does the same for another request.
+    let req = c.exported_authenticator_request(Some(HOST)).unwrap();
+    let (auth, id) = s.trust_anchor_exported_authenticator(&req, None).unwrap();
+    assert_eq!(id.as_deref(), Some(m.id().as_bytes()));
+    let v = c
+        .validate_exported_authenticator(Some(&req), &auth)
+        .unwrap();
+    assert!(c.verify_authenticator_trust_anchors(&v, HOST).unwrap());
+    // Wrong name for the same authenticator: refused.
+    refused(
+        c.verify_authenticator_trust_anchors(&v, "autre.example")
+            .map(|_| ()),
+        AlertDescription::BadCertificate,
+        CertificateError::NameMismatch,
+    );
+    // No matching candidate: the fallback, not marked, left to X.509.
+    let trust = MtcClientTrust::new()
+        .with_anchor(m.anchor())
+        .unwrap()
+        .with_requested(vec![TrustAnchorId::from_dotted("32473.99").unwrap()])
+        .unwrap();
+    let (mut c, mut s, rc, rs) = connect(
+        client(&x509, Some(trust)),
+        server(&x509, vec![m.standalone_candidate(0)]),
+    );
+    rc.unwrap();
+    rs.unwrap();
+    let req = c.exported_authenticator_request(None).unwrap();
+    let fallback = x509.certified(Kind::P256, &format!("DNS:{HOST}"), "serverAuth");
+    let (auth, id) = s
+        .trust_anchor_exported_authenticator(&req, Some(&fallback))
+        .unwrap();
+    assert_eq!(id, None);
+    let v = c
+        .validate_exported_authenticator(Some(&req), &auth)
+        .unwrap();
+    assert!(matches!(
+        &v,
+        ValidatedAuthenticator::Certificate {
+            trust_anchor_matched: false,
+            ..
+        }
+    ));
+    assert!(!c.verify_authenticator_trust_anchors(&v, HOST).unwrap());
+}
+
+#[test]
+fn exported_authenticator_unknown_ca_and_strict_path() {
+    use tls_proto::exported_auth::ValidatedAuthenticator;
+    let x509 = Ca::new("X509 CA");
+    let unrelated = Ca::new("Unrelated");
+    let m = mtc("32473.1", 1, "client.example");
+    let other = mtc("32473.2", 1, "client.example");
+    let id = TrustAnchorId::from_dotted("32473.60").unwrap();
+    // The server requests m's ID and an X.509 anchor ID, trusts only
+    // `other` as Merkle Tree CA, and wants strict paths.
+    let trust = MtcClientTrust::new()
+        .with_anchor(other.anchor())
+        .unwrap()
+        .with_x509_anchor(id.clone(), x509.cert.der())
+        .unwrap()
+        .with_requested(vec![m.id(), id.clone()])
+        .unwrap()
+        .with_strict_paths(true);
+    let s = server(&x509, Vec::new()).with_client_mtc_trust(trust);
+
+    // MTC end entity from an unknown CA.
+    let c = client(&x509, None)
+        .with_client_trust_anchor_candidates(vec![m.standalone_candidate(0)])
+        .unwrap();
+    let (mut c, mut s1, rc, rs) = connect(c, s.clone());
+    rc.unwrap();
+    rs.unwrap();
+    let req = s1.exported_authenticator_request(&[]).unwrap();
+    let (auth, _) = c.trust_anchor_exported_authenticator(&req, None).unwrap();
+    let v = s1.validate_exported_authenticator(&req, &auth).unwrap();
+    refused(
+        s1.verify_authenticator_trust_anchors(&v).map(|_| ()),
+        AlertDescription::UnknownCa,
+        CertificateError::UnknownIssuer,
+    );
+
+    // Marked X.509 path with an extraneous certificate: strict refusal;
+    // the same path without it passes (Ok(false): X.509 left to the
+    // application).
+    for (extra, ok) in [(vec![&unrelated], false), (Vec::new(), true)] {
+        let cand = x509_candidate(&x509, &id, "DNS:client.example", "clientAuth", &extra);
+        let c = client(&x509, None)
+            .with_client_trust_anchor_candidates(vec![cand])
+            .unwrap();
+        let (mut c, mut s1, rc, rs) = connect(c, s.clone());
+        rc.unwrap();
+        rs.unwrap();
+        let req = s1.exported_authenticator_request(&[]).unwrap();
+        let (auth, sel) = c.trust_anchor_exported_authenticator(&req, None).unwrap();
+        assert_eq!(sel.as_deref(), Some(id.as_bytes()));
+        let v = s1.validate_exported_authenticator(&req, &auth).unwrap();
+        assert!(matches!(
+            &v,
+            ValidatedAuthenticator::Certificate {
+                trust_anchor_matched: true,
+                ..
+            }
+        ));
+        let r = s1.verify_authenticator_trust_anchors(&v);
+        if ok {
+            assert!(!r.unwrap());
+        } else {
+            refused(
+                r.map(|_| ()),
+                AlertDescription::BadCertificate,
+                CertificateError::Invalid,
+            );
+        }
+    }
 }

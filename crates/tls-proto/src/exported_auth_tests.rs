@@ -68,6 +68,7 @@ fn server_requests_client_authenticator() {
         context,
         chain,
         scheme,
+        ..
     } = v
     else {
         panic!("empty");
@@ -133,7 +134,8 @@ fn empty_authenticators() {
     let mut r = AuthenticatorRequest::parse(&req).unwrap();
     r.schemes = vec![SignatureScheme::Ed448];
     let cert = ca.certified(Kind::P256, "DNS:x.example", "serverAuth");
-    let auth = create_authenticator(&mut s.info, false, Some((&req, &r)), Some(&cert)).unwrap();
+    let auth =
+        create_authenticator(&mut s.info, false, Some((&req, &r)), Some(&cert), false).unwrap();
     assert_eq!(auth[0], FINISHED);
     assert!(matches!(
         c.validate_exported_authenticator(Some(&req), &auth)
@@ -241,7 +243,8 @@ fn wrong_role_labels_are_refused() {
     let mut r = AuthenticatorRequest::parse(&req).unwrap();
     // The server builds its answer with the *client* labels.
     r.from_client = false;
-    let auth = create_authenticator(&mut s.info, true, Some((&req, &r)), Some(&cert)).unwrap();
+    let auth =
+        create_authenticator(&mut s.info, true, Some((&req, &r)), Some(&cert), false).unwrap();
     assert!(
         c.validate_exported_authenticator(Some(&req), &auth)
             .is_err()
@@ -250,7 +253,7 @@ fn wrong_role_labels_are_refused() {
     let req = c.exported_authenticator_request(None).unwrap();
     let mut r = AuthenticatorRequest::parse(&req).unwrap();
     r.from_client = false;
-    let auth = create_authenticator(&mut s.info, true, Some((&req, &r)), None).unwrap();
+    let auth = create_authenticator(&mut s.info, true, Some((&req, &r)), None, false).unwrap();
     assert!(
         c.validate_exported_authenticator(Some(&req), &auth)
             .is_err()

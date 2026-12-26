@@ -16,7 +16,9 @@
 //!   (§4.4), covering subtrees (§4.5); [`tree::MerkleTree`] builds them on
 //!   the CA side.
 //! - [`tai`]: trust anchor IDs (CA ID, log ID, cosigner ID), their binary,
-//!   ASCII and distinguished name forms.
+//!   ASCII and distinguished name forms; trust anchor ID patterns, single-log
+//!   landmark groups (§8.2.1) and timestamped landmark groups (§8.2.2,
+//!   [`tai::TimestampedLandmarkGroups`]).
 //! - [`entry`]: `MTCLogEntry` and `TBSCertificateLogEntry` (§5.2.1), derived
 //!   from a `TBSCertificate` exactly as the relying party does (§7.2).
 //! - [`proof`]: `MTCProof` (§6.2) and the signed `CosignedSubtree` (§5.3.1).
