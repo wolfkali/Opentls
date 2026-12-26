@@ -15,6 +15,12 @@
 //!   `certificate_authorities` given by the caller. The verifier is given
 //!   with the request (the application may decide only now, e.g. per
 //!   resource, whether a certificate is required).
+//! - Experimental (module [`crate::trust_anchors`]): with
+//!   [`crate::config::ServerConfig::with_client_mtc_trust`], the request
+//!   carries its `trust_anchors`, a Merkle Tree client certificate is
+//!   verified through its CAs (not by the request's verifier) and a path
+//!   marked as matching passes the strict path check when it is on (§5.5);
+//!   the accessors then describe the latest answer.
 //! - Answer checked fail-closed: same context (`illegal_parameter`), chain
 //!   verified by the verifier (possibly deferred, [`crate::step`]),
 //!   `CertificateVerify` over the transcript "handshake up to the client
@@ -90,6 +96,12 @@ struct Outstanding {
     /// Chain received (DER, end entity first), the peer chain once the
     /// answer is complete.
     chain: Vec<Vec<u8>>,
+    /// Experimental: the client marked its path as matching our
+    /// `trust_anchors`.
+    matched: bool,
+    /// Experimental: Merkle Tree certificate verified through
+    /// `client_mtc` (the verifier never sees it).
+    mtc: bool,
 }
 
 impl ServerPha {
@@ -247,6 +259,16 @@ impl ServerConnection {
                 })
                 .map_err(|_| Error::InvalidConfig("certificate_authorities too long"))?;
         }
+        if let Some(t) = &self.config.client_mtc {
+            // Experimental (draft-ietf-tls-trust-anchor-ids-08 §5): the
+            // same requested IDs as in the handshake.
+            let ids = t.requested();
+            cr_ext
+                .push_with(crate::trust_anchors::TRUST_ANCHORS_EXT, |w| {
+                    crate::trust_anchors::write_list(w, &ids)
+                })
+                .map_err(|_| Error::InvalidConfig("trust_anchors too long"))?;
+        }
         let mut m = Vec::new();
         CertificateRequest {
             context: &context,
@@ -265,6 +287,8 @@ impl ServerConnection {
             verifier,
             expect: Expect::Certificate,
             chain: Vec::new(),
+            matched: false,
+            mtc: false,
         }));
         Ok(())
     }
@@ -301,6 +325,8 @@ impl ServerConnection {
                     self.info.peer_signature = None;
                 }
                 self.info.peer_certs = o.chain;
+                self.info.client_trust_anchor_matched = o.matched;
+                self.info.peer_mtc = o.mtc;
                 // The tickets below record the generation of the anchors
                 // that verified this chain (§1.22).
                 self.info.trust_generation = o.verifier.trust_generation();
@@ -341,8 +367,38 @@ impl ServerConnection {
             o.expect = Expect::Finished;
             return Ok(());
         };
-        for e in &cert.entries {
+        for e in rest {
             e.extensions.check_only(&[])?;
+        }
+        // Experimental (module `trust_anchors`): as in the handshake.
+        let mtc_trust = self.config.client_mtc.clone();
+        if mtc_trust.is_some() {
+            leaf.extensions
+                .check_only(&[crate::trust_anchors::TRUST_ANCHORS_EXT])?;
+        } else {
+            leaf.extensions.check_only(&[])?;
+        }
+        if let Some(d) = leaf.extensions.get(crate::trust_anchors::TRUST_ANCHORS_EXT) {
+            ext::expect_empty(d)?;
+            o.matched = true;
+        }
+        if let Some(m) = &mtc_trust {
+            if crate::trust_anchors::is_mtc_certificate(leaf.cert) {
+                if !rest.is_empty() {
+                    return Err(Error::illegal(
+                        "Merkle Tree certificate with extra certificates",
+                    ));
+                }
+                m.verify_client(leaf.cert, (self.config.clock)() / 1000)?;
+                o.chain = vec![leaf.cert.to_vec()];
+                o.mtc = true;
+                o.expect = Expect::CertificateVerify;
+                return Ok(());
+            }
+            if o.matched {
+                let chain: Vec<&[u8]> = cert.entries.iter().map(|e| e.cert).collect();
+                m.check_strict_path(&chain)?;
+            }
         }
         let intermediates: Vec<&[u8]> = rest.iter().map(|e| e.cert).collect();
         let step = o.verifier.verify_client_cert(leaf.cert, &intermediates)?;
@@ -371,8 +427,13 @@ impl ServerConnection {
             .ok_or(Error::internal("client certificate absent"))?;
         let th = o.transcript.current_hash()?;
         let content = tls13_signed_content(false, th.as_slice());
-        o.verifier
-            .verify_signature(leaf, scheme, &content, cv.signature)?;
+        if o.mtc {
+            // Not seen by the verifier: the subject key signs.
+            crate::sigs::verify_with_certificate(leaf, scheme, &content, cv.signature)?;
+        } else {
+            o.verifier
+                .verify_signature(leaf, scheme, &content, cv.signature)?;
+        }
         self.info.peer_signature = Some(scheme);
         o.transcript.add(msg)?;
         o.expect = Expect::Finished;

@@ -18,7 +18,10 @@
 //!   signature).
 //! - Answer with the certificates already used for in-handshake mutual
 //!   authentication (fixed certificates or resolver), empty `Certificate`
-//!   if none fits. Transcript: handshake up to the client `Finished`, then
+//!   if none fits. Experimental (module [`crate::trust_anchors`]): with
+//!   client trust anchor candidates, a request's `trust_anchors` selects
+//!   the first matching candidate, marked with an empty `trust_anchors` in
+//!   its first `CertificateEntry`, as in the handshake. Transcript: handshake up to the client `Finished`, then
 //!   this request and the answer (§4.4); `Finished` keyed by the current
 //!   `client_application_traffic_secret_N`.
 //! - Deferred signature ([`crate::step`]): the `Certificate` is held and
@@ -123,10 +126,10 @@ impl ClientConnection {
             // Delegated credentials are only sent in the in-handshake
             // authentication (decisions.md §1.35).
             dc_schemes: _,
-            // Trust anchor IDs: in-handshake only (experimental module
-            // `trust_anchors`).
-            trust_anchors: _,
-        } = CertRequest::from_message(&cr, false)?;
+            // Experimental (module `trust_anchors`): read only with
+            // client trust anchor candidates.
+            trust_anchors,
+        } = CertRequest::from_message(&cr, self.config.client_trust_anchor_candidates.is_some())?;
         self.pha.seen.push(context.clone());
         if self.core.local_closed() {
             // close_notify already sent: nothing more may be written.
@@ -140,13 +143,36 @@ impl ClientConnection {
         self.info.peer_ca_names.clone_from(&authorities);
         let names: Vec<&[u8]> = authorities.iter().map(Vec::as_slice).collect();
         let candidates = crate::sign::client_candidates(&self.config, &names, &schemes);
-        let chosen = crate::sign::choose_client_cert(&candidates, &names, |c| {
-            c.choose_scheme(&schemes).filter(|_| c.has_certificate())
-        });
-        let entries = chosen
+        // Experimental: a trust anchor candidate matching the request's
+        // `trust_anchors` (draft-ietf-tls-trust-anchor-ids-08 §5.4) first.
+        let ta_chosen = match (&self.config.client_trust_anchor_candidates, &trust_anchors) {
+            (Some(c), Some(req)) => {
+                let req: Vec<&[u8]> = req.iter().map(Vec::as_slice).collect();
+                crate::trust_anchors::select(c, &req, &schemes).0
+            }
+            _ => None,
+        };
+        // Recorded per answer: the latest authentication's choice.
+        self.info.local_client_trust_anchor = ta_chosen.map(|t| t.id().as_bytes().to_vec());
+        let chosen = match ta_chosen {
+            Some(t) => t
+                .certified()
+                .choose_scheme(&schemes)
+                .map(|s| (std::sync::Arc::clone(t.certified()), s)),
+            None => crate::sign::choose_client_cert(&candidates, &names, |c| {
+                c.choose_scheme(&schemes).filter(|_| c.has_certificate())
+            }),
+        };
+        let mut entries = chosen
             .as_ref()
             .map(|(c, _)| crate::sign::certificate_entries(c, false))
             .unwrap_or_default();
+        if let (Some(_), Some(first)) = (ta_chosen, entries.first_mut()) {
+            // §5.1, §5.5: empty extension, the path matched the request.
+            first
+                .extensions
+                .push_empty(crate::trust_anchors::TRUST_ANCHORS_EXT)?;
+        }
         let mut m = Vec::new();
         Certificate {
             context: &context,

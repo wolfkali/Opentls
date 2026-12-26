@@ -202,13 +202,35 @@ impl TrustAnchorCandidate {
     }
 }
 
-/// Client trust in Merkle Tree CAs and the IDs it requests.
+/// An X.509 trust anchor with its trust anchor ID (§4), for strict
+/// certification paths (§5.5) and the §5.6 retry.
+#[derive(Clone, Debug)]
+struct X509Anchor {
+    /// Trust anchor ID.
+    id: TrustAnchorId,
+    /// Canonical subject (RFC 5280 §7.1).
+    subject: Vec<u8>,
+    /// Subject public key (DER `SubjectPublicKeyInfo`).
+    spki: Vec<u8>,
+}
+
+/// Relying-party trust anchor ID settings: Merkle Tree CAs, X.509 trust
+/// anchors identified by trust anchor IDs, the IDs requested, the strict
+/// path option (§5.5) and the retry state (§5.6).
 #[derive(Clone, Debug, Default)]
 pub struct MtcClientTrust {
     /// Configured CAs.
     anchors: Vec<MtcTrustAnchor>,
-    /// Requested IDs (binary); `None`: the CA IDs.
+    /// Requested IDs (binary); `None`: the CA IDs, then the X.509 anchor
+    /// IDs.
     requested: Option<Vec<TrustAnchorId>>,
+    /// X.509 trust anchors with an ID.
+    x509: Vec<X509Anchor>,
+    /// §5.5: a path the peer marked as matching must be a complete,
+    /// ordered path to a requested X.509 anchor.
+    strict_paths: bool,
+    /// Built by [`Self::retry`]: no further retry (§5.6, at most once).
+    retried: bool,
 }
 
 impl MtcClientTrust {
@@ -218,7 +240,64 @@ impl MtcClientTrust {
         Self {
             anchors: Vec::new(),
             requested: None,
+            x509: Vec::new(),
+            strict_paths: false,
+            retried: false,
         }
+    }
+
+    /// Adds an X.509 trust anchor (DER certificate `cert`) identified by
+    /// `id` (draft §4: an ID the PKI assigns to it). Its ID is requested by
+    /// default, trusted by the §5.6 retry, and it is the anchor a strict
+    /// path (§5.5) must end at. The X.509 verifier of the configuration
+    /// must still trust it: this only names it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`]: unreadable certificate, ID already used,
+    /// too many anchors.
+    pub fn with_x509_anchor(mut self, id: TrustAnchorId, cert: &[u8]) -> Result<Self, Error> {
+        let bad = Error::InvalidConfig("invalid X.509 trust anchor");
+        let c = pki_x509::Certificate::parse(cert).map_err(|_| bad)?;
+        let subject = pki_x509::display::name_canonical(&c.subject).map_err(|_| bad)?;
+        if self.x509.iter().any(|a| a.id == id)
+            || self.anchors.iter().any(|a| *a.ca_id() == id)
+            || self.x509.len() >= MAX_REQUESTED
+        {
+            return Err(Error::InvalidConfig("trust anchor ID already configured"));
+        }
+        self.x509.push(X509Anchor {
+            id,
+            subject,
+            spki: c.spki.to_vec(),
+        });
+        Ok(self)
+    }
+
+    /// §5.5 strict certification paths: when the peer marks its X.509 path
+    /// as matching our `trust_anchors` (empty extension in its first
+    /// `CertificateEntry`), the `certificate_list` must be a complete
+    /// path, in order, without extraneous certificates — each certificate
+    /// signed by the next one, the last one signed by an X.509 anchor of
+    /// [`Self::with_x509_anchor`] whose ID we requested — instead of being
+    /// handed to path building. The configured verifier still checks the
+    /// path (dates, usages, name, revocation). Off by default.
+    #[must_use]
+    pub const fn with_strict_paths(mut self, strict: bool) -> Self {
+        self.strict_paths = strict;
+        self
+    }
+
+    /// Is the strict path option on?
+    #[must_use]
+    pub const fn strict_paths(&self) -> bool {
+        self.strict_paths
+    }
+
+    /// Was this built by [`Self::retry`] (no further retry)?
+    #[must_use]
+    pub const fn is_retry(&self) -> bool {
+        self.retried
     }
 
     /// Adds a Merkle Tree CA (its trusted subtrees accept landmark-relative
@@ -253,12 +332,163 @@ impl MtcClientTrust {
         Ok(self)
     }
 
-    /// IDs sent in the `ClientHello`.
+    /// IDs sent in the `ClientHello` (or `CertificateRequest`).
     #[must_use]
     pub fn requested(&self) -> Vec<&[u8]> {
         match &self.requested {
             Some(ids) => ids.iter().map(TrustAnchorId::as_bytes).collect(),
-            None => self.anchors.iter().map(|a| a.ca_id().as_bytes()).collect(),
+            None => self
+                .anchors
+                .iter()
+                .map(|a| a.ca_id().as_bytes())
+                .chain(self.x509.iter().map(|a| a.id.as_bytes()))
+                .collect(),
+        }
+    }
+
+    /// Does this relying party trust the trust anchor ID `id` (§5.6)? The
+    /// ID of a configured Merkle Tree CA or X.509 anchor, or a landmark ID
+    /// `{caID 1 N M}` of a configured CA covered by a requested landmark
+    /// group `{caID 2 N L}` with `M <= L` (MTC draft-09 §8.2.1: requesting
+    /// the group claims those landmarks).
+    #[must_use]
+    pub fn trusts_id(&self, id: &[u8]) -> bool {
+        if self.anchors.iter().any(|a| a.ca_id().as_bytes() == id)
+            || self.x509.iter().any(|a| a.id.as_bytes() == id)
+        {
+            return true;
+        }
+        let Ok(id) = TrustAnchorId::from_bytes(id) else {
+            return false;
+        };
+        let requested = self.requested();
+        self.anchors.iter().any(|a| {
+            let Some([1, n, m]) = arcs_after(&id, a.ca_id()) else {
+                return false;
+            };
+            requested.iter().any(|r| {
+                TrustAnchorId::from_bytes(r)
+                    .ok()
+                    .and_then(|r| arcs_after(&r, a.ca_id()))
+                    .is_some_and(|g| matches!(g, [2, gn, l] if gn == n && m <= l))
+            })
+        })
+    }
+
+    /// Recovery (`draft-ietf-tls-trust-anchor-ids-08` §5.6) after a failed
+    /// connection or an untrusted certificate: these settings requesting
+    /// only the first ID of `available` (the server's
+    /// `AvailableTrustAnchorList`, preference order) that we trust
+    /// ([`Self::trusts_id`]) and that no pattern of `excluded` contains
+    /// (anchors whose path was refused for another reason). `None` when
+    /// nothing qualifies or when these settings are already a retry (at
+    /// most one retry per connection attempt). The new connection is the
+    /// application's.
+    #[must_use]
+    pub fn retry(&self, available: &[Vec<u8>], excluded: &[TrustAnchorIdPattern]) -> Option<Self> {
+        if self.retried {
+            return None;
+        }
+        let id = available
+            .iter()
+            .find(|a| self.trusts_id(a) && !excluded.iter().any(|p| p.contains(a)))?;
+        let mut t = self.clone();
+        t.requested = Some(vec![TrustAnchorId::from_bytes(id).ok()?]);
+        t.retried = true;
+        Some(t)
+    }
+
+    /// IDs a retry must not select after the Merkle Tree end entity `der`
+    /// was refused with `error` (§5.6): nothing when its CA is not
+    /// configured (untrusted); the CA's landmark IDs `caID.1.{0-}.{0-}`
+    /// when a landmark-relative certificate's subtree did not verify (the
+    /// landmark is not held: the standalone certificate may still work);
+    /// otherwise the CA ID and its landmark IDs.
+    pub(crate) fn exclusions(&self, der: &[u8], error: &Error) -> Vec<TrustAnchorIdPattern> {
+        let Ok(cert) = pki_x509::Certificate::parse(der) else {
+            return Vec::new();
+        };
+        let Ok(ca) = TrustAnchorId::from_name(&cert.issuer) else {
+            return Vec::new();
+        };
+        if !self.anchors.iter().any(|a| *a.ca_id() == ca) {
+            return Vec::new();
+        }
+        let exact: Vec<(u64, Option<u64>)> = ca.arcs().map(|a| (a, Some(a))).collect();
+        let mut landmarks = exact.clone();
+        landmarks.extend([(1, Some(1)), (0, None), (0, None)]);
+        let landmark_relative = pki_x509::experimental::mtc::proof::MtcProof::parse(cert.signature)
+            .is_ok_and(|p| p.signatures.is_empty());
+        let only_landmarks =
+            landmark_relative && error.certificate_error() == Some(CertificateError::Invalid);
+        let mut out = Vec::new();
+        if !only_landmarks && let Ok(p) = TrustAnchorIdPattern::from_ranges(&exact) {
+            out.push(p);
+        }
+        if let Ok(p) = TrustAnchorIdPattern::from_ranges(&landmarks) {
+            out.push(p);
+        }
+        out
+    }
+
+    /// §5.5 strict path check of `chain` (DER, end entity first), when on
+    /// and the peer marked its path as matching our request.
+    ///
+    /// # Errors
+    ///
+    /// `bad_certificate` for a path that is not complete and ordered;
+    /// `unknown_ca` when its last certificate is not signed by a requested
+    /// X.509 anchor.
+    pub(crate) fn check_strict_path(&self, chain: &[&[u8]]) -> Result<(), Error> {
+        if !self.strict_paths {
+            return Ok(());
+        }
+        let bad = |reason| {
+            Error::certificate(
+                AlertDescription::BadCertificate,
+                CertificateError::Invalid,
+                reason,
+            )
+        };
+        let certs = chain
+            .iter()
+            .map(|d| pki_x509::Certificate::parse(d))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| bad("unreadable certificate"))?;
+        let canonical =
+            |n| pki_x509::display::name_canonical(n).map_err(|_| bad("unreadable name"));
+        for pair in certs.windows(2) {
+            let [child, parent] = pair else {
+                continue;
+            };
+            let key = parent
+                .public_key()
+                .map_err(|_| bad("unusable issuer key"))?;
+            if canonical(&child.issuer)? != canonical(&parent.subject)?
+                || child.verify_signature(&key).is_err()
+            {
+                return Err(bad(
+                    "strict path: certificate not certified by the next one",
+                ));
+            }
+        }
+        let last = certs.last().ok_or(bad("empty path"))?;
+        let issuer = canonical(&last.issuer)?;
+        let requested = self.requested();
+        let certified = self.x509.iter().any(|a| {
+            a.subject == issuer
+                && requested.contains(&a.id.as_bytes())
+                && formats_store::key::PublicKey::from_der(&a.spki)
+                    .is_ok_and(|k| last.verify_signature(&k).is_ok())
+        });
+        if certified {
+            Ok(())
+        } else {
+            Err(Error::certificate(
+                AlertDescription::UnknownCa,
+                CertificateError::UnknownIssuer,
+                "strict path: not certified by a requested trust anchor",
+            ))
         }
     }
 
@@ -380,6 +610,16 @@ impl MtcClientTrust {
         }
         Ok(())
     }
+}
+
+/// Arcs of `id` after the prefix `ca` (both valid IDs: a byte prefix ends
+/// on an arc boundary), when there are exactly three.
+fn arcs_after(id: &TrustAnchorId, ca: &TrustAnchorId) -> Option<[u64; 3]> {
+    let rest = id.as_bytes().strip_prefix(ca.as_bytes())?;
+    let rest = TrustAnchorId::from_bytes(rest).ok()?;
+    let mut arcs = rest.arcs();
+    let out = [arcs.next()?, arcs.next()?, arcs.next()?];
+    arcs.next().is_none().then_some(out)
 }
 
 /// Is `der` a Merkle Tree certificate (signature algorithm
