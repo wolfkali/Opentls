@@ -67,6 +67,7 @@ pub mod kdf;
 pub mod mac;
 #[cfg(test)]
 mod mathref_dump;
+pub mod parallel;
 pub mod paseto;
 pub mod policy;
 pub mod pqc;

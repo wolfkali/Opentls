@@ -312,14 +312,30 @@ impl HybridEncapsKey {
     /// Random generator errors; [`Error::InvalidInput`] if the classical
     /// agreement yields a zero secret (X25519/X448 small-order point).
     pub fn encapsulate(&self) -> Result<(Vec<u8>, SecretBytes), Error> {
+        self.encapsulate_with(false)
+    }
+
+    /// [`encapsulate`](Self::encapsulate), with the ML-KEM encapsulation on
+    /// a helper thread concurrently with the classical agreement if
+    /// `parallel` ([`crate::parallel::join`]); same result either way.
+    ///
+    /// # Errors
+    ///
+    /// As [`encapsulate`](Self::encapsulate).
+    pub fn encapsulate_with(&self, parallel: bool) -> Result<(Vec<u8>, SecretBytes), Error> {
         let p = self.params;
-        let (c, k) = self.mlkem.encapsulate()?;
         let mut ss = SecretBytes::zeroed(p.ss_len());
         let (ks, zs) = p
             .split_mut(ss.expose_secret_mut(), 32)
             .ok_or(Error::InvalidLength)?;
+        let (pk_e, kem) = crate::parallel::join(
+            parallel,
+            || classical_encap(&self.classical, zs),
+            || self.mlkem.encapsulate(),
+        );
+        let (c, k) = kem?;
+        let pk_e = pk_e?;
         crate::util::copy_at(ks, 0, k.expose_secret());
-        let pk_e = classical_encap(&self.classical, zs)?;
         let mut ct = vec![0u8; p.ct_len()];
         p.join(&c, &pk_e, &mut ct);
         Ok((ct, ss))
@@ -421,10 +437,26 @@ impl HybridDecapsKey {
     ///
     /// Random generator errors.
     pub fn generate(params: HybridKemParams) -> Result<Self, Error> {
+        Self::generate_with(params, false)
+    }
+
+    /// [`generate`](Self::generate), with the ML-KEM key generated on a
+    /// helper thread concurrently with the classical key if `parallel`
+    /// ([`crate::parallel::join`]).
+    ///
+    /// # Errors
+    ///
+    /// Random generator errors.
+    pub fn generate_with(params: HybridKemParams, parallel: bool) -> Result<Self, Error> {
+        let (classical, mlkem) = crate::parallel::join(
+            parallel,
+            || ClassicalPrivate::generate(params.classical()),
+            || MlKemDecapsKey::generate(params.mlkem()),
+        );
         Ok(Self {
             params,
-            mlkem: MlKemDecapsKey::generate(params.mlkem())?,
-            classical: ClassicalPrivate::generate(params.classical())?,
+            mlkem: mlkem?,
+            classical: classical?,
         })
     }
 
@@ -495,6 +527,18 @@ impl HybridDecapsKey {
     /// [`Error::InvalidLength`] for a wrong size; [`Error::InvalidInput`] for an
     /// invalid ephemeral key.
     pub fn decapsulate(&self, ct: &[u8]) -> Result<SecretBytes, Error> {
+        self.decapsulate_with(ct, false)
+    }
+
+    /// [`decapsulate`](Self::decapsulate), with the ML-KEM decapsulation on
+    /// a helper thread concurrently with the classical agreement if
+    /// `parallel` ([`crate::parallel::join`]); same result and same error
+    /// either way (the classical error, checked first, wins).
+    ///
+    /// # Errors
+    ///
+    /// As [`decapsulate`](Self::decapsulate).
+    pub fn decapsulate_with(&self, ct: &[u8], parallel: bool) -> Result<SecretBytes, Error> {
         let p = self.params;
         if ct.len() != p.ct_len() {
             return Err(Error::InvalidLength);
@@ -506,8 +550,13 @@ impl HybridDecapsKey {
         let (ks, zs) = p
             .split_mut(ss.expose_secret_mut(), 32)
             .ok_or(Error::InvalidLength)?;
-        self.classical.agree(p.classical(), pk_e, zs)?;
-        let k = self.mlkem.decapsulate(c)?;
+        let (agreed, kem) = crate::parallel::join(
+            parallel,
+            || self.classical.agree(p.classical(), pk_e, zs),
+            || self.mlkem.decapsulate(c),
+        );
+        agreed?;
+        let k = kem?;
         crate::util::copy_at(ks, 0, k.expose_secret());
         Ok(ss)
     }
@@ -537,5 +586,46 @@ mod tests {
             assert_eq!(HybridKemParams::from_name(p.name()).unwrap(), p);
             assert!(dk.decapsulate(&ct[1..]).is_err());
         }
+    }
+
+    #[test]
+    fn parallel_matches_sequential() {
+        // Randomised: every mix of sequential / parallel key generation,
+        // encapsulation and decapsulation agrees, and the parallel
+        // decapsulation of a tampered ciphertext gives the sequential
+        // (implicit rejection) secret; a zero classical share fails the same
+        // way.
+        for &p in HybridKemParams::ALL {
+            for mask in 0u8..8 {
+                let (g, e, d) = (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
+                let dk = HybridDecapsKey::generate_with(p, g).unwrap();
+                let ek = dk.encaps_key().unwrap();
+                let (mut ct, ss) = ek.encapsulate_with(e).unwrap();
+                assert!(
+                    dk.decapsulate_with(&ct, d)
+                        .unwrap()
+                        .ct_eq(ss.expose_secret())
+                );
+                let first = if p.mlkem_first() { 0 } else { ct.len() - 1 };
+                ct[first] ^= 1;
+                let a = dk.decapsulate_with(&ct, false);
+                let b = dk.decapsulate_with(&ct, true);
+                match (a, b) {
+                    (Ok(a), Ok(b)) => assert!(a.ct_eq(b.expose_secret())),
+                    (Err(a), Err(b)) => assert_eq!(a, b),
+                    _ => panic!("{p:?}: sequential and parallel disagree"),
+                }
+            }
+        }
+        let p = HybridKemParams::X25519MlKem768;
+        let dk = HybridDecapsKey::generate(p).unwrap();
+        let mut ct = dk.encaps_key().unwrap().encapsulate().unwrap().0;
+        let n = ct.len();
+        ct[n - 32..].fill(0);
+        assert_eq!(
+            dk.decapsulate_with(&ct, false).err(),
+            dk.decapsulate_with(&ct, true).err()
+        );
+        assert!(dk.decapsulate_with(&ct, true).is_err());
     }
 }
