@@ -86,13 +86,18 @@ map="$out/libopentls.map"
     echo "};"
 } > "$map"
 
+# OPENTLS_EXTRA_LDFLAGS: extra linker flags, empty by default (the optional
+# PGO / BOLT build, scripts/build-pgo.sh, passes the profiler runtime and
+# -Wl,--emit-relocs). Placed last so that a static library given here can
+# resolve references of the archive.
+read -ra extra_ldflags <<< "${OPENTLS_EXTRA_LDFLAGS:-}"
 "${linker[@]}" -shared -fPIC -ffile-prefix-map="$root"=. \
     -o "$out/libopentls.so.0" \
     -Wl,--whole-archive "$archive" -Wl,--no-whole-archive \
     -Wl,--version-script="$map" \
     -Wl,-soname,libopentls.so.0 \
     -Wl,--gc-sections -Wl,-z,relro,-z,now -Wl,-z,noexecstack \
-    -lpthread -ldl -lm -lgcc_s
+    -lpthread -ldl -lm -lgcc_s "${extra_ldflags[@]}"
 ln -sf libopentls.so.0 "$out/libopentls.so"
 install -p -m 0644 crates/opentls-ffi/include/opentls.h "$out/include/opentls.h"
 echo "$out/libopentls.so.0: $(echo "$syms" | wc -l) symbols ($profile)"

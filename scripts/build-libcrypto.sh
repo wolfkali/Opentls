@@ -98,6 +98,11 @@ map="$out/libcrypto.map"
     echo "};"
 } > "$map"
 
+# OPENTLS_EXTRA_LDFLAGS: extra linker flags, empty by default (the optional
+# PGO / BOLT build, scripts/build-pgo.sh, passes the profiler runtime and
+# -Wl,--emit-relocs). Placed last so that a static library given here can
+# resolve references of the archive.
+read -ra extra_ldflags <<< "${OPENTLS_EXTRA_LDFLAGS:-}"
 cc -shared -fPIC -O2 -ffile-prefix-map="$root"=. -Wall -Wextra -Werror \
     -o "$out/libcrypto.so.4" \
     "$out/varargs.o" \
@@ -105,6 +110,6 @@ cc -shared -fPIC -O2 -ffile-prefix-map="$root"=. -Wall -Wextra -Werror \
     -Wl,--version-script="$map" \
     -Wl,-soname,libcrypto.so.4 \
     -Wl,--gc-sections -Wl,-z,relro,-z,now -Wl,-z,noexecstack \
-    -lpthread -ldl -lm -lgcc_s
+    -lpthread -ldl -lm -lgcc_s "${extra_ldflags[@]}"
 ln -sf libcrypto.so.4 "$out/libcrypto.so"
 echo "$out/libcrypto.so.4: $(echo "$syms" | wc -l) symbols ($profile)"
