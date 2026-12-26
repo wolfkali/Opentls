@@ -328,6 +328,19 @@ a refusal per feature), unit tests of each module.
   (post-handshake authentication is not exposed, §4). Validation:
   `tests/experimental_mtc.rs`.
 
+
+### 3.8 Parallelism inside one handshake (decisions.md §1.37)
+
+`HandshakeParallelism` (`#[non_exhaustive]`: `Sequential`, `Auto`
+(default), `Parallel`) and `handshake_parallelism(p)` on
+`ClientConfigBuilder` and `ServerConfigBuilder`: one setting for both the
+key exchange halves (`tls_proto` `with_parallelism`) and the verification
+of the peer's chain (`WebPkiVerifier::with_parallelism`; on a server, the
+client chain under `ClientAuth`). The outcome is identical in every mode;
+`Auto` starts threads only where measured to help (P-256 / P-384 / SLH-DSA
+chains, HQC + X448 groups). Not exposed in `opentls-ffi` (frozen list,
+§1.34). Test: `tests/tls_extensions.rs`
+(`handshake_parallelism_does_not_change_the_outcome`).
 ## 4. Not exposed yet (existing in the core)
 
 Kept out of the first version to stay small; each can be added without a

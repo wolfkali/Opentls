@@ -1337,7 +1337,9 @@ impl Inner {
         .with_protocol_versions(versions)?
         .with_cipher_suites(suites)?
         .with_groups(&self.s.groups, &self.s.shares)?
-        .with_alpn(&protos)?;
+        .with_alpn(&protos)?
+        // No OpenSSL setting: sequential, as OpenSSL (decisions.md §1.37).
+        .with_parallelism(tls_proto::kx::Parallelism::Sequential);
         if certified.is_none()
             && let Some(cb) = self.s.client_cert_cb
         {
@@ -1433,7 +1435,9 @@ impl Inner {
         let mut cfg = ServerConfig::new(Arc::new(resolver))
             .with_protocol_versions(versions)?
             .with_cipher_suites(suites)?
-            .with_groups(&self.s.groups)?;
+            .with_groups(&self.s.groups)?
+            // No OpenSSL setting: sequential, as OpenSSL (decisions.md §1.37).
+            .with_parallelism(tls_proto::kx::Parallelism::Sequential);
         // Like OpenSSL: client order, unless SSL_OP_CIPHER_SERVER_PREFERENCE.
         if self.s.options & super::ctx::OP_CIPHER_SERVER_PREFERENCE == 0 {
             cfg = cfg.with_client_suite_order();

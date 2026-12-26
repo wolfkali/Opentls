@@ -638,3 +638,53 @@ fn imported_psk_in_dtls13() {
     // Authenticated by the PSK: no server certificate.
     assert!(c.peer_certificates().is_empty());
 }
+
+// ----- Parallelism inside one handshake (decisions.md §1.37) -----
+
+#[test]
+fn handshake_parallelism_does_not_change_the_outcome() {
+    use opentls::{HandshakeParallelism as P, KeyExchangeGroup as G};
+    let ca = Ca::new("Parallel CA");
+    let other = Ca::new("Other CA");
+    for par in [P::Sequential, P::Auto, P::Parallel] {
+        for group in [G::X25519MlKem768, G::MlKem1024X448, G::HqcKem256X448] {
+            // mTLS both ways, so both sides verify a chain.
+            let cc = ClientConfig::builder()
+                .trust_anchors(ca.anchors())
+                .client_identity(ca.client())
+                .key_exchange_groups(&[group])
+                .handshake_parallelism(par)
+                .build()
+                .unwrap();
+            let sc = ServerConfig::builder(ca.server())
+                .client_auth(ClientAuth::Required(ca.anchors()))
+                .key_exchange_groups(&[group])
+                .handshake_parallelism(par)
+                .build()
+                .unwrap();
+            let (c, s) = established(&cc, &sc);
+            assert_eq!(c.key_exchange_group(), Some(group), "{par:?}");
+            assert_eq!(s.key_exchange_group(), Some(group), "{par:?}");
+        }
+        // An untrusted server chain is refused the same way in every mode.
+        let cc = ClientConfig::builder()
+            .trust_anchors(other.anchors())
+            .handshake_parallelism(par)
+            .build()
+            .unwrap();
+        let sc = ServerConfig::builder(ca.server())
+            .handshake_parallelism(par)
+            .build()
+            .unwrap();
+        let (_, _, rc, _) = connect(&cc, &sc);
+        let seq_cc = ClientConfig::builder()
+            .trust_anchors(other.anchors())
+            .handshake_parallelism(P::Sequential)
+            .build()
+            .unwrap();
+        let (_, _, seq_rc, _) = connect(&seq_cc, &sc);
+        assert!(rc.is_err());
+        assert_eq!(rc, seq_rc, "{par:?}");
+    }
+    assert_eq!(P::default(), P::Auto);
+}

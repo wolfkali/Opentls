@@ -415,6 +415,66 @@ Not done, and why:
   `Ticketer` trait for about 1 % of the handshake. The resumption PSK of
   each ticket already benefits from item 3.
 
+## Parallelism inside one handshake (2026-12-26, decisions.md §1.37)
+
+Same machine, busy (other builds running on some cores): medians, single
+process, client and server in memory. `seq` = `Parallelism::Sequential`,
+`par` = forced, `auto` = default.
+
+**Thread cost** (`cargo run --release -p crypto-core --example
+parallel_speed`): `parallel::join` with empty jobs (spawn + join of one
+scoped thread) 23 µs; with an X25519 key generation in the helper 34 µs
+(the fresh thread seeds its own DRBG and maps its own locked-memory slab,
+§1.33). In a TLS handshake the forced split costs about 65 µs per step.
+
+**Hybrid key exchange halves** (same tool, µs per operation, seq / par):
+
+| Group | keygen | encaps | decaps |
+|---|---|---|---|
+| X25519MLKEM768 | 34 / 80 | 40 / 39 | 37 / 45 |
+| SecP256r1MLKEM768 | 43 / 83 | 91 / 90 | 80 / 70 |
+| SecP384r1MLKEM1024 | 109 / 101 | 359 / 362 | 295 / 282 |
+| X448MLKEM1024 | 234 / 218 | 410 / 408 | 221 / 201 |
+
+The ML-KEM half costs 15 – 40 µs, less than a helper thread: no gain is
+possible on the ML-KEM hybrids, and `Auto` keeps them sequential. HQC
+(keygen / encaps / decaps: HQC-1 0.59 / 1.30 / 1.90 ms, HQC-3 1.66 / 3.69 /
+5.31 ms, HQC-5 3.39 / 7.50 / 10.72 ms) dominates its groups; `Auto` splits
+only the groups whose non-HQC part is heavy enough (X448: `HQCKEM256X448`,
+`HQCKEM256MLKEM1024X448`).
+
+Full TLS 1.3 handshakes (`cargo bench -p tls-proto -- tls13/parallel`,
+P-256 certificate, ms, seq / auto / par): X25519MLKEM768 0.358 / 0.358 /
+0.559; SecP384r1MLKEM1024 1.076 / 1.078 / 1.232; MLKEM1024X448 1.12 – 1.19
+/ 1.09 – 1.16 / 1.13 – 1.31; HQCKEM192X25519 11.8 / 11.9 / 12.1;
+HQCKEM256X448 22.9 – 24.1 / 23.0 – 24.2 / 23.3 – 23.9;
+HQCKEM256MLKEM1024X448 24.0 – 24.4 / 22.5 – 23.3 / 23.0 – 23.6. The
+expected saving on the HQC + X448 groups (about 0.8 ms of 23 ms) is within
+the run-to-run noise; `Auto` is never slower than `seq` beyond the noise.
+
+**Chain signatures** (`cargo bench -p pki-x509 -- verify/parallel`, whole
+`verify` of a root → intermediate → leaf chain, two links, µs, seq / par /
+auto):
+
+| Keys | seq | par | auto |
+|---|---|---|---|
+| Ed25519 | 81 | 70 | 81 |
+| RSA-2048 | 767 | 792 | 765 |
+| P-256 | 125 | 98 | 99 |
+| P-384 | 505 | 310 | 305 |
+| ML-DSA-65 | 102 | 85 | 99 |
+| ML-DSA-87 | 147 | 111 | 148 |
+| SLH-DSA-SHA2-128s | 356 | 211 | 207 |
+| SLH-DSA-SHA2-128f | 984 | 548 | 544 |
+
+Verification needs no randomness and no secret, so the helper thread is
+cheaper than in the key exchange: `par` already wins 10 – 25 µs on Ed25519
+and ML-DSA chains, but that is in the noise of a loaded server, where the
+extra thread competes with other connections; `Auto` (saving ≥ 150 µs
+estimated) keeps those sequential and takes the P-256 (-21 %), P-384
+(-40 %) and SLH-DSA (-42 to -45 %) chains. The RSA-2048 chain time is not
+in its signatures (9 µs each): no gain possible.
+
 ## Batch 1 — AES, AES-GCM, GHASH/POLYVAL (2026-11-30)
 
 ### Results (MB/s, higher = better)

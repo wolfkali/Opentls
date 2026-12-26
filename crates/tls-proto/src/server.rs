@@ -1177,7 +1177,8 @@ impl ServerConnection {
             (Some(p), true) => Some(p.ks.client_early_traffic_secret(&transcript.current_hash()?)?),
             _ => None,
         };
-        let (server_share, shared) = kx::respond(choice.group, client_share)?;
+        let (server_share, shared) =
+            kx::respond_with(choice.group, client_share, self.config.parallelism)?;
         let (legacy, chosen) = self.wire_versions();
         let mut sh_ext = Extensions::new();
         sh_ext.push_with(typ::SUPPORTED_VERSIONS, |w| {

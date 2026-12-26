@@ -566,3 +566,36 @@ mod tests {
         assert_eq!(ProtocolVersion::Tls13.to_string(), "TLSv1.3");
     }
 }
+
+/// Parallelism inside one handshake (decisions.md §1.37): the halves of a
+/// hybrid key exchange on two threads, and the signatures of the peer's
+/// chain verified concurrently once the path is built. The outcome
+/// (shares, secrets, accepted or refused chain, error) is the same in
+/// every mode; only the latency and the number of threads differ. No
+/// thread outlives the call that starts it, no lock is shared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum HandshakeParallelism {
+    /// Never starts a thread.
+    Sequential,
+    /// Default: threads only where the estimated saving exceeds their cost
+    /// (chains with P-384, SLH-DSA or other expensive signatures; HQC
+    /// groups with X448); never for the usual ML-KEM hybrids, Ed25519,
+    /// RSA or ML-DSA chains; never on a single-core machine.
+    #[default]
+    Auto,
+    /// Threads whenever there are two independent halves or links (for
+    /// measurements; slower for cheap operations).
+    Parallel,
+}
+
+impl HandshakeParallelism {
+    /// Policy of the core.
+    pub(crate) const fn to_core(self) -> tls_proto::kx::Parallelism {
+        match self {
+            Self::Sequential => tls_proto::kx::Parallelism::Sequential,
+            Self::Auto => tls_proto::kx::Parallelism::Auto,
+            Self::Parallel => tls_proto::kx::Parallelism::Parallel,
+        }
+    }
+}

@@ -430,6 +430,7 @@ impl Ctx<'_> {
                 ..super::VerifyFlags::default()
             },
             depth: self.params.depth,
+            parallelism: self.params.parallelism,
             ..super::VerifyParams::default()
         };
         if crate::ocsp::basic_verify(

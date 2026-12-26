@@ -23,6 +23,18 @@
 //!    self-signed anchor's signature is only checked with `check_ss_sig`).
 //! 5. Name constraints, then policies if requested.
 //!
+//! Step 4 may compute the chain's signatures **ahead, in parallel**
+//! ([`VerifyParams::parallelism`], [`crypto_core::parallel`]): once the
+//! path is built, the signature of every link (and of the anchor with
+//! `check_ss_signature`) is a pure function of the subject and the issuer
+//! key, so they are verified concurrently, then consumed by the unchanged
+//! top-down loop. Callbacks, the reported error and its depth are those of
+//! the sequential order; a failure stops nothing early but costs at most
+//! the chain's own signatures. [`Parallelism::Auto`] (default) uses threads
+//! only when the estimated saving exceeds the thread cost (e.g. two P-384
+//! or SLH-DSA links; not for the usual two-link RSA, Ed25519 or ML-DSA
+//! chains, whose verifications cost less than a thread).
+//!
 //! Each anomaly is passed to the caller's callback (`verify_cb`), which
 //! decides whether to continue; the error is "sticky": verification
 //! succeeds only if none was reported ([`VerifyOutcome::is_valid`]).
@@ -83,7 +95,9 @@ pub(crate) use revocation::crl_scope;
 
 use std::path::{Path, PathBuf};
 
+pub use crypto_core::parallel::Parallelism;
 use formats_store::der::Time;
+use formats_store::key::PublicKey;
 
 pub use error::VerifyError;
 use info::CertInfo;
@@ -295,6 +309,11 @@ pub struct VerifyParams {
     /// an FN-DSA key or signature then fails with
     /// [`VerifyError::UNSUPPORTED_SIGNATURE_ALGORITHM`].
     pub experimental_fn_dsa: bool,
+    /// Parallel verification of the chain's signatures once the path is
+    /// built (OpenTLS extension, no OpenSSL equivalent; module
+    /// documentation): [`Parallelism::Auto`] by default, same outcome in
+    /// every mode.
+    pub parallelism: Parallelism,
 }
 
 impl Default for VerifyParams {
@@ -309,6 +328,7 @@ impl Default for VerifyParams {
             ocsp_responses: Vec::new(),
             dane: None,
             experimental_fn_dsa: false,
+            parallelism: Parallelism::Auto,
         }
     }
 }
@@ -1468,6 +1488,7 @@ impl<'c> Ctx<'c> {
         if !self.experimental_allowed(xi, top_depth) {
             return false;
         }
+        let ahead = self.signatures_ahead();
         loop {
             let (Some(ii), Some(si)) = (self.info(xi).cloned(), self.info(xs)) else {
                 return false;
@@ -1501,17 +1522,9 @@ impl<'c> Ctx<'c> {
                         }
                     }
                     Some(key) => {
-                        let res = self
-                            .pool
-                            .get(xs)
-                            .and_then(|nd| nd.x.cert().ok())
-                            .map(|c| c.verify_signature(key));
-                        let err = match res {
-                            Some(Ok(())) => VerifyError::OK,
-                            Some(Err(crate::Error::Format(formats_store::Error::Crypto(
-                                crypto_core::Error::Prohibited { .. },
-                            )))) => VerifyError::CA_MD_TOO_WEAK,
-                            _ => VerifyError::CERT_SIGNATURE_FAILURE,
+                        let err = match ahead.iter().find(|l| l.0 == xs && l.1 == xi) {
+                            Some(&(_, _, e)) => e,
+                            None => link_signature(self.pool.get(xs), key),
                         };
                         if !err.is_ok() && !self.fail(Some(xs), Some(n), err) {
                             return false;
@@ -1534,6 +1547,46 @@ impl<'c> Ctx<'c> {
             let Some(s) = self.at(n) else { return false };
             xs = s;
         }
+    }
+
+    /// Signatures of the built chain computed ahead, in parallel, when
+    /// [`VerifyParams::parallelism`] says so: `(subject, issuer, result)`
+    /// for every link (subject at depth `d`, issuer at `d + 1`) and, with
+    /// `check_ss_signature`, the self-signed top. Empty when sequential:
+    /// [`Self::internal_verify`] then verifies each link when it reaches it.
+    /// Pure computation (no callback, no error state): the loop consumes the
+    /// results in its own order, so the outcome is the sequential one.
+    fn signatures_ahead(&self) -> Vec<(usize, usize, VerifyError)> {
+        let mut links: Vec<(usize, usize)> = self
+            .chain
+            .windows(2)
+            .filter_map(|w| match w {
+                [s, i] => Some((*s, *i)),
+                _ => None,
+            })
+            .collect();
+        if self.params.flags.check_ss_signature
+            && let Some(&top) = self.chain.last()
+            && self.info(top).is_some_and(|i| i.ss)
+        {
+            links.push((top, top));
+        }
+        let jobs: Vec<(usize, usize, &Node, &PublicKey)> = links
+            .into_iter()
+            .filter_map(|(s, i)| {
+                let key = self.info(i)?.key.as_ref()?;
+                Some((s, i, self.pool.get(s)?, key))
+            })
+            .collect();
+        let costs: Vec<u32> = jobs.iter().map(|j| verify_cost_us(j.3)).collect();
+        if !self.params.parallelism.decide(&costs) {
+            return Vec::new();
+        }
+        let results = crypto_core::parallel::map(true, &jobs, |j| link_signature(Some(j.2), j.3));
+        jobs.iter()
+            .zip(results)
+            .map(|(j, e)| (j.0, j.1, e))
+            .collect()
     }
 
     /// `check_name_constraints`.
@@ -1653,6 +1706,57 @@ impl<'c> Ctx<'c> {
             return self.check_policy();
         }
         Ok(true)
+    }
+}
+
+/// Signature of `subject` under the issuer key `key`, as the verification
+/// error `internal_verify` reports (`OK` on success).
+fn link_signature(subject: Option<&Node>, key: &PublicKey) -> VerifyError {
+    match subject
+        .and_then(|nd| nd.x.cert().ok())
+        .map(|c| c.verify_signature(key))
+    {
+        Some(Ok(())) => VerifyError::OK,
+        Some(Err(crate::Error::Format(formats_store::Error::Crypto(
+            crypto_core::Error::Prohibited { .. },
+        )))) => VerifyError::CA_MD_TOO_WEAK,
+        _ => VerifyError::CERT_SIGNATURE_FAILURE,
+    }
+}
+
+/// Estimated cost (microseconds, x86-64 reference machine of
+/// `docs/performance-x86_64.md`, single core) of verifying one signature
+/// with `key`: only orders of magnitude matter, for
+/// [`Parallelism::decide`].
+fn verify_cost_us(key: &PublicKey) -> u32 {
+    use crypto_core::ec::EcCurve;
+    use crypto_core::pqc::{MlDsaParams, SlhDsaParams as S};
+    match key {
+        PublicKey::Rsa(k) | PublicKey::RsaPss { key: k, .. } => {
+            // ~9 µs at 2048 bits, ~29 µs at 4096 (cubic in the size).
+            u32::try_from(k.bits() / 128).map_or(u32::MAX, |b| b.saturating_mul(b) / 28)
+        }
+        PublicKey::Ec(k) => match k.curve() {
+            EcCurve::P256 => 180,
+            _ => 690,
+        },
+        PublicKey::Ed25519(_) => 75,
+        PublicKey::Ed448(_) => 245,
+        PublicKey::MlDsa(k) => match k.params() {
+            MlDsaParams::MlDsa44 => 30,
+            MlDsaParams::MlDsa65 => 60,
+            MlDsaParams::MlDsa87 => 110,
+        },
+        PublicKey::SlhDsa(k) => match k.params() {
+            S::Sha2_128s | S::Sha2_192s | S::Sha2_256s => 250,
+            S::Sha2_128f | S::Sha2_192f | S::Sha2_256f => 500,
+            _ => 1500,
+        },
+        PublicKey::Hss(_) | PublicKey::Xmss(_) | PublicKey::XmssMt(_) => 300,
+        // ML-DSA plus an ECDSA / EdDSA / RSA component.
+        PublicKey::CompositeMlDsa(_) => 250,
+        // FN-DSA, and keys that cannot sign (refused by the verification).
+        _ => 40,
     }
 }
 
@@ -1979,5 +2083,139 @@ mod tests {
         let r = with_dane(&leaf, inter, &empty, &[]);
         assert_eq!(r.error, VerifyError::UNABLE_TO_GET_ISSUER_CERT_LOCALLY);
         assert!(r.dane.is_none());
+    }
+
+    /// Events seen by a callback: (ok, error, depth, subject DER prefix).
+    type Log = Vec<(bool, VerifyError, usize, Option<Vec<u8>>)>;
+
+    /// Verification of `leaf` with `p`, recording the callback events;
+    /// `keep_going`: the callback accepts every anomaly.
+    fn run_logged(
+        leaf: &X509,
+        untrusted: &[X509],
+        st: &TrustStore,
+        p: &VerifyParams,
+        keep_going: bool,
+    ) -> (bool, VerifyError, usize, usize, Log) {
+        let mut log = Log::new();
+        let out = verify_with_callback(leaf, untrusted, st, p, &mut |e| {
+            log.push((e.ok, e.error, e.depth, e.cert.map(|c| c.der().to_vec())));
+            keep_going || e.ok
+        });
+        (
+            out.completed,
+            out.error,
+            out.error_depth,
+            out.chain.len(),
+            log,
+        )
+    }
+
+    /// Flips one byte of the signature value (the DER ends with it).
+    fn tamper(x: &X509) -> X509 {
+        let mut der = x.der().to_vec();
+        let n = der.len();
+        der[n - 3] ^= 0x40;
+        X509::from_der(der).unwrap()
+    }
+
+    #[test]
+    fn parallel_signatures_match_sequential() {
+        use crate::testpki::{CA, LEAF, cert};
+        use crypto_core::ec::EcCurve;
+        use crypto_core::pqc::MlDsaParams;
+        use formats_store::key::{KeySpec, PrivateKey};
+        let specs = [
+            KeySpec::Ed25519,
+            KeySpec::Ec(EcCurve::P384),
+            KeySpec::Ec(EcCurve::P256),
+            KeySpec::MlDsa(MlDsaParams::MlDsa44),
+        ];
+        let mut rnd = [0u8; 64];
+        crypto_core::rand::bytes(&mut rnd).unwrap();
+        let mut r = rnd.iter().copied().cycle();
+        let mut pick = |n: usize| usize::from(r.next().unwrap()) % n;
+        for _round in 0..6 {
+            // Root → int1 → int2 → leaf, random key types.
+            let keys: Vec<PrivateKey> = (0..4)
+                .map(|_| PrivateKey::generate(specs[pick(specs.len())]).unwrap())
+                .collect();
+            let root = cert("Root", &keys[0], None, CA, 1);
+            let i1 = cert("Int1", &keys[1], Some((&root, &keys[0])), CA, 2);
+            let i2 = cert("Int2", &keys[2], Some((&i1, &keys[1])), CA, 3);
+            let leaf = cert("leaf.example", &keys[3], Some((&i2, &keys[2])), LEAF, 4);
+            // Random set of tampered signatures (bit i: certificate i,
+            // leaf first; bit 3: the root, seen with check_ss_signature).
+            for _case in 0..4 {
+                let mask = pick(16);
+                let t = |x: &X509, bit: usize| {
+                    if mask >> bit & 1 == 1 {
+                        tamper(x)
+                    } else {
+                        x.clone()
+                    }
+                };
+                let (leaf, i2, i1, root) = (t(&leaf, 0), t(&i2, 1), t(&i1, 2), t(&root, 3));
+                let st = store(&[&root]);
+                for ss in [false, true] {
+                    for keep_going in [false, true] {
+                        let mut p = VerifyParams::default();
+                        p.flags.check_ss_signature = ss;
+                        p.parallelism = Parallelism::Sequential;
+                        let seq = run_logged(&leaf, &[i1.clone(), i2.clone()], &st, &p, keep_going);
+                        p.parallelism = Parallelism::Parallel;
+                        let par = run_logged(&leaf, &[i1.clone(), i2.clone()], &st, &p, keep_going);
+                        assert_eq!(seq, par, "mask {mask:#x} ss {ss} keep {keep_going}");
+                        p.parallelism = Parallelism::Auto;
+                        let auto =
+                            run_logged(&leaf, &[i1.clone(), i2.clone()], &st, &p, keep_going);
+                        assert_eq!(seq, auto);
+                        let tampered = mask & 0b111 != 0 || (ss && mask & 0b1000 != 0);
+                        assert_eq!(seq.1.is_ok(), !tampered, "mask {mask:#x}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn first_error_is_the_topmost_bad_link() {
+        // Every link tampered: the sequential top-down order reports the
+        // link under the root first (depth 2), in parallel as well.
+        use crate::testpki::{CA, LEAF, cert, key};
+        let k: Vec<_> = (0..4).map(|_| key()).collect();
+        let root = cert("Root", &k[0], None, CA, 1);
+        let i1 = cert("Int1", &k[1], Some((&root, &k[0])), CA, 2);
+        let i2 = cert("Int2", &k[2], Some((&i1, &k[1])), CA, 3);
+        let leaf = cert("leaf.example", &k[3], Some((&i2, &k[2])), LEAF, 4);
+        let st = store(&[&root]);
+        for par in [Parallelism::Sequential, Parallelism::Parallel] {
+            let p = VerifyParams {
+                parallelism: par,
+                ..VerifyParams::default()
+            };
+            let out = verify(&tamper(&leaf), &[tamper(&i1), tamper(&i2)], &st, &p);
+            assert_eq!(out.error, VerifyError::CERT_SIGNATURE_FAILURE);
+            assert_eq!(out.error_depth, 2, "{par:?}");
+        }
+    }
+
+    #[test]
+    fn auto_parallelism_follows_the_cost() {
+        use crypto_core::ec::EcCurve;
+        use crypto_core::pqc::{MlDsaParams, SlhDsaParams};
+        use formats_store::key::{KeySpec, PrivateKey};
+        let cost = |s: KeySpec| verify_cost_us(&PrivateKey::generate(s).unwrap().public_key());
+        // Cheap links: never worth a thread.
+        let ed = cost(KeySpec::Ed25519);
+        let mldsa = cost(KeySpec::MlDsa(MlDsaParams::MlDsa65));
+        assert!(!Parallelism::Auto.decide(&[ed, ed]));
+        assert!(!Parallelism::Auto.decide(&[mldsa, mldsa]));
+        // Two P-384 links or two SLH-DSA links: worth it (multi-core).
+        let p384 = cost(KeySpec::Ec(EcCurve::P384));
+        let slh = cost(KeySpec::SlhDsa(SlhDsaParams::Sha2_128s));
+        let multi = crypto_core::parallel::available();
+        assert_eq!(Parallelism::Auto.decide(&[p384, p384]), multi);
+        assert_eq!(Parallelism::Auto.decide(&[slh, slh]), multi);
     }
 }

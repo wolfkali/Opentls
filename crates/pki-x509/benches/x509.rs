@@ -20,13 +20,14 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use crypto_core::ec::EcCurve;
+use crypto_core::pqc::{MlDsaParams, SlhDsaParams};
 use formats_store::der::Time;
 use formats_store::key::{KeySpec, PrivateKey};
 use pki_x509::X509;
 use pki_x509::certificate::Certificate;
 use pki_x509::issue::{CertBuilder, Issuer};
 use pki_x509::name::{NameBuilder, StringMask};
-use pki_x509::verify::{TrustStore, VerifyParams, verify};
+use pki_x509::verify::{Parallelism, TrustStore, VerifyParams, verify};
 use pki_x509::{display, hostname};
 
 /// Target duration per measurement.
@@ -193,6 +194,48 @@ fn main() {
                 black_box(verify(black_box(&leaf), &untrusted, &store, &pp));
             },
         );
+    }
+    // Parallel chain signatures (VerifyParams::parallelism): sequential,
+    // parallel and automatic, per key family (2 links each).
+    for (label, spec) in [
+        ("ed25519", KeySpec::Ed25519),
+        (
+            "rsa2048",
+            KeySpec::Rsa {
+                bits: 2048,
+                pss: false,
+            },
+        ),
+        ("p256", KeySpec::Ec(EcCurve::P256)),
+        ("p384", KeySpec::Ec(EcCurve::P384)),
+        ("mldsa65", KeySpec::MlDsa(MlDsaParams::MlDsa65)),
+        ("mldsa87", KeySpec::MlDsa(MlDsaParams::MlDsa87)),
+        ("slhdsa-sha2-128s", KeySpec::SlhDsa(SlhDsaParams::Sha2_128s)),
+        ("slhdsa-sha2-128f", KeySpec::SlhDsa(SlhDsaParams::Sha2_128f)),
+    ] {
+        if !format!("verify/parallel/{label}").contains(&filter)
+            && !filter.starts_with("verify/parallel/")
+        {
+            continue;
+        }
+        let (root, int, leaf) = chain(spec);
+        let mut store = TrustStore::new();
+        store.add(root);
+        let untrusted = [int];
+        for (mode, par) in [
+            ("seq", Parallelism::Sequential),
+            ("par", Parallelism::Parallel),
+            ("auto", Parallelism::Auto),
+        ] {
+            let params = VerifyParams {
+                parallelism: par,
+                ..VerifyParams::default()
+            };
+            assert!(verify(&leaf, &untrusted, &store, &params).is_valid());
+            bench(&filter, &format!("verify/parallel/{label}/{mode}"), || {
+                black_box(verify(black_box(&leaf), &untrusted, &store, &params));
+            });
+        }
     }
     let (_, _, leaf) = chain(KeySpec::Ed25519);
     let c = leaf.cert().unwrap();

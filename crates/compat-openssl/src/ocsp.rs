@@ -774,8 +774,15 @@ pub unsafe extern "C" fn OCSP_basic_verify(
             pki_x509::ocsp::basic_verify(bp, &extra, trust, params, verify_flags(flags))
         };
         // SAFETY: (a)–(c) `st`: null or a live store (C contract).
-        let result = unsafe { crate::x509_vfy::with_trust(st, check) }
-            .unwrap_or_else(|| check(&TrustStore::new(), &VerifyParams::default()));
+        let result = unsafe { crate::x509_vfy::with_trust(st, check) }.unwrap_or_else(|| {
+            check(
+                &TrustStore::new(),
+                &VerifyParams {
+                    parallelism: pki_x509::verify::Parallelism::Sequential,
+                    ..VerifyParams::default()
+                },
+            )
+        });
         match result {
             Ok(()) => 1,
             Err(OcspVerifyError::SignerNotFound) => {

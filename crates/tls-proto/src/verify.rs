@@ -332,6 +332,16 @@ impl WebPkiVerifier {
         self
     }
 
+    /// Parallelism of the chain's signature verification
+    /// ([`VerifyParams::parallelism`]; `Auto` by default: only links whose
+    /// estimated cost exceeds a thread's, e.g. P-384 or SLH-DSA chains).
+    /// Same result in every mode.
+    #[must_use]
+    pub fn with_parallelism(mut self, parallelism: pki_x509::verify::Parallelism) -> Self {
+        self.params.parallelism = parallelism;
+        self
+    }
+
     /// **Experimental opt-in** (decisions.md §1.36): accept FN-DSA keys and
     /// signatures in the peer's chain
     /// ([`VerifyParams::experimental_fn_dsa`]; provisional private OIDs,
