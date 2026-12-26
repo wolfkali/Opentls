@@ -501,7 +501,8 @@ pub(crate) fn aes_encrypt_multi_key(
             // SSE2 (required by every hardware variant).
             unsafe { x86_64::aes_ni::encrypt_multi_key(keys, rounds, blocks) };
             true
-        } // No multi-key kernel on aarch64 yet: the batch path loops.
+        }
+        // No multi-key kernel on aarch64 yet: the batch path loops.
         #[cfg(target_arch = "aarch64")]
         AesImpl::Ce => false,
     }
@@ -1822,7 +1823,9 @@ mod tests {
     #[test]
     fn aes_multi_key_matches_single() {
         let imp = super::aes_impl();
-        if imp == super::AesImpl::Portable {
+        // Only x86_64 has a multi-key kernel; elsewhere the batch path loops
+        // and the dispatcher declines.
+        if imp == super::AesImpl::Portable || cfg!(not(target_arch = "x86_64")) {
             assert!(!super::aes_encrypt_multi_key(imp, &[], 10, &mut []));
             return;
         }
