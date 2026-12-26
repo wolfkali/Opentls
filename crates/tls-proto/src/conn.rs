@@ -1672,11 +1672,18 @@ pub(crate) struct Negotiated {
     /// by it).
     pub(crate) trust_anchor_matched: bool,
     /// Experimental: the peer's certificate is a Merkle Tree certificate
-    /// verified through a Merkle Tree CA (client side).
+    /// verified through a Merkle Tree CA (client: the server's; server: the
+    /// client's).
     pub(crate) peer_mtc: bool,
     /// Experimental: trust anchor ID of the candidate path we sent
     /// (server side).
     pub(crate) local_trust_anchor: Option<Vec<u8>>,
+    /// Experimental, server side: the client signalled that its
+    /// certificate path matched our `CertificateRequest` `trust_anchors`.
+    pub(crate) client_trust_anchor_matched: bool,
+    /// Experimental, client side: trust anchor ID of the client candidate
+    /// path sent because it matched the `CertificateRequest`.
+    pub(crate) local_client_trust_anchor: Option<Vec<u8>>,
 }
 
 #[cfg(test)]

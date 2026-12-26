@@ -47,9 +47,24 @@
 //! dates → `certificate_expired`; name → `bad_certificate`; usage →
 //! `unsupported_certificate`.
 //!
-//! Not done: `trust_anchors` in `CertificateRequest` (client certificates
-//! selected by trust anchor ID), MTC client certificates, the strict-path
-//! option for X.509 chains (§5.5 lets a relying party keep path building).
+//! ## Client certificates (`CertificateRequest`, §5)
+//!
+//! The roles swap: a server configured with
+//! [`crate::config::ServerConfig::with_client_mtc_trust`] sends its
+//! requested IDs in `trust_anchors` of the TLS 1.3 `CertificateRequest`
+//! (in-handshake only) and verifies a Merkle Tree client certificate
+//! through its CAs (`clientAuth` when `extendedKeyUsage` is present, no
+//! name); other client certificates go to the client verifier. A client
+//! configured with
+//! [`crate::config::ClientConfig::with_client_trust_anchor_candidates`]
+//! sends the first candidate the request matches, marked with an empty
+//! `trust_anchors` in its first `CertificateEntry`; no match or no
+//! extension: ordinary client certificate selection. There is no
+//! `AvailableTrustAnchorList` in this direction (no message carries one).
+//!
+//! Not done: `trust_anchors` in post-handshake `CertificateRequest`s
+//! and in Exported Authenticator requests, the strict-path option for
+//! X.509 chains (§5.5 lets a relying party keep path building).
 //!
 //! Validation: this module's tests (codec), `tests/mtc_tls.rs` (handshakes).
 
@@ -266,6 +281,34 @@ impl MtcClientTrust {
         server_name: &str,
         now: u64,
     ) -> Result<(), Error> {
+        self.verify_end_entity(
+            der,
+            now,
+            pki_x509::extension::oids::SERVER_AUTH,
+            Some(server_name),
+        )
+    }
+
+    /// Verifies a client's MTC end entity `der` at `now` (seconds since
+    /// 1970), on the server: as [`Self::verify_server`] with `clientAuth`
+    /// and no name.
+    ///
+    /// # Errors
+    ///
+    /// Error carrying the alert (module documentation).
+    pub(crate) fn verify_client(&self, der: &[u8], now: u64) -> Result<(), Error> {
+        self.verify_end_entity(der, now, pki_x509::extension::oids::CLIENT_AUTH, None)
+    }
+
+    /// §7.2 verification, dates, `usage` when `extendedKeyUsage` is present,
+    /// no unsupported critical extension, then `server_name` if given.
+    fn verify_end_entity(
+        &self,
+        der: &[u8],
+        now: u64,
+        usage: formats_store::oid::Oid,
+        server_name: Option<&str>,
+    ) -> Result<(), Error> {
         let bad = |reason| {
             Error::certificate(
                 AlertDescription::BadCertificate,
@@ -310,9 +353,7 @@ impl MtcClientTrust {
             .ext_key_usage()
             .map_err(|_| bad("malformed extendedKeyUsage"))?;
         if let Some(list) = eku
-            && !list
-                .iter()
-                .any(|o| *o == pki_x509::extension::oids::SERVER_AUTH)
+            && !list.iter().any(|o| *o == usage)
         {
             return Err(Error::certificate(
                 AlertDescription::UnsupportedCertificate,
@@ -323,6 +364,9 @@ impl MtcClientTrust {
         if cert.unsupported_critical_extensions().next().is_some() {
             return Err(bad("unsupported critical extension"));
         }
+        let Some(server_name) = server_name else {
+            return Ok(());
+        };
         let matched = match pki_x509::hostname::parse_ip(server_name.as_bytes()) {
             Some(ip) => pki_x509::hostname::check_ip(&cert, &ip),
             None => pki_x509::hostname::check_dns(&cert, server_name.as_bytes(), 0).is_some(),

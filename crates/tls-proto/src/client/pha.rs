@@ -123,7 +123,10 @@ impl ClientConnection {
             // Delegated credentials are only sent in the in-handshake
             // authentication (decisions.md §1.35).
             dc_schemes: _,
-        } = CertRequest::from_message(&cr)?;
+            // Trust anchor IDs: in-handshake only (experimental module
+            // `trust_anchors`).
+            trust_anchors: _,
+        } = CertRequest::from_message(&cr, false)?;
         self.pha.seen.push(context.clone());
         if self.core.local_closed() {
             // close_notify already sent: nothing more may be written.

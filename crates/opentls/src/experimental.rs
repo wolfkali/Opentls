@@ -7,7 +7,11 @@
 //!   `draft-ietf-tls-trust-anchor-ids-08`), off unless
 //!   [`ClientConfigBuilder::experimental_merkle_tree_trust`] /
 //!   [`ServerConfigBuilder::experimental_trust_anchor_candidates`] are
-//!   called. Not in the C ABI (`opentls-ffi`): hidden items carry no ABI.
+//!   called; client certificates the same way in the other direction
+//!   ([`ServerConfigBuilder::experimental_client_merkle_tree_trust`] /
+//!   [`ClientConfigBuilder::experimental_client_trust_anchor_candidates`],
+//!   `trust_anchors` in the `CertificateRequest`). Not in the C ABI
+//!   (`opentls-ffi`): hidden items carry no ABI.
 
 use crate::{
     Certificate, ClientConfigBuilder, ClientConnection, Error, Identity, Result,
@@ -210,6 +214,19 @@ impl ClientConfigBuilder {
         self.experimental_mtc = Some(trust.inner);
         self
     }
+
+    /// **Experimental, no semver promise.** Client certification paths
+    /// selected by the trust anchor IDs of the server's `CertificateRequest`,
+    /// in preference order (TLS 1.3 only); the client identity of the
+    /// configuration is the X.509 fallback. Off by default.
+    #[doc(hidden)]
+    pub fn experimental_client_trust_anchor_candidates(
+        mut self,
+        candidates: Vec<mtc::TrustAnchorCandidate>,
+    ) -> Self {
+        self.experimental_client_trust_anchors = candidates.into_iter().map(|c| c.inner).collect();
+        self
+    }
 }
 
 impl ServerConfigBuilder {
@@ -223,6 +240,18 @@ impl ServerConfigBuilder {
         candidates: Vec<mtc::TrustAnchorCandidate>,
     ) -> Self {
         self.experimental_trust_anchors = candidates.into_iter().map(|c| c.inner).collect();
+        self
+    }
+
+    /// **Experimental, no semver promise.** Requests `trust`'s trust anchor
+    /// IDs in the `CertificateRequest` and verifies Merkle Tree client
+    /// certificates through its CAs (`clientAuth` when `extendedKeyUsage`
+    /// is present; TLS 1.3 only). Client authentication must still be
+    /// configured; other client certificates go to its X.509 anchors. Off
+    /// by default.
+    #[doc(hidden)]
+    pub fn experimental_client_merkle_tree_trust(mut self, trust: mtc::MerkleTreeTrust) -> Self {
+        self.experimental_client_mtc = Some(trust.inner);
         self
     }
 }
@@ -247,6 +276,15 @@ impl ClientConnection {
     pub fn experimental_peer_is_merkle_tree_certificate(&self) -> bool {
         self.inner.peer_is_merkle_tree_certificate()
     }
+
+    /// **Experimental.** Trust anchor ID (dotted) of the client candidate
+    /// path sent because it matched the server's `CertificateRequest`
+    /// (`None`: ordinary client identity).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn experimental_selected_client_trust_anchor(&self) -> Option<String> {
+        self.inner.selected_client_trust_anchor().map(mtc::display)
+    }
 }
 
 impl ServerConnection {
@@ -257,24 +295,43 @@ impl ServerConnection {
     pub fn experimental_selected_trust_anchor(&self) -> Option<String> {
         self.inner.selected_trust_anchor().map(mtc::display)
     }
+
+    /// **Experimental.** Was the client certificate a Merkle Tree
+    /// certificate verified through a configured CA?
+    #[doc(hidden)]
+    #[must_use]
+    pub fn experimental_client_is_merkle_tree_certificate(&self) -> bool {
+        self.inner.client_is_merkle_tree_certificate()
+    }
 }
 
 /// Wires the experimental settings into the core configurations.
 pub(crate) fn apply_client(
     c: tls_proto::config::ClientConfig,
     trust: Option<tls_proto::trust_anchors::MtcClientTrust>,
-) -> tls_proto::config::ClientConfig {
-    match trust {
+    candidates: Vec<tls_proto::trust_anchors::TrustAnchorCandidate>,
+) -> Result<tls_proto::config::ClientConfig> {
+    let c = match trust {
         Some(t) => c.with_mtc_trust(t),
         None => c,
+    };
+    if candidates.is_empty() {
+        return Ok(c);
     }
+    c.with_client_trust_anchor_candidates(candidates)
+        .map_err(|e| Error::tls(e).into_config())
 }
 
 /// Server side of [`apply_client`].
 pub(crate) fn apply_server(
     c: tls_proto::config::ServerConfig,
     candidates: Vec<tls_proto::trust_anchors::TrustAnchorCandidate>,
+    client_trust: Option<tls_proto::trust_anchors::MtcClientTrust>,
 ) -> Result<tls_proto::config::ServerConfig> {
+    let c = match client_trust {
+        Some(t) => c.with_client_mtc_trust(t),
+        None => c,
+    };
     if candidates.is_empty() {
         return Ok(c);
     }

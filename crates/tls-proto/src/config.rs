@@ -277,6 +277,11 @@ pub struct ClientConfig {
     /// (module [`crate::trust_anchors`]); `None`: extension not sent, MTC
     /// certificates go to the X.509 verifier (and fail there).
     pub(crate) mtc: Option<Arc<crate::trust_anchors::MtcClientTrust>>,
+    /// Experimental: client certification paths selected by the trust
+    /// anchor IDs of a `CertificateRequest` (module
+    /// [`crate::trust_anchors`]); `None`: extension ignored.
+    pub(crate) client_trust_anchor_candidates:
+        Option<Arc<[crate::trust_anchors::TrustAnchorCandidate]>>,
 }
 
 /// Client-side ECH.
@@ -332,6 +337,7 @@ impl ClientConfig {
             client_cert_types: None,
             dc_schemes: None,
             mtc: None,
+            client_trust_anchor_candidates: None,
         }
     }
 
@@ -707,6 +713,29 @@ impl ClientConfig {
         self.mtc = Some(Arc::new(trust));
         self
     }
+
+    /// **Experimental** (no semver promise, module
+    /// [`crate::trust_anchors`]): client certification paths taking part in
+    /// trust anchor negotiation (`draft-ietf-tls-trust-anchor-ids-08` §5,
+    /// TLS 1.3 only), in preference order. When a `CertificateRequest`
+    /// carries `trust_anchors`, the first candidate it matches is sent;
+    /// otherwise the ordinary client certificate selection applies. Off by
+    /// default (extension ignored).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`] for an empty list.
+    #[doc(hidden)]
+    pub fn with_client_trust_anchor_candidates(
+        mut self,
+        candidates: Vec<crate::trust_anchors::TrustAnchorCandidate>,
+    ) -> Result<Self, Error> {
+        if candidates.is_empty() {
+            return Err(Error::InvalidConfig("no trust anchor candidate"));
+        }
+        self.client_trust_anchor_candidates = Some(candidates.into());
+        Ok(self)
+    }
 }
 
 /// Checks a list of accepted `dc_cert_verify_algorithm` schemes (RFC 9345
@@ -849,6 +878,10 @@ pub struct ServerConfig {
     /// anchor IDs (module [`crate::trust_anchors`]); `None`: extension
     /// ignored.
     pub(crate) trust_anchor_candidates: Option<Arc<[crate::trust_anchors::TrustAnchorCandidate]>>,
+    /// Experimental: Merkle Tree CAs trusted for client certificates and
+    /// the trust anchor IDs sent in the `CertificateRequest` (module
+    /// [`crate::trust_anchors`]); `None`: extension not sent.
+    pub(crate) client_mtc: Option<Arc<crate::trust_anchors::MtcClientTrust>>,
 }
 
 impl core::fmt::Debug for ServerConfig {
@@ -900,7 +933,24 @@ impl ServerConfig {
             server_cert_types: None,
             client_cert_types: None,
             trust_anchor_candidates: None,
+            client_mtc: None,
         }
+    }
+
+    /// **Experimental** (no semver promise, module
+    /// [`crate::trust_anchors`]): sends `trust`'s requested IDs in the
+    /// TLS 1.3 `CertificateRequest` (`trust_anchors`,
+    /// `draft-ietf-tls-trust-anchor-ids-08` §5) and verifies Merkle Tree
+    /// client certificates through its CAs
+    /// (`draft-ietf-plants-merkle-tree-certs-09` §7.2; `clientAuth` usage
+    /// when `extendedKeyUsage` is present). Other client certificates still
+    /// go to the [`Self::with_client_auth`] verifier, which is required to
+    /// request a certificate at all. Off by default.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_client_mtc_trust(mut self, trust: crate::trust_anchors::MtcClientTrust) -> Self {
+        self.client_mtc = Some(Arc::new(trust));
+        self
     }
 
     /// **Experimental** (no semver promise, module

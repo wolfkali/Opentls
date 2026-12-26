@@ -1,7 +1,8 @@
 //! Experimental Merkle Tree certificates and trust anchor IDs through the
 //! façade (hidden `opentls::experimental`, decisions.md §1.35), in memory:
 //! landmark-relative and standalone certificates selected by the client's
-//! trust anchor IDs, X.509 fallback, opt-in off.
+//! trust anchor IDs, X.509 fallback, opt-in off; the same for client
+//! certificates (`trust_anchors` in the `CertificateRequest`).
 
 #![allow(
     clippy::unwrap_used,
@@ -19,7 +20,8 @@ use formats_store::key::{KeySpec, PrivateKey};
 use formats_store::signature::SignatureAlgorithm;
 use opentls::experimental::mtc::{MerkleTreeCa, MerkleTreeTrust, TrustAnchorCandidate};
 use opentls::{
-    Certificate, ClientConfig, ClientConnection, Identity, ServerConfig, ServerConnection,
+    Certificate, ClientAuth, ClientConfig, ClientConnection, Identity, ServerConfig,
+    ServerConnection,
 };
 use pki_x509::experimental::mtc::issue::{MtcCa, TbsTemplate};
 use pki_x509::experimental::mtc::tai::TrustAnchorId;
@@ -229,4 +231,44 @@ fn fallback_and_opt_in_off() {
     assert!(TrustAnchorCandidate::landmark_relative(&s.landmark, CA_ID, 0, 1).is_err());
     let x509_ca = Certificate::from_pem(x509.pem().as_bytes()).unwrap();
     assert!(MerkleTreeCa::from_ca_certificate(&x509_ca).is_err());
+}
+
+/// Client certificates: the server requests the CA ID in its
+/// `CertificateRequest`, the client sends its standalone Merkle Tree
+/// certificate; without a match, its X.509 identity.
+#[test]
+fn client_certificate_selection() {
+    let x509 = Ca::new("X509 CA");
+    let s = setup();
+    let client_cfg = ClientConfig::builder()
+        .trust_anchors(x509.anchors())
+        .client_identity(x509.client())
+        .experimental_client_trust_anchor_candidates(vec![
+            TrustAnchorCandidate::standalone(&s.standalone, CA_ID).unwrap(),
+        ])
+        .build()
+        .unwrap();
+    let server_cfg = |requested: &[&str]| {
+        let trust = MerkleTreeTrust::new().with_ca(s.trusted_ca(false)).unwrap();
+        let trust = if requested.is_empty() {
+            trust
+        } else {
+            trust.with_requested(requested).unwrap()
+        };
+        ServerConfig::builder(x509.server())
+            .client_auth(ClientAuth::Required(x509.anchors()))
+            .experimental_client_merkle_tree_trust(trust)
+            .build()
+            .unwrap()
+    };
+    let (c, srv) = connect(&client_cfg, &server_cfg(&[]));
+    assert_eq!(
+        c.experimental_selected_client_trust_anchor().as_deref(),
+        Some(CA_ID)
+    );
+    assert!(srv.experimental_client_is_merkle_tree_certificate());
+    // No match: the X.509 client identity.
+    let (c, srv) = connect(&client_cfg, &server_cfg(&["32473.99"]));
+    assert_eq!(c.experimental_selected_client_trust_anchor(), None);
+    assert!(!srv.experimental_client_is_merkle_tree_certificate());
 }

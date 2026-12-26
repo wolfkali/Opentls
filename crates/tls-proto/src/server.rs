@@ -566,6 +566,24 @@ impl ServerConnection {
         self.info.local_trust_anchor.as_deref()
     }
 
+    /// **Experimental** (module [`crate::trust_anchors`]): did the client
+    /// signal that its certificate path matched the `trust_anchors` of our
+    /// `CertificateRequest`?
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn client_trust_anchor_matched(&self) -> bool {
+        self.info.client_trust_anchor_matched
+    }
+
+    /// **Experimental**: was the client's certificate a Merkle Tree
+    /// certificate verified through a CA of
+    /// [`crate::config::ServerConfig::with_client_mtc_trust`]?
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn client_is_merkle_tree_certificate(&self) -> bool {
+        self.info.peer_mtc
+    }
+
     /// Name requested by the client (SNI).
     #[must_use]
     pub fn server_name(&self) -> Option<&str> {
@@ -1398,6 +1416,14 @@ impl ServerConnection {
                     w.nested(LenPrefix::U16, |w| ext::write_distinguished_names(w, names))
                 })?;
             }
+            if let Some(m) = &self.config.client_mtc {
+                // Experimental (draft-ietf-tls-trust-anchor-ids-08 §5):
+                // requested IDs for the client certificate.
+                let ids = m.requested();
+                cr_ext.push_with(crate::trust_anchors::TRUST_ANCHORS_EXT, |w| {
+                    crate::trust_anchors::write_list(w, &ids)
+                })?;
+            }
             let mut m = Vec::new();
             CertificateRequest {
                 context: &[],
@@ -1833,11 +1859,20 @@ impl ServerConnection {
         for e in rest {
             e.extensions.check_only(&[])?;
         }
-        leaf.extensions.check_only(if dc.is_some() {
-            &[typ::DELEGATED_CREDENTIAL]
-        } else {
-            &[]
-        })?;
+        let mut allowed = Vec::with_capacity(2);
+        if dc.is_some() {
+            allowed.push(typ::DELEGATED_CREDENTIAL);
+        }
+        if self.config.client_mtc.is_some() {
+            allowed.push(crate::trust_anchors::TRUST_ANCHORS_EXT);
+        }
+        leaf.extensions.check_only(&allowed)?;
+        if let Some(d) = leaf.extensions.get(crate::trust_anchors::TRUST_ANCHORS_EXT) {
+            // §5.1: empty in the first CertificateEntry; §5.5: the path
+            // matched our request.
+            ext::expect_empty(d)?;
+            self.info.client_trust_anchor_matched = true;
+        }
         if self.info.client_cert_type == CertificateType::RawPublicKey {
             if dc.is_some() {
                 return Err(Error::illegal("delegated credential with a raw public key"));
@@ -1853,6 +1888,26 @@ impl ServerConnection {
                 Step::Ready(()) => State::CertificateVerify(w),
                 Step::Deferred => State::VerifyingClientCert(w),
             });
+        }
+        if let Some(m) = &self.config.client_mtc
+            && crate::trust_anchors::is_mtc_certificate(leaf.cert)
+        {
+            // Experimental: Merkle Tree client certificate (draft-09 §7.2),
+            // issued directly by the CA: the path is the end entity alone.
+            if !rest.is_empty() {
+                return Err(Error::illegal(
+                    "Merkle Tree certificate with extra certificates",
+                ));
+            }
+            if dc.is_some() {
+                return Err(Error::illegal(
+                    "delegated credential with a Merkle Tree certificate",
+                ));
+            }
+            m.verify_client(leaf.cert, (self.config.clock)() / 1000)?;
+            self.info.peer_certs = vec![leaf.cert.to_vec()];
+            self.info.peer_mtc = true;
+            return Ok(State::CertificateVerify(w));
         }
         let intermediates: Vec<&[u8]> = rest.iter().map(|e| e.cert).collect();
         let step = verifier.verify_client_cert(leaf.cert, &intermediates)?;
@@ -1916,7 +1971,12 @@ impl ServerConnection {
                 .peer_certs
                 .first()
                 .ok_or(Error::internal("client certificate absent"))?;
-            verifier.verify_signature(leaf, scheme, &content, cv.signature)?;
+            if self.info.peer_mtc {
+                // Not seen by the verifier: the subject key signs.
+                crate::sigs::verify_with_certificate(leaf, scheme, &content, cv.signature)?;
+            } else {
+                verifier.verify_signature(leaf, scheme, &content, cv.signature)?;
+            }
         }
         self.info.peer_signature = Some(scheme);
         w.transcript.add(msg)?;

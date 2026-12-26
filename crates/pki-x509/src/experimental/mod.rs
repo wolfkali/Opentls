@@ -10,11 +10,13 @@
 //!   `draft-ietf-plants-merkle-tree-certs-09` (2 December 2026): subtree
 //!   hashing, inclusion and consistency proofs, issuance logs, cosigned
 //!   subtrees, landmarks, certificate assembly (CA side) and verification
-//!   (relying party side). No network access and no TLS integration.
+//!   (relying party side). No network access; the TLS integration is
+//!   `tls-proto`'s experimental `trust_anchors` module.
 //! - [`chameleon`]: paired certificates through the Delta Certificate
 //!   Descriptor extension, `draft-bonnell-lamps-chameleon-certs-07`:
 //!   descriptor parsing, delta certificate reconstruction, base certificate
-//!   issuance, verification of both signatures.
+//!   issuance, verification of both signatures, paired certificate
+//!   requests (§5 CSR attributes).
 //!
 //! Both work on certificates parsed in strict DER: the elements they copy
 //! byte for byte (names, validity, extensions) are read by the private `raw` module, which

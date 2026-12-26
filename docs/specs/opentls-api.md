@@ -291,10 +291,15 @@ a refusal per feature), unit tests of each module.
   `ClientConfigBuilder::experimental_merkle_tree_trust`;
   `TrustAnchorCandidate::{standalone, landmark_relative}` passed to
   `ServerConfigBuilder::experimental_trust_anchor_candidates` (the
-  configuration's identity stays the X.509 fallback); getters
-  `experimental_server_trust_anchors`,
+  configuration's identity stays the X.509 fallback); for client
+  certificates, `ServerConfigBuilder::experimental_client_merkle_tree_trust`
+  (with `client_auth`) and
+  `ClientConfigBuilder::experimental_client_trust_anchor_candidates`;
+  getters `experimental_server_trust_anchors`,
   `experimental_peer_is_merkle_tree_certificate`,
-  `experimental_selected_trust_anchor`. Validation:
+  `experimental_selected_trust_anchor`,
+  `experimental_selected_client_trust_anchor`,
+  `experimental_client_is_merkle_tree_certificate`. Validation:
   `tests/experimental_mtc.rs`.
 
 ## 4. Not exposed yet (existing in the core)

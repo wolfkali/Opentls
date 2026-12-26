@@ -161,13 +161,17 @@ pub(crate) struct CertRequest {
     /// Schemes accepted for a client delegated credential
     /// (`delegated_credential`, RFC 9345 §4.1.2); `None`: not accepted.
     dc_schemes: Option<Vec<SignatureScheme>>,
+    /// Experimental: requested trust anchor IDs (`trust_anchors`,
+    /// draft-ietf-tls-trust-anchor-ids-08 §5), read only when the client
+    /// has trust anchor candidates.
+    trust_anchors: Option<Vec<Vec<u8>>>,
 }
 
 impl CertRequest {
     /// Parameters of a received `CertificateRequest` (`signature_algorithms`
     /// mandatory, `certificate_authorities` optional, other extensions
     /// ignored, RFC 8446 §4.3.2).
-    fn from_message(cr: &CertificateRequest<'_>) -> Result<Self, Error> {
+    fn from_message(cr: &CertificateRequest<'_>, read_trust_anchors: bool) -> Result<Self, Error> {
         let sa = cr
             .extensions
             .get(typ::SIGNATURE_ALGORITHMS)
@@ -193,11 +197,21 @@ impl CertRequest {
             .get(typ::DELEGATED_CREDENTIAL)
             .map(crate::delegated_credential::parse_scheme_list)
             .transpose()?;
+        let trust_anchors = match cr.extensions.get(crate::trust_anchors::TRUST_ANCHORS_EXT) {
+            Some(d) if read_trust_anchors => Some(
+                crate::trust_anchors::parse_requested(d)?
+                    .into_iter()
+                    .map(<[u8]>::to_vec)
+                    .collect(),
+            ),
+            _ => None,
+        };
         Ok(Self {
             context: cr.context.to_vec(),
             schemes,
             authorities,
             dc_schemes,
+            trust_anchors,
         })
     }
 }
@@ -763,6 +777,16 @@ impl ClientConnection {
     #[must_use]
     pub const fn trust_anchor_matched(&self) -> bool {
         self.info.trust_anchor_matched
+    }
+
+    /// **Experimental** (module [`crate::trust_anchors`]): trust anchor ID
+    /// of the client candidate path sent because it matched the
+    /// `trust_anchors` of the server's `CertificateRequest` (`None`:
+    /// ordinary client certificate selection).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn selected_client_trust_anchor(&self) -> Option<&[u8]> {
+        self.info.local_client_trust_anchor.as_deref()
     }
 
     /// **Experimental**: was the server's certificate a Merkle Tree
@@ -1709,7 +1733,10 @@ impl ClientConnection {
         if !cr.context.is_empty() {
             return Err(Error::illegal("non-empty CertificateRequest context"));
         }
-        h.cert_request = Some(CertRequest::from_message(&cr)?);
+        h.cert_request = Some(CertRequest::from_message(
+            &cr,
+            self.config.client_trust_anchor_candidates.is_some(),
+        )?);
         h.transcript.add(msg)?;
         Ok(State::Certificate(h))
     }
@@ -1936,6 +1963,7 @@ impl ClientConnection {
             schemes,
             authorities,
             dc_schemes,
+            trust_anchors,
         }) = h.cert_request.take()
         else {
             return self.finish_flight(f, None);
@@ -1945,26 +1973,60 @@ impl ClientConnection {
         let names: Vec<&[u8]> = authorities.iter().map(Vec::as_slice).collect();
         let candidates = crate::sign::client_candidates(&self.config, &names, &schemes);
         let rpk = self.info.client_cert_type == crate::rpk::CertificateType::RawPublicKey;
-        let chosen = crate::sign::choose_client_cert(&candidates, &names, |c| {
-            c.choose_scheme(&schemes)
-                .filter(|_| rpk || c.has_certificate())
-        });
+        // Experimental: a trust anchor candidate matching the request's
+        // `trust_anchors` (§5.4) comes first; X.509 only.
+        let ta_chosen = match (&self.config.client_trust_anchor_candidates, &trust_anchors) {
+            (Some(c), Some(req)) if !rpk => {
+                let req: Vec<&[u8]> = req.iter().map(Vec::as_slice).collect();
+                crate::trust_anchors::select(c, &req, &schemes).0
+            }
+            _ => None,
+        };
+        let chosen = match ta_chosen {
+            Some(t) => {
+                self.info.local_client_trust_anchor = Some(t.id().as_bytes().to_vec());
+                t.certified()
+                    .choose_scheme(&schemes)
+                    .map(|s| (Arc::clone(t.certified()), s))
+            }
+            None => crate::sign::choose_client_cert(&candidates, &names, |c| {
+                c.choose_scheme(&schemes)
+                    .filter(|_| rpk || c.has_certificate())
+            }),
+        };
         // Delegated credential (RFC 9345 §4.1.2): requested by the server,
         // X.509 only.
         let dc_now = (self.config.clock)() / 1000;
         let dc_use = match &chosen {
-            Some((c, _)) if !rpk => c.delegated_for(
-                crate::delegated_credential::Role::Client,
-                dc_schemes.as_deref(),
-                &schemes,
-                dc_now,
-            ),
+            // No credential on a Merkle Tree certificate (refused by the
+            // server, experimental module `trust_anchors`).
+            Some((c, _))
+                if !rpk
+                    && !c
+                        .chain()
+                        .first()
+                        .is_some_and(|d| crate::trust_anchors::is_mtc_certificate(d)) =>
+            {
+                c.delegated_for(
+                    crate::delegated_credential::Role::Client,
+                    dc_schemes.as_deref(),
+                    &schemes,
+                    dc_now,
+                )
+            }
             _ => None,
         };
         let mut entries = chosen
             .as_ref()
             .map(|(c, _)| crate::sign::certificate_entries(c, rpk))
             .unwrap_or_default();
+        if let (Some(_), Some(first)) = (&self.info.local_client_trust_anchor, entries.first_mut())
+        {
+            // §5.1, §5.5: empty extension, the path matched the request.
+            first
+                .extensions
+                .push_empty(crate::trust_anchors::TRUST_ANCHORS_EXT)?;
+        }
         if let (Some(u), Some(first)) = (&dc_use, entries.first_mut()) {
             first.extensions.push_with(typ::DELEGATED_CREDENTIAL, |w| {
                 w.bytes(u.encoded);
