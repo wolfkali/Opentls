@@ -53,6 +53,7 @@
 
 pub mod aead;
 mod arch;
+pub mod batch;
 mod bigint;
 pub mod bignum;
 pub mod cipher;

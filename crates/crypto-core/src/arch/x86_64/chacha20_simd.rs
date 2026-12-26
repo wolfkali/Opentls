@@ -284,3 +284,140 @@ pub(crate) fn xor_blocks_avx512(state: &[u32; 16], data: &mut [u8]) -> usize {
     }
     16 * n
 }
+
+/// One keystream block for each of 16 **independent** states (batch API,
+/// decisions.md §1.38): `cols[i][l]` = word `i` of the state of lane `l`
+/// (word-interleaved, so each register loads as is); `out[l]` = block of
+/// lane `l`. Same rounds and transposition as [`xor_blocks_avx512`], but
+/// every lane has its own key, nonce and counter.
+#[target_feature(enable = "avx512f")]
+pub(crate) fn blocks_multi_avx512(cols: &[[u32; 16]; 16], out: &mut [[u8; 64]; 16]) {
+    let init: [__m512i; 16] = cols.each_ref().map(|c| {
+        // SAFETY: `c` points to 16 readable `u32` (64 bytes); `loadu`
+        // needs no alignment.
+        unsafe { _mm512_loadu_si512(c.as_ptr().cast()) }
+    });
+    let mut v = init;
+    for _ in 0..10 {
+        qr16!(v, 0, 4, 8, 12);
+        qr16!(v, 1, 5, 9, 13);
+        qr16!(v, 2, 6, 10, 14);
+        qr16!(v, 3, 7, 11, 15);
+        qr16!(v, 0, 5, 10, 15);
+        qr16!(v, 1, 6, 11, 12);
+        qr16!(v, 2, 7, 8, 13);
+        qr16!(v, 3, 4, 9, 14);
+    }
+    for (x, i) in v.iter_mut().zip(init) {
+        *x = _mm512_add_epi32(*x, i);
+    }
+    let [
+        v0,
+        v1,
+        v2,
+        v3,
+        v4,
+        v5,
+        v6,
+        v7,
+        v8,
+        v9,
+        v10,
+        v11,
+        v12,
+        v13,
+        v14,
+        v15,
+    ] = v;
+    let [u0, u1, u2, u3] = [
+        unpack16([v0, v1, v2, v3]),
+        unpack16([v4, v5, v6, v7]),
+        unpack16([v8, v9, v10, v11]),
+        unpack16([v12, v13, v14, v15]),
+    ];
+    for (j, (((a, b), c), d)) in u0.iter().zip(&u1).zip(&u2).zip(&u3).enumerate() {
+        let x = transpose4(*a, *b, *c, *d);
+        for (k, xk) in x.into_iter().enumerate() {
+            if let Some(dst) = out.get_mut(4 * k + j) {
+                // SAFETY: `dst` points to 64 writable bytes, exclusive
+                // access; `storeu` needs no alignment.
+                unsafe { _mm512_storeu_si512(dst.as_mut_ptr().cast(), xk) }
+            }
+        }
+    }
+}
+
+/// [`blocks_multi_avx512`] for 8 independent states in AVX2:
+/// `cols[i][l]` = word `i` of lane `l`; `out[l]` = block of lane `l`.
+#[target_feature(enable = "avx2")]
+pub(crate) fn blocks_multi_avx2(cols: &[[u32; 8]; 16], out: &mut [[u8; 64]; 8]) {
+    let r16 = _mm256_set_epi8(
+        13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2, 13, 12, 15, 14, 9, 8, 11, 10, 5, 4,
+        7, 6, 1, 0, 3, 2,
+    );
+    let r8 = _mm256_set_epi8(
+        14, 13, 12, 15, 10, 9, 8, 11, 6, 5, 4, 7, 2, 1, 0, 3, 14, 13, 12, 15, 10, 9, 8, 11, 6, 5,
+        4, 7, 2, 1, 0, 3,
+    );
+    let init: [__m256i; 16] = cols.each_ref().map(|c| {
+        // SAFETY: `c` points to 8 readable `u32` (32 bytes); `loadu`
+        // needs no alignment.
+        unsafe { _mm256_loadu_si256(c.as_ptr().cast()) }
+    });
+    let mut v = init;
+    for _ in 0..10 {
+        qr8!(v, r16, r8, 0, 4, 8, 12);
+        qr8!(v, r16, r8, 1, 5, 9, 13);
+        qr8!(v, r16, r8, 2, 6, 10, 14);
+        qr8!(v, r16, r8, 3, 7, 11, 15);
+        qr8!(v, r16, r8, 0, 5, 10, 15);
+        qr8!(v, r16, r8, 1, 6, 11, 12);
+        qr8!(v, r16, r8, 2, 7, 8, 13);
+        qr8!(v, r16, r8, 3, 4, 9, 14);
+    }
+    for (x, i) in v.iter_mut().zip(init) {
+        *x = _mm256_add_epi32(*x, i);
+    }
+    let [
+        v0,
+        v1,
+        v2,
+        v3,
+        v4,
+        v5,
+        v6,
+        v7,
+        v8,
+        v9,
+        v10,
+        v11,
+        v12,
+        v13,
+        v14,
+        v15,
+    ] = v;
+    let q = [
+        unpack8([v0, v1, v2, v3]),
+        unpack8([v4, v5, v6, v7]),
+        unpack8([v8, v9, v10, v11]),
+        unpack8([v12, v13, v14, v15]),
+    ];
+    let (halves, _) = q.as_chunks::<2>();
+    for (half, [qa, qb]) in halves.iter().enumerate() {
+        for (j, (a, b)) in qa.iter().zip(qb).enumerate() {
+            let lo = _mm256_permute2x128_si256::<0x20>(*a, *b);
+            let hi = _mm256_permute2x128_si256::<0x31>(*a, *b);
+            for (lane, x) in [(j, lo), (j + 4, hi)] {
+                if let Some(d) = out
+                    .get_mut(lane)
+                    .and_then(|blk| blk.get_mut(32 * half..32 * half + 32))
+                {
+                    // SAFETY: `d` points to 32 writable bytes (checked
+                    // sub-slice), exclusive access; `storeu` needs no
+                    // alignment.
+                    unsafe { _mm256_storeu_si256(d.as_mut_ptr().cast(), x) }
+                }
+            }
+        }
+    }
+}
