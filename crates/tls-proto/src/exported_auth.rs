@@ -32,7 +32,13 @@
 //!   empty for a spontaneous server authenticator); a scheme of the
 //!   request's `signature_algorithms` (of the `ClientHello` for a
 //!   spontaneous one), TLS 1.3 schemes only, also on a 1.2 connection
-//!   (ECDSA bound to its curve, no RSASSA-PKCS1-v1_5).
+//!   (ECDSA bound to its curve, no RSASSA-PKCS1-v1_5). Experimental
+//!   schemes (composite ML-DSA, FN-DSA with its provisional code points,
+//!   decisions.md §1.35, §1.36) follow the handshake's opt-in: requested
+//!   only when listed explicitly in the configuration
+//!   (`with_signature_schemes`, `with_client_signature_schemes`), so an
+//!   FN-DSA certificate otherwise yields an empty authenticator; the chain
+//!   returned by the validation needs `WebPkiVerifier::experimental_fn_dsa`.
 //! - **Finished** (§5.2.3): `HMAC(Finished MAC Key, Hash(Handshake Context
 //!   ‖ request ‖ Certificate ‖ CertificateVerify))`, compared in constant
 //!   time. Empty authenticator (§6): the `Finished` alone, over a

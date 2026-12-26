@@ -169,6 +169,89 @@ fn spontaneous_server_authenticator() {
 }
 
 #[test]
+fn fn_dsa_authenticators_only_when_requested() {
+    // Experimental FN-DSA (provisional code points, decisions.md §1.36):
+    // signed only when the request (or, for a spontaneous server
+    // authenticator, the `ClientHello`) lists the scheme, which a
+    // configuration does only explicitly.
+    use crate::sigs::FN_DSA_SCHEMES;
+    use crypto_core::pqc::FnDsaParams as P;
+    let ca = Ca::new("EA CA");
+    let mut schemes = SignatureScheme::DEFAULT.to_vec();
+    schemes.extend(FN_DSA_SCHEMES);
+    let server_cert = ca.certified(Kind::P256, &format!("DNS:{HOST}"), "serverAuth");
+    let cc = ClientConfig::new(Arc::new(WebPkiVerifier::new(ca.store())))
+        .with_signature_schemes(&schemes)
+        .unwrap();
+    let sc = ServerConfig::new(Arc::new(SingleCert(server_cert)))
+        .with_client_signature_schemes(&schemes)
+        .unwrap();
+    let mut c = ClientConnection::new(Arc::new(cc), HOST).unwrap();
+    let mut s = ServerConnection::new(Arc::new(sc));
+    let (rc, rs) = pump(&mut c, &mut s);
+    rc.unwrap();
+    rs.unwrap();
+    let client_fn = ca.certified(Kind::FnDsa(P::FnDsa512), "DNS:client.example", "clientAuth");
+    let server_fn = ca.certified(Kind::FnDsa(P::FnDsa1024), "DNS:autre.example", "serverAuth");
+    // Server → client.
+    let req = s.exported_authenticator_request(&[]).unwrap();
+    let auth = c.exported_authenticator(&req, Some(&client_fn)).unwrap();
+    let ValidatedAuthenticator::Certificate { chain, scheme, .. } =
+        s.validate_exported_authenticator(&req, &auth).unwrap()
+    else {
+        panic!("empty");
+    };
+    assert_eq!(scheme, SignatureScheme::FnDsa(P::FnDsa512));
+    // The returned chain needs the verifier's opt-in too.
+    assert!(
+        WebPkiVerifier::new(ca.store())
+            .experimental_fn_dsa()
+            .verify_client_cert(&chain[0], &[])
+            .is_ok()
+    );
+    assert!(
+        WebPkiVerifier::new(ca.store())
+            .verify_client_cert(&chain[0], &[])
+            .is_err()
+    );
+    // Client → server, and spontaneous.
+    let req = c
+        .exported_authenticator_request(Some("autre.example"))
+        .unwrap();
+    let auth = s
+        .exported_authenticator(Some(&req), Some(&server_fn))
+        .unwrap();
+    assert!(matches!(
+        c.validate_exported_authenticator(Some(&req), &auth)
+            .unwrap(),
+        ValidatedAuthenticator::Certificate {
+            scheme: SignatureScheme::FnDsa(P::FnDsa1024),
+            ..
+        }
+    ));
+    let auth = s.exported_authenticator(None, Some(&server_fn)).unwrap();
+    assert!(c.validate_exported_authenticator(None, &auth).is_ok());
+
+    // Default configurations: FN-DSA never requested.
+    let (mut c, mut s) = connect(&ca);
+    let req = s.exported_authenticator_request(&[]).unwrap();
+    let auth = c.exported_authenticator(&req, Some(&client_fn)).unwrap();
+    assert_eq!(auth[0], FINISHED);
+    assert!(matches!(
+        s.validate_exported_authenticator(&req, &auth).unwrap(),
+        ValidatedAuthenticator::Empty { .. }
+    ));
+    assert!(s.exported_authenticator(None, Some(&server_fn)).is_err());
+    // Forged: FN-DSA signature against a request that did not list it.
+    let req = s.exported_authenticator_request(&[]).unwrap();
+    let mut r = AuthenticatorRequest::parse(&req).unwrap();
+    r.schemes = FN_DSA_SCHEMES.to_vec();
+    let auth =
+        create_authenticator(&mut c.info, true, Some((&req, &r)), Some(&client_fn), false).unwrap();
+    assert!(s.validate_exported_authenticator(&req, &auth).is_err());
+}
+
+#[test]
 fn wrong_context_and_foreign_requests() {
     let ca = Ca::new("EA CA");
     let (mut c, mut s) = connect(&ca);

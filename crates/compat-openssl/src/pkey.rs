@@ -5925,12 +5925,12 @@ pub(crate) enum Family {
     MlDsa(&'static str),
     /// SLH-DSA.
     SlhDsa,
-    /// Hybrid KEM: no encoding (no encoder in OpenSSL 4.0); also HQC,
-    /// Classic McEliece and FN-DSA, which have no standard container.
+    /// Hybrid KEM: no encoding (no encoder in OpenSSL 4.0); also HQC and
+    /// Classic McEliece, which have no standard container.
     Hybrid,
     /// Other PKCS#8 / SubjectPublicKeyInfo types without an OpenSSL 4.0
-    /// encoder (composite ML-DSA; LMS, XMSS, XMSS^MT public keys): type
-    /// name.
+    /// encoder (composite ML-DSA; LMS, XMSS, XMSS^MT public keys; FN-DSA
+    /// with OpenTLS's provisional OIDs, decisions.md §1.36): type name.
     Other(&'static str),
 }
 
@@ -5949,9 +5949,8 @@ impl EvpPkey {
             Key::MlKem { pk, .. } => Family::MlKem(pk.params().name()),
             Key::MlDsa { pk, .. } => Family::MlDsa(pk.params().name()),
             Key::SlhDsa { .. } => Family::SlhDsa,
-            Key::Hybrid { .. } | Key::Hqc { .. } | Key::McEliece { .. } | Key::FnDsa { .. } => {
-                Family::Hybrid
-            }
+            Key::Hybrid { .. } | Key::Hqc { .. } | Key::McEliece { .. } => Family::Hybrid,
+            Key::FnDsa { pk, .. } => Family::Other(pk.params().name()),
             Key::Composite { pk, .. } => Family::Other(pk.params().name()),
             Key::Hss(_) => Family::Other("LMS"),
             Key::Xmss(_) => Family::Other("XMSS"),
@@ -6036,6 +6035,11 @@ impl EvpPkey {
                 )
                 .ok()?,
             )),
+            // Provisional private OID (decisions.md §1.36): the key exists
+            // only because the application asked for FN-DSA by name.
+            Key::FnDsa { sk: Some(k), pk } => P::FnDsa(Box::new(
+                FnDsaPrivateKey::from_bytes(pk.params(), k.to_bytes().expose_secret()).ok()?,
+            )),
             _ => return None,
         })
     }
@@ -6074,11 +6078,11 @@ impl EvpPkey {
             Key::Hss(pk) => P::Hss((**pk).clone()),
             Key::Xmss(pk) => P::Xmss((**pk).clone()),
             Key::XmssMt(pk) => P::XmssMt((**pk).clone()),
+            Key::FnDsa { pk, .. } => P::FnDsa((**pk).clone()),
             Key::Empty
             | Key::Hybrid { .. }
             | Key::Hqc { .. }
             | Key::McEliece { .. }
-            | Key::FnDsa { .. }
             | Key::EcParams(_)
             | Key::Hmac(_) => return None,
         })
@@ -6251,6 +6255,12 @@ pub(crate) fn from_store_private(
             }
         }
         P::CompositeMlDsa(sk) => Key::composite(*sk),
+        P::FnDsa(sk) => {
+            if !experimental_decoding(func) {
+                return None;
+            }
+            Key::fn_dsa(*sk)
+        }
         _ => return None,
     };
     Some(new_pkey(key))
@@ -6286,9 +6296,94 @@ pub(crate) fn from_store_public(
         P::Hss(pk) => Key::Hss(Box::new(pk)),
         P::Xmss(pk) => Key::Xmss(Box::new(pk)),
         P::XmssMt(pk) => Key::XmssMt(Box::new(pk)),
+        P::FnDsa(pk) => {
+            if !experimental_decoding(func) {
+                return None;
+            }
+            Key::FnDsa {
+                sk: None,
+                pk: Box::new(pk),
+            }
+        }
         _ => return None,
     };
     Some(new_pkey(key))
+}
+
+// ---------------------------------------------------------------------------
+// Experimental decoding opt-in (decisions.md §1.36)
+// ---------------------------------------------------------------------------
+
+/// Property of OpenTLS's experimental decoders (FN-DSA with provisional
+/// private OIDs). OpenSSL property queries name provider-defined
+/// properties; this one belongs to OpenTLS.
+pub(crate) const EXPERIMENTAL_PROPERTY: &str = "opentls.experimental";
+
+std::thread_local! {
+    /// Decoding of experimental key types allowed for the current call
+    /// (set by [`experimental_scope`]).
+    static EXPERIMENTAL_DECODING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Restores the previous opt-in state when dropped.
+pub(crate) struct ExperimentalScope(bool);
+
+impl Drop for ExperimentalScope {
+    fn drop(&mut self) {
+        EXPERIMENTAL_DECODING.with(|e| e.set(self.0));
+    }
+}
+
+/// Does the property query `propq` select the experimental decoders?
+/// True when one of its comma-separated clauses is
+/// `opentls.experimental=yes` (or `opentls.experimental`, OpenSSL's
+/// shorthand for `=yes`), optionally preceded by `?` (OpenSSL's optional
+/// clause, ignored by OpenSSL builds that lack the property).
+pub(crate) fn propq_selects_experimental(propq: &[u8]) -> bool {
+    propq.split(|b| *b == b',').any(|clause| {
+        let c = clause.trim_ascii();
+        let c = c.strip_prefix(b"?").unwrap_or(c).trim_ascii();
+        let (name, value) = match c.iter().position(|b| *b == b'=') {
+            Some(i) => (
+                c.get(..i).unwrap_or_default().trim_ascii(),
+                c.get(i + 1..).unwrap_or_default().trim_ascii(),
+            ),
+            None => (c, &b"yes"[..]),
+        };
+        name.eq_ignore_ascii_case(EXPERIMENTAL_PROPERTY.as_bytes())
+            && (value.eq_ignore_ascii_case(b"yes") || value.eq_ignore_ascii_case(b"\"yes\""))
+    })
+}
+
+/// Opts the current call into decoding experimental key types when the
+/// C string `propq` selects them ([`propq_selects_experimental`]); the
+/// previous state comes back when the returned scope is dropped.
+///
+/// # Safety
+///
+/// `propq`: null or a C string (bounded read).
+pub(crate) unsafe fn experimental_scope(propq: *const c_char) -> ExperimentalScope {
+    // SAFETY: (a)–(c) `propq`: null (gives `None`) or a NUL-terminated C
+    // string (C contract), read at most up to the `ffi` bound, during the
+    // call only.
+    let on = unsafe { ffi::cstr(propq) }.is_some_and(propq_selects_experimental);
+    ExperimentalScope(EXPERIMENTAL_DECODING.with(|e| e.replace(on)))
+}
+
+/// May the current call decode an experimental key type? Otherwise the
+/// refusal is recorded for `func`.
+fn experimental_decoding(func: &CStr) -> bool {
+    if EXPERIMENTAL_DECODING.with(core::cell::Cell::get) {
+        return true;
+    }
+    raise!(
+        lib::EVP,
+        reason::UNSUPPORTED,
+        func,
+        "FN-DSA key with a provisional, non-interoperable OpenTLS OID (decisions.md \
+         §1.36): decode it with the property query \"?opentls.experimental=yes\""
+    );
+    false
 }
 
 #[cfg(test)]

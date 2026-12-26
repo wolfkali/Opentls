@@ -21,6 +21,12 @@
 //! SHA-256 of the certificate; no interactive prompt (`-passin` and
 //! `-passout` mandatory, `-noenc` for an unencrypted key); `-info` not
 //! supported.
+//!
+//! `-experimental` (decisions.md §1.36): allows FN-DSA keys and FN-DSA
+//! certificates (provisional private OIDs, `formats_store::experimental`),
+//! in both directions. Without it, `-export` refuses such a key (`-inkey`,
+//! `-in`) or certificate (`-in`, `-certfile`), and reading refuses a PFX
+//! holding one (nothing is written), as `pkey` and `x509` do.
 
 use crate::args::{self, Form, Item};
 use crate::keys::load_private_id;
@@ -37,8 +43,19 @@ fn spec(name: &str) -> Option<bool> {
     match name {
         "in" | "out" | "inkey" | "certfile" | "name" | "passin" | "passout" | "password"
         | "keypbe" | "certpbe" | "iter" | "macalg" => Some(true),
-        "export" | "nokeys" | "nocerts" | "clcerts" | "cacerts" | "noenc" | "nodes" | "noout"
-        | "pbmac1_pbkdf2" | "nomac" | "legacy" | "info" => Some(false),
+        "export"
+        | "nokeys"
+        | "nocerts"
+        | "clcerts"
+        | "cacerts"
+        | "noenc"
+        | "nodes"
+        | "noout"
+        | "pbmac1_pbkdf2"
+        | "nomac"
+        | "legacy"
+        | "info"
+        | crate::experimental::OPTION => Some(false),
         _ => None,
     }
 }
@@ -85,6 +102,8 @@ struct Opts {
     noenc: bool,
     /// `-noout`.
     noout: bool,
+    /// `-experimental` (FN-DSA, decisions.md §1.36).
+    experimental: bool,
 }
 
 impl Opts {
@@ -127,6 +146,7 @@ impl Opts {
             ("noenc" | "nodes", None) => self.noenc = true,
             ("noout", None) => self.noout = true,
             ("pbmac1_pbkdf2", None) => {}
+            (crate::experimental::OPTION, None) => self.experimental = true,
             // Policy refusals, with the `Error::Prohibited` text (cli.md §1).
             ("nomac", None) => {
                 return Err(crypto_core::Error::Prohibited {
@@ -198,6 +218,7 @@ pub(crate) fn run(argv: Vec<String>) -> CliResult {
             o.passin = Some(p);
         }
     }
+    let _experimental = crate::experimental::enable(o.experimental);
     if o.export { export(&o) } else { read(&o) }
 }
 
@@ -265,6 +286,11 @@ fn export(o: &Opts) -> CliResult {
     };
     for f in &o.certfiles {
         certs.extend(X509::all_from_pem(&io::read_input(Some(f))?)?);
+    }
+    // Experimental algorithms (FN-DSA, §1.36): `-experimental` only (the
+    // key was checked when loaded).
+    for x in entity.iter().chain(&certs) {
+        check_cert(x)?;
     }
     let chain: Vec<&[u8]> = certs.iter().map(X509::der).collect();
     let mut params = ExportParams::recommended();
@@ -374,6 +400,14 @@ fn read(o: &Opts) -> CliResult {
         }
         other => CliError::from(other),
     })?;
+    // Experimental algorithms (FN-DSA, §1.36): `-experimental` only, for
+    // every key and certificate, before anything is written.
+    for k in &p12.keys {
+        crate::experimental::check_key(&k.key.public_key())?;
+    }
+    for c in &p12.certs {
+        check_cert(&X509::from_der(c.der.clone())?)?;
+    }
     if o.noout {
         return Ok(());
     }
@@ -429,6 +463,17 @@ fn read(o: &Opts) -> CliResult {
         parts.push(enc.expose_secret());
     }
     io::write_parts(o.out.as_deref(), &parts, !key_parts.is_empty())
+}
+
+/// Refuses a certificate whose key or signature is experimental (FN-DSA)
+/// without `-experimental`.
+///
+/// # Errors
+///
+/// Unreadable certificate; experimental algorithm without the opt-in.
+fn check_cert(x: &X509) -> CliResult {
+    let c = x.cert()?;
+    crate::experimental::check_signed(c.public_key(), &c.signature_algorithm)
 }
 
 /// A bag's `Bag Attributes`, in OpenSSL format (`friendlyName` then

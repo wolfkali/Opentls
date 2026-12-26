@@ -546,7 +546,10 @@ impl ClientConfigBuilder {
         }
         if self.delegated_credentials {
             c = c
-                .with_delegated_credentials(&crate::delegated::credential_schemes(self.composite))
+                .with_delegated_credentials(&crate::delegated::credential_schemes(
+                    self.composite,
+                    self.experimental_fn_dsa,
+                ))
                 .map_err(config_error)?;
         }
         if let Some(psk) = &self.imported_psk {
@@ -995,6 +998,7 @@ impl ServerConfigBuilder {
             c = c
                 .with_client_delegated_credentials(&crate::delegated::credential_schemes(
                     self.composite,
+                    self.experimental_fn_dsa,
                 ))
                 .map_err(config_error)?;
         }

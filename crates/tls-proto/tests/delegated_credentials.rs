@@ -3,13 +3,15 @@
 //! not opt in, and refusals (expired, valid for too long, wrong scheme,
 //! certificate without `DelegationUsage`, unsolicited, wrong signature, in a
 //! non end-entity entry), plus TLS 1.2 where the extension is ignored.
+//! Experimental FN-DSA (decisions.md §1.36): credential keys and
+//! certificate keys, used only when the FN-DSA schemes are listed.
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, missing_docs)]
 
 mod common;
 
 use common::{Ca, Kind, pump};
-use crypto_core::pqc::CompositeMlDsaParams;
+use crypto_core::pqc::{CompositeMlDsaParams, FnDsaParams};
 use formats_store::key::PrivateKey;
 use std::sync::Arc;
 use tls_proto::Error;
@@ -156,6 +158,100 @@ fn composite_delegated_credential() {
     rc.unwrap();
     rs.unwrap();
     assert_eq!(c.peer_signature_scheme(), Some(scheme));
+}
+
+#[test]
+fn fn_dsa_credential_key_only_when_listed() {
+    // Experimental FN-DSA credential key (provisional code point, §1.36)
+    // under an ECDSA certificate: the same opt-in as a handshake
+    // signature, the scheme listed explicitly.
+    let ca = Ca::new("DC CA");
+    let e = server_ee(&ca);
+    let scheme = SignatureScheme::FnDsa(FnDsaParams::FnDsa512);
+    let p = params(Role::Server, scheme, now(), DAY);
+    let ck = certified_with_dc(&e, common::key(Kind::FnDsa(FnDsaParams::FnDsa512)), &p);
+    let cc = client(&ca).with_delegated_credentials(&[scheme]).unwrap();
+    let (c, s, rc, rs) = connect(cc, ServerConfig::new(Arc::new(SingleCert(Arc::clone(&ck)))));
+    rc.unwrap();
+    rs.unwrap();
+    assert!(s.used_delegated_credential());
+    assert_eq!(c.peer_signature_scheme(), Some(scheme));
+    // Not listed by the client: the certificate key signs.
+    let (c, s, rc, rs) = connect(
+        dc_client(&ca),
+        ServerConfig::new(Arc::new(SingleCert(Arc::clone(&ck)))),
+    );
+    rc.unwrap();
+    rs.unwrap();
+    assert!(!s.used_delegated_credential());
+    assert_eq!(
+        c.peer_signature_scheme(),
+        Some(SignatureScheme::EcdsaP256Sha256)
+    );
+    // Sent anyway: refused.
+    let k = common::key(Kind::FnDsa(FnDsaParams::FnDsa512));
+    let dc = dcm::issue(&e.der, &e.key, &k.public_key(), &p).unwrap();
+    let (_c, _s, rc, _rs) = connect(dc_client(&ca), forced(&e, &dc, k));
+    refused(
+        rc,
+        AlertDescription::IllegalParameter,
+        "dc_cert_verify_algorithm not offered",
+    );
+}
+
+#[test]
+fn fn_dsa_certificate_signs_credential_only_when_listed() {
+    // FN-DSA end-entity certificate (experimental) delegating to Ed25519:
+    // the credential's `algorithm` is FN-DSA, which the client must list in
+    // `signature_algorithms`, and the chain needs the verifier's opt-in.
+    let ca = Ca::new("DC CA");
+    let fn_dsa = SignatureScheme::FnDsa(FnDsaParams::FnDsa512);
+    let (cert, key) = ca.issue_with(
+        Kind::FnDsa(FnDsaParams::FnDsa512),
+        &format!("DNS:{HOST}"),
+        "serverAuth",
+        (-10 * 86_400, 30 * 86_400),
+        &[DU],
+    );
+    let e = Ee {
+        der: cert.der().to_vec(),
+        key,
+    };
+    let mut p = params(Role::Server, SignatureScheme::Ed25519, now(), DAY);
+    p.algorithm = fn_dsa;
+    let k = common::key(Kind::Ed25519);
+    let dc = dcm::issue(&e.der, &e.key, &k.public_key(), &p).unwrap();
+    let ck = Arc::new(base(&e).with_delegated_credential(&dc, signer(k)).unwrap());
+    let mut schemes = SignatureScheme::DEFAULT.to_vec();
+    schemes.push(fn_dsa);
+    let opted_in = ClientConfig::new(Arc::new(
+        WebPkiVerifier::new(ca.store()).experimental_fn_dsa(),
+    ))
+    .with_signature_schemes(&schemes)
+    .unwrap()
+    .with_delegated_credentials(&[SignatureScheme::Ed25519])
+    .unwrap();
+    let (c, s, rc, rs) = connect(
+        opted_in,
+        ServerConfig::new(Arc::new(SingleCert(Arc::clone(&ck)))),
+    );
+    rc.unwrap();
+    rs.unwrap();
+    assert!(s.used_delegated_credential());
+    assert_eq!(c.peer_signature_scheme(), Some(SignatureScheme::Ed25519));
+    // FN-DSA not listed: neither the credential nor the certificate key
+    // can sign for this client.
+    let plain = ClientConfig::new(Arc::new(
+        WebPkiVerifier::new(ca.store()).experimental_fn_dsa(),
+    ))
+    .with_delegated_credentials(&[SignatureScheme::Ed25519])
+    .unwrap();
+    let (_c, _s, rc, rs) = connect(plain, ServerConfig::new(Arc::new(SingleCert(ck))));
+    assert!(rc.is_err());
+    assert_eq!(
+        rs.unwrap_err().alert(),
+        Some(AlertDescription::HandshakeFailure)
+    );
 }
 
 #[test]

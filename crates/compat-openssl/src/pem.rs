@@ -668,7 +668,9 @@ unsafe fn replace(x: *mut *mut EvpPkey, k: *mut EvpPkey) {
     unsafe { x.write(k) };
 }
 
-/// `PEM_read_bio_PrivateKey_ex` (context and properties ignored).
+/// `PEM_read_bio_PrivateKey_ex` (context ignored; the property query
+/// `?opentls.experimental=yes` also decodes FN-DSA keys with OpenTLS's
+/// provisional OIDs, decisions.md §1.36).
 ///
 /// # Safety
 ///
@@ -682,9 +684,11 @@ pub unsafe extern "C" fn PEM_read_bio_PrivateKey_ex(
     cb: PemPasswordCb,
     u: *mut c_void,
     _libctx: *mut c_void,
-    _propq: *const c_char,
+    propq: *const c_char,
 ) -> *mut EvpPkey {
     ffi::guard(core::ptr::null_mut(), || {
+        // SAFETY: `propq`: null or a C string (C contract), bounded read.
+        let _experimental = unsafe { crate::pkey::experimental_scope(propq) };
         // SAFETY: (a)–(c) the pointer arguments come unchanged from this
         // function's caller: its `# Safety` contract (pointers null or valid
         // for their lengths, exclusive access for the call) covers that of
@@ -728,9 +732,11 @@ pub unsafe extern "C" fn PEM_read_bio_PUBKEY_ex(
     cb: PemPasswordCb,
     u: *mut c_void,
     _libctx: *mut c_void,
-    _propq: *const c_char,
+    propq: *const c_char,
 ) -> *mut EvpPkey {
     ffi::guard(core::ptr::null_mut(), || {
+        // SAFETY: `propq`: null or a C string (C contract), bounded read.
+        let _experimental = unsafe { crate::pkey::experimental_scope(propq) };
         // SAFETY: (a)–(c) the pointer arguments come unchanged from this
         // function's caller: its `# Safety` contract (pointers null or valid
         // for their lengths, exclusive access for the call) covers that of
@@ -1489,7 +1495,8 @@ fn typed(t: c_int, func: &CStr) -> Option<Typed> {
     })
 }
 
-/// `d2i_PrivateKey_ex` (context and properties ignored).
+/// `d2i_PrivateKey_ex` (context ignored; property query as
+/// [`PEM_read_bio_PrivateKey_ex`]).
 ///
 /// # Safety
 ///
@@ -1503,10 +1510,12 @@ pub unsafe extern "C" fn d2i_PrivateKey_ex(
     pp: *mut *const c_uchar,
     length: c_long,
     _libctx: *mut c_void,
-    _propq: *const c_char,
+    propq: *const c_char,
 ) -> *mut EvpPkey {
     const FUNC: &CStr = c"d2i_PrivateKey";
     ffi::guard(core::ptr::null_mut(), || {
+        // SAFETY: `propq`: null or a C string (C contract), bounded read.
+        let _experimental = unsafe { crate::pkey::experimental_scope(propq) };
         let Some(t) = typed(type_, FUNC) else {
             return core::ptr::null_mut();
         };
@@ -1559,9 +1568,11 @@ pub unsafe extern "C" fn d2i_AutoPrivateKey_ex(
     pp: *mut *const c_uchar,
     length: c_long,
     _libctx: *mut c_void,
-    _propq: *const c_char,
+    propq: *const c_char,
 ) -> *mut EvpPkey {
     ffi::guard(core::ptr::null_mut(), || {
+        // SAFETY: `propq`: null or a C string (C contract), bounded read.
+        let _experimental = unsafe { crate::pkey::experimental_scope(propq) };
         // SAFETY: (a)–(c) the pointer arguments come unchanged from this
         // function's caller: its `# Safety` contract (pointers null or valid
         // for their lengths, exclusive access for the call) covers that of
@@ -1617,10 +1628,12 @@ pub unsafe extern "C" fn d2i_PUBKEY_ex(
     pp: *mut *const c_uchar,
     length: c_long,
     _libctx: *mut c_void,
-    _propq: *const c_char,
+    propq: *const c_char,
 ) -> *mut EvpPkey {
     const FUNC: &CStr = c"d2i_PUBKEY";
     ffi::guard(core::ptr::null_mut(), || {
+        // SAFETY: `propq`: null or a C string (C contract), bounded read.
+        let _experimental = unsafe { crate::pkey::experimental_scope(propq) };
         if pp.is_null() {
             raise!(lib::ASN1, reason::PASSED_NULL_PARAMETER, FUNC);
             return core::ptr::null_mut();

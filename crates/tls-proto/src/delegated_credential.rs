@@ -42,6 +42,17 @@
 //! (§4: a DC RSA key must be `id-RSASSA-PSS`); so are the RSASSA-PKCS1-v1_5
 //! composites, which cannot sign a `CertificateVerify`.
 //!
+//! **Experimental FN-DSA** (decisions.md §1.36, provisional code points
+//! `0xFE20` / `0xFE21`): same opt-in as a handshake signature. An FN-DSA
+//! `dc_cert_verify_algorithm` is accepted only when listed explicitly in
+//! the `delegated_credential` schemes (`with_delegated_credentials`,
+//! `with_client_delegated_credentials`, never by default), an FN-DSA
+//! `algorithm` (FN-DSA certificate key) only when listed in the
+//! `signature_algorithms` (the chain itself needing
+//! `WebPkiVerifier::experimental_fn_dsa`); a server presents such a
+//! credential only to a peer that listed the scheme, and falls back to the
+//! certificate key otherwise.
+//!
 //! Validation: this module's tests, `tests/delegated_credentials.rs`.
 
 use crate::Error;
