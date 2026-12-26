@@ -1094,10 +1094,12 @@ otls_status otls_verified_chain_anchor(const otls_verified_chain *chain,
 /* ------------------- TLS extensions with their own API (section 1.35) */
 
 /*
- * Exported Authenticators (RFC 9261), on an established TLS 1.3
- * connection (OTLS_ERR_INVALID_INPUT before the end of the handshake or
- * in TLS 1.2). The bytes travel in the application protocol. A failure
- * never affects the connection.
+ * Exported Authenticators (RFC 9261), on an established TLS 1.3 or
+ * hardened TLS 1.2 connection (OTLS_ERR_INVALID_INPUT before the end of
+ * the handshake); the otls_dtls_connection_* and otls_quic_tls_* variants
+ * below do the same on DTLS 1.3 / hardened DTLS 1.2 connections and
+ * QUIC-TLS endpoints. The bytes travel in the application protocol. A
+ * failure never affects the connection.
  */
 /** New request. Client: `server_name` (NULL: none) is the host name the
  *  server should prove, `authorities` NULL. Server: `authorities` (NULL:
@@ -1118,6 +1120,30 @@ otls_status otls_connection_exported_authenticator(
  *  authenticator: OTLS_ERR_PROTOCOL. */
 otls_status otls_connection_validate_exported_authenticator(
     otls_connection *c, const uint8_t *request, size_t request_len,
+    const uint8_t *authenticator, size_t authenticator_len,
+    otls_certificate_chain **out);
+/** The three calls above on a DTLS connection (same arguments, same
+ *  messages: carry them as application data). */
+otls_status otls_dtls_connection_exported_authenticator_request(
+    otls_dtls_connection *c, const char *server_name,
+    const otls_trust_store *authorities, otls_buffer **out);
+otls_status otls_dtls_connection_exported_authenticator(
+    otls_dtls_connection *c, const uint8_t *request, size_t request_len,
+    const otls_identity *identity, otls_buffer **out);
+otls_status otls_dtls_connection_validate_exported_authenticator(
+    otls_dtls_connection *c, const uint8_t *request, size_t request_len,
+    const uint8_t *authenticator, size_t authenticator_len,
+    otls_certificate_chain **out);
+/** The three calls above on a QUIC-TLS endpoint whose handshake is
+ *  complete (carry the messages on QUIC streams). */
+otls_status otls_quic_tls_exported_authenticator_request(
+    otls_quic_tls *q, const char *server_name,
+    const otls_trust_store *authorities, otls_buffer **out);
+otls_status otls_quic_tls_exported_authenticator(
+    otls_quic_tls *q, const uint8_t *request, size_t request_len,
+    const otls_identity *identity, otls_buffer **out);
+otls_status otls_quic_tls_validate_exported_authenticator(
+    otls_quic_tls *q, const uint8_t *request, size_t request_len,
     const uint8_t *authenticator, size_t authenticator_len,
     otls_certificate_chain **out);
 /** Host name named by a request, or `*out` NULL. */

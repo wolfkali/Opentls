@@ -513,6 +513,12 @@ _SIGS.update({
     "otls_connection_exported_authenticator_request": (_I, [_H.connection, _B, _H.trust_store, _PP]),
     "otls_connection_exported_authenticator": (_I, [_H.connection, _B, _S, _H.identity, _PP]),
     "otls_connection_validate_exported_authenticator": (_I, [_H.connection, _B, _S, _B, _S, _PP]),
+    "otls_dtls_connection_exported_authenticator_request": (_I, [_H.dtls_connection, _B, _H.trust_store, _PP]),
+    "otls_dtls_connection_exported_authenticator": (_I, [_H.dtls_connection, _B, _S, _H.identity, _PP]),
+    "otls_dtls_connection_validate_exported_authenticator": (_I, [_H.dtls_connection, _B, _S, _B, _S, _PP]),
+    "otls_quic_tls_exported_authenticator_request": (_I, [_H.quic_tls, _B, _H.trust_store, _PP]),
+    "otls_quic_tls_exported_authenticator": (_I, [_H.quic_tls, _B, _S, _H.identity, _PP]),
+    "otls_quic_tls_validate_exported_authenticator": (_I, [_H.quic_tls, _B, _S, _B, _S, _PP]),
     "otls_exported_authenticator_request_server_name": (_I, [_B, _S, _PP]),
     "otls_exported_authenticator_context": (_I, [_B, _S, _PP]),
     "otls_client_config_builder_set_imported_psk": (_I, [_H.client_config_builder, _B, _S, _B, _S, _I, _B, _S]),
@@ -1085,7 +1091,46 @@ def _export(fn, handle, label, length, context):
     return _buffer_call(fn, handle, *_bytes(label), *ctx, length)
 
 
-class _Connection(_Handle):
+class _ExportedAuthenticators:
+    """Exported Authenticators (RFC 9261) on an established connection:
+    TLS 1.3 / hardened TLS 1.2, DTLS 1.3 / hardened DTLS 1.2, QUIC-TLS.
+    `_ea`: prefix of the C functions of the handle type."""
+
+    _ea = "otls_connection"
+
+    def _ea_fn(self, suffix):
+        return getattr(_lib, f"{self._ea}_{suffix}")
+
+    def exported_authenticator_request(self, server_name: Optional[str] = None,
+                                       authorities: Optional[TrustStore] = None):
+        """Exported authenticator request (RFC 9261): a client may name the
+        host the server should prove, a server the authorities of a store."""
+        name = _cstr(server_name) if server_name is not None else None
+        store = authorities._h if authorities is not None else None
+        return _buffer_call(self._ea_fn("exported_authenticator_request"),
+                            self._h, name, store)
+
+    def exported_authenticator(self, request=None, identity: Optional[Identity] = None):
+        """Authenticator for `identity` (None: decline) answering `request`
+        (server: None for a spontaneous one)."""
+        req = (None, 0) if request is None else _bytes(request)
+        ident = identity._h if identity is not None else None
+        return _buffer_call(self._ea_fn("exported_authenticator"), self._h,
+                            *req, ident)
+
+    def validate_exported_authenticator(self, authenticator, request=None):
+        """Validates the peer's authenticator for our `request` (client:
+        None for a spontaneous one): the presented CertificateChain, NOT
+        verified yet (call its verify() for the identity expected), or None
+        when the peer declined."""
+        req = (None, 0) if request is None else _bytes(request)
+        out = ctypes.c_void_p()
+        _check(self._ea_fn("validate_exported_authenticator")(
+            self._h, *req, *_bytes(authenticator), ctypes.byref(out)))
+        return CertificateChain(out.value) if out.value else None
+
+
+class _Connection(_ExportedAuthenticators, _Handle):
     """I/O-free connection: the application moves the bytes."""
 
     _free = _lib.otls_connection_free
@@ -1175,34 +1220,6 @@ class _Connection(_Handle):
         """Did this side sign with its delegated credential's key?"""
         return bool(_get(_lib.otls_connection_used_delegated_credential, self._h,
                          ctypes.c_int))
-
-    def exported_authenticator_request(self, server_name: Optional[str] = None,
-                                       authorities: Optional[TrustStore] = None):
-        """Exported authenticator request (RFC 9261): a client may name the
-        host the server should prove, a server the authorities of a store."""
-        name = _cstr(server_name) if server_name is not None else None
-        store = authorities._h if authorities is not None else None
-        return _buffer_call(_lib.otls_connection_exported_authenticator_request,
-                            self._h, name, store)
-
-    def exported_authenticator(self, request=None, identity: Optional[Identity] = None):
-        """Authenticator for `identity` (None: decline) answering `request`
-        (server: None for a spontaneous one)."""
-        req = (None, 0) if request is None else _bytes(request)
-        ident = identity._h if identity is not None else None
-        return _buffer_call(_lib.otls_connection_exported_authenticator, self._h,
-                            *req, ident)
-
-    def validate_exported_authenticator(self, authenticator, request=None):
-        """Validates the peer's authenticator for our `request` (client:
-        None for a spontaneous one): the presented CertificateChain, NOT
-        verified yet (call its verify() for the identity expected), or None
-        when the peer declined."""
-        req = (None, 0) if request is None else _bytes(request)
-        out = ctypes.c_void_p()
-        _check(_lib.otls_connection_validate_exported_authenticator(
-            self._h, *req, *_bytes(authenticator), ctypes.byref(out)))
-        return CertificateChain(out.value) if out.value else None
 
 
 class ClientConnection(_Connection):
@@ -1710,11 +1727,12 @@ def revocation_check(cert: Certificate, issuer: Certificate, source,
 
 # ------------------------------------------------------------------ DTLS
 
-class _Dtls(_Handle):
+class _Dtls(_ExportedAuthenticators, _Handle):
     """I/O-free DTLS connection. `now_ms`: milliseconds since the
     connection was created, from a monotonic clock."""
 
     _free = _lib.otls_dtls_connection_free
+    _ea = "otls_dtls_connection"
 
     def read_datagram(self, now_ms, data):
         _check(_lib.otls_dtls_connection_read_datagram(self._h, now_ms, *_bytes(data)))
@@ -1886,10 +1904,11 @@ class QuicKeys(_Handle):
         return _opt_buffer_call(_lib.otls_quic_keys_read_secret, self._h)
 
 
-class _Quic(_Handle):
+class _Quic(_ExportedAuthenticators, _Handle):
     """TLS for an external QUIC stack (RFC 9001)."""
 
     _free = _lib.otls_quic_tls_free
+    _ea = "otls_quic_tls"
 
     def read_handshake(self, level, data):
         _check(_lib.otls_quic_tls_read_handshake(self._h, level, *_bytes(data)))

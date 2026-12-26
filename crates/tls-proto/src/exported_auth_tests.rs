@@ -1,6 +1,7 @@
-//! Exported Authenticators (RFC 9261): in-memory TLS 1.3 connections, both
-//! directions, refusals and forged authenticators (built inside the crate
-//! with the wrong role labels).
+//! Exported Authenticators (RFC 9261): in-memory TLS 1.3 and hardened
+//! TLS 1.2 connections, both directions, refusals and forged
+//! authenticators (built inside the crate with the wrong role labels).
+//! DTLS: `tests/dtls_exported_auth.rs`.
 
 #![allow(
     clippy::unwrap_used,
@@ -277,23 +278,164 @@ fn authenticator_is_bound_to_the_connection() {
 }
 
 #[test]
-fn refused_outside_tls13() {
+fn hardened_tls12_both_directions() {
     let ca = Ca::new("EA CA");
     let (mut c, mut s) = connect_with(&ca, &[ProtocolVersion::Tls12]);
+    assert_eq!(c.info.version, Some(ProtocolVersion::Tls12));
+    // The hardened profile always negotiates the Extended Master Secret.
+    assert!(matches!(
+        c.info.exporter,
+        Some(Exporter::Tls12 {
+            extended_master_secret: true,
+            ..
+        })
+    ));
+    // Server → client request, client authenticator (TLS 1.3 structures
+    // and TLS 1.3 schemes on a TLS 1.2 connection, RFC 9261 §4, §5.2.2).
+    let client_cert = ca.certified(Kind::Ed25519, "DNS:client.example", "clientAuth");
+    let req = s.exported_authenticator_request(&[]).unwrap();
+    let auth = c.exported_authenticator(&req, Some(&client_cert)).unwrap();
+    let chain = chain_of(s.validate_exported_authenticator(&req, &auth).unwrap());
+    let verifier = WebPkiVerifier::new(ca.store());
+    assert!(verifier.verify_client_cert(&chain[0], &[]).is_ok());
+    assert!(s.validate_exported_authenticator(&req, &auth).is_err());
+    // Client → server request for another name.
+    let other = ca.certified(Kind::P384, "DNS:autre.example", "serverAuth");
+    let req = c
+        .exported_authenticator_request(Some("autre.example"))
+        .unwrap();
+    let auth = s.exported_authenticator(Some(&req), Some(&other)).unwrap();
+    let v = c
+        .validate_exported_authenticator(Some(&req), &auth)
+        .unwrap();
+    assert!(matches!(
+        v,
+        ValidatedAuthenticator::Certificate {
+            scheme: SignatureScheme::EcdsaP384Sha384,
+            ..
+        }
+    ));
+    // Spontaneous server authenticator (schemes of the TLS 1.2
+    // ClientHello), replay refused.
+    let cert = ca.certified(Kind::P256, &format!("DNS:{HOST}"), "serverAuth");
+    let auth = s.exported_authenticator(None, Some(&cert)).unwrap();
+    assert!(c.validate_exported_authenticator(None, &auth).is_ok());
+    assert!(c.validate_exported_authenticator(None, &auth).is_err());
+    // Empty authenticator.
+    let req = s.exported_authenticator_request(&[]).unwrap();
+    let auth = c.exported_authenticator(&req, None).unwrap();
+    assert!(matches!(
+        s.validate_exported_authenticator(&req, &auth).unwrap(),
+        ValidatedAuthenticator::Empty { .. }
+    ));
+}
+
+#[test]
+fn tls12_authenticator_is_bound_to_the_connection_and_version() {
+    let ca = Ca::new("EA CA");
+    let (mut c12, mut s12) = connect_with(&ca, &[ProtocolVersion::Tls12]);
+    let (_c12b, mut s12b) = connect_with(&ca, &[ProtocolVersion::Tls12]);
+    let (_c13, mut s13) = connect(&ca);
+    let cert = ca.certified(Kind::P256, &format!("DNS:{HOST}"), "serverAuth");
+    let req = c12.exported_authenticator_request(None).unwrap();
+    // Another TLS 1.2 connection, or a TLS 1.3 one: other keys.
+    let auth = s12b
+        .exported_authenticator(Some(&req), Some(&cert))
+        .unwrap();
+    assert!(
+        c12.validate_exported_authenticator(Some(&req), &auth)
+            .is_err()
+    );
+    let auth = s13.exported_authenticator(Some(&req), Some(&cert)).unwrap();
+    assert!(
+        c12.validate_exported_authenticator(Some(&req), &auth)
+            .is_err()
+    );
+    // Tampered Finished.
+    let mut auth = s12.exported_authenticator(Some(&req), Some(&cert)).unwrap();
+    *auth.last_mut().unwrap() ^= 1;
+    assert!(
+        c12.validate_exported_authenticator(Some(&req), &auth)
+            .is_err()
+    );
+}
+
+#[test]
+fn tls12_keys_use_the_prf_hash_and_rfc5705_exporter() {
+    let ca = Ca::new("EA CA");
+    let (c, s) = connect_with(&ca, &[ProtocolVersion::Tls12]);
+    let k = Keys::export(&c.info, true).unwrap();
+    let Some(Exporter::Tls12 { alg, .. }) = &c.info.exporter else {
+        panic!("TLS 1.2 exporter");
+    };
+    assert_eq!(k.alg, *alg);
+    // Handshake Context = RFC 5705 exporter, zero-length context.
+    let mut hc = vec![0; alg.output_len()];
+    c.export_keying_material(
+        b"EXPORTER-client authenticator handshake context",
+        Some(&[]),
+        &mut hc,
+    )
+    .unwrap();
+    assert_eq!(k.handshake_context.expose_secret(), hc.as_slice());
+    // Both sides agree, and the roles differ.
+    let ks = Keys::export(&s.info, true).unwrap();
+    assert_eq!(
+        ks.finished_key.expose_secret(),
+        k.finished_key.expose_secret()
+    );
+    let kserver = Keys::export(&s.info, false).unwrap();
+    assert_ne!(
+        kserver.finished_key.expose_secret(),
+        k.finished_key.expose_secret()
+    );
+}
+
+#[test]
+fn tls12_without_extended_master_secret_is_refused() {
+    // Impossible by profile (the handshake refuses a peer without the
+    // extension, decisions.md §1.18); a 1.2 exporter without it is
+    // refused anyway (RFC 9261 §5.1, §7).
+    let ca = Ca::new("EA CA");
+    let (mut c, mut s) = connect_with(&ca, &[ProtocolVersion::Tls12]);
+    for info in [&mut c.info, &mut s.info] {
+        if let Some(Exporter::Tls12 {
+            extended_master_secret,
+            ..
+        }) = &mut info.exporter
+        {
+            *extended_master_secret = false;
+        }
+    }
+    let e = c.exported_authenticator_request(None).unwrap_err();
+    assert!(e.to_string().contains("extended master secret"), "{e}");
+    assert!(s.exported_authenticator_request(&[]).is_err());
+    let cert = ca.certified(Kind::P256, &format!("DNS:{HOST}"), "serverAuth");
+    assert!(s.exported_authenticator(None, Some(&cert)).is_err());
+    // A 1.2 version with a 1.3 exporter (inconsistent state): refused.
+    let (c13, _s13) = connect(&ca);
+    let mut info = Negotiated {
+        version: Some(ProtocolVersion::Tls12),
+        suite: c13.info.suite,
+        ..Negotiated::default()
+    };
+    if let Some(Exporter::Tls13(sec)) = &c13.info.exporter {
+        info.exporter = Some(Exporter::Tls13(
+            crate::key_schedule::Secret::from_slice(sec.algorithm(), sec.expose_secret()).unwrap(),
+        ));
+    }
+    assert!(Keys::export(&info, true).is_err());
+}
+
+#[test]
+fn refused_before_the_handshake() {
+    let ca = Ca::new("EA CA");
+    let cc = ClientConfig::new(Arc::new(WebPkiVerifier::new(ca.store())));
+    let mut c = ClientConnection::new(Arc::new(cc), HOST).unwrap();
     assert!(matches!(
         c.exported_authenticator_request(None),
         Err(Error::InvalidConfig(_))
     ));
-    assert!(matches!(
-        s.exported_authenticator_request(&[]),
-        Err(Error::InvalidConfig(_))
-    ));
-    let cert = ca.certified(Kind::P256, &format!("DNS:{HOST}"), "serverAuth");
-    assert!(s.exported_authenticator(None, Some(&cert)).is_err());
-    // Before the handshake.
-    let cc = ClientConfig::new(Arc::new(WebPkiVerifier::new(ca.store())));
-    let mut c = ClientConnection::new(Arc::new(cc), HOST).unwrap();
-    assert!(c.exported_authenticator_request(None).is_err());
 }
 
 #[test]

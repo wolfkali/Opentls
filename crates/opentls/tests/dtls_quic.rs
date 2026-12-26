@@ -4,7 +4,9 @@
 //! resumption, key update, hardened DTLS 1.2 only on opt-in, failures
 //! (wrong name, untrusted root, handshake timeout, data before the
 //! handshake); QUIC-TLS handshake bytes per level with equal secrets on both
-//! sides, transport parameters, resumption, ALPN missing or not shared.
+//! sides, transport parameters, resumption, ALPN missing or not shared;
+//! Exported Authenticators (RFC 9261) on DTLS 1.3, hardened DTLS 1.2 and
+//! QUIC-TLS endpoints.
 //! Interoperability with OpenSSL's DTLS 1.2 (`s_server -dtls1_2 -listen`,
 //! `s_client -dtls1_2`) when `openssl` 4 is present (OpenSSL has no DTLS
 //! 1.3).
@@ -22,8 +24,8 @@ mod common;
 use common::{Ca, HOST};
 use opentls::{
     CertificateError, ClientConfig, DtlsClientConnection, DtlsServerConnection, EncryptionLevel,
-    ErrorKind, ProtocolVersion, ProtocolVersions, QuicKeys, QuicTlsClient, QuicTlsServer,
-    ServerConfig,
+    ErrorKind, ExportedAuthenticator, ProtocolVersion, ProtocolVersions, Purpose, QuicKeys,
+    QuicTlsClient, QuicTlsServer, ServerConfig,
 };
 use std::time::{Duration, Instant};
 
@@ -650,6 +652,165 @@ fn quic_tls_refuses_wrong_level_and_wrong_name() {
     );
     assert_eq!(c.crypto_error_code(), Some(0x0100 + 42));
     assert!(ck.0.iter().all(|k| k.level() != EncryptionLevel::OneRtt));
+}
+
+// ----- Exported Authenticators (RFC 9261) -----
+
+/// Both directions, a declined request, a spontaneous server
+/// authenticator and replay refusals on an established DTLS pair.
+fn dtls_exported_authenticators(net: &mut Net, ca: &Ca) {
+    let other = ca.server();
+    // The client asks the server.
+    let request = net.c.exported_authenticator_request(Some(HOST)).unwrap();
+    let auth = net
+        .s
+        .exported_authenticator(Some(&request), Some(&other))
+        .unwrap();
+    let v = net
+        .c
+        .validate_exported_authenticator(Some(&request), &auth)
+        .unwrap();
+    v.verify(&ca.anchors(), &Purpose::server(HOST), None)
+        .unwrap();
+    assert!(
+        net.c
+            .validate_exported_authenticator(Some(&request), &auth)
+            .is_err()
+    );
+    // The server asks the client.
+    let request = net
+        .s
+        .exported_authenticator_request(Some(&ca.anchors()))
+        .unwrap();
+    let auth = net
+        .c
+        .exported_authenticator(&request, Some(&ca.client()))
+        .unwrap();
+    let v = net
+        .s
+        .validate_exported_authenticator(&request, &auth)
+        .unwrap();
+    v.verify(&ca.anchors(), &Purpose::Client, None).unwrap();
+    // Declined.
+    let request = net.s.exported_authenticator_request(None).unwrap();
+    let empty = net.c.exported_authenticator(&request, None).unwrap();
+    assert!(matches!(
+        net.s
+            .validate_exported_authenticator(&request, &empty)
+            .unwrap(),
+        ExportedAuthenticator::Declined { .. }
+    ));
+    // Spontaneous, then replayed.
+    let auth = net.s.exported_authenticator(None, Some(&other)).unwrap();
+    assert!(net.c.validate_exported_authenticator(None, &auth).is_ok());
+    assert_eq!(
+        net.c
+            .validate_exported_authenticator(None, &auth)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Protocol
+    );
+    // Data still flows.
+    net.c.send(b"after EA").unwrap();
+    net.exchange();
+    assert_eq!(net.s.recv().as_deref(), Some(&b"after EA"[..]));
+}
+
+#[test]
+fn dtls13_exported_authenticators() {
+    let ca = Ca::new("DTLS EA CA");
+    let cc = client_config(&ca, ProtocolVersions::Tls13Only);
+    let sc = server_config(&ca, ProtocolVersions::Tls13Only);
+    let mut net = Net::pair(&cc, &sc);
+    // Before the handshake (the server has no connection yet).
+    assert_eq!(
+        net.c
+            .exported_authenticator_request(None)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        net.s
+            .exported_authenticator_request(None)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    net.run(10);
+    assert!(net.established());
+    dtls_exported_authenticators(&mut net, &ca);
+}
+
+#[test]
+fn hardened_dtls12_exported_authenticators() {
+    let ca = Ca::new("DTLS EA CA");
+    let both = ProtocolVersions::Tls13AndHardenedTls12;
+    let cc = client_config(&ca, both);
+    let sc = server_config(&ca, both);
+    let now = Instant::now();
+    let c = DtlsClientConnection::new_hardened_dtls12(&cc, HOST, now).unwrap();
+    let mut net = Net::new(c, DtlsServerConnection::new(&sc), now);
+    net.run(10);
+    assert!(net.established());
+    assert_eq!(net.c.protocol_version(), Some(ProtocolVersion::Dtls12));
+    dtls_exported_authenticators(&mut net, &ca);
+}
+
+#[test]
+fn quic_tls_exported_authenticators() {
+    let ca = Ca::new("QUIC EA CA");
+    let (cc, sc) = quic_configs(&ca, &["h3"], &["h3"]);
+    let mut c = QuicTlsClient::new(&cc, HOST, CTP).unwrap();
+    let mut s = QuicTlsServer::new(&sc, STP).unwrap();
+    // Before the handshake.
+    assert_eq!(
+        c.exported_authenticator_request(None).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    let (mut ck, mut sk) = (Collected::default(), Collected::default());
+    let (rc, rs) = quic_pump(&mut c, &mut s, &mut ck, &mut sk);
+    rc.unwrap();
+    rs.unwrap();
+    // The client asks the server for another name.
+    let other = {
+        let p = ca.issue("DNS:other.example", "serverAuth");
+        opentls::Identity::from_pem(p.chain.as_bytes(), p.key.as_bytes()).unwrap()
+    };
+    let request = c
+        .exported_authenticator_request(Some("other.example"))
+        .unwrap();
+    let auth = s
+        .exported_authenticator(Some(&request), Some(&other))
+        .unwrap();
+    let v = c
+        .validate_exported_authenticator(Some(&request), &auth)
+        .unwrap();
+    v.verify(&ca.anchors(), &Purpose::server("other.example"), None)
+        .unwrap();
+    // The server asks the client; a tampered answer is refused.
+    let request = s.exported_authenticator_request(None).unwrap();
+    let auth = c
+        .exported_authenticator(&request, Some(&ca.client()))
+        .unwrap();
+    let mut bad = auth.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    assert_eq!(
+        s.validate_exported_authenticator(&request, &bad)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Protocol
+    );
+    assert!(matches!(
+        s.validate_exported_authenticator(&request, &auth).unwrap(),
+        ExportedAuthenticator::Certificate { .. }
+    ));
+    // Spontaneous server authenticator; a client never sends one.
+    let auth = s.exported_authenticator(None, Some(&other)).unwrap();
+    assert!(c.validate_exported_authenticator(None, &auth).is_ok());
+    let own = c.exported_authenticator_request(None).unwrap();
+    assert!(c.exported_authenticator(&own, Some(&ca.client())).is_err());
 }
 
 // ----- OpenSSL interoperability (DTLS 1.2) -----

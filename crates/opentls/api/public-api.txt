@@ -965,6 +965,8 @@ pub fn opentls::DtlsClientConnection::cipher_suite(&self) -> option::Option<open
 pub fn opentls::DtlsClientConnection::close(&mut self)
 pub fn opentls::DtlsClientConnection::connection_id_negotiated(&self) -> bool
 pub fn opentls::DtlsClientConnection::export_keying_material(&self, label: &[u8], context: option::Option<&[u8]>, out: &mut [u8]) -> opentls::Result<()>
+pub fn opentls::DtlsClientConnection::exported_authenticator(&mut self, request: &[u8], identity: option::Option<&opentls::Identity>) -> opentls::Result<vec::Vec<u8>>
+pub fn opentls::DtlsClientConnection::exported_authenticator_request(&mut self, server_name: option::Option<&str>) -> opentls::Result<vec::Vec<u8>>
 pub fn opentls::DtlsClientConnection::handle_timeout(&mut self, now: time::Instant) -> opentls::Result<()>
 pub fn opentls::DtlsClientConnection::info(&self) -> opentls::ConnectionInfo
 pub fn opentls::DtlsClientConnection::is_closed(&self) -> bool
@@ -994,12 +996,15 @@ pub fn opentls::DtlsClientConnection::take_connection_id_request(&mut self) -> o
 pub fn opentls::DtlsClientConnection::take_datagrams(&mut self, now: time::Instant) -> vec::Vec<vec::Vec<u8>>
 pub fn opentls::DtlsClientConnection::take_sessions(&mut self) -> vec::Vec<opentls::Session>
 pub fn opentls::DtlsClientConnection::use_spare_connection_id(&mut self) -> bool
+pub fn opentls::DtlsClientConnection::validate_exported_authenticator(&mut self, request: option::Option<&[u8]>, authenticator: &[u8]) -> opentls::Result<opentls::ExportedAuthenticator>
 pub fn opentls::DtlsServerConnection::alpn_protocol(&self) -> option::Option<&[u8]>
 pub fn opentls::DtlsServerConnection::cipher_suite(&self) -> option::Option<opentls::CipherSuite>
 pub fn opentls::DtlsServerConnection::close(&mut self)
 pub fn opentls::DtlsServerConnection::connection_id_negotiated(&self) -> bool
 pub fn opentls::DtlsServerConnection::datagram_connection_id(datagram: &[u8], length: usize) -> option::Option<&[u8]>
 pub fn opentls::DtlsServerConnection::export_keying_material(&self, label: &[u8], context: option::Option<&[u8]>, out: &mut [u8]) -> opentls::Result<()>
+pub fn opentls::DtlsServerConnection::exported_authenticator(&mut self, request: option::Option<&[u8]>, identity: option::Option<&opentls::Identity>) -> opentls::Result<vec::Vec<u8>>
+pub fn opentls::DtlsServerConnection::exported_authenticator_request(&mut self, authorities: option::Option<&opentls::TrustStore>) -> opentls::Result<vec::Vec<u8>>
 pub fn opentls::DtlsServerConnection::for_peer(config: &opentls::ServerConfig, peer: net::SocketAddr) -> Self
 pub fn opentls::DtlsServerConnection::handle_timeout(&mut self, now: time::Instant) -> opentls::Result<()>
 pub fn opentls::DtlsServerConnection::info(&self) -> opentls::ConnectionInfo
@@ -1028,6 +1033,7 @@ pub fn opentls::DtlsServerConnection::spare_peer_connection_ids(&self) -> usize
 pub fn opentls::DtlsServerConnection::take_connection_id_request(&mut self) -> option::Option<u8>
 pub fn opentls::DtlsServerConnection::take_datagrams(&mut self, now: time::Instant) -> vec::Vec<vec::Vec<u8>>
 pub fn opentls::DtlsServerConnection::use_spare_connection_id(&mut self) -> bool
+pub fn opentls::DtlsServerConnection::validate_exported_authenticator(&mut self, request: &[u8], authenticator: &[u8]) -> opentls::Result<opentls::ExportedAuthenticator>
 pub fn opentls::EchKey::config_list(&self) -> opentls::Result<vec::Vec<u8>>
 pub fn opentls::EchKey::from_pem(pem: &[u8]) -> opentls::Result<Self>
 pub fn opentls::EchKey::generate(config_id: u8, public_name: &str) -> opentls::Result<Self>
@@ -1095,6 +1101,8 @@ pub fn opentls::QuicTlsClient::alpn_protocol(&self) -> option::Option<&[u8]>
 pub fn opentls::QuicTlsClient::cipher_suite(&self) -> option::Option<opentls::CipherSuite>
 pub fn opentls::QuicTlsClient::crypto_error_code(&self) -> option::Option<u64>
 pub fn opentls::QuicTlsClient::export_keying_material(&self, label: &[u8], context: option::Option<&[u8]>, out: &mut [u8]) -> opentls::Result<()>
+pub fn opentls::QuicTlsClient::exported_authenticator(&mut self, request: &[u8], identity: option::Option<&opentls::Identity>) -> opentls::Result<vec::Vec<u8>>
+pub fn opentls::QuicTlsClient::exported_authenticator_request(&mut self, server_name: option::Option<&str>) -> opentls::Result<vec::Vec<u8>>
 pub fn opentls::QuicTlsClient::info(&self) -> opentls::ConnectionInfo
 pub fn opentls::QuicTlsClient::is_handshaking(&self) -> bool
 pub fn opentls::QuicTlsClient::is_resumed(&self) -> bool
@@ -1109,11 +1117,14 @@ pub fn opentls::QuicTlsClient::protocol_version(&self) -> option::Option<opentls
 pub fn opentls::QuicTlsClient::read_handshake(&mut self, level: opentls::EncryptionLevel, data: &[u8]) -> opentls::Result<()>
 pub fn opentls::QuicTlsClient::resume(config: &opentls::ClientConfig, server_name: &str, transport_parameters: &[u8], session: opentls::Session) -> opentls::Result<Self>
 pub fn opentls::QuicTlsClient::take_sessions(&mut self) -> vec::Vec<opentls::Session>
+pub fn opentls::QuicTlsClient::validate_exported_authenticator(&mut self, request: option::Option<&[u8]>, authenticator: &[u8]) -> opentls::Result<opentls::ExportedAuthenticator>
 pub fn opentls::QuicTlsClient::write_handshake(&mut self) -> option::Option<(opentls::EncryptionLevel, vec::Vec<u8>)>
 pub fn opentls::QuicTlsServer::alpn_protocol(&self) -> option::Option<&[u8]>
 pub fn opentls::QuicTlsServer::cipher_suite(&self) -> option::Option<opentls::CipherSuite>
 pub fn opentls::QuicTlsServer::crypto_error_code(&self) -> option::Option<u64>
 pub fn opentls::QuicTlsServer::export_keying_material(&self, label: &[u8], context: option::Option<&[u8]>, out: &mut [u8]) -> opentls::Result<()>
+pub fn opentls::QuicTlsServer::exported_authenticator(&mut self, request: option::Option<&[u8]>, identity: option::Option<&opentls::Identity>) -> opentls::Result<vec::Vec<u8>>
+pub fn opentls::QuicTlsServer::exported_authenticator_request(&mut self, authorities: option::Option<&opentls::TrustStore>) -> opentls::Result<vec::Vec<u8>>
 pub fn opentls::QuicTlsServer::info(&self) -> opentls::ConnectionInfo
 pub fn opentls::QuicTlsServer::is_handshaking(&self) -> bool
 pub fn opentls::QuicTlsServer::is_resumed(&self) -> bool
@@ -1127,6 +1138,7 @@ pub fn opentls::QuicTlsServer::peer_transport_parameters(&self) -> option::Optio
 pub fn opentls::QuicTlsServer::protocol_version(&self) -> option::Option<opentls::ProtocolVersion>
 pub fn opentls::QuicTlsServer::read_handshake(&mut self, level: opentls::EncryptionLevel, data: &[u8]) -> opentls::Result<()>
 pub fn opentls::QuicTlsServer::server_name(&self) -> option::Option<&str>
+pub fn opentls::QuicTlsServer::validate_exported_authenticator(&mut self, request: &[u8], authenticator: &[u8]) -> opentls::Result<opentls::ExportedAuthenticator>
 pub fn opentls::QuicTlsServer::with_responder<F>(config: &opentls::ServerConfig, zero_rtt_context: &[u8], responder: F) -> opentls::Result<Self> where F: ops::Fn(&[u8]) -> option::Option<vec::Vec<u8>> + marker::Send + marker::Sync + 'static
 pub fn opentls::QuicTlsServer::write_handshake(&mut self) -> option::Option<(opentls::EncryptionLevel, vec::Vec<u8>)>
 pub fn opentls::RawPublicKey::der(&self) -> &[u8]

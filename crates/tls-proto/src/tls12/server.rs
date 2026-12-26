@@ -196,15 +196,22 @@ impl ServerConnection {
                 return Err(Error::illegal("uncompressed point format absent"));
             }
         }
-        let schemes: Vec<SignatureScheme> = ext::u16_list(
+        let offered: Vec<SignatureScheme> = ext::u16_list(
             e.get(typ::SIGNATURE_ALGORITHMS)
                 .ok_or(no_common("signature_algorithms absent (SHA-1 refused)"))?,
             LenPrefix::U16,
         )?
         .into_iter()
         .filter_map(SignatureScheme::from_u16)
-        .filter(|s| s.allowed_in_tls12())
         .collect();
+        let schemes: Vec<SignatureScheme> = offered
+            .iter()
+            .copied()
+            .filter(|s| s.allowed_in_tls12())
+            .collect();
+        // Kept for spontaneous exported authenticators (RFC 9261 §5.2.2:
+        // TLS 1.3 schemes of the ClientHello, whatever the version).
+        self.info.exported_auth.client_hello_schemes = offered;
         let client_groups = ext::u16_list(
             e.get(typ::SUPPORTED_GROUPS)
                 .ok_or(no_common("supported_groups absent"))?,
@@ -735,6 +742,7 @@ impl ServerConnection {
             master,
             alg: h.suite.hash(),
             randoms,
+            extended_master_secret: true,
         });
         Ok(State::Connected)
     }

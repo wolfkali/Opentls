@@ -1,5 +1,5 @@
-//! Exported Authenticators (RFC 9261, decisions.md §1.35): proof, on an
-//! established TLS 1.3 connection, that the peer holds the key of an
+//! Exported Authenticators (RFC 9261, decisions.md §1.35, §1.36): proof, on
+//! an established connection, that the peer holds the key of an
 //! additional certificate (for example another host name served on the
 //! same connection), carried by the application protocol rather than by
 //! TLS records.
@@ -16,15 +16,23 @@
 //! The validated chain is **not** trusted yet: the application decides
 //! which identity it expected and verifies the chain with
 //! [`ExportedAuthenticator::verify`] (or [`CertificateChain::verify`]).
-//! A failure never affects the TLS connection. TLS 1.3 only (also not on
-//! DTLS connections); X.509 identities only.
+//! A failure never affects the TLS connection. Available on
+//! [`ClientConnection`] / [`ServerConnection`] (TLS 1.3 and the hardened
+//! TLS 1.2 profile, whose Extended Master Secret RFC 9261 §5.1 requires),
+//! [`DtlsClientConnection`] / [`DtlsServerConnection`] (DTLS 1.3 and
+//! hardened DTLS 1.2) and [`QuicTlsClient`] / [`QuicTlsServer`] (the
+//! application carries the messages on its QUIC streams); the same methods
+//! everywhere, the bytes being identical whatever the transport. X.509
+//! identities only.
 //!
 //! Validation: this module's tests; `tests/tls_extensions.rs`.
 
 use crate::chain::{CertificateChain, Purpose};
 use crate::conn::{ClientConnection, ServerConnection};
+use crate::dtls::{DtlsClientConnection, DtlsServerConnection};
 use crate::error::{CertificateError, Error, ErrorKind, Facade, Result};
 use crate::pki::{Certificate, Identity, TrustStore};
+use crate::quic::{QuicTlsClient, QuicTlsServer};
 use crate::verify::VerifiedChain;
 use std::time::SystemTime;
 use tls_proto::exported_auth::{AuthenticatorRequest, ValidatedAuthenticator};
@@ -164,7 +172,7 @@ impl ClientConnection {
     /// # Errors
     ///
     /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput): not an
-    /// established TLS 1.3 connection, invalid host name, too many
+    /// established connection (TLS 1.3 or hardened TLS 1.2), invalid host name, too many
     /// requests on the connection (1024).
     pub fn exported_authenticator_request(&mut self, server_name: Option<&str>) -> Result<Vec<u8>> {
         self.inner
@@ -181,7 +189,7 @@ impl ClientConnection {
     /// [`ErrorKind::Protocol`](crate::ErrorKind::Protocol) for a malformed
     /// request, one sent by a client, or one already answered;
     /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput): not an
-    /// established TLS 1.3 connection, identity without certificate.
+    /// established connection, identity without certificate.
     pub fn exported_authenticator(
         &mut self,
         request: &[u8],
@@ -201,7 +209,7 @@ impl ClientConnection {
     /// issued on this connection or already answered, malformed
     /// authenticator, context mismatch or replay, scheme not offered, bad
     /// signature or MAC; [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput):
-    /// not an established TLS 1.3 connection.
+    /// not an established connection.
     pub fn validate_exported_authenticator(
         &mut self,
         request: Option<&[u8]>,
@@ -225,15 +233,12 @@ impl ServerConnection {
     /// # Errors
     ///
     /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput): not an
-    /// established TLS 1.3 connection, too many authorities or requests.
+    /// established connection, too many authorities or requests.
     pub fn exported_authenticator_request(
         &mut self,
         authorities: Option<&TrustStore>,
     ) -> Result<Vec<u8>> {
-        let names = match authorities {
-            Some(a) => crate::config::anchor_subjects(a)?,
-            None => Vec::new(),
-        };
+        let names = authority_names(authorities)?;
         let refs: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
         self.inner.exported_authenticator_request(&refs).facade()
     }
@@ -273,6 +278,221 @@ impl ServerConnection {
         let v = self
             .inner
             .validate_exported_authenticator(request, authenticator)
+            .facade()?;
+        ExportedAuthenticator::from_core(v)
+    }
+}
+
+/// Exported authenticator methods of the QUIC endpoints, identical to
+/// those of [`ClientConnection`] / [`ServerConnection`] (QUIC uses TLS 1.3).
+macro_rules! quic_exported_auth {
+    ($client:ty, $server:ty) => {
+        impl $client {
+            /// As [`ClientConnection::exported_authenticator_request`], once
+            /// the handshake is complete; the application carries the bytes
+            /// on its QUIC streams.
+            ///
+            /// # Errors
+            ///
+            /// As [`ClientConnection::exported_authenticator_request`].
+            pub fn exported_authenticator_request(
+                &mut self,
+                server_name: Option<&str>,
+            ) -> Result<Vec<u8>> {
+                self.inner
+                    .exported_authenticator_request(server_name)
+                    .facade()
+            }
+
+            /// As [`ClientConnection::exported_authenticator`].
+            ///
+            /// # Errors
+            ///
+            /// As [`ClientConnection::exported_authenticator`].
+            pub fn exported_authenticator(
+                &mut self,
+                request: &[u8],
+                identity: Option<&Identity>,
+            ) -> Result<Vec<u8>> {
+                let cert = identity.map(|i| &*i.certified);
+                self.inner.exported_authenticator(request, cert).facade()
+            }
+
+            /// As [`ClientConnection::validate_exported_authenticator`].
+            ///
+            /// # Errors
+            ///
+            /// As [`ClientConnection::validate_exported_authenticator`].
+            pub fn validate_exported_authenticator(
+                &mut self,
+                request: Option<&[u8]>,
+                authenticator: &[u8],
+            ) -> Result<ExportedAuthenticator> {
+                let v = self
+                    .inner
+                    .validate_exported_authenticator(request, authenticator)
+                    .facade()?;
+                ExportedAuthenticator::from_core(v)
+            }
+        }
+
+        impl $server {
+            /// As [`ServerConnection::exported_authenticator_request`], once
+            /// the handshake is complete.
+            ///
+            /// # Errors
+            ///
+            /// As [`ServerConnection::exported_authenticator_request`].
+            pub fn exported_authenticator_request(
+                &mut self,
+                authorities: Option<&TrustStore>,
+            ) -> Result<Vec<u8>> {
+                let names = authority_names(authorities)?;
+                let refs: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
+                self.inner.exported_authenticator_request(&refs).facade()
+            }
+
+            /// As [`ServerConnection::exported_authenticator`].
+            ///
+            /// # Errors
+            ///
+            /// As [`ServerConnection::exported_authenticator`].
+            pub fn exported_authenticator(
+                &mut self,
+                request: Option<&[u8]>,
+                identity: Option<&Identity>,
+            ) -> Result<Vec<u8>> {
+                let cert = identity.map(|i| &*i.certified);
+                self.inner.exported_authenticator(request, cert).facade()
+            }
+
+            /// As [`ServerConnection::validate_exported_authenticator`].
+            ///
+            /// # Errors
+            ///
+            /// As [`ServerConnection::validate_exported_authenticator`].
+            pub fn validate_exported_authenticator(
+                &mut self,
+                request: &[u8],
+                authenticator: &[u8],
+            ) -> Result<ExportedAuthenticator> {
+                let v = self
+                    .inner
+                    .validate_exported_authenticator(request, authenticator)
+                    .facade()?;
+                ExportedAuthenticator::from_core(v)
+            }
+        }
+    };
+}
+
+quic_exported_auth!(QuicTlsClient, QuicTlsServer);
+
+/// Subjects of `authorities` (DER `Name`s), none if `None`.
+fn authority_names(authorities: Option<&TrustStore>) -> Result<Vec<Vec<u8>>> {
+    match authorities {
+        Some(a) => crate::config::anchor_subjects(a),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Error for a DTLS connection whose handshake has not started.
+fn dtls_not_established() -> Error {
+    Error::invalid("DTLS: connection not established")
+}
+
+impl DtlsClientConnection {
+    /// As [`ClientConnection::exported_authenticator_request`], on an
+    /// established DTLS 1.3 or hardened DTLS 1.2 connection. The messages
+    /// are those of TLS (no DTLS framing, RFC 9261 §4): carry them as
+    /// application data.
+    ///
+    /// # Errors
+    ///
+    /// As [`ClientConnection::exported_authenticator_request`].
+    pub fn exported_authenticator_request(&mut self, server_name: Option<&str>) -> Result<Vec<u8>> {
+        let c = self.conn_mut().ok_or_else(dtls_not_established)?;
+        c.exported_authenticator_request(server_name, &[]).facade()
+    }
+
+    /// As [`ClientConnection::exported_authenticator`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ClientConnection::exported_authenticator`].
+    pub fn exported_authenticator(
+        &mut self,
+        request: &[u8],
+        identity: Option<&Identity>,
+    ) -> Result<Vec<u8>> {
+        let cert = identity.map(|i| &*i.certified);
+        let c = self.conn_mut().ok_or_else(dtls_not_established)?;
+        c.exported_authenticator(Some(request), cert).facade()
+    }
+
+    /// As [`ClientConnection::validate_exported_authenticator`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ClientConnection::validate_exported_authenticator`].
+    pub fn validate_exported_authenticator(
+        &mut self,
+        request: Option<&[u8]>,
+        authenticator: &[u8],
+    ) -> Result<ExportedAuthenticator> {
+        let c = self.conn_mut().ok_or_else(dtls_not_established)?;
+        let v = c
+            .validate_exported_authenticator(request, authenticator)
+            .facade()?;
+        ExportedAuthenticator::from_core(v)
+    }
+}
+
+impl DtlsServerConnection {
+    /// As [`ServerConnection::exported_authenticator_request`], on an
+    /// established DTLS 1.3 or hardened DTLS 1.2 connection.
+    ///
+    /// # Errors
+    ///
+    /// As [`ServerConnection::exported_authenticator_request`].
+    pub fn exported_authenticator_request(
+        &mut self,
+        authorities: Option<&TrustStore>,
+    ) -> Result<Vec<u8>> {
+        let names = authority_names(authorities)?;
+        let refs: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
+        let c = self.conn_mut().ok_or_else(dtls_not_established)?;
+        c.exported_authenticator_request(None, &refs).facade()
+    }
+
+    /// As [`ServerConnection::exported_authenticator`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ServerConnection::exported_authenticator`].
+    pub fn exported_authenticator(
+        &mut self,
+        request: Option<&[u8]>,
+        identity: Option<&Identity>,
+    ) -> Result<Vec<u8>> {
+        let cert = identity.map(|i| &*i.certified);
+        let c = self.conn_mut().ok_or_else(dtls_not_established)?;
+        c.exported_authenticator(request, cert).facade()
+    }
+
+    /// As [`ServerConnection::validate_exported_authenticator`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ServerConnection::validate_exported_authenticator`].
+    pub fn validate_exported_authenticator(
+        &mut self,
+        request: &[u8],
+        authenticator: &[u8],
+    ) -> Result<ExportedAuthenticator> {
+        let c = self.conn_mut().ok_or_else(dtls_not_established)?;
+        let v = c
+            .validate_exported_authenticator(Some(request), authenticator)
             .facade()?;
         ExportedAuthenticator::from_core(v)
     }
