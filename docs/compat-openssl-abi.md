@@ -298,10 +298,54 @@ types. Code: `crates/compat-openssl/src/pkey.rs` (`PQ`, `ALIASES`).
 |---|---|---|---|
 | HQC (spec v5.1) | `HQC-1`, `HQC-3`, `HQC-5` | `HQC-128`, `HQC-192`, `HQC-256` (round-4 names, liboqs / oqs-provider `hqc128`…) | `EVP_PKEY_generate`, raw keys (private: the 32-byte seed), `EVP_PKEY_encapsulate` / `decapsulate` (32-byte secret) |
 | Classic McEliece (round 4) | `mceliece348864` … `mceliece8192128f` (ten sets, the specification's names) | `Classic-McEliece-348864`… (liboqs) | as HQC; generation takes up to seconds, public keys 261 KB to 1.3 MB |
-| FN-DSA (Falcon round 3) | `FN-DSA-512`, `FN-DSA-1024` | `Falcon-512`, `Falcon-1024` (oqs-provider `falcon512`) | generation, raw keys (Falcon encodings), `EVP_DigestSign` / `EVP_DigestVerify` with a null digest, no context string; no PKCS#8 / SPKI yet (no assigned OID) |
+| FN-DSA (Falcon round 3) | `FN-DSA-512`, `FN-DSA-1024` | `Falcon-512`, `Falcon-1024` (oqs-provider `falcon512`) | generation, raw keys (Falcon encodings), `EVP_DigestSign` / `EVP_DigestVerify` with a null digest, no context string; **experimental** SPKI / PKCS#8 with OpenTLS's provisional private OIDs (see below) |
 | Composite ML-DSA (RFC 10073) | `MLDSA44-RSA2048-PSS-SHA256` … (the fifteen RFC names without `id-`) | `id-` names, OIDs `1.3.6.1.5.5.7.6.37`…, oqs-provider names (`mldsa44_pss2048`, `mldsa44_rsa2048`, `mldsa44_ed25519`, `mldsa44_p256`, `mldsa65_pss3072`, `mldsa65_rsa3072`, `mldsa65_pss4096`, `mldsa65_rsa4096`, `mldsa65_p256`, `mldsa65_p384`, `mldsa65_ed25519`, `mldsa87_p384`, `mldsa87_ed448`, `mldsa87_pss3072`, `mldsa87_pss4096`) | generation, raw keys (RFC 10073 encodings), `EVP_DigestSign` / `EVP_DigestVerify` with a null digest and the `context-string` parameter, SPKI and PKCS#8 (`i2d_PUBKEY`, `d2i_PUBKEY`, `i2d_PrivateKey`, `d2i_AutoPrivateKey`, PEM). Brainpool and P-521 variants refused by policy |
 | LMS / HSS (RFC 8554) | `LMS` (OpenSSL's name) | `HSS`, `id-alg-hss-lms-hashsig`, `1.2.840.113549.1.9.16.3.17` | verification only, as OpenSSL 3.6+'s `LMS`: public key in XDR (HSS) form through `pub` or `encoded-pub-key` (`EVP_PKEY_fromdata`) or `EVP_PKEY_new_raw_public_key_ex`, SPKI (`d2i_PUBKEY`), `EVP_DigestVerify` with a null digest; signing, key generation and private keys refused |
 | XMSS, XMSS^MT (RFC 8391) | `XMSS`, `XMSSMT` | `XMSS-MT`, `id-alg-xmss-hashsig`, `id-alg-xmssmt-hashsig`, OIDs | as `LMS` (OpenTLS names: OpenSSL 4.0 has no XMSS) |
+
+**FN-DSA SPKI / PKCS#8 (experimental, provisional OIDs).** No OID is
+assigned yet (`draft-ietf-lamps-fn-dsa-certificates-00`: TBD), so OpenTLS
+uses private, non-interoperable values (`formats_store::experimental`:
+`2.25.24361394971048676516136515358588443976.1.1` / `.1.2`, decisions.md
+§1.36). OpenSSL 4.0 parses neither these nor any FN-DSA OID; with a
+provider (oqs-provider), a provider-only key type is encoded and decoded
+by that provider's encoders and decoders. OpenTLS keeps those semantics,
+split by direction:
+
+- **Encoding** (`i2d_PUBKEY`, `i2d_PrivateKey` (PKCS#8, no traditional
+  form), `PEM_write_bio_PUBKEY`, `PEM_write_bio_PrivateKey`,
+  `PEM_write_bio_PKCS8PrivateKey` (encrypted or not), the `_bio` / `_ex`
+  variants, the key bag of `PKCS12_create`): allowed. An FN-DSA `EVP_PKEY` exists only because the
+  application asked for it by name (`EVP_PKEY_CTX_new_from_name`,
+  `EVP_PKEY_new_raw_*_key_ex` with `FN-DSA-512` / `FN-DSA-1024` / `Falcon-*`),
+  which is the explicit opt-in.
+- **Decoding** (`d2i_PUBKEY_ex`, `d2i_AutoPrivateKey_ex`,
+  `d2i_PrivateKey_ex`, `PEM_read_bio_PUBKEY_ex`,
+  `PEM_read_bio_PrivateKey_ex`): only when the property query selects
+  OpenTLS's experimental decoders, `"?opentls.experimental=yes"` (also
+  `opentls.experimental=yes`, `opentls.experimental`, combined with other
+  clauses by commas). The generic decoders take no key type, so accepting
+  the provisional OIDs by default would hand every application that parses
+  keys a non-interoperable algorithm it never asked for (decisions.md
+  §1.36: off by default). Property queries are OpenSSL's own mechanism to
+  select provider implementations by provider-defined properties; the `?`
+  (optional) form is ignored by an OpenSSL build without the property, so
+  the same C code stays valid there. Without it (and through the
+  non-`_ex` functions, `OSSL_STORE`, `PEM_X509_INFO_read_bio`, PKCS#12
+  parsing and `X509_get_pubkey`), an FN-DSA key is refused with
+  `ERR_R_UNSUPPORTED` naming the property query. The opt-in lasts for the
+  call only.
+- X.509 and TLS stay without FN-DSA in the C ABI: `X509_set_pubkey` /
+  `X509_REQ_set_pubkey` refuse an FN-DSA key (so no certificate or request
+  is built), FN-DSA certificates are not verified (`X509_verify`,
+  `X509_verify_cert`: the experimental chain opt-in
+  `VerifyParams::experimental_fn_dsa` has no OpenSSL counterpart), and
+  `SSL_CTX_set1_sigalgs_list` knows no FN-DSA name (the provisional TLS
+  code points `0xFE20` / `0xFE21` are never offered).
+
+Tests: `src/pkey/s136_tests.rs` (`fn_dsa_spki_and_pkcs8_with_provisional_oids`,
+round trips against `formats-store`, refusals without the property,
+`experimental_property_query`).
 
 Deviations: OpenSSL's `LMS` accepts only one HSS level and offers
 `EVP_PKEY_verify_message_init` / `EVP_PKEY_verify`; OpenTLS accepts up to 8

@@ -478,3 +478,228 @@ fn lms_import_through_fromdata_encoded_pub_key() {
         EVP_PKEY_CTX_free(ctx);
     }
 }
+
+/// `i2d` into a fresh vector.
+fn i2d(k: *const EvpPkey, public: bool) -> Vec<u8> {
+    let f = if public {
+        crate::pem::i2d_PUBKEY
+    } else {
+        crate::pem::i2d_PrivateKey
+    };
+    let n = unsafe { f(k, null_mut()) };
+    assert!(n > 0);
+    let mut der = vec![0u8; usize::try_from(n).unwrap()];
+    let mut p = der.as_mut_ptr();
+    assert_eq!(unsafe { f(k, &raw mut p) }, n);
+    der
+}
+
+#[test]
+fn fn_dsa_spki_and_pkcs8_with_provisional_oids() {
+    use formats_store::key::{PrivateKey as SP, PublicKey as SK};
+    const OPT_IN: &CStr = c"?opentls.experimental=yes";
+    let len = |d: &[u8]| core::ffi::c_long::try_from(d.len()).unwrap();
+    // Obtained by name: encodable, with the provisional OIDs that the rest
+    // of OpenTLS reads (formats-store, CLI -experimental, opentls).
+    let k = generate(c"FN-DSA-512");
+    let spki = i2d(k, true);
+    let SK::FnDsa(pk) = SK::from_der(&spki).unwrap() else {
+        panic!("not FN-DSA");
+    };
+    assert_eq!(pk.as_bytes(), raw(k, false).unwrap().as_slice());
+    let pkcs8 = i2d(k, false);
+    assert!(matches!(SP::from_der(&pkcs8).unwrap(), SP::FnDsa(_)));
+
+    // Generic decoders: refused without the property query.
+    ERR_clear_error();
+    let mut q = spki.as_ptr();
+    assert!(unsafe { crate::pem::d2i_PUBKEY(null_mut(), &raw mut q, len(&spki)) }.is_null());
+    assert_ne!(ERR_get_error(), 0);
+    ERR_clear_error();
+    let mut q = spki.as_ptr();
+    let other = c"provider=default";
+    let r = unsafe {
+        crate::pem::d2i_PUBKEY_ex(
+            null_mut(),
+            &raw mut q,
+            len(&spki),
+            null_mut(),
+            other.as_ptr(),
+        )
+    };
+    assert!(r.is_null());
+    let mut q = pkcs8.as_ptr();
+    assert!(
+        unsafe { crate::pem::d2i_AutoPrivateKey(null_mut(), &raw mut q, len(&pkcs8)) }.is_null()
+    );
+    ERR_clear_error();
+
+    // With it: decoded.
+    let mut q = spki.as_ptr();
+    let pk = unsafe {
+        crate::pem::d2i_PUBKEY_ex(
+            null_mut(),
+            &raw mut q,
+            len(&spki),
+            null_mut(),
+            OPT_IN.as_ptr(),
+        )
+    };
+    assert!(!pk.is_null());
+    assert_eq!(unsafe { EVP_PKEY_eq(pk, k) }, 1);
+    assert_eq!(type_name(pk), "FN-DSA-512");
+    let mut q = pkcs8.as_ptr();
+    let sk = unsafe {
+        crate::pem::d2i_AutoPrivateKey_ex(
+            null_mut(),
+            &raw mut q,
+            len(&pkcs8),
+            null_mut(),
+            OPT_IN.as_ptr(),
+        )
+    };
+    assert!(!sk.is_null());
+    let sig = sign(sk, b"tbs", None).unwrap();
+    assert_eq!(verify(pk, b"tbs", &sig, None), 1);
+    // The opt-in does not outlive the call.
+    let mut q = spki.as_ptr();
+    assert!(unsafe { crate::pem::d2i_PUBKEY(null_mut(), &raw mut q, len(&spki)) }.is_null());
+    ERR_clear_error();
+
+    // PEM, both directions.
+    unsafe {
+        let bio = crate::bio::BIO_new(crate::bio::BIO_s_mem());
+        assert_eq!(crate::pem::PEM_write_bio_PUBKEY(bio, k), 1);
+        assert_eq!(
+            crate::pem::PEM_write_bio_PrivateKey(bio, k, null(), null(), 0, None, null_mut()),
+            1
+        );
+        let back = crate::pem::PEM_read_bio_PUBKEY_ex(
+            bio,
+            null_mut(),
+            None,
+            null_mut(),
+            null_mut(),
+            OPT_IN.as_ptr(),
+        );
+        assert!(!back.is_null());
+        assert_eq!(EVP_PKEY_eq(back, k), 1);
+        let back_sk = crate::pem::PEM_read_bio_PrivateKey_ex(
+            bio,
+            null_mut(),
+            None,
+            null_mut(),
+            null_mut(),
+            OPT_IN.as_ptr(),
+        );
+        assert!(!back_sk.is_null());
+        assert_eq!(EVP_PKEY_eq(back_sk, k), 1);
+        crate::bio::BIO_free(bio);
+        // Without the opt-in, the PEM readers refuse.
+        let bio = crate::bio::BIO_new(crate::bio::BIO_s_mem());
+        assert_eq!(crate::pem::PEM_write_bio_PUBKEY(bio, k), 1);
+        assert!(crate::pem::PEM_read_bio_PUBKEY(bio, null_mut(), None, null_mut()).is_null());
+        crate::bio::BIO_free(bio);
+        ERR_clear_error();
+        // Traditional form: none (PKCS#8 only), as composites.
+        let bio = crate::bio::BIO_new(crate::bio::BIO_s_mem());
+        assert_eq!(
+            crate::pem::PEM_write_bio_PrivateKey_traditional(
+                bio,
+                k,
+                null(),
+                null(),
+                0,
+                None,
+                null_mut()
+            ),
+            0
+        );
+        crate::bio::BIO_free(bio);
+        ERR_clear_error();
+        // Encrypted PKCS#8 (PBES2), read back with the password and the
+        // property query.
+        let bio = crate::bio::BIO_new(crate::bio::BIO_s_mem());
+        let pw = c"fn-dsa password";
+        assert_eq!(
+            crate::pem::PEM_write_bio_PKCS8PrivateKey(
+                bio,
+                k,
+                crate::cipher::EVP_aes_256_cbc(),
+                pw.as_ptr(),
+                c_int::try_from(pw.count_bytes()).unwrap(),
+                None,
+                null_mut()
+            ),
+            1
+        );
+        let enc_sk = crate::pem::PEM_read_bio_PrivateKey_ex(
+            bio,
+            null_mut(),
+            None,
+            pw.as_ptr().cast_mut().cast(),
+            null_mut(),
+            OPT_IN.as_ptr(),
+        );
+        assert!(!enc_sk.is_null());
+        assert_eq!(EVP_PKEY_eq(enc_sk, k), 1);
+        EVP_PKEY_free(enc_sk);
+        crate::bio::BIO_free(bio);
+        // X.509: no FN-DSA certificate request built through the C ABI.
+        let req = crate::x509_req::X509_REQ_new();
+        assert_eq!(crate::x509_req::X509_REQ_set_pubkey(req, k), 0);
+        crate::x509_req::X509_REQ_free(req);
+        ERR_clear_error();
+        // PKCS#12: written (encoding), but refused by PKCS12_parse, which
+        // has no property query.
+        let p12 = crate::pkcs12::PKCS12_create(
+            c"pw".as_ptr(),
+            null(),
+            k,
+            null_mut(),
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            0,
+        );
+        assert!(!p12.is_null());
+        let mut out = null_mut();
+        assert_eq!(
+            crate::pkcs12::PKCS12_parse(p12, c"pw".as_ptr(), &raw mut out, null_mut(), null_mut()),
+            0
+        );
+        assert!(out.is_null());
+        crate::pkcs12::PKCS12_free(p12);
+        ERR_clear_error();
+        EVP_PKEY_free(back_sk);
+        EVP_PKEY_free(back);
+        EVP_PKEY_free(sk);
+        EVP_PKEY_free(pk);
+        EVP_PKEY_free(k);
+    }
+}
+
+#[test]
+fn experimental_property_query() {
+    for yes in [
+        &b"opentls.experimental=yes"[..],
+        b"?opentls.experimental=yes",
+        b"provider=default, ?opentls.experimental = yes",
+        b"opentls.experimental",
+        b"OpenTLS.Experimental=\"yes\"",
+    ] {
+        assert!(propq_selects_experimental(yes), "{yes:?}");
+    }
+    for no in [
+        &b""[..],
+        b"provider=default",
+        b"opentls.experimental=no",
+        b"-opentls.experimental",
+        b"opentls.experimentalx=yes",
+        b"fips=yes",
+    ] {
+        assert!(!propq_selects_experimental(no), "{no:?}");
+    }
+}
