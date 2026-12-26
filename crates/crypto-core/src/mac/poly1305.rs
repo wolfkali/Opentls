@@ -99,21 +99,8 @@ impl Poly1305 {
     /// Creates a context with the one-time key `key`.
     #[must_use]
     pub(crate) fn new(key: &[u8; 32]) -> Self {
-        let (k, _) = key.as_chunks::<8>();
-        let [t0, t1, p0, p1] = match k {
-            [a, b, c, d] => [
-                u64::from_le_bytes(*a),
-                u64::from_le_bytes(*b),
-                u64::from_le_bytes(*c),
-                u64::from_le_bytes(*d),
-            ],
-            _ => [0; 4],
-        };
-        // Clamping of r (RFC 8439 §2.5).
-        let r0 = t0 & 0xffc_0fff_ffff;
-        let r1 = ((t0 >> 44) | (t1 << 20)) & 0xfff_ffc0_ffff;
-        let r2 = (t1 >> 24) & 0x00f_ffff_fc0f;
-        let r = [r0, r1, r2];
+        let (r, [p0, p1]) = clamp(key);
+        let [r0, r1, r2] = r;
         let sr = [r1 * (5 << 2), r2 * (5 << 2)];
         let r2p = mul_reduce([r0, r1, r2], r, sr);
         let r3p = mul_reduce(r2p, r, sr);
@@ -259,7 +246,41 @@ impl Poly1305 {
             }
             self.blocks(core::slice::from_ref(&last), 0);
         }
-        let [mut h0, mut h1, mut h2] = self.h;
+        tag_from_limbs(self.h, self.pad)
+    }
+}
+
+/// Clamped `r` of `key` as `[r₀, r₁, r₂, 20·r₁, 20·r₂]` (44/44/42 bits) and
+/// the pad `s` (batch API, `crate::batch`: one lane per message). Secret:
+/// the caller wipes both.
+pub(crate) fn key_limbs(key: &[u8; 32]) -> ([u64; 5], [u64; 2]) {
+    let ([r0, r1, r2], pad) = clamp(key);
+    ([r0, r1, r2, r1 * (5 << 2), r2 * (5 << 2)], pad)
+}
+
+/// Clamped `r` (RFC 8439 §2.5, 44/44/42-bit limbs) and pad `s` of `key`.
+fn clamp(key: &[u8; 32]) -> ([u64; 3], [u64; 2]) {
+    let (k, _) = key.as_chunks::<8>();
+    let [t0, t1, p0, p1] = match k {
+        [a, b, c, d] => [
+            u64::from_le_bytes(*a),
+            u64::from_le_bytes(*b),
+            u64::from_le_bytes(*c),
+            u64::from_le_bytes(*d),
+        ],
+        _ => [0; 4],
+    };
+    let r0 = t0 & 0xffc_0fff_ffff;
+    let r1 = ((t0 >> 44) | (t1 << 20)) & 0xfff_ffc0_ffff;
+    let r2 = (t1 >> 24) & 0x00f_ffff_fc0f;
+    ([r0, r1, r2], [p0, p1])
+}
+
+/// Tag from an accumulator `h` (limbs as left by a Horner step, < 2⁴⁵) and
+/// the pad: canonical reduction mod `2¹³⁰ − 5`, then `+ s mod 2¹²⁸`.
+pub(crate) fn tag_from_limbs(h: [u64; 3], pad: [u64; 2]) -> [u8; 16] {
+    {
+        let [mut h0, mut h1, mut h2] = h;
 
         // Full carry propagation.
         let mut c = h1 >> 44;
@@ -295,7 +316,7 @@ impl Poly1305 {
         h2 = ct::select_u64(use_g, h2, g2 & M42);
 
         // h + s mod 2^128.
-        let [p0, p1] = self.pad;
+        let [p0, p1] = pad;
         h0 += p0 & M44;
         c = h0 >> 44;
         h0 &= M44;

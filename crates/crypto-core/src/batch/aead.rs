@@ -19,7 +19,7 @@
 
 use crate::Error;
 use crate::aead::{AesGcm, ChaCha20Poly1305};
-use crate::arch::{self, ChaChaImpl};
+use crate::arch::{self, ChaChaImpl, Poly1305Impl};
 use crate::cipher::chacha20::initial_state;
 use crate::selftest::{Family, gate};
 use crate::sys::zeroize;
@@ -186,6 +186,171 @@ fn one_time_keys(imp: ChaChaImpl, jobs: &[(usize, &[u8; 32], [u8; 12])], otks: &
     }
 }
 
+/// Longest message (in Poly1305 blocks: AAD, ciphertext, lengths) sent to
+/// the 8-lane Poly1305 kernel; longer ones keep the single-message path,
+/// whose IFMA kernel is already 8 blocks wide (measured, `benches/batch.rs`).
+const POLY_SHORT_MAX: usize = 34;
+/// Fewest short messages for which the 8-lane Poly1305 kernel pays off.
+const POLY_MIN_LANES: usize = 3;
+/// Most Horner steps per kernel call (stack buffers of the block words).
+const POLY_STEPS: usize = 32;
+
+/// Poly1305 block count of the AEAD input `AAD ‖ pad ‖ C ‖ pad ‖ lengths`.
+fn mac_blocks(aad: &[u8], ct: &[u8]) -> usize {
+    aad.len().div_ceil(16) + ct.len().div_ceil(16) + 1
+}
+
+/// Little-endian words of block `b` of the AEAD Poly1305 input (every block
+/// is full: the padding is part of the construction). AAD, ciphertext and
+/// lengths are public: nothing to wipe.
+#[inline]
+fn mac_block(aad: &[u8], ct: &[u8], b: usize) -> (u64, u64) {
+    let na = aad.len().div_ceil(16);
+    let nc = ct.len().div_ceil(16);
+    let (src, at) = if b < na {
+        (aad, 16 * b)
+    } else if b < na + nc {
+        (ct, 16 * (b - na))
+    } else {
+        return (aad.len() as u64, ct.len() as u64);
+    };
+    let words = |x: &[u8; 16]| {
+        let (w, _) = x.as_chunks::<8>();
+        match w {
+            [a, c] => (u64::from_le_bytes(*a), u64::from_le_bytes(*c)),
+            _ => (0, 0),
+        }
+    };
+    if let Some(full) = src.get(at..at + 16).and_then(|x| <&[u8; 16]>::try_from(x).ok()) {
+        return words(full);
+    }
+    let mut blk = [0u8; 16];
+    crate::util::copy_at(&mut blk, 0, src.get(at..).unwrap_or(&[]));
+    words(&blk)
+}
+
+/// One message whose tag is computed: one-time key, AAD, ciphertext.
+type MacJob<'j> = (&'j [u8; 32], &'j [u8], &'j [u8]);
+
+/// Poly1305 tags (RFC 8439 §2.8 construction) of `jobs`: short messages
+/// eight at a time through the multi-lane kernel (one message per lane, a
+/// free lane takes the next message), the others one by one. Same tags as
+/// [`ChaCha20Poly1305::mac_with_otk`].
+fn macs(jobs: &[MacJob<'_>]) -> Vec<[u8; 16]> {
+    let mut tags = vec![[0u8; 16]; jobs.len()];
+    let imp = arch::poly1305_impl();
+    let short: Vec<usize> = (0..jobs.len())
+        .filter(|&i| {
+            jobs.get(i)
+                .is_some_and(|(_, a, c)| mac_blocks(a, c) <= POLY_SHORT_MAX)
+        })
+        .collect();
+    let multi = imp != Poly1305Impl::Portable && short.len() >= POLY_MIN_LANES;
+    for (i, ((k, a, c), t)) in jobs.iter().zip(tags.iter_mut()).enumerate() {
+        if !(multi && short.binary_search(&i).is_ok()) {
+            *t = ChaCha20Poly1305::mac_with_otk(k, a, c);
+        }
+    }
+    if multi {
+        macs_multi(imp, jobs, &short, &mut tags);
+    }
+    tags
+}
+
+/// Scheduler of the 8-lane Poly1305 kernel over the messages `jobs[i]`,
+/// `i` in `order`; writes `tags[i]`.
+fn macs_multi(imp: Poly1305Impl, jobs: &[MacJob<'_>], order: &[usize], tags: &mut [[u8; 16]]) {
+    /// One busy lane: message index, next block, block count.
+    #[derive(Clone, Copy)]
+    struct Lane {
+        /// Index in `jobs`.
+        job: usize,
+        /// Next block.
+        blk: usize,
+        /// Block count.
+        nblk: usize,
+    }
+    let mut lanes: [Option<Lane>; 8] = [None; 8];
+    let mut h = [[0u64; 8]; 3];
+    let mut r = [[0u64; 8]; 5];
+    let mut pads = [[0u64; 2]; 8];
+    let mut lo = [[0u64; 8]; POLY_STEPS];
+    let mut hi = [[0u64; 8]; POLY_STEPS];
+    let mut queue = order.iter();
+    loop {
+        for (l, slot) in lanes.iter_mut().enumerate() {
+            if slot.is_some() {
+                continue;
+            }
+            let Some(&j) = queue.next() else { break };
+            let Some((k, a, c)) = jobs.get(j) else {
+                continue;
+            };
+            let (mut rl, pad) = crate::mac::poly1305_key_limbs(k);
+            for (row, v) in r.iter_mut().zip(rl) {
+                if let Some(x) = row.get_mut(l) {
+                    *x = v;
+                }
+            }
+            for row in h.iter_mut() {
+                if let Some(x) = row.get_mut(l) {
+                    *x = 0;
+                }
+            }
+            if let Some(p) = pads.get_mut(l) {
+                *p = pad;
+            }
+            zeroize(&mut rl);
+            *slot = Some(Lane {
+                job: j,
+                blk: 0,
+                nblk: mac_blocks(a, c),
+            });
+        }
+        let Some(steps) = lanes.iter().flatten().map(|ln| ln.nblk - ln.blk).min() else {
+            break;
+        };
+        let steps = steps.min(POLY_STEPS);
+        let mut mask = 0u8;
+        for (l, slot) in lanes.iter().enumerate() {
+            let Some(ln) = slot else { continue };
+            mask |= 1 << l;
+            let (_, a, c) = jobs.get(ln.job).copied().unwrap_or((&[0; 32], &[], &[]));
+            for (s, (lw, hw)) in lo.iter_mut().zip(hi.iter_mut()).take(steps).enumerate() {
+                let (x, y) = mac_block(a, c, ln.blk + s);
+                if let (Some(p), Some(q)) = (lw.get_mut(l), hw.get_mut(l)) {
+                    *p = x;
+                    *q = y;
+                }
+            }
+        }
+        let active = [mask; POLY_STEPS];
+        let (lo_s, hi_s) = (lo.get(..steps).unwrap_or(&[]), hi.get(..steps).unwrap_or(&[]));
+        let act = active.get(..steps).unwrap_or(&[]);
+        if !arch::poly1305_multi_steps(imp, &mut h, &r, lo_s, hi_s, act) {
+            break;
+        }
+        for (l, slot) in lanes.iter_mut().enumerate() {
+            let Some(ln) = slot else { continue };
+            ln.blk += steps;
+            if ln.blk >= ln.nblk {
+                let limbs: [u64; 3] =
+                    core::array::from_fn(|k| h.get(k).and_then(|row| row.get(l)).copied().unwrap_or(0));
+                let pad = pads.get(l).copied().unwrap_or_default();
+                if let Some(t) = tags.get_mut(ln.job) {
+                    *t = crate::mac::poly1305_tag_from_limbs(limbs, pad);
+                }
+                *slot = None;
+            }
+        }
+    }
+    zeroize(h.as_flattened_mut());
+    zeroize(r.as_flattened_mut());
+    zeroize(pads.as_flattened_mut());
+    zeroize(lo.as_flattened_mut());
+    zeroize(hi.as_flattened_mut());
+}
+
 /// 12-byte nonce of a ChaCha20-Poly1305 item, and the RFC 8439 length bound.
 fn chacha_params(nonce: &[u8], len: usize) -> Result<[u8; 12], Error> {
     let n: [u8; 12] = nonce.try_into().map_err(|_| Error::InvalidLength)?;
@@ -242,11 +407,18 @@ pub fn chacha20poly1305_seal_many(
         }
         queue.flush();
     }
-    let out = items
+    let jobs: Vec<MacJob<'_>> = items
         .iter()
-        .zip(params)
+        .zip(&params)
         .zip(&otks)
-        .map(|((it, p), k)| p.map(|_| ChaCha20Poly1305::mac_with_otk(k, it.aad, it.buf)))
+        .filter(|((_, p), _)| p.is_ok())
+        .map(|((it, _), k)| (k, &*it.aad, &*it.buf))
+        .collect();
+    let mut tags = macs(&jobs).into_iter();
+    drop(jobs);
+    let out = params
+        .into_iter()
+        .map(|p| p.and_then(|_| tags.next().ok_or(Error::InvalidLength)))
         .collect();
     zeroize(otks.as_flattened_mut());
     out
@@ -303,16 +475,23 @@ pub fn chacha20poly1305_open_many(
     one_time_keys(imp, &jobs, &mut otks);
     drop(jobs);
     // Tags first, in constant time; only verified items are decrypted.
+    let jobs: Vec<MacJob<'_>> = items
+        .iter()
+        .zip(&params)
+        .zip(&otks)
+        .filter(|((_, p), _)| p.is_ok())
+        .map(|((it, _), k)| (k, &*it.aad, &*it.buf))
+        .collect();
+    let mut expected = macs(&jobs);
+    drop(jobs);
+    let mut exp = expected.iter();
     let verdicts: Vec<Result<[u8; 12], Error>> = items
         .iter()
         .zip(params)
-        .zip(&otks)
-        .map(|((it, p), k)| {
+        .map(|(it, p)| {
             let n = p?;
-            let mut expected = ChaCha20Poly1305::mac_with_otk(k, it.aad, it.buf);
-            let ok = crate::ct::eq(&expected, it.tag);
-            zeroize(&mut expected);
-            if ok {
+            let e = exp.next().ok_or(Error::InvalidLength)?;
+            if crate::ct::eq(e, it.tag) {
                 Ok(n)
             } else {
                 Err(Error::VerificationFailed)
@@ -320,6 +499,7 @@ pub fn chacha20poly1305_open_many(
         })
         .collect();
     zeroize(otks.as_flattened_mut());
+    zeroize(expected.as_flattened_mut());
     {
         let mut queue = BlockQueue::new(imp);
         for (it, v) in items.iter_mut().zip(&verdicts) {

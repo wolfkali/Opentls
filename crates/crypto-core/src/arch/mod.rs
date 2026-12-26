@@ -880,6 +880,34 @@ pub(crate) fn poly1305_hw(
     }
 }
 
+/// One Horner step per lane on 8 independent Poly1305 messages, `lo.len()`
+/// times (batch API, decisions.md §1.38; layout in
+/// `x86_64::poly1305_ifma::multi_steps`); returns `false` doing nothing for
+/// [`Poly1305Impl::Portable`] or if the step slices differ in length.
+#[allow(unsafe_code)]
+pub(crate) fn poly1305_multi_steps(
+    imp: Poly1305Impl,
+    h: &mut [[u64; 8]; 3],
+    r: &[[u64; 8]; 5],
+    lo: &[[u64; 8]],
+    hi: &[[u64; 8]],
+    active: &[u8],
+) -> bool {
+    if lo.len() != hi.len() || lo.len() != active.len() {
+        return false;
+    }
+    match imp {
+        Poly1305Impl::Portable => false,
+        #[cfg(target_arch = "x86_64")]
+        Poly1305Impl::Ifma => {
+            // SAFETY: yielded by `poly1305_impl` after detecting
+            // AVX-512F and AVX-512 IFMA.
+            unsafe { x86_64::poly1305_ifma::multi_steps(h, r, lo, hi, active) };
+            true
+        }
+    }
+}
+
 /// ML-KEM NTT (`inverse` false) or inverse NTT in AVX-512BW, same result as
 /// `pqc::mlkem`; returns `false` doing nothing without AVX-512F and BW.
 #[allow(unsafe_code)]
