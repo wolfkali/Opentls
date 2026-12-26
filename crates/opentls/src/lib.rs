@@ -1,6 +1,6 @@
 //! # opentls
 //!
-//! The native Rust API of OpenTLS (decisions.md §1.31): TLS 1.3 clients and
+//! The native Rust API of OpenTLS (decisions.md §1.38): TLS 1.3 clients and
 //! servers (hardened TLS 1.2 on explicit request), identities, trust anchors
 //! and certificate chain verification, with strong types and one error type.
 //!
@@ -109,7 +109,7 @@
 //! The public API follows semver. Public enums that may grow are
 //! `#[non_exhaustive]`; no type of the internal crates appears in a public
 //! signature (`docs/specs/opentls-api.md`). Features that need a new API
-//! are added here first, each by its own decision (decisions.md §1.31).
+//! are added here first, each by its own decision (decisions.md §1.38).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

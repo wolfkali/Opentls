@@ -107,7 +107,7 @@ Strictly acyclic dependencies; no blocking network I/O and no global lock in the
 | **`pki-x509`** | X.509 v3 parsing and issuance, PKCS#10, chain validation, BasicConstraints / KeyUsage / EKU / NameConstraints, strict SAN matching (RFC 9525, no CN fallback), CRL v2, local OCSP. |
 | **`tls-proto`** | Sans-I/O TLS 1.3 and DTLS 1.3 written from scratch: 1-RTT, HRR, key update, tickets / PSK, opt-in 0-RTT with anti-replay, post-handshake auth, ECH, mTLS, ALPN, OCSP stapling, exporters, QUIC-TLS interface (RFC 9001 §4/§8, no QUIC transport); hardened TLS 1.2 / DTLS 1.2 on request. |
 | **`compat-openssl`** | Thin C ABI layer (`libcrypto.so.4`, `libssl.so.4`): pointer and length validation, `catch_unwind` at every entry point, no cryptographic or parsing logic of its own. |
-| **`opentls`** | Native Rust API (decisions.md §1.31, `docs/specs/opentls-api.md`): a thin semver façade over the core crates, own types only. `ClientConfig` / `ServerConfig` builders, `TlsStream` (blocking), `AsyncTlsStream` (no executor dependency), I/O-free connections, identities (PEM, DER, encrypted PKCS#8), trust anchors, chain verification. Never depends on `compat-openssl`. |
+| **`opentls`** | Native Rust API (decisions.md §1.38, `docs/specs/opentls-api.md`): a thin semver façade over the core crates, own types only. `ClientConfig` / `ServerConfig` builders, `TlsStream` (blocking), `AsyncTlsStream` (no executor dependency), I/O-free connections, identities (PEM, DER, encrypted PKCS#8), trust anchors, chain verification. Never depends on `compat-openssl`. |
 | **`cli`** | `opentls` tool: `genpkey`, `pkey`, `pkcs8`, `req`, `x509`, `pkcs12`, `dgst`, `paseto` (`enc` is refused, decisions.md §1.26). |
 
 ---
@@ -220,7 +220,7 @@ Each line points to tests that exist in the repository. RFC numbers ≥ 9500 wer
 | Certificate Transparency log list download and inclusion proofs (RFC 6962 / 9162), AIA network fetching, complex delta-CRL processing, RFC 3779 resources | Deferred |
 | NIST SP 800-90B entropy health tests | Missing (the OS `getrandom` is trusted) |
 | FIPS 140-3 validation | Not validated |
-| BLS12-381, VRF, SPAKE2, OPAQUE, XChaCha20-Poly1305 (code frozen), aarch64 acceleration, BoringSSL ABI | Deferred to v2 / v3 (§1.27) |
+| BLS12-381, VRF, SPAKE2, OPAQUE, XChaCha20-Poly1305 (code frozen), BoringSSL ABI | Deferred (each needs its own decision) |
 | `ENGINE`, dynamic providers, `openssl.cnf`, `openssl enc` | Out of scope / refused |
 
 ---
@@ -316,7 +316,7 @@ One reproducible `.rpm` and one `.deb` (`scripts/build-packages.sh`, output in `
 
 ## Documentation
 
-- `docs/specs/decisions.md`: recorded technical and security decisions (§1.1 – §1.31), including the v1 / v2 / v3 roadmap (§1.27) and the v1 targets (§1.28).
+- `docs/specs/decisions.md`: recorded technical and security decisions (§1.1 – §1.38), including the v1 / v2 / v3 roadmap (§1.27) and the v1 targets (§1.28).
 - `docs/specs/socle-actif.md`: the active set of primitives and formats.
 - `docs/specs/*.md`: per-crate specifications (`crypto-core`, `formats-store`, `pki-x509`, `tls-proto`, `cli`, `compat-openssl`) and the native Rust API (`opentls-api.md`).
 - `docs/compat-openssl-abi.md`: exported symbols, behaviour and every deviation from OpenSSL 4.0.4.
