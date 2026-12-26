@@ -225,6 +225,116 @@ pub unsafe extern "C" fn otls_connection_recv(
     })
 }
 
+/// Lends the next decrypted application data without copying it (at most
+/// one record's worth, where it was decrypted): `*data` / `*len` (NULL and
+/// 0 when nothing is pending). The bytes stay valid until the next call
+/// that takes `c` non-const (for example `otls_connection_consume_plaintext`)
+/// or `otls_connection_free`; release them with
+/// `otls_connection_consume_plaintext`.
+///
+/// # Safety
+///
+/// `c` NULL or live, not written concurrently; `data` writable for one
+/// pointer, `len` for one `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otls_connection_peek_plaintext(
+    c: *const OtlsConnection,
+    data: *mut *const u8,
+    len: *mut usize,
+) -> c_int {
+    ffi::call(|| {
+        let data = Out::new(data, "data")?;
+        let len = Out::new(len, "len")?;
+        // SAFETY: `c` contract passed on.
+        let c = unsafe { conn(c) }?;
+        let p = either!(c, c => c.peek_plaintext());
+        let ptr = if p.is_empty() {
+            core::ptr::null()
+        } else {
+            p.as_ptr()
+        };
+        // SAFETY: `data` writable for one pointer (contract).
+        unsafe { data.set(ptr) };
+        // SAFETY: `len` writable for one `size_t` (contract).
+        unsafe { len.set(p.len()) };
+        Ok(())
+    })
+}
+
+/// Marks the first `n` bytes of decrypted application data as read (at
+/// most what is pending); ends the loan of
+/// `otls_connection_peek_plaintext`.
+///
+/// # Safety
+///
+/// `c` NULL or live, exclusive.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otls_connection_consume_plaintext(
+    c: *mut OtlsConnection,
+    n: usize,
+) -> c_int {
+    ffi::call(|| {
+        // SAFETY: `c` contract passed on.
+        let c = unsafe { conn_mut(c) }?;
+        either!(c, c => c.consume_plaintext(n));
+        Ok(())
+    })
+}
+
+/// Lends the free space of the connection's input buffer, for the
+/// transport to receive into directly (the same as
+/// `otls_connection_read_tls` without its copy): `*space` / `*len` (NULL
+/// and 0 when unprocessed records fill the buffer: process them and read
+/// the application data first). Write the received bytes at the start, then
+/// call `otls_connection_commit_read` before any other call on `c`; the
+/// space is invalid after any other call that takes `c` non-const.
+///
+/// # Safety
+///
+/// `c` NULL or live, exclusive; `space` writable for one pointer, `len`
+/// for one `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otls_connection_read_buffer(
+    c: *mut OtlsConnection,
+    space: *mut *mut u8,
+    len: *mut usize,
+) -> c_int {
+    ffi::call(|| {
+        let space = Out::new(space, "space")?;
+        let len = Out::new(len, "len")?;
+        // SAFETY: `c` contract passed on.
+        let c = unsafe { conn_mut(c) }?;
+        let b = either!(c, c => c.tls_read_buffer());
+        let ptr = if b.is_empty() {
+            core::ptr::null_mut()
+        } else {
+            b.as_mut_ptr()
+        };
+        // SAFETY: `space` writable for one pointer (contract).
+        unsafe { space.set(ptr) };
+        // SAFETY: `len` writable for one `size_t` (contract).
+        unsafe { len.set(b.len()) };
+        Ok(())
+    })
+}
+
+/// Records that the first `n` bytes of the space lent by
+/// `otls_connection_read_buffer` hold received bytes (bounded by its
+/// length); then call `otls_connection_process`.
+///
+/// # Safety
+///
+/// `c` NULL or live, exclusive.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otls_connection_commit_read(c: *mut OtlsConnection, n: usize) -> c_int {
+    ffi::call(|| {
+        // SAFETY: `c` contract passed on.
+        let c = unsafe { conn_mut(c) }?;
+        either!(c, c => c.commit_tls_read(n));
+        Ok(())
+    })
+}
+
 /// Queues `close_notify` (send it with `otls_connection_take_tls`).
 ///
 /// # Safety

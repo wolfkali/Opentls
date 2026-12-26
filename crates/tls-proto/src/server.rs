@@ -191,7 +191,7 @@ pub struct ServerConnection {
     /// Name requested by the client (SNI).
     pub(crate) server_name: Option<String>,
     /// Negotiated values.
-    pub(crate) info: Negotiated,
+    pub(crate) info: Box<Negotiated>,
     /// `HelloRetryRequest` sent (the compatibility CCS followed it).
     hrr_sent: bool,
     /// ECH accepted: context for a second `ClientHello`.
@@ -267,8 +267,8 @@ impl ServerConnection {
         let mut core = Core::new(config.max_message_len);
         // No change_cipher_spec before the first ClientHello (RFC 8446 §5).
         core.ccs_allowed = false;
-        core.key_log.clone_from(&config.key_log);
-        core.observer.clone_from(&config.observer);
+        core.cold.key_log.clone_from(&config.key_log);
+        core.cold.observer.clone_from(&config.observer);
         let info = Negotiated {
             trust_generation: config
                 .client_verifier
@@ -281,7 +281,7 @@ impl ServerConnection {
             config,
             state: State::ClientHello(None),
             server_name: None,
-            info,
+            info: Box::new(info),
             hrr_sent: false,
             ech: None,
             ech_status: crate::ech::EchStatus::NotOffered,
@@ -924,7 +924,7 @@ impl ServerConnection {
             hook.client_hello(&ch)?;
         }
         let e = &ch.extensions;
-        self.core.client_random = ch.random;
+        self.core.cold.client_random = ch.random;
         if self.core.is_dtls()
             && !self.core.is_dtls12()
             && (!ch.session_id.is_empty() || ch.cookie != Some(&[][..]))

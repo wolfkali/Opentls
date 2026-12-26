@@ -95,7 +95,7 @@ every variable-length result is an `otls_buffer`, read with
 `otls_buffer_data` / `otls_buffer_len` and released by `otls_buffer_free`,
 which wipes the content (volatile writes) before freeing it. The content is
 always followed by one NUL byte not counted in the length, so text results
-(PEM, names) can be used as C strings. The only caller buffers are receive
+(PEM, names) can be used as C strings. Two functions lend library memory instead (§8: `otls_connection_read_buffer`, `otls_connection_peek_plaintext`), valid until the next non-const call on the connection. The only caller buffers are receive
 buffers (`otls_connection_recv`, `otls_stream_read`), filled up to their
 capacity with the count returned. A function that may have nothing to
 return ("next datagram", "peer transport parameters", QUIC secrets of a
@@ -271,7 +271,15 @@ configuration may be freed once the connection exists. The application moves
 the bytes: `read_tls` (returns how many bytes were accepted) then `process`
 for what it received, `take_tls` (a buffer, possibly empty) for what it must
 send. `send` / `recv` carry application data after the handshake; `close`
-queues `close_notify`. State: `is_handshaking`, `wants_write`,
+queues `close_notify`. Zero copy (opentls-api.md §3.9):
+`otls_connection_read_buffer(c, &space, &len)` lends the free space of the
+input buffer (NULL / 0 when unprocessed records fill it), the caller
+receives into it and calls `otls_connection_commit_read(c, n)` before any
+other call on `c`; `otls_connection_peek_plaintext(c, &data, &len)` lends
+the next decrypted data (NULL / 0 when none) from where its record was
+decrypted, valid until the next non-const call on `c`, released with
+`otls_connection_consume_plaintext(c, n)`. These two loans are the only
+pointers into library memory the ABI hands out (§5). State: `is_handshaking`, `wants_write`,
 `pending_plaintext`, `peer_has_closed`, `server_name` (server side).
 Negotiated parameters: `otls_connection_get_info` (§11).
 After the handshake: `otls_connection_export_keying_material(c, label,

@@ -95,8 +95,20 @@ fn handshake(
 
 /// Transfer of `total` bytes client → server in 16 KiB blocks.
 fn transfer(c: &mut ClientConnection, s: &mut ServerConnection, total: usize) {
-    let block = vec![0x5au8; 16 * 1024];
-    let mut buf = vec![0u8; 64 * 1024];
+    transfer_with(c, s, total, 16 * 1024, 64 * 1024);
+}
+
+/// Transfer of `total` bytes client → server in `block`-byte sends, read
+/// with a `rbuf`-byte buffer.
+fn transfer_with(
+    c: &mut ClientConnection,
+    s: &mut ServerConnection,
+    total: usize,
+    block: usize,
+    rbuf: usize,
+) {
+    let block = vec![0x5au8; block];
+    let mut buf = vec![0u8; rbuf];
     let mut got = 0;
     while got < total {
         c.send(&block).unwrap();
@@ -218,6 +230,34 @@ fn tls_benches(filter: &str) {
             &format!("tls13/throughput/{suite:?}"),
             TOTAL as u64,
             || transfer(&mut c, &mut s, TOTAL),
+        );
+    }
+    let cc = Arc::new(cc.clone());
+    let scs = Arc::new(sc.clone());
+    let (mut c, mut s) = handshake(&cc, &scs);
+    bench(filter, "tls13/throughput/1k-records", TOTAL as u64, || {
+        transfer_with(&mut c, &mut s, TOTAL, 1024, 16 * 1024);
+    });
+    bench(
+        filter,
+        "tls13/throughput/1500-byte-reads",
+        TOTAL as u64,
+        || {
+            transfer_with(&mut c, &mut s, TOTAL, 64 * 1024, 1500);
+        },
+    );
+    // Memory per connection: struct sizes and buffer capacity of an
+    // established pair after a 64 KiB transfer.
+    if "tls13/memory".contains(filter) {
+        let (mut c, mut s) = handshake(&cc, &scs);
+        transfer_with(&mut c, &mut s, 64 * 1024, 16 * 1024, 64 * 1024);
+        println!(
+            "tls13/memory: size_of ClientConnection {} B, ServerConnection {} B; \
+             buffer capacity client {} B, server {} B",
+            core::mem::size_of::<ClientConnection>(),
+            core::mem::size_of::<ServerConnection>(),
+            c.buffer_capacity(),
+            s.buffer_capacity(),
         );
     }
 }

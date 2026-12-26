@@ -195,6 +195,39 @@ static void handshake_and_data(const char *dir) {
     CHECK_OK(otls_connection_recv(cl, buf, sizeof buf, &got));
     CHECK(got == 4 && memcmp(buf, "pong", 4) == 0);
     CHECK_ST(otls_connection_recv(cl, NULL, 4, &got), OTLS_ERR_NULL_POINTER);
+
+    /* Zero copy: receive into the input buffer, then lend the plaintext. */
+    {
+        static const char msg[] = "zero copy, in place";
+        const size_t mlen = sizeof msg - 1;
+        CHECK_OK(otls_connection_send(cl, (const uint8_t *)msg, mlen));
+        otls_buffer *wire = NULL;
+        CHECK_OK(otls_connection_take_tls(cl, &wire));
+        uint8_t *space = NULL;
+        size_t room = 0;
+        CHECK_OK(otls_connection_read_buffer(sv, &space, &room));
+        CHECK(space != NULL && room >= otls_buffer_len(wire));
+        memcpy(space, otls_buffer_data(wire), otls_buffer_len(wire));
+        CHECK_OK(otls_connection_commit_read(sv, otls_buffer_len(wire)));
+        otls_buffer_free(wire);
+        CHECK_OK(otls_connection_process(sv));
+        const uint8_t *p = NULL;
+        size_t plen = 0;
+        CHECK_OK(otls_connection_peek_plaintext(sv, &p, &plen));
+        CHECK(plen == mlen && memcmp(p, msg, mlen) == 0);
+        CHECK_OK(otls_connection_consume_plaintext(sv, 5));
+        CHECK_OK(otls_connection_peek_plaintext(sv, &p, &plen));
+        CHECK(plen == mlen - 5 && memcmp(p, msg + 5, plen) == 0);
+        CHECK_OK(otls_connection_consume_plaintext(sv, plen));
+        CHECK_OK(otls_connection_peek_plaintext(sv, &p, &plen));
+        CHECK(p == NULL && plen == 0);
+        CHECK_ST(otls_connection_peek_plaintext(sv, NULL, &plen),
+                 OTLS_ERR_NULL_POINTER);
+        CHECK_ST(otls_connection_read_buffer(sv, &space, NULL),
+                 OTLS_ERR_NULL_POINTER);
+        CHECK_ST(otls_connection_consume_plaintext(NULL, 1),
+                 OTLS_ERR_NULL_POINTER);
+    }
     CHECK_ST(otls_connection_read_tls(cl, buf, 1, NULL),
              OTLS_ERR_NULL_POINTER);
 

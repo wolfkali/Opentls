@@ -333,6 +333,20 @@ otls_status otls_connection_send(otls_connection *c, const uint8_t *data,
 /** Decrypted data into `buf`; `*read` = 0 when nothing is pending. */
 otls_status otls_connection_recv(otls_connection *c, uint8_t *buf, size_t cap,
                                  size_t *read);
+/** Zero copy: lends the next decrypted data (`*data` NULL, `*len` 0 when
+ *  nothing is pending), valid until the next non-const call on `c`;
+ *  release it with otls_connection_consume_plaintext. */
+otls_status otls_connection_peek_plaintext(const otls_connection *c,
+                                           const uint8_t **data, size_t *len);
+/** Marks `n` bytes of decrypted data as read. */
+otls_status otls_connection_consume_plaintext(otls_connection *c, size_t n);
+/** Zero copy: lends the free space of the input buffer (`*space` NULL,
+ *  `*len` 0 when full); receive into it, then otls_connection_commit_read
+ *  before any other call on `c`. */
+otls_status otls_connection_read_buffer(otls_connection *c, uint8_t **space,
+                                        size_t *len);
+/** The first `n` bytes of the lent space were received. */
+otls_status otls_connection_commit_read(otls_connection *c, size_t n);
 /** Queues close_notify. */
 otls_status otls_connection_close(otls_connection *c);
 otls_status otls_connection_is_handshaking(const otls_connection *c,

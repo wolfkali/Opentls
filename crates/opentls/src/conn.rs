@@ -158,6 +158,23 @@ macro_rules! common_api {
                 self.inner.read_tls(data)
             }
 
+            /// Free space of the connection's input buffer, for the
+            /// transport to receive into directly: the same as
+            /// [`Self::read_tls`] without its copy. Write the received
+            /// bytes at the start, then call [`Self::commit_tls_read`] and
+            /// [`Self::process`]. Empty when unprocessed records fill the
+            /// buffer: process them and read the application data first.
+            pub fn tls_read_buffer(&mut self) -> &mut [u8] {
+                self.inner.tls_read_buffer()
+            }
+
+            /// Records that the first `n` bytes of
+            /// [`Self::tls_read_buffer`] were received (bounded by its
+            /// length).
+            pub fn commit_tls_read(&mut self, n: usize) {
+                self.inner.commit_tls_read(n);
+            }
+
             /// Processes the received bytes: advances the handshake,
             /// decrypts application data, handles alerts.
             ///
@@ -239,6 +256,14 @@ macro_rules! common_api {
                 self.inner.write_tls(buf)
             }
 
+            /// Moves the bytes to send to the end of `out`. When `out` is
+            /// empty the buffers are swapped (no copy) and the capacity of
+            /// `out` is reused for the next records: pass the same, cleared
+            /// vector each time to send without allocating or copying.
+            pub fn append_tls(&mut self, out: &mut Vec<u8>) {
+                self.inner.append_tls(out);
+            }
+
             /// Is the handshake still in progress?
             #[must_use]
             pub fn is_handshaking(&self) -> bool {
@@ -257,9 +282,26 @@ macro_rules! common_api {
             }
 
             /// Reads decrypted application data; returns how many bytes
-            /// (0: nothing pending).
+            /// (0: nothing pending). Records are decrypted in place in the
+            /// input buffer: the data is copied once, into `buf`.
             pub fn recv(&mut self, buf: &mut [u8]) -> usize {
                 self.inner.recv(buf)
+            }
+
+            /// Next decrypted application data (at most one record's
+            /// worth), lent without any copy from where it was decrypted;
+            /// empty when nothing is pending. Release what was used with
+            /// [`Self::consume_plaintext`]; more may follow
+            /// ([`Self::pending_plaintext`]).
+            #[must_use]
+            pub fn peek_plaintext(&self) -> &[u8] {
+                self.inner.peek_plaintext()
+            }
+
+            /// Marks the first `n` bytes of decrypted application data as
+            /// read (at most what is pending).
+            pub fn consume_plaintext(&mut self, n: usize) {
+                self.inner.consume_plaintext(n);
             }
 
             /// Number of decrypted bytes not read yet.
@@ -778,6 +820,21 @@ impl tls_proto::stream::Connection for Driver {
     }
     fn recv(&mut self, buf: &mut [u8]) -> usize {
         either!(&mut self.0, c => c.inner.recv(buf))
+    }
+    fn peek_plaintext(&self) -> &[u8] {
+        either!(&self.0, c => c.inner.peek_plaintext())
+    }
+    fn consume_plaintext(&mut self, n: usize) {
+        either!(&mut self.0, c => c.inner.consume_plaintext(n));
+    }
+    fn tls_read_buffer(&mut self) -> Option<&mut [u8]> {
+        Some(either!(&mut self.0, c => c.inner.tls_read_buffer()))
+    }
+    fn commit_tls_read(&mut self, n: usize) {
+        either!(&mut self.0, c => c.inner.commit_tls_read(n));
+    }
+    fn append_tls(&mut self, out: &mut Vec<u8>) {
+        either!(&mut self.0, c => c.inner.append_tls(out));
     }
     fn is_handshaking(&self) -> bool {
         either!(&self.0, c => c.inner.is_handshaking())

@@ -10,11 +10,14 @@
 //!   handshake messages, fragmented at 2^14 bytes).
 //! - [`RecordCipher`] protects and verifies encrypted records, in
 //!   place.
+//! - `inbuf::InBuffer`: input buffer of a connection, where received
+//!   application data stays where it was decrypted until it is read.
 //!
 //! Validation: RFC 8448 records (`tests/rfc8448.rs`);
 //! tests of this module and of `cipher`.
 
 mod cipher;
+pub(crate) mod inbuf;
 
 pub use cipher::RecordCipher;
 
