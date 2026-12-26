@@ -460,6 +460,25 @@ impl<const L: usize> Field<L> {
         self.select(&r, &[0; L], zero)
     }
 
+    /// Modular inverse in **variable time**, for public values only
+    /// (ECDSA verification); same result as [`Field::inv`]. 4-word moduli:
+    /// [`super::modinv::inv256_vartime`] (stops once the GCD is reached);
+    /// other sizes: [`Field::inv`].
+    pub(crate) fn inv_vartime(&self, a: &Fe<L>) -> Fe<L> {
+        if let (Ok(a4), Ok(m4)) = (
+            <&[u64; 4]>::try_from(a.as_slice()),
+            <&[u64; 4]>::try_from(self.m.as_slice()),
+        ) {
+            let g4 = super::modinv::inv256_vartime(a4, m4);
+            let mut g = [0u64; L];
+            for (o, x) in g.iter_mut().zip(g4) {
+                *o = x;
+            }
+            return self.mul(&g, &self.rrr);
+        }
+        self.inv(a)
+    }
+
     /// Inverse by Fermat (`a^(m−2)`), reference for the tests.
     #[cfg(test)]
     pub(crate) fn inv_fermat(&self, a: &Fe<L>) -> Fe<L> {
