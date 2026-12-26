@@ -50,7 +50,7 @@ impl ExportedAuthenticatorRequest {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Protocol`](crate::ErrorKind::Protocol) for a malformed
+    /// [`ErrorKind::Protocol`] for a malformed
     /// request.
     pub fn parse(request: &[u8]) -> Result<Self> {
         Ok(Self {
@@ -131,7 +131,7 @@ impl ExportedAuthenticator {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Certificate`](crate::ErrorKind::Certificate) with
+    /// [`ErrorKind::Certificate`] with
     /// [`CertificateError::Required`] for a declined request, otherwise as
     /// [`CertificateChain::verify`].
     pub fn verify(
@@ -156,7 +156,7 @@ impl ExportedAuthenticator {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Protocol`](crate::ErrorKind::Protocol) for a malformed
+    /// [`ErrorKind::Protocol`] for a malformed
     /// authenticator.
     pub fn context_of(authenticator: &[u8]) -> Result<Option<Vec<u8>>> {
         tls_proto::exported_auth::authenticator_context(authenticator).facade()
@@ -171,7 +171,7 @@ impl ClientConnection {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput): not an
+    /// [`ErrorKind::InvalidInput`]: not an
     /// established connection (TLS 1.3 or hardened TLS 1.2), invalid host name, too many
     /// requests on the connection (1024).
     pub fn exported_authenticator_request(&mut self, server_name: Option<&str>) -> Result<Vec<u8>> {
@@ -186,9 +186,9 @@ impl ClientConnection {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Protocol`](crate::ErrorKind::Protocol) for a malformed
+    /// [`ErrorKind::Protocol`] for a malformed
     /// request, one sent by a client, or one already answered;
-    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput): not an
+    /// [`ErrorKind::InvalidInput`]: not an
     /// established connection, identity without certificate.
     pub fn exported_authenticator(
         &mut self,
@@ -205,10 +205,10 @@ impl ClientConnection {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Protocol`](crate::ErrorKind::Protocol): request not
+    /// [`ErrorKind::Protocol`]: request not
     /// issued on this connection or already answered, malformed
     /// authenticator, context mismatch or replay, scheme not offered, bad
-    /// signature or MAC; [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput):
+    /// signature or MAC; [`ErrorKind::InvalidInput`]:
     /// not an established connection.
     pub fn validate_exported_authenticator(
         &mut self,
@@ -232,7 +232,7 @@ impl ServerConnection {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput): not an
+    /// [`ErrorKind::InvalidInput`]: not an
     /// established connection, too many authorities or requests.
     pub fn exported_authenticator_request(
         &mut self,
@@ -253,7 +253,7 @@ impl ServerConnection {
     ///
     /// As [`ClientConnection::exported_authenticator`]; a spontaneous
     /// authenticator without a usable identity is
-    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput).
+    /// [`ErrorKind::InvalidInput`].
     pub fn exported_authenticator(
         &mut self,
         request: Option<&[u8]>,

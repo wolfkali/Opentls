@@ -15,7 +15,7 @@
 //! Additions, logic operations and constant shifts only: constant time.
 //! Same result, lane by lane, as the portable compression.
 //!
-//! The byte-block entry point ([`compress_x16_blocks`]) decodes and
+//! The byte-block entry point (`compress_x16_blocks`) decodes and
 //! interleaves the 16 blocks in registers (`VPSHUFB`, 16 × 16 transposition)
 //! and transposes the states back: no scalar scatter of words (whose
 //! store-to-load forwarding stalls cost more than the compression).
