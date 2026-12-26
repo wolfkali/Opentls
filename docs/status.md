@@ -25,7 +25,7 @@ Legend: ✅ done · 🟡 partial · ❌ not done · ⛔ refused by design
 | Per-thread pool of locked memory for secrets | ✅ | decisions.md §1.33 |
 | Dedicated P-256 | 🟡 | sign 1.07, verify 1.23, ECDH 0.73 (complete formulas kept, §1.7) |
 | PBKDF2 | ✅ | 1.56 |
-| SLH-DSA-SHA2 | 🟡 | 0.86 – 0.91 single thread |
+| SLH-DSA-SHA2 | ✅ | single thread, SHA2-128f: sign 2.23 – 2.54, verify 2.05 – 2.20 (SHAKE-128f: 5.61 – 5.96 / 5.16 – 6.00); multi-buffer SHA-256 ×16 / SHA-512 ×8 (AVX-512) and Keccak ×8, `docs/performance-x86_64.md` |
 | Certificate and key cached per `SSL_CTX` | ✅ | wave 2 |
 | HKDF with precomputed HMAC, fewer copies, reused read buffer | ✅ | wave 2 |
 | Full zero copy (in-place decryption on the TLS path) | 🟡 | the `opentls` façade still copies |
