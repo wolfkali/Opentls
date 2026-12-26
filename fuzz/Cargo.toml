@@ -394,3 +394,10 @@ path = "fuzz_targets/x509_chameleon.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "compat-pkey-raw"
+path = "fuzz_targets/compat_pkey_raw.rs"
+test = false
+doc = false
+bench = false
