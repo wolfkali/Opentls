@@ -249,6 +249,43 @@ fn dtls13_fragmentation_and_losses() {
     n.ping(b"finished retransmitted");
 }
 
+/// Experimental HQC groups (decisions.md §1.36) in DTLS 1.3: the
+/// multi-kilobyte shares are fragmented over many datagrams, with losses;
+/// `HelloRetryRequest` from a classical share.
+#[test]
+fn dtls13_experimental_hqc_groups() {
+    use tls_proto::kx::NamedGroup;
+    let ca = Ca::new("DTLS CA");
+    let build = |groups: &[NamedGroup], shares: &[NamedGroup], server: &[NamedGroup]| {
+        let cert = ca.certified(Kind::P256, &format!("DNS:{HOST}"), "serverAuth");
+        let client = ClientConfig::new(Arc::new(WebPkiVerifier::new(ca.store())))
+            .with_groups(groups, shares)
+            .unwrap();
+        let server = ServerConfig::new(Arc::new(SingleCert(cert)))
+            .with_groups(server)
+            .unwrap();
+        (Arc::new(client), server)
+    };
+    for g in [
+        NamedGroup::HqcKem128,
+        NamedGroup::HqcKem192X25519,
+        NamedGroup::HqcKem256MlKem1024X448,
+    ] {
+        let (cc, sc) = build(&[g], &[g], &[g]);
+        let mut n = Net::new(cc, sc, DtlsConfig::default(), None);
+        n.drop_c = Box::new(|i, _| i == 3 || i == 7);
+        n.drop_s = Box::new(|i, _| i == 4);
+        n.connect();
+        assert_eq!(n.c.key_exchange_group(), Some(g));
+        n.ping(b"hqc");
+        let (cc, sc) = build(&[NamedGroup::X25519, g], &[NamedGroup::X25519], &[g]);
+        let mut n = Net::new(cc, sc, DtlsConfig::default(), None);
+        n.connect();
+        assert_eq!(n.c.key_exchange_group(), Some(g), "HRR {g:?}");
+        n.ping(b"hqc after HRR");
+    }
+}
+
 #[test]
 fn dtls13_reordering() {
     let ca = Ca::new("DTLS CA");

@@ -319,6 +319,10 @@ fn configured_groups_are_negotiated() {
         KeyExchangeGroup::MlKem768,
         KeyExchangeGroup::Secp384r1,
         KeyExchangeGroup::MlKem1024X448,
+        // Experimental HQC groups (hidden, decisions.md §1.36).
+        KeyExchangeGroup::HqcKem128,
+        KeyExchangeGroup::HqcKem192X25519,
+        KeyExchangeGroup::HqcKem256MlKem1024X448,
     ] {
         let client = ClientConfig::builder()
             .trust_anchors(ca.anchors())

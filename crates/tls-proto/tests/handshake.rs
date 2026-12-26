@@ -178,6 +178,81 @@ fn pure_mlkem_and_x448_hybrid_groups() {
     );
 }
 
+/// Experimental HQC groups (draft-preussmattsson-tls-hqckem-03,
+/// private-use code points, decisions.md §1.36): direct key share and
+/// `HelloRetryRequest` for each of the nine; a server without them ignores
+/// an HQC share; a default client never offers them.
+#[test]
+fn experimental_hqc_groups() {
+    let ca = Ca::new("Test CA");
+    for (g, _) in tls_proto::kx::HQC_GROUPS {
+        let (cc, sc) = configs(&ca, Kind::Ed25519);
+        let cc = cc.with_groups(&[g], &[g]).unwrap();
+        let sc = sc.with_groups(&[g]).unwrap();
+        let (mut c, mut s, rc, rs) = connect(cc, sc, HOST);
+        rc.unwrap();
+        rs.unwrap();
+        assert_eq!(c.key_exchange_group(), Some(g));
+        assert_eq!(s.key_exchange_group(), Some(g));
+        exchange(&mut c, &mut s, 10);
+        // `HelloRetryRequest` from an X25519 share.
+        let (cc, sc) = configs(&ca, Kind::Ed25519);
+        let cc = cc
+            .with_groups(&[NamedGroup::X25519, g], &[NamedGroup::X25519])
+            .unwrap();
+        let sc = sc.with_groups(&[g]).unwrap();
+        let (mut c, mut s, rc, rs) = connect(cc, sc, HOST);
+        rc.unwrap();
+        rs.unwrap();
+        assert_eq!(c.key_exchange_group(), Some(g), "HRR {g:?}");
+        exchange(&mut c, &mut s, 10);
+    }
+    // Two of the largest shares in one `ClientHello` (beyond one record).
+    let (big1, big2) = (
+        NamedGroup::HqcKem256MlKem1024X448,
+        NamedGroup::HqcKem256MlKem1024,
+    );
+    let (cc, sc) = configs(&ca, Kind::Ed25519);
+    let cc = cc.with_groups(&[big1, big2], &[big1, big2]).unwrap();
+    let sc = sc.with_groups(&[big2]).unwrap();
+    let (mut c, mut s, rc, rs) = connect(cc, sc, HOST);
+    rc.unwrap();
+    rs.unwrap();
+    assert_eq!(s.key_exchange_group(), Some(big2));
+    exchange(&mut c, &mut s, 10);
+    // Server with the default groups: the HQC share is ignored, HRR to a
+    // group it accepts.
+    let (cc, sc) = configs(&ca, Kind::Ed25519);
+    let cc = cc
+        .with_groups(
+            &[NamedGroup::HqcKem128, NamedGroup::X25519],
+            &[NamedGroup::HqcKem128],
+        )
+        .unwrap();
+    let (_, s, rc, rs) = connect(cc, sc, HOST);
+    rc.unwrap();
+    rs.unwrap();
+    assert_eq!(s.key_exchange_group(), Some(NamedGroup::X25519));
+    // Only HQC on the client, default server: no common group.
+    let (cc, sc) = configs(&ca, Kind::Ed25519);
+    let cc = cc
+        .with_groups(&[NamedGroup::HqcKem192], &[NamedGroup::HqcKem192])
+        .unwrap();
+    let (_, _, _, rs) = connect(cc, sc, HOST);
+    assert_eq!(
+        rs.unwrap_err().alert(),
+        Some(AlertDescription::HandshakeFailure)
+    );
+    // Default client against an HQC-only server: never offered.
+    let (cc, sc) = configs(&ca, Kind::Ed25519);
+    let sc = sc.with_groups(&[NamedGroup::HqcKem192X25519]).unwrap();
+    let (_, _, _, rs) = connect(cc, sc, HOST);
+    assert_eq!(
+        rs.unwrap_err().alert(),
+        Some(AlertDescription::HandshakeFailure)
+    );
+}
+
 /// TLS 1.2 has no post-quantum key exchange: a configuration with only
 /// pure ML-KEM (or X448 hybrid) groups cannot enable it.
 #[test]
@@ -186,7 +261,12 @@ fn tls12_refused_with_only_pure_mlkem_groups() {
     let ca = Ca::new("Test CA");
     let (cc, sc) = configs(&ca, Kind::Ed25519);
     let both = [ProtocolVersion::Tls12, ProtocolVersion::Tls13];
-    for g in [NamedGroup::MlKem768, NamedGroup::MlKem1024X448] {
+    for g in [
+        NamedGroup::MlKem768,
+        NamedGroup::MlKem1024X448,
+        NamedGroup::HqcKem128,
+        NamedGroup::HqcKem256X448,
+    ] {
         let c = cc.clone().with_groups(&[g], &[g]).unwrap();
         assert!(matches!(
             c.with_protocol_versions(&both),

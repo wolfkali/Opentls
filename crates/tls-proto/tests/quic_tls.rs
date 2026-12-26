@@ -165,6 +165,26 @@ fn hello_retry_stays_initial() {
     );
 }
 
+/// Experimental HQC group (decisions.md §1.36) over the QUIC interface,
+/// with `HelloRetryRequest`: the large shares travel as CRYPTO data.
+#[test]
+fn experimental_hqc_group_with_hello_retry() {
+    let g = NamedGroup::HqcKem256MlKem1024X448;
+    let cc = client_config()
+        .with_groups(&[NamedGroup::X25519, g], &[NamedGroup::X25519])
+        .unwrap();
+    let sc = server_config().with_groups(&[g]).unwrap();
+    let (c, s, ck, sk, rc, rs) = connect(cc, sc);
+    rc.unwrap();
+    rs.unwrap();
+    assert_eq!(c.key_exchange_group(), Some(g));
+    assert_eq!(s.key_exchange_group(), Some(g));
+    keys_match(
+        find(&ck, Level::OneRtt, true),
+        find(&sk, Level::OneRtt, false),
+    );
+}
+
 #[test]
 fn resumption_with_ticket() {
     let ticketer = Arc::new(AeadTicketer::new(3600).unwrap());

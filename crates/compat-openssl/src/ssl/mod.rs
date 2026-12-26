@@ -645,6 +645,18 @@ pub(crate) const fn group_name(g: NamedGroup) -> &'static CStr {
         NamedGroup::MlKem512 => c"MLKEM512",
         NamedGroup::MlKem768 => c"MLKEM768",
         NamedGroup::MlKem1024 => c"MLKEM1024",
+        // Experimental HQC groups (decisions.md §1.36, private-use code
+        // points): never configurable through this ABI (`group_by_name`
+        // does not know them), named only for exhaustiveness.
+        NamedGroup::HqcKem128 => c"HQCKEM128",
+        NamedGroup::HqcKem192 => c"HQCKEM192",
+        NamedGroup::HqcKem256 => c"HQCKEM256",
+        NamedGroup::HqcKem192X25519 => c"HQCKEM192X25519",
+        NamedGroup::HqcKem256X448 => c"HQCKEM256X448",
+        NamedGroup::HqcKem192MlKem768 => c"HQCKEM192MLKEM768",
+        NamedGroup::HqcKem256MlKem1024 => c"HQCKEM256MLKEM1024",
+        NamedGroup::HqcKem192MlKem768X25519 => c"HQCKEM192MLKEM768X25519",
+        NamedGroup::HqcKem256MlKem1024X448 => c"HQCKEM256MLKEM1024X448",
     }
 }
 
