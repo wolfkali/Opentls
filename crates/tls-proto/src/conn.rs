@@ -42,6 +42,7 @@ use crate::handshake::msgs::encode_key_update;
 use crate::key_schedule::{Secret, TrafficKeys, next_traffic_secret};
 use crate::keylog::{self, KeyLog};
 use crate::quic::tls::{KeyChange, Level, QuicTls};
+use crate::record::inbuf::InBuffer;
 use crate::record::{
     ContentType, HEADER_LEN, LEGACY_RECORD_VERSION, MAX_CIPHERTEXT_LEN_TLS12,
     MAX_CIPHERTEXT_LEN_TLS13, MAX_PLAINTEXT_LEN, RecordCipher, split_record, write_plaintext,
@@ -49,13 +50,6 @@ use crate::record::{
 use crate::suites::{AeadAlgorithm, CipherSuite};
 use std::collections::VecDeque;
 use std::sync::Arc;
-
-/// Maximum size of the input buffer (two protected records).
-const MAX_INCOMING: usize = 2 * (HEADER_LEN + MAX_CIPHERTEXT_LEN_TLS13);
-
-/// Threshold of unread application data beyond which decryption
-/// pauses.
-const MAX_RECEIVED: usize = 4 * MAX_PLAINTEXT_LEN;
 
 /// Maximum number of bytes of refused early records the server skips
 /// (RFC 8446 §4.2.10).
@@ -110,12 +104,11 @@ struct AppKeys {
 
 /// Common state of a connection.
 pub(crate) struct Core {
-    /// Bytes received but not processed.
-    incoming: Vec<u8>,
+    /// Bytes received: unprocessed records and, in place, the
+    /// application data decrypted but not read yet.
+    input: InBuffer,
     /// Bytes to emit.
     outgoing: Vec<u8>,
-    /// Received application data not yet read.
-    received: VecDeque<u8>,
     /// Read protection.
     read: Option<RecordCipher>,
     /// Write protection.
@@ -305,9 +298,8 @@ impl Core {
     /// `max_message_len` bytes.
     pub(crate) fn new(max_message_len: usize) -> Self {
         Self {
-            incoming: Vec::new(),
+            input: InBuffer::default(),
             outgoing: Vec::new(),
-            received: VecDeque::new(),
             read: None,
             write: None,
             read_app: None,
@@ -362,12 +354,19 @@ impl Core {
     /// Accepts at most what fits in the input buffer; returns the
     /// number of bytes taken.
     pub(crate) fn read_tls(&mut self, data: &[u8]) -> usize {
-        let n = data
-            .len()
-            .min(MAX_INCOMING.saturating_sub(self.incoming.len()));
-        self.incoming
-            .extend_from_slice(data.get(..n).unwrap_or_default());
-        n
+        self.input.push(data)
+    }
+
+    /// Free space of the input buffer, where the transport writes received
+    /// bytes directly (then [`Self::commit_tls_read`]): no intermediate
+    /// copy. Empty when unprocessed records fill the buffer.
+    pub(crate) fn tls_read_buffer(&mut self) -> &mut [u8] {
+        self.input.spare()
+    }
+
+    /// The first `n` bytes of [`Self::tls_read_buffer`] were received.
+    pub(crate) fn commit_tls_read(&mut self, n: usize) {
+        self.input.commit(n);
     }
 
     /// Fatal error already encountered.
@@ -399,7 +398,7 @@ impl Core {
             if self.quic.is_some() {
                 return Ok(None);
             }
-            if self.peer_closed || self.received.len() >= MAX_RECEIVED {
+            if self.peer_closed || self.input.backpressure() {
                 return Ok(None);
             }
             if !self.process_one_record()? {
@@ -437,7 +436,7 @@ impl Core {
             (Some(_), false) => MAX_CIPHERTEXT_LEN_TLS13,
             (Some(_), true) => MAX_CIPHERTEXT_LEN_TLS12,
         };
-        let Some((header, n)) = split_record(&self.incoming, max)? else {
+        let Some((header, n)) = split_record(self.input.unprocessed(), max)? else {
             return Ok(false);
         };
         if self.read.is_none() && self.limit_unprotected && header.length > self.max_recv_plaintext
@@ -448,16 +447,18 @@ impl Core {
             ));
         }
         let result = self.handle_record(header.content_type, n);
-        self.incoming.drain(..n);
+        self.input.consume_record(n);
         result.map(|()| true)
     }
 
-    /// Processes the record in the first `n` bytes of the input buffer.
+    /// Processes the record in the first `n` unprocessed bytes of the
+    /// input buffer (decrypted in place; application data stays there).
     fn handle_record(&mut self, outer: ContentType, n: usize) -> Result<(), Error> {
         let record = self
-            .incoming
-            .get_mut(..n)
+            .input
+            .record_mut(n)
             .ok_or(Error::internal("input buffer"))?;
+        let origin = record.as_ptr().addr();
         let body = record.get(HEADER_LEN..).unwrap_or_default();
         match outer {
             ContentType::ChangeCipherSpec if self.tls12 => {
@@ -532,7 +533,10 @@ impl Core {
                         if !self.app_read || !self.joiner.is_empty() {
                             return Err(Error::unexpected("premature application data"));
                         }
-                        self.received.extend(plain.iter());
+                        // The plaintext stays in place (no copy) until read.
+                        let at = plain.as_ptr().addr().wrapping_sub(origin);
+                        let len = plain.len();
+                        self.input.keep_plaintext(at, len);
                         Ok(())
                     }
                     ContentType::ChangeCipherSpec => {
@@ -978,13 +982,21 @@ impl Core {
         Ok(())
     }
 
-    /// Reads received application data.
+    /// Reads received application data (one copy, from where it was
+    /// decrypted).
     pub(crate) fn recv(&mut self, buf: &mut [u8]) -> usize {
-        let n = buf.len().min(self.received.len());
-        for (dst, src) in buf.iter_mut().zip(self.received.drain(..n)) {
-            *dst = src;
-        }
-        n
+        self.input.read(buf)
+    }
+
+    /// Next contiguous received application data, without copy (empty:
+    /// nothing pending); release it with [`Self::consume_plaintext`].
+    pub(crate) fn peek_plaintext(&self) -> &[u8] {
+        self.input.peek()
+    }
+
+    /// Marks `n` bytes of received application data as read.
+    pub(crate) fn consume_plaintext(&mut self, n: usize) {
+        self.input.consume(n);
     }
 
     /// Bytes pending emission?
@@ -1066,15 +1078,12 @@ impl Core {
 
     /// Received application data not yet read.
     pub(crate) fn pending_plaintext(&self) -> usize {
-        self.received.len()
+        self.input.pending()
     }
 
     /// Heap capacity of the record buffers.
     pub(crate) fn buffer_capacity(&self) -> usize {
-        self.incoming.capacity()
-            + self.outgoing.capacity()
-            + self.received.capacity()
-            + self.early_received.capacity()
+        self.input.capacity() + self.outgoing.capacity() + self.early_received.capacity()
     }
 }
 
@@ -1364,9 +1373,43 @@ macro_rules! connection_api {
                 })
             }
 
-            /// Reads received application data; returns their number.
+            /// Reads received application data; returns their number. The
+            /// data is copied once, from the input buffer where its record
+            /// was decrypted.
             pub fn recv(&mut self, buf: &mut [u8]) -> usize {
                 self.core.recv(buf)
+            }
+
+            /// Next contiguous received application data (at most one
+            /// record's worth), lent without copy from where it was
+            /// decrypted; empty when nothing is pending. Release it with
+            /// [`Self::consume_plaintext`]; more may follow
+            /// ([`Self::pending_plaintext`]).
+            #[must_use]
+            pub fn peek_plaintext(&self) -> &[u8] {
+                self.core.peek_plaintext()
+            }
+
+            /// Marks the first `n` bytes of received application data as
+            /// read (at most what is pending).
+            pub fn consume_plaintext(&mut self, n: usize) {
+                self.core.consume_plaintext(n);
+            }
+
+            /// Free space of the input buffer, for the transport to write
+            /// received bytes into directly (no intermediate buffer, then
+            /// [`Self::commit_tls_read`] and [`Self::process`]). Empty when
+            /// unprocessed records fill the buffer: process them (and read
+            /// the application data) first.
+            pub fn tls_read_buffer(&mut self) -> &mut [u8] {
+                self.core.tls_read_buffer()
+            }
+
+            /// Records that the first `n` bytes of
+            /// [`Self::tls_read_buffer`] hold received bytes (like
+            /// [`Self::read_tls`] without the copy).
+            pub fn commit_tls_read(&mut self, n: usize) {
+                self.core.commit_tls_read(n);
             }
 
             /// Number of received application bytes not yet read.
@@ -1547,6 +1590,21 @@ macro_rules! connection_api {
             }
             fn recv(&mut self, buf: &mut [u8]) -> usize {
                 Self::recv(self, buf)
+            }
+            fn tls_read_buffer(&mut self) -> Option<&mut [u8]> {
+                Some(Self::tls_read_buffer(self))
+            }
+            fn commit_tls_read(&mut self, n: usize) {
+                Self::commit_tls_read(self, n);
+            }
+            fn append_tls(&mut self, out: &mut Vec<u8>) {
+                Self::append_tls(self, out);
+            }
+            fn peek_plaintext(&self) -> &[u8] {
+                Self::peek_plaintext(self)
+            }
+            fn consume_plaintext(&mut self, n: usize) {
+                Self::consume_plaintext(self, n);
             }
             fn is_handshaking(&self) -> bool {
                 Self::is_handshaking(self)
@@ -1914,5 +1972,168 @@ mod tests {
             r.next_handshake().unwrap_err().alert(),
             Some(AlertDescription::RecordOverflow)
         );
+    }
+
+    /// Writer and reader with application data enabled.
+    fn data_pair() -> (Core, Core) {
+        let (mut w, mut r) = pair();
+        w.enable_app_data();
+        r.enable_app_data();
+        (w, r)
+    }
+
+    /// Feeds `wire` to `r` in `step`-byte pieces through `read_tls`,
+    /// processing after each piece.
+    fn feed(r: &mut Core, wire: &[u8], step: usize) {
+        for piece in wire.chunks(step) {
+            let mut off = 0;
+            while off < piece.len() {
+                off += r.read_tls(&piece[off..]);
+                while r.next_handshake().unwrap().is_some() {}
+            }
+        }
+    }
+
+    /// Records split at every byte boundary are reassembled and decrypted
+    /// in place; reading with a short buffer delivers everything in order.
+    #[test]
+    fn fragmented_records_and_short_reads() {
+        let (mut w, mut r) = data_pair();
+        let data: Vec<u8> = (0..40_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        w.send_app(&data).unwrap();
+        let wire = w.take_tls();
+        for step in [1, 7, 4096] {
+            let (mut w2, mut r2) = data_pair();
+            w2.send_app(&data).unwrap();
+            let wire2 = w2.take_tls();
+            assert_eq!(wire, wire2);
+            let mut got = Vec::new();
+            for piece in wire2.chunks(step) {
+                let mut off = 0;
+                while off < piece.len() {
+                    off += r2.read_tls(&piece[off..]);
+                    while r2.next_handshake().unwrap().is_some() {}
+                    let mut buf = [0u8; 13];
+                    loop {
+                        let n = r2.recv(&mut buf);
+                        if n == 0 {
+                            break;
+                        }
+                        got.extend_from_slice(&buf[..n]);
+                    }
+                }
+            }
+            assert_eq!(got, data, "step {step}");
+            assert_eq!(r2.pending_plaintext(), 0);
+        }
+        feed(&mut r, &wire, wire.len());
+        assert_eq!(r.pending_plaintext(), data.len());
+    }
+
+    /// `peek_plaintext` lends each record's data without copy; a partial
+    /// `consume_plaintext` keeps the rest; `recv` continues where it ends.
+    #[test]
+    fn peek_and_consume_plaintext() {
+        let (mut w, mut r) = data_pair();
+        w.send_app(b"first").unwrap();
+        w.send_app(b"second").unwrap();
+        feed(&mut r, &w.take_tls(), usize::MAX);
+        assert_eq!(r.pending_plaintext(), 11);
+        assert_eq!(r.peek_plaintext(), b"first");
+        r.consume_plaintext(2);
+        assert_eq!(r.peek_plaintext(), b"rst");
+        r.consume_plaintext(3);
+        assert_eq!(r.peek_plaintext(), b"second");
+        let mut buf = [0u8; 4];
+        assert_eq!(r.recv(&mut buf), 4);
+        assert_eq!(&buf, b"seco");
+        r.consume_plaintext(100);
+        assert_eq!(r.pending_plaintext(), 0);
+        assert!(r.peek_plaintext().is_empty());
+    }
+
+    /// The transport writes into the input buffer directly: same result as
+    /// `read_tls`, bounded by the free room.
+    #[test]
+    fn receiving_into_the_input_buffer() {
+        let (mut w, mut r) = data_pair();
+        let data = vec![0x42u8; 50_000];
+        w.send_app(&data).unwrap();
+        let wire = w.take_tls();
+        let mut off = 0;
+        let mut got = Vec::new();
+        while off < wire.len() {
+            let space = r.tls_read_buffer();
+            assert!(!space.is_empty());
+            let n = space.len().min(wire.len() - off).min(5000);
+            space[..n].copy_from_slice(&wire[off..off + n]);
+            r.commit_tls_read(n);
+            off += n;
+            while r.next_handshake().unwrap().is_some() {}
+            while !r.peek_plaintext().is_empty() {
+                let p = r.peek_plaintext().to_vec();
+                got.extend_from_slice(&p);
+                r.consume_plaintext(p.len());
+            }
+        }
+        assert_eq!(got, data);
+        // Unprocessed bytes are bounded: once full, no more room.
+        let (mut w, mut r) = data_pair();
+        w.send_app(&[0u8; 100_000]).unwrap();
+        let wire = w.take_tls();
+        let taken = r.read_tls(&wire);
+        assert!(taken < wire.len());
+        assert!(r.tls_read_buffer().is_empty());
+    }
+
+    /// Unread data stays readable after `close_notify`, and data on both
+    /// sides of a `KeyUpdate` (decrypted under two generations of keys)
+    /// comes out in order.
+    #[test]
+    fn data_around_key_update_and_close_notify() {
+        let (mut w, mut r) = data_pair();
+        w.send_app(b"before ").unwrap();
+        w.update_write_keys(false).unwrap();
+        w.send_app(b"after").unwrap();
+        w.close().unwrap();
+        let wire = w.take_tls();
+        r.read_tls(&wire);
+        // The KeyUpdate message comes out between the two records.
+        assert!(!read_key_update(&mut r));
+        while r.next_handshake().unwrap().is_some() {}
+        assert!(r.peer_closed());
+        let mut buf = [0u8; 3];
+        let mut got = Vec::new();
+        loop {
+            let n = r.recv(&mut buf);
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, b"before after");
+    }
+
+    /// Unread data pauses decryption (back-pressure) and the input buffer
+    /// stays bounded while the reader never catches up completely.
+    #[test]
+    fn unread_data_applies_back_pressure() {
+        let (mut w, mut r) = data_pair();
+        let mut buf = vec![0u8; 1000];
+        for _ in 0..50 {
+            w.send_app(&[9u8; 40_000]).unwrap();
+            let wire = w.take_tls();
+            let mut off = 0;
+            while off < wire.len() {
+                let n = r.read_tls(&wire[off..]);
+                off += n;
+                while r.next_handshake().unwrap().is_some() {}
+                assert!(r.pending_plaintext() <= 5 * MAX_PLAINTEXT_LEN);
+                if n == 0 {
+                    let _ = r.recv(&mut buf);
+                }
+            }
+            assert!(r.buffer_capacity() < 512 * 1024);
+        }
     }
 }

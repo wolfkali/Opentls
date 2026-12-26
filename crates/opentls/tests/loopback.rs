@@ -926,6 +926,85 @@ fn tls_stream_over_tcp_with_resumption() {
     h.join().unwrap();
 }
 
+/// Zero-copy data path of the I/O-free connections: bytes received straight
+/// into the input buffer (`tls_read_buffer` / `commit_tls_read`), records
+/// fragmented at every size, plaintext lent by `peek_plaintext`, a
+/// `KeyUpdate` in the middle of the data, `close_notify` after it, and the
+/// output buffer moved out with `append_tls`.
+#[test]
+fn zero_copy_io_free_data_path() {
+    let ca = Ca::new("Test CA");
+    let (cc, sc) = (client_config(&ca), server_config(&ca));
+    let mut c = ClientConnection::new(&cc, HOST).unwrap();
+    let mut s = ServerConnection::new(&sc);
+    let (rc, rs) = pump(&mut c, &mut s);
+    rc.unwrap();
+    rs.unwrap();
+    let data: Vec<u8> = (0..70_000u32).map(|i| (i % 253) as u8).collect();
+    c.send(&data[..30_000]).unwrap();
+    c.key_update(false).unwrap();
+    c.send(&data[30_000..]).unwrap();
+    c.close().unwrap();
+    let mut wire = Vec::new();
+    c.append_tls(&mut wire);
+    assert!(!c.wants_write());
+    let mut got = Vec::new();
+    let mut off = 0;
+    let mut step = 1;
+    while off < wire.len() {
+        let space = s.tls_read_buffer();
+        let n = space.len().min(wire.len() - off).min(step);
+        space[..n].copy_from_slice(&wire[off..off + n]);
+        s.commit_tls_read(n);
+        off += n;
+        step = step * 3 + 1;
+        s.process().unwrap();
+        while !s.peek_plaintext().is_empty() {
+            let p = s.peek_plaintext();
+            let k = p.len().min(1000);
+            got.extend_from_slice(&p[..k]);
+            s.consume_plaintext(k);
+        }
+    }
+    assert_eq!(got, data);
+    assert_eq!(s.pending_plaintext(), 0);
+    assert!(s.peer_has_closed());
+}
+
+/// `TlsStream` as `BufRead`: lines read from the decrypted records without a
+/// copy into a caller's buffer, then `read` after `close_notify`.
+#[test]
+fn tls_stream_buf_read() {
+    use std::io::BufRead;
+    let ca = Ca::new("Test CA");
+    let server = server_config(&ca);
+    let client = client_config(&ca);
+    let (port, h) = serve_once(move |tcp| {
+        let mut tls = TlsStream::accept(&server, tcp).unwrap();
+        let mut text = String::new();
+        for i in 0..2000 {
+            text.push_str(&format!("line {i}\n"));
+        }
+        tls.write_all(text.as_bytes()).unwrap();
+        tls.connection_mut().key_update(true).unwrap();
+        tls.write_all(b"last\n").unwrap();
+        tls.shutdown().unwrap();
+    });
+    let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut tls = TlsStream::connect(&client, HOST, tcp).unwrap();
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    while tls.read_line(&mut line).unwrap() > 0 {
+        lines.push(core::mem::take(&mut line));
+    }
+    assert_eq!(lines.len(), 2001);
+    assert_eq!(lines[1999], "line 1999\n");
+    assert_eq!(lines[2000], "last\n");
+    assert!(tls.fill_buf().unwrap().is_empty());
+    assert_eq!(tls.read(&mut [0u8; 8]).unwrap(), 0);
+    h.join().unwrap();
+}
+
 #[test]
 fn tls_stream_failures_keep_their_category() {
     let ca = Ca::new("Test CA");

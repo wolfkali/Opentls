@@ -735,6 +735,7 @@ impl<'a> marker::Sync for opentls::RevocationSource<'a>
 impl<'a> marker::Unpin for opentls::RevocationSource<'a>
 impl<'a> panic::RefUnwindSafe for opentls::RevocationSource<'a>
 impl<'a> panic::UnwindSafe for opentls::RevocationSource<'a>
+impl<T: io::Read + io::Write> io::BufRead for opentls::TlsStream<T>
 impl<T: io::Read + io::Write> io::Read for opentls::TlsStream<T>
 impl<T: io::Read + io::Write> io::Write for opentls::TlsStream<T>
 impl<T> !marker::Sync for opentls::AsyncTlsStream<T>
@@ -887,9 +888,12 @@ pub fn opentls::ClientConfigBuilder::shared_trust_anchors(self, anchors: opentls
 pub fn opentls::ClientConfigBuilder::trust_anchors(self, anchors: opentls::TrustStore) -> Self
 pub fn opentls::ClientConfigBuilder::trusted_raw_public_keys<I>(self, keys: I) -> Self where I: iter::IntoIterator<Item = opentls::RawPublicKey>
 pub fn opentls::ClientConnection::alpn_protocol(&self) -> option::Option<&[u8]>
+pub fn opentls::ClientConnection::append_tls(&mut self, out: &mut vec::Vec<u8>)
 pub fn opentls::ClientConnection::cipher_suite(&self) -> option::Option<opentls::CipherSuite>
 pub fn opentls::ClientConnection::client_certificate_type(&self) -> opentls::CertificateType
 pub fn opentls::ClientConnection::close(&mut self) -> opentls::Result<()>
+pub fn opentls::ClientConnection::commit_tls_read(&mut self, n: usize)
+pub fn opentls::ClientConnection::consume_plaintext(&mut self, n: usize)
 pub fn opentls::ClientConnection::early_data_status(&self) -> opentls::EarlyDataStatus
 pub fn opentls::ClientConnection::ech_retry_configs(&self) -> option::Option<&[u8]>
 pub fn opentls::ClientConnection::ech_status(&self) -> opentls::EchStatus
@@ -904,6 +908,7 @@ pub fn opentls::ClientConnection::key_exchange_group(&self) -> option::Option<op
 pub fn opentls::ClientConnection::key_update(&mut self, request_peer: bool) -> opentls::Result<()>
 pub fn opentls::ClientConnection::max_fragment_length(&self) -> option::Option<opentls::MaxFragmentLength>
 pub fn opentls::ClientConnection::new(config: &opentls::ClientConfig, server_name: &str) -> opentls::Result<Self>
+pub fn opentls::ClientConnection::peek_plaintext(&self) -> &[u8]
 pub fn opentls::ClientConnection::peer_certificates(&self) -> vec::Vec<opentls::Certificate>
 pub fn opentls::ClientConnection::peer_delegated_credential(&self) -> option::Option<opentls::DelegatedCredential>
 pub fn opentls::ClientConnection::peer_has_closed(&self) -> bool
@@ -919,6 +924,7 @@ pub fn opentls::ClientConnection::send(&mut self, data: &[u8]) -> opentls::Resul
 pub fn opentls::ClientConnection::server_certificate_type(&self) -> opentls::CertificateType
 pub fn opentls::ClientConnection::take_sessions(&mut self) -> vec::Vec<opentls::Session>
 pub fn opentls::ClientConnection::take_tls(&mut self) -> vec::Vec<u8>
+pub fn opentls::ClientConnection::tls_read_buffer(&mut self) -> &mut [u8]
 pub fn opentls::ClientConnection::used_delegated_credential(&self) -> bool
 pub fn opentls::ClientConnection::validate_exported_authenticator(&mut self, request: option::Option<&[u8]>, authenticator: &[u8]) -> opentls::Result<opentls::ExportedAuthenticator>
 pub fn opentls::ClientConnection::wants_write(&self) -> bool
@@ -1189,9 +1195,12 @@ pub fn opentls::ServerConfigBuilder::enable_experimental_composite_signatures(se
 pub fn opentls::ServerConfigBuilder::imported_psks<I>(self, psks: I) -> Self where I: iter::IntoIterator<Item = opentls::ImportedPsk>
 pub fn opentls::ServerConfigBuilder::key_exchange_groups(self, groups: &[opentls::KeyExchangeGroup]) -> Self
 pub fn opentls::ServerConnection::alpn_protocol(&self) -> option::Option<&[u8]>
+pub fn opentls::ServerConnection::append_tls(&mut self, out: &mut vec::Vec<u8>)
 pub fn opentls::ServerConnection::cipher_suite(&self) -> option::Option<opentls::CipherSuite>
 pub fn opentls::ServerConnection::client_certificate_type(&self) -> opentls::CertificateType
 pub fn opentls::ServerConnection::close(&mut self) -> opentls::Result<()>
+pub fn opentls::ServerConnection::commit_tls_read(&mut self, n: usize)
+pub fn opentls::ServerConnection::consume_plaintext(&mut self, n: usize)
 pub fn opentls::ServerConnection::early_data_status(&self) -> opentls::EarlyDataStatus
 pub fn opentls::ServerConnection::export_keying_material(&self, label: &[u8], context: option::Option<&[u8]>, out: &mut [u8]) -> opentls::Result<()>
 pub fn opentls::ServerConnection::exported_authenticator(&mut self, request: option::Option<&[u8]>, identity: option::Option<&opentls::Identity>) -> opentls::Result<vec::Vec<u8>>
@@ -1204,6 +1213,7 @@ pub fn opentls::ServerConnection::key_exchange_group(&self) -> option::Option<op
 pub fn opentls::ServerConnection::key_update(&mut self, request_peer: bool) -> opentls::Result<()>
 pub fn opentls::ServerConnection::max_fragment_length(&self) -> option::Option<opentls::MaxFragmentLength>
 pub fn opentls::ServerConnection::new(config: &opentls::ServerConfig) -> Self
+pub fn opentls::ServerConnection::peek_plaintext(&self) -> &[u8]
 pub fn opentls::ServerConnection::peer_certificates(&self) -> vec::Vec<opentls::Certificate>
 pub fn opentls::ServerConnection::peer_delegated_credential(&self) -> option::Option<opentls::DelegatedCredential>
 pub fn opentls::ServerConnection::peer_has_closed(&self) -> bool
@@ -1218,6 +1228,7 @@ pub fn opentls::ServerConnection::send(&mut self, data: &[u8]) -> opentls::Resul
 pub fn opentls::ServerConnection::server_certificate_type(&self) -> opentls::CertificateType
 pub fn opentls::ServerConnection::server_name(&self) -> option::Option<&str>
 pub fn opentls::ServerConnection::take_tls(&mut self) -> vec::Vec<u8>
+pub fn opentls::ServerConnection::tls_read_buffer(&mut self) -> &mut [u8]
 pub fn opentls::ServerConnection::used_delegated_credential(&self) -> bool
 pub fn opentls::ServerConnection::validate_exported_authenticator(&mut self, request: &[u8], authenticator: &[u8]) -> opentls::Result<opentls::ExportedAuthenticator>
 pub fn opentls::ServerConnection::wants_write(&self) -> bool

@@ -28,7 +28,7 @@ use crate::Error;
 use crate::record::{HEADER_LEN, MAX_CIPHERTEXT_LEN_TLS13};
 use crate::step::{Completion, PendingOperation};
 use core::task::{Context, Poll, ready};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 
 /// Size of the exchange buffers with the transport (one record).
 const IO_BUF: usize = HEADER_LEN + MAX_CIPHERTEXT_LEN_TLS13;
@@ -55,6 +55,34 @@ pub trait Connection {
     fn send(&mut self, data: &[u8]) -> Result<(), Error>;
     /// See `ClientConnection::recv`.
     fn recv(&mut self, buf: &mut [u8]) -> usize;
+    /// See `ClientConnection::peek_plaintext`.
+    fn peek_plaintext(&self) -> &[u8];
+    /// See `ClientConnection::consume_plaintext`.
+    fn consume_plaintext(&mut self, n: usize);
+    /// See `ClientConnection::tls_read_buffer`; `None` (default) when the
+    /// connection does not lend its input buffer: the streams then read
+    /// into their own buffer and pass it to [`Self::read_tls`].
+    fn tls_read_buffer(&mut self) -> Option<&mut [u8]> {
+        None
+    }
+    /// See `ClientConnection::commit_tls_read`.
+    fn commit_tls_read(&mut self, n: usize) {
+        let _ = n;
+    }
+    /// Moves the bytes to emit to the end of `out` (see
+    /// `ClientConnection::append_tls`: no copy when `out` is empty). The
+    /// default goes through [`Self::write_tls`].
+    fn append_tls(&mut self, out: &mut Vec<u8>) {
+        loop {
+            let at = out.len();
+            out.resize(at + IO_BUF, 0);
+            let n = self.write_tls(out.get_mut(at..).unwrap_or_default());
+            out.truncate(at + n);
+            if n == 0 {
+                break;
+            }
+        }
+    }
     /// See `ClientConnection::is_handshaking`.
     fn is_handshaking(&self) -> bool;
     /// See `ClientConnection::peer_has_closed`.
@@ -73,15 +101,6 @@ pub trait Connection {
     ///
     /// Unexpected operation or fatal error.
     fn complete_operation(&mut self, completion: Completion) -> Result<(), Error>;
-}
-
-/// Appends at most one buffer's worth of bytes to emit from `conn` to
-/// `out` (written in place: no intermediate buffer).
-fn fill_from<C: Connection>(conn: &mut C, out: &mut Vec<u8>) {
-    let at = out.len();
-    out.resize(at + IO_BUF, 0);
-    let n = conn.write_tls(out.get_mut(at..).unwrap_or_default());
-    out.truncate(at + n);
 }
 
 /// TLS error seen as an I/O error.
@@ -112,9 +131,11 @@ pub struct Stream<C, T> {
     /// Transport.
     io: T,
     /// Bytes read from the transport, not yet accepted by the connection
-    /// (buffer reused from one read to the next).
+    /// (only for connections that do not lend their input buffer; buffer
+    /// reused from one read to the next).
     rx: Vec<u8>,
-    /// Bytes to write to the transport (buffer reused).
+    /// Bytes to write to the transport: swapped with the connection's
+    /// output buffer (no copy), capacity reused.
     tx: Vec<u8>,
     /// Driver for deferred operations.
     driver: Option<SyncDriver>,
@@ -197,7 +218,7 @@ impl<C: Connection, T: Read + Write> Stream<C, T> {
     /// Emits all pending bytes.
     fn flush_tls(&mut self) -> io::Result<()> {
         while self.conn.wants_write() {
-            fill_from(&mut self.conn, &mut self.tx);
+            self.conn.append_tls(&mut self.tx);
             let r = self.io.write_all(&self.tx);
             self.tx.clear();
             r?;
@@ -218,9 +239,27 @@ impl<C: Connection, T: Read + Write> Stream<C, T> {
         Ok(true)
     }
 
-    /// Reads and processes bytes from the transport; `false` at end of stream.
+    /// Reads and processes bytes from the transport; `false` at end of
+    /// stream. The transport writes straight into the connection's input
+    /// buffer when it lends it (no copy before decryption).
     fn read_some(&mut self) -> io::Result<bool> {
-        if self.rx.is_empty() {
+        if self.rx.is_empty()
+            && let Some(space) = self.conn.tls_read_buffer()
+        {
+            if !space.is_empty() {
+                let n = loop {
+                    match self.io.read(space) {
+                        Ok(n) => break n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(e),
+                    }
+                };
+                if n == 0 {
+                    return Ok(false);
+                }
+                self.conn.commit_tls_read(n);
+            }
+        } else if self.rx.is_empty() {
             self.rx.resize(IO_BUF, 0);
             let n = loop {
                 match self.io.read(&mut self.rx) {
@@ -237,8 +276,10 @@ impl<C: Connection, T: Read + Write> Stream<C, T> {
                 return Ok(false);
             }
         }
-        let k = self.conn.read_tls(&self.rx);
-        self.rx.drain(..k);
+        if !self.rx.is_empty() {
+            let k = self.conn.read_tls(&self.rx);
+            self.rx.drain(..k);
+        }
         let r = self.conn.process();
         self.flush_tls()?;
         r.map_err(tls_error)?;
@@ -264,6 +305,27 @@ impl<C: Connection, T: Read + Write> Read for Stream<C, T> {
                 return Err(truncated());
             }
         }
+    }
+}
+
+/// Application data lent from where it was decrypted: `fill_buf` /
+/// `consume` read without any copy into a caller's buffer.
+impl<C: Connection, T: Read + Write> BufRead for Stream<C, T> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.handshake()?;
+        while self.conn.peek_plaintext().is_empty() {
+            if self.conn.peer_has_closed() {
+                return Ok(&[]);
+            }
+            if !self.read_some()? {
+                return Err(truncated());
+            }
+        }
+        Ok(self.conn.peek_plaintext())
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.conn.consume_plaintext(amt);
     }
 }
 
@@ -331,8 +393,11 @@ pub struct AsyncStream<C, T> {
     io: T,
     /// Bytes read from the transport, not yet accepted by the connection.
     rx: Vec<u8>,
-    /// Bytes to write to the transport.
+    /// Bytes to write to the transport (swapped with the connection's
+    /// output buffer when empty: no copy).
     tx: Vec<u8>,
+    /// Bytes of `tx` already written (partial writes: no shifting).
+    tx_pos: usize,
     /// Driver for deferred operations.
     driver: Option<Box<dyn OperationDriver>>,
     /// `close_notify` already requested.
@@ -353,6 +418,7 @@ impl<C: Connection, T: AsyncTransport> AsyncStream<C, T> {
             io,
             rx: Vec::new(),
             tx: Vec::new(),
+            tx_pos: 0,
             driver: None,
             closing: false,
         }
@@ -382,21 +448,23 @@ impl<C: Connection, T: AsyncTransport> AsyncStream<C, T> {
 
     /// Collects the bytes to emit from the connection.
     fn collect_tls(&mut self) {
-        while self.conn.wants_write() {
-            fill_from(&mut self.conn, &mut self.tx);
+        if self.conn.wants_write() {
+            self.conn.append_tls(&mut self.tx);
         }
     }
 
     /// Emits all pending bytes.
     fn poll_flush_tls(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.collect_tls();
-        while !self.tx.is_empty() {
-            let n = ready!(self.io.poll_write(cx, &self.tx))?;
+        while let Some(rest) = self.tx.get(self.tx_pos..).filter(|r| !r.is_empty()) {
+            let n = ready!(self.io.poll_write(cx, rest))?;
             if n == 0 {
                 return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
             }
-            self.tx.drain(..n.min(self.tx.len()));
+            self.tx_pos += n.min(rest.len());
         }
+        self.tx.clear();
+        self.tx_pos = 0;
         self.io.poll_flush(cx)
     }
 
@@ -424,7 +492,17 @@ impl<C: Connection, T: AsyncTransport> AsyncStream<C, T> {
 
     /// Reads and processes bytes from the transport; `false` at end of stream.
     fn poll_read_some(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        if self.rx.is_empty() {
+        if self.rx.is_empty()
+            && let Some(space) = self.conn.tls_read_buffer()
+        {
+            if !space.is_empty() {
+                let n = ready!(self.io.poll_read(cx, space))?;
+                if n == 0 {
+                    return Poll::Ready(Ok(false));
+                }
+                self.conn.commit_tls_read(n);
+            }
+        } else if self.rx.is_empty() {
             self.rx.resize(IO_BUF, 0);
             let r = self.io.poll_read(cx, &mut self.rx);
             let n = match r {
@@ -439,8 +517,10 @@ impl<C: Connection, T: AsyncTransport> AsyncStream<C, T> {
                 return Poll::Ready(Ok(false));
             }
         }
-        let k = self.conn.read_tls(&self.rx);
-        self.rx.drain(..k);
+        if !self.rx.is_empty() {
+            let k = self.conn.read_tls(&self.rx);
+            self.rx.drain(..k);
+        }
         match self.conn.process() {
             Ok(()) => Poll::Ready(Ok(true)),
             Err(e) => Poll::Ready(Err(self.fail(cx, e))),

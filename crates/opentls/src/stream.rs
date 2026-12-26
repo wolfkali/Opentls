@@ -1,7 +1,8 @@
 //! Blocking and asynchronous TLS streams.
 //!
 //! - [`TlsStream`]: over any blocking `std::io::Read + Write` transport
-//!   (`TcpStream`, `UnixStream`…); implements `Read` and `Write` itself.
+//!   (`TcpStream`, `UnixStream`…); implements `Read`, `BufRead` (decrypted
+//!   data lent without copy) and `Write` itself.
 //! - [`AsyncTlsStream`]: over the minimal [`AsyncTransport`] trait
 //!   (`core::task::Poll`), with no executor dependency: a few lines of glue
 //!   adapt any runtime's socket type.
@@ -21,7 +22,7 @@ use crate::conn::{ClientConnection, Connection, Driver, ServerConnection, Sessio
 use crate::error::{Error, Result};
 use crate::info::ConnectionInfo;
 use core::task::{Context, Poll};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 
 /// Blocking TLS stream over the transport `T`.
 pub struct TlsStream<T> {
@@ -184,6 +185,19 @@ impl<T: Read + Write> TlsStream<T> {
 impl<T: Read + Write> Read for TlsStream<T> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.inner.read(buf)
+    }
+}
+
+/// Zero-copy reading: `fill_buf` lends the decrypted application data from
+/// where its record was decrypted, `consume` releases it (an end of the
+/// transport without `close_notify` is an error, as with `read`).
+impl<T: Read + Write> BufRead for TlsStream<T> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.inner.consume(amt);
     }
 }
 
