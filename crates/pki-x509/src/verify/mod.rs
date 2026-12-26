@@ -288,6 +288,13 @@ pub struct VerifyParams {
     /// TLSA records of the peer (`X509_STORE_CTX_set0_dane`); `None` or an
     /// empty set: no DANE (module documentation).
     pub dane: Option<std::sync::Arc<crate::dane::Dane>>,
+    /// **Experimental opt-in** (OpenTLS extension, no OpenSSL equivalent,
+    /// decisions.md §1.36): accept FN-DSA keys and signatures, whose OIDs
+    /// are provisional private values ([`formats_store::experimental`]) and
+    /// not interoperable. Off by default: any certificate of the chain with
+    /// an FN-DSA key or signature then fails with
+    /// [`VerifyError::UNSUPPORTED_SIGNATURE_ALGORITHM`].
+    pub experimental_fn_dsa: bool,
 }
 
 impl Default for VerifyParams {
@@ -301,6 +308,7 @@ impl Default for VerifyParams {
             crls: Vec::new(),
             ocsp_responses: Vec::new(),
             dane: None,
+            experimental_fn_dsa: false,
         }
     }
 }
@@ -1412,6 +1420,20 @@ impl<'c> Ctx<'c> {
         true
     }
 
+    /// Refuses (through the callback) a certificate whose key or signature
+    /// algorithm is experimental (FN-DSA, decisions.md §1.36) unless
+    /// [`VerifyParams::experimental_fn_dsa`] is set; `false` to stop.
+    fn experimental_allowed(&mut self, x: usize, depth: usize) -> bool {
+        if self.params.experimental_fn_dsa || !self.info(x).is_some_and(CertInfo::is_experimental) {
+            return true;
+        }
+        self.fail(
+            Some(x),
+            Some(depth),
+            VerifyError::UNSUPPORTED_SIGNATURE_ALGORITHM,
+        )
+    }
+
     /// `internal_verify`: signatures and dates, from the top down to the leaf.
     fn internal_verify(&mut self) -> bool {
         let Some(mut n) = self.chain.len().checked_sub(1) else {
@@ -1442,11 +1464,20 @@ impl<'c> Ctx<'c> {
                 return false;
             }
         }
+        let top_depth = self.chain.len().saturating_sub(1);
+        if !self.experimental_allowed(xi, top_depth) {
+            return false;
+        }
         loop {
             let (Some(ii), Some(si)) = (self.info(xi).cloned(), self.info(xs)) else {
                 return false;
             };
             let si_proxy_ca = si.clone();
+            // Experimental algorithms (FN-DSA, §1.36): explicit opt-in only
+            // (the top certificate was checked before the loop).
+            if xs != xi && !self.experimental_allowed(xs, n) {
+                return false;
+            }
             if !core::mem::take(&mut bare)
                 && (xs != xi || (self.params.flags.check_ss_signature && ii.ss))
             {
