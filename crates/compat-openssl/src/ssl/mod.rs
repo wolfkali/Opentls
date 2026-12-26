@@ -646,8 +646,7 @@ pub(crate) const fn group_name(g: NamedGroup) -> &'static CStr {
         NamedGroup::MlKem768 => c"MLKEM768",
         NamedGroup::MlKem1024 => c"MLKEM1024",
         // Experimental HQC groups (decisions.md §1.36, private-use code
-        // points): never configurable through this ABI (`group_by_name`
-        // does not know them), named only for exhaustiveness.
+        // points): names of draft-preussmattsson-tls-hqckem-03.
         NamedGroup::HqcKem128 => c"HQCKEM128",
         NamedGroup::HqcKem192 => c"HQCKEM192",
         NamedGroup::HqcKem256 => c"HQCKEM256",
@@ -661,8 +660,15 @@ pub(crate) const fn group_name(g: NamedGroup) -> &'static CStr {
 }
 
 /// Group from an OpenSSL name (case-insensitive, NIST aliases included).
-/// Pure ML-KEM and `MLKEM1024X448` are accepted here but never part of
-/// [`default_groups`].
+/// Pure ML-KEM, `MLKEM1024X448` and the experimental HQC groups are
+/// accepted here but never part of [`default_groups`].
+///
+/// HQC (decisions.md §1.36): the names of draft-preussmattsson-tls-hqckem-03
+/// (`HQCKEM128`… `HQCKEM256MLKEM1024X448`), as OpenSSL accepts the group
+/// names a provider declares; their code points are OpenTLS's provisional
+/// private-use values `0xFE30`–`0xFE38` (`tls_proto::kx::HQC_GROUPS`), so
+/// they interoperate with OpenTLS only. TLS 1.3 / DTLS 1.3 only (ignored in
+/// TLS 1.2, as the other post-quantum groups).
 pub(crate) fn group_by_name(name: &str) -> Option<NamedGroup> {
     let n = name.to_ascii_lowercase();
     Some(match n.as_str() {
@@ -678,6 +684,15 @@ pub(crate) fn group_by_name(name: &str) -> Option<NamedGroup> {
         "mlkem512" => NamedGroup::MlKem512,
         "mlkem768" => NamedGroup::MlKem768,
         "mlkem1024" => NamedGroup::MlKem1024,
+        "hqckem128" => NamedGroup::HqcKem128,
+        "hqckem192" => NamedGroup::HqcKem192,
+        "hqckem256" => NamedGroup::HqcKem256,
+        "hqckem192x25519" => NamedGroup::HqcKem192X25519,
+        "hqckem256x448" => NamedGroup::HqcKem256X448,
+        "hqckem192mlkem768" => NamedGroup::HqcKem192MlKem768,
+        "hqckem256mlkem1024" => NamedGroup::HqcKem256MlKem1024,
+        "hqckem192mlkem768x25519" => NamedGroup::HqcKem192MlKem768X25519,
+        "hqckem256mlkem1024x448" => NamedGroup::HqcKem256MlKem1024X448,
         _ => return None,
     })
 }
@@ -862,13 +877,24 @@ mod tests {
         assert_eq!(group_name(NamedGroup::MlKem1024X448), c"MLKEM1024X448");
         assert!(parse_groups("ML-KEM-768").is_none());
         let (d, _) = default_groups();
-        assert!(d.iter().all(|g| !matches!(
-            g,
-            NamedGroup::MlKem512
-                | NamedGroup::MlKem768
-                | NamedGroup::MlKem1024
-                | NamedGroup::MlKem1024X448
-        )));
+        assert!(d.iter().all(|g| !g.is_hqc()
+            && !matches!(
+                g,
+                NamedGroup::MlKem512
+                    | NamedGroup::MlKem768
+                    | NamedGroup::MlKem1024
+                    | NamedGroup::MlKem1024X448
+            )));
+        // Experimental HQC groups: every name of the draft, round trip.
+        for (g, _) in tls_proto::kx::HQC_GROUPS {
+            let name = group_name(g).to_str().unwrap_or_default();
+            assert_eq!(group_by_name(name), Some(g));
+            assert_eq!(group_by_name(&name.to_ascii_lowercase()), Some(g));
+        }
+        let (g, s) = parse_groups("*HQCKEM192MLKEM768X25519:x25519:?HQCKEM999").unwrap_or_default();
+        assert_eq!(g, [NamedGroup::HqcKem192MlKem768X25519, NamedGroup::X25519]);
+        assert_eq!(s, [NamedGroup::HqcKem192MlKem768X25519]);
+        assert!(parse_groups("HQC-128").is_none());
     }
 
     #[test]

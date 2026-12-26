@@ -761,6 +761,22 @@ match OpenSSL 4.0, within the supported set.
   `tls-proto` configuration is refused: TLS 1.2 without a classical group)
   where OpenSSL sends a `ClientHello` the server then refuses (same policy
   file).
+- Experimental HQC groups (decisions.md §1.36, 2026-12-26): the nine names
+  of draft-preussmattsson-tls-hqckem-03 (`HQCKEM128`, `HQCKEM192`,
+  `HQCKEM256`, `HQCKEM192X25519`, `HQCKEM256X448`, `HQCKEM192MLKEM768`,
+  `HQCKEM256MLKEM1024`, `HQCKEM192MLKEM768X25519`, `HQCKEM256MLKEM1024X448`;
+  case-insensitive) are accepted by `SSL_CTX_set1_groups_list` /
+  `SSL_set1_groups_list`, as OpenSSL accepts the TLS group names a provider
+  declares (OpenSSL 4.0.4 has no HQC provider and refuses them). Their code
+  points are OpenTLS's **provisional private-use values `0xFE30`–`0xFE38`**
+  (the draft's are TBD): OpenTLS-to-OpenTLS only, replaced by the IANA
+  values once assigned. Never in the default list; TLS 1.3 / DTLS 1.3 only
+  (a TLS 1.2-only client with only HQC groups fails locally, as above);
+  negotiated group `TLSEXT_nid_unknown | 0xFE3x`, named by
+  `SSL_group_to_name` / `SSL_get0_group_name`. Policy file
+  `policy_libssl_hqc_groups.c` (every name, direct share, hybrid,
+  `HelloRetryRequest`, default client against an HQC-preferring and an
+  HQC-only server, TLS 1.2 refusal).
 - Server side: resumption by tickets only (no session-id cache);
   `SSL_CTX_set_session_id_context` accepted with no effect.
 - Error texts for local handshake failures: closest OpenSSL reason followed by
