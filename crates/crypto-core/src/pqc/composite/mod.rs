@@ -401,6 +401,27 @@ impl CompositeMlDsaParams {
             .ok_or(Error::UnknownAlgorithm)
     }
 
+    /// Largest composite signature (bytes): the ML-DSA signature followed
+    /// by the largest classical signature (RSA: the modulus size; ECDSA:
+    /// the longest DER `ECDSA-Sig-Value`; Ed25519 64, Ed448 114).
+    #[must_use]
+    pub const fn max_signature_len(self) -> usize {
+        let trad = match self.spec().trad {
+            Trad::Rsa { bits, .. } => bits / 8,
+            Trad::Ecdsa {
+                curve: EcCurve::P256,
+                ..
+            } => 72,
+            Trad::Ecdsa {
+                curve: EcCurve::P384,
+                ..
+            } => 104,
+            Trad::Ed25519 => 64,
+            Trad::Ed448 => 114,
+        };
+        self.mldsa_sig_len() + trad
+    }
+
     /// ML-DSA public key size (start of the composite key).
     const fn mldsa_pk_len(self) -> usize {
         self.mldsa().pk_len()
@@ -945,6 +966,25 @@ mod tests {
         assert_eq!(
             CompositeMlDsaParams::from_name("MLDSA65-RSA2048-PSS-SHA256"),
             Err(Error::UnknownAlgorithm)
+        );
+    }
+
+    #[test]
+    fn max_signature_len_bounds_real_signatures() {
+        for p in [
+            CompositeMlDsaParams::MlDsa44Ed25519,
+            CompositeMlDsaParams::MlDsa65EcdsaP256,
+            CompositeMlDsaParams::MlDsa87EcdsaP384,
+            CompositeMlDsaParams::MlDsa87Ed448,
+        ] {
+            let k = CompositeMlDsaPrivateKey::generate(p).unwrap();
+            let s = k.sign(b"m", b"").unwrap();
+            assert!(s.len() <= p.max_signature_len(), "{}", p.name());
+            assert!(s.len() + 40 > p.max_signature_len(), "{}", p.name());
+        }
+        assert_eq!(
+            CompositeMlDsaParams::MlDsa65Rsa4096Pss.max_signature_len(),
+            MlDsaParams::MlDsa65.sig_len() + 512
         );
     }
 

@@ -683,6 +683,29 @@ class PostQuantumAdditions(unittest.TestCase):
         with self.assertRaises(opentls.OpenTLSError):
             opentls.DecapsulationKey.generate(algorithm=99)
 
+    def test_composite_key_generation(self):
+        for alg in (opentls.COMPOSITE_MLDSA44_ED25519,
+                    opentls.COMPOSITE_MLDSA65_ECDSA_P256):
+            key = opentls.KeyPair.generate_composite(alg)
+            self.assertEqual(key.composite_algorithm, alg)
+            self.assertEqual(key.profile, opentls.PROFILE_UNKNOWN)
+            pub = key.public_key()
+            self.assertEqual(pub.composite_algorithm, alg)
+            sig = key.sign(b"data")
+            pub.verify(b"data", sig)
+            pem = key.to_encrypted_pkcs8_pem(b"pw")
+            back = opentls.KeyPair.from_pem(pem, b"pw")
+            self.assertEqual(back.public_key().to_der(), pub.to_der())
+        self.assertEqual(
+            opentls.composite_algorithm_name(opentls.COMPOSITE_MLDSA87_ED448),
+            "MLDSA87-Ed448-SHAKE256")
+        self.assertEqual(
+            opentls.KeyPair.generate(opentls.PROFILE_STANDARD).composite_algorithm,
+            opentls.COMPOSITE_UNKNOWN)
+        with self.assertRaises(opentls.OpenTLSError) as e:
+            opentls.KeyPair.generate_composite(16)
+        self.assertEqual(e.exception.status, opentls.ERR_INVALID_INPUT)
+
     def test_fn_dsa_raw_keys(self):
         text = src_read("crates", "crypto-core", "tests", "data", "fndsa",
                         "falcon512-KAT-subset.rsp").decode()

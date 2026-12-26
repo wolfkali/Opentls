@@ -8,6 +8,7 @@
 #[non_exhaustive] pub enum opentls::CertificateType
 #[non_exhaustive] pub enum opentls::CipherSuite
 #[non_exhaustive] pub enum opentls::ClientAuth
+#[non_exhaustive] pub enum opentls::CompositeAlgorithm
 #[non_exhaustive] pub enum opentls::ConnectionIdUsage
 #[non_exhaustive] pub enum opentls::DelegationRole
 #[non_exhaustive] pub enum opentls::EarlyDataStatus
@@ -69,6 +70,7 @@ impl clone::Clone for opentls::CipherSuite
 impl clone::Clone for opentls::ClientAuth
 impl clone::Clone for opentls::ClientConfig
 impl clone::Clone for opentls::ClientConfigBuilder
+impl clone::Clone for opentls::CompositeAlgorithm
 impl clone::Clone for opentls::ConnectionIdUsage
 impl clone::Clone for opentls::ConnectionInfo
 impl clone::Clone for opentls::Crl
@@ -127,6 +129,7 @@ impl cmp::Eq for opentls::CertificateError
 impl cmp::Eq for opentls::CertificateRequest
 impl cmp::Eq for opentls::CertificateType
 impl cmp::Eq for opentls::CipherSuite
+impl cmp::Eq for opentls::CompositeAlgorithm
 impl cmp::Eq for opentls::ConnectionIdUsage
 impl cmp::Eq for opentls::ConnectionInfo
 impl cmp::Eq for opentls::Crl
@@ -175,6 +178,7 @@ impl cmp::PartialEq for opentls::CertificateError
 impl cmp::PartialEq for opentls::CertificateRequest
 impl cmp::PartialEq for opentls::CertificateType
 impl cmp::PartialEq for opentls::CipherSuite
+impl cmp::PartialEq for opentls::CompositeAlgorithm
 impl cmp::PartialEq for opentls::ConnectionIdUsage
 impl cmp::PartialEq for opentls::ConnectionInfo
 impl cmp::PartialEq for opentls::Crl
@@ -244,6 +248,7 @@ impl fmt::Debug for opentls::ClientAuth
 impl fmt::Debug for opentls::ClientConfig
 impl fmt::Debug for opentls::ClientConfigBuilder
 impl fmt::Debug for opentls::ClientConnection
+impl fmt::Debug for opentls::CompositeAlgorithm
 impl fmt::Debug for opentls::Connection
 impl fmt::Debug for opentls::ConnectionIdUsage
 impl fmt::Debug for opentls::ConnectionInfo
@@ -317,6 +322,7 @@ impl hash::Hash for opentls::CertificateChain
 impl hash::Hash for opentls::CertificateError
 impl hash::Hash for opentls::CertificateType
 impl hash::Hash for opentls::CipherSuite
+impl hash::Hash for opentls::CompositeAlgorithm
 impl hash::Hash for opentls::ConnectionIdUsage
 impl hash::Hash for opentls::DelegationRole
 impl hash::Hash for opentls::EarlyDataStatus
@@ -350,6 +356,7 @@ impl hash::Hash for opentls::TlsaUsage
 impl marker::Copy for opentls::CertificateError
 impl marker::Copy for opentls::CertificateType
 impl marker::Copy for opentls::CipherSuite
+impl marker::Copy for opentls::CompositeAlgorithm
 impl marker::Copy for opentls::ConnectionIdUsage
 impl marker::Copy for opentls::DelegationRole
 impl marker::Copy for opentls::EarlyDataStatus
@@ -382,6 +389,7 @@ impl marker::Send for opentls::ClientAuth
 impl marker::Send for opentls::ClientConfig
 impl marker::Send for opentls::ClientConfigBuilder
 impl marker::Send for opentls::ClientConnection
+impl marker::Send for opentls::CompositeAlgorithm
 impl marker::Send for opentls::Connection
 impl marker::Send for opentls::ConnectionIdUsage
 impl marker::Send for opentls::ConnectionInfo
@@ -455,6 +463,7 @@ impl marker::Sync for opentls::ClientAuth
 impl marker::Sync for opentls::ClientConfig
 impl marker::Sync for opentls::ClientConfigBuilder
 impl marker::Sync for opentls::ClientConnection
+impl marker::Sync for opentls::CompositeAlgorithm
 impl marker::Sync for opentls::Connection
 impl marker::Sync for opentls::ConnectionIdUsage
 impl marker::Sync for opentls::ConnectionInfo
@@ -528,6 +537,7 @@ impl marker::Unpin for opentls::ClientAuth
 impl marker::Unpin for opentls::ClientConfig
 impl marker::Unpin for opentls::ClientConfigBuilder
 impl marker::Unpin for opentls::ClientConnection
+impl marker::Unpin for opentls::CompositeAlgorithm
 impl marker::Unpin for opentls::Connection
 impl marker::Unpin for opentls::ConnectionIdUsage
 impl marker::Unpin for opentls::ConnectionInfo
@@ -602,6 +612,7 @@ impl panic::RefUnwindSafe for opentls::CertificateRequest
 impl panic::RefUnwindSafe for opentls::CertificateType
 impl panic::RefUnwindSafe for opentls::CipherSuite
 impl panic::RefUnwindSafe for opentls::ClientAuth
+impl panic::RefUnwindSafe for opentls::CompositeAlgorithm
 impl panic::RefUnwindSafe for opentls::ConnectionIdUsage
 impl panic::RefUnwindSafe for opentls::ConnectionInfo
 impl panic::RefUnwindSafe for opentls::Crl
@@ -662,6 +673,7 @@ impl panic::UnwindSafe for opentls::CertificateRequest
 impl panic::UnwindSafe for opentls::CertificateType
 impl panic::UnwindSafe for opentls::CipherSuite
 impl panic::UnwindSafe for opentls::ClientAuth
+impl panic::UnwindSafe for opentls::CompositeAlgorithm
 impl panic::UnwindSafe for opentls::ConnectionIdUsage
 impl panic::UnwindSafe for opentls::ConnectionInfo
 impl panic::UnwindSafe for opentls::Crl
@@ -756,6 +768,8 @@ pub const fn opentls::ClientConfigBuilder::max_fragment_length(self, len: opentl
 pub const fn opentls::ClientConfigBuilder::protocol_versions(self, versions: opentls::ProtocolVersions) -> Self
 pub const fn opentls::ClientConfigBuilder::request_ocsp_stapling(self) -> Self
 pub const fn opentls::ClientConfigBuilder::security_profile(self, profile: opentls::SecurityProfile) -> Self
+pub const fn opentls::CompositeAlgorithm::name(self) -> &'static str
+pub const fn opentls::CompositeAlgorithm::oid(self) -> &'static str
 pub const fn opentls::Connection::as_client(&self) -> option::Option<&opentls::ClientConnection>
 pub const fn opentls::Connection::as_client_mut(&mut self) -> option::Option<&mut opentls::ClientConnection>
 pub const fn opentls::Connection::as_server(&self) -> option::Option<&opentls::ServerConnection>
@@ -814,6 +828,7 @@ pub const fn opentls::TlsaRecord::matching_type(&self) -> opentls::TlsaMatchingT
 pub const fn opentls::TlsaRecord::selector(&self) -> opentls::TlsaSelector
 pub const fn opentls::TlsaRecord::usage(&self) -> opentls::TlsaUsage
 pub const fn opentls::version() -> &'static str
+pub const opentls::CompositeAlgorithm::ALL: &'static [Self]
 pub const opentls::KemAlgorithm::ALL: &'static [Self]
 pub const opentls::TrustStore::SYSTEM_BUNDLES: [&'static str; 3]
 pub enum opentls::Connection
@@ -1070,11 +1085,13 @@ pub fn opentls::ImportedPsk::external_identity(&self) -> &[u8]
 pub fn opentls::ImportedPsk::new(external_identity: &[u8], key: &[u8], hash: opentls::PskHash) -> opentls::Result<Self>
 pub fn opentls::ImportedPsk::with_context(self, context: &[u8]) -> opentls::Result<Self>
 pub fn opentls::KeyExchangeGroup::defaults() -> vec::Vec<Self>
+pub fn opentls::KeyPair::composite_algorithm(&self) -> option::Option<opentls::CompositeAlgorithm>
 pub fn opentls::KeyPair::from_encrypted_pkcs8_der(der: &[u8], password: &[u8]) -> opentls::Result<Self>
 pub fn opentls::KeyPair::from_pem(text: &[u8], password: option::Option<&[u8]>) -> opentls::Result<Self>
 pub fn opentls::KeyPair::from_pkcs8_der(der: &[u8]) -> opentls::Result<Self>
 pub fn opentls::KeyPair::from_raw_private_key(bytes: &[u8]) -> opentls::Result<Self>
 pub fn opentls::KeyPair::generate(profile: opentls::SecurityProfile) -> opentls::Result<Self>
+pub fn opentls::KeyPair::generate_composite(algorithm: opentls::CompositeAlgorithm) -> opentls::Result<Self>
 pub fn opentls::KeyPair::profile(&self) -> option::Option<opentls::SecurityProfile>
 pub fn opentls::KeyPair::public_key(&self) -> opentls::PublicKey
 pub fn opentls::KeyPair::to_encrypted_pkcs8_der(&self, password: &[u8]) -> opentls::Result<vec::Vec<u8>>
@@ -1087,6 +1104,7 @@ pub fn opentls::PasswordHash::to_bytes(&self) -> vec::Vec<u8>
 pub fn opentls::PasswordHash::verify(&self, password: &[u8]) -> opentls::Result<()>
 pub fn opentls::PasswordKdf::derive(&self, password: &[u8], salt: &[u8]) -> opentls::Result<opentls::SealingKey>
 pub fn opentls::PeerIdentity::end_entity(&self) -> option::Option<&opentls::Certificate>
+pub fn opentls::PublicKey::composite_algorithm(&self) -> option::Option<opentls::CompositeAlgorithm>
 pub fn opentls::PublicKey::from_der(der: &[u8]) -> opentls::Result<Self>
 pub fn opentls::PublicKey::from_pem(text: &[u8]) -> opentls::Result<Self>
 pub fn opentls::PublicKey::from_raw(bytes: &[u8]) -> opentls::Result<Self>
@@ -1269,6 +1287,21 @@ pub opentls::ClientAuth::OptionalShared(opentls::SharedTrustStore)
 pub opentls::ClientAuth::Required(opentls::TrustStore)
 pub opentls::ClientAuth::RequiredRawPublicKeys(vec::Vec<opentls::RawPublicKey>)
 pub opentls::ClientAuth::RequiredShared(opentls::SharedTrustStore)
+pub opentls::CompositeAlgorithm::MlDsa44EcdsaP256
+pub opentls::CompositeAlgorithm::MlDsa44Ed25519
+pub opentls::CompositeAlgorithm::MlDsa44Rsa2048Pkcs15
+pub opentls::CompositeAlgorithm::MlDsa44Rsa2048Pss
+pub opentls::CompositeAlgorithm::MlDsa65EcdsaP256
+pub opentls::CompositeAlgorithm::MlDsa65EcdsaP384
+pub opentls::CompositeAlgorithm::MlDsa65Ed25519
+pub opentls::CompositeAlgorithm::MlDsa65Rsa3072Pkcs15
+pub opentls::CompositeAlgorithm::MlDsa65Rsa3072Pss
+pub opentls::CompositeAlgorithm::MlDsa65Rsa4096Pkcs15
+pub opentls::CompositeAlgorithm::MlDsa65Rsa4096Pss
+pub opentls::CompositeAlgorithm::MlDsa87EcdsaP384
+pub opentls::CompositeAlgorithm::MlDsa87Ed448
+pub opentls::CompositeAlgorithm::MlDsa87Rsa3072Pss
+pub opentls::CompositeAlgorithm::MlDsa87Rsa4096Pss
 pub opentls::Connection::Client(opentls::ClientConnection)
 pub opentls::Connection::Server(opentls::ServerConnection)
 pub opentls::ConnectionIdUsage::Immediate

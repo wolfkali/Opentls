@@ -4,8 +4,9 @@
 //! Classic McEliece), FN-DSA raw keys, and signatures made elsewhere
 //! wrapped for verification (`otls_signature_from_raw`: hash-based
 //! signatures, which OpenTLS verifies but never makes). Composite ML-DSA
-//! keys need nothing new: they are PKCS#8 / X.509 keys of
-//! `otls_key_pair` / `otls_public_key`.
+//! keys are PKCS#8 / X.509 keys of `otls_key_pair` / `otls_public_key`;
+//! §1.36 adds their explicit generation (`otls_key_pair_generate_composite`,
+//! `OTLS_COMPOSITE_*`).
 
 use crate::buffer::OtlsBuffer;
 use crate::config::profile;
@@ -13,7 +14,10 @@ use crate::error::Failure;
 use crate::ffi::{self, out_buffer, out_handle, out_value};
 use crate::keys::{OtlsKeyPair, OtlsPublicKey};
 use core::ffi::c_int;
-use opentls::{DecapsulationKey, EncapsulationKey, KemAlgorithm, KeyPair, PublicKey, Signature};
+use opentls::{
+    CompositeAlgorithm, DecapsulationKey, EncapsulationKey, KemAlgorithm, KeyPair, PublicKey,
+    Signature,
+};
 
 /// `OTLS_KEM_*` values, in `KemAlgorithm::ALL` order from 1 (also the low
 /// byte of the protected-key envelope code, `envelope.md` §3).
@@ -548,6 +552,126 @@ pub unsafe extern "C" fn otls_signature_raw_value(
         let s = unsafe { ffi::bytes(signature, len, "signature") }?;
         // SAFETY: `out` writable for one pointer (contract).
         unsafe { out_buffer(out, || Ok(Signature::from_bytes(s)?.raw_value().to_vec())) }
+    })
+}
+
+/// `OTLS_COMPOSITE_*` values, in `CompositeAlgorithm::ALL` (RFC 10073)
+/// order from 1 (decisions.md §1.36).
+const COMPOSITE_CODES: [(c_int, CompositeAlgorithm); 15] = [
+    (1, CompositeAlgorithm::MlDsa44Rsa2048Pss),
+    (2, CompositeAlgorithm::MlDsa44Rsa2048Pkcs15),
+    (3, CompositeAlgorithm::MlDsa44Ed25519),
+    (4, CompositeAlgorithm::MlDsa44EcdsaP256),
+    (5, CompositeAlgorithm::MlDsa65Rsa3072Pss),
+    (6, CompositeAlgorithm::MlDsa65Rsa3072Pkcs15),
+    (7, CompositeAlgorithm::MlDsa65Rsa4096Pss),
+    (8, CompositeAlgorithm::MlDsa65Rsa4096Pkcs15),
+    (9, CompositeAlgorithm::MlDsa65EcdsaP256),
+    (10, CompositeAlgorithm::MlDsa65EcdsaP384),
+    (11, CompositeAlgorithm::MlDsa65Ed25519),
+    (12, CompositeAlgorithm::MlDsa87EcdsaP384),
+    (13, CompositeAlgorithm::MlDsa87Ed448),
+    (14, CompositeAlgorithm::MlDsa87Rsa3072Pss),
+    (15, CompositeAlgorithm::MlDsa87Rsa4096Pss),
+];
+
+/// `OTLS_COMPOSITE_UNKNOWN`: not a composite key (or a variant unknown to
+/// this version of the header: 255).
+const COMPOSITE_NONE: c_int = 0;
+
+/// `OTLS_COMPOSITE_*` value to the native type; unknown values refused.
+fn composite(v: c_int) -> Result<CompositeAlgorithm, Failure> {
+    COMPOSITE_CODES
+        .iter()
+        .find(|(c, _)| *c == v)
+        .map(|(_, a)| *a)
+        .ok_or_else(|| Failure::invalid("algorithm", "unknown OTLS_COMPOSITE_* value"))
+}
+
+/// `OTLS_COMPOSITE_*` value of an optional native algorithm.
+fn composite_code(a: Option<CompositeAlgorithm>) -> c_int {
+    a.map_or(COMPOSITE_NONE, |a| {
+        COMPOSITE_CODES
+            .iter()
+            .find(|(_, k)| *k == a)
+            .map_or(255, |(c, _)| *c)
+    })
+}
+
+/// Name of an `OTLS_COMPOSITE_*` value (`"MLDSA65-ECDSA-P256-SHA512"`…).
+///
+/// # Safety
+///
+/// `out` writable for one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otls_composite_algorithm_name(
+    algorithm: c_int,
+    out: *mut *mut OtlsBuffer,
+) -> c_int {
+    ffi::call(|| {
+        // SAFETY: `out` writable for one pointer (contract).
+        unsafe { out_buffer(out, || Ok(composite(algorithm)?.name().as_bytes().to_vec())) }
+    })
+}
+
+/// New composite ML-DSA key pair of `algorithm` (`OTLS_COMPOSITE_*`),
+/// outside every security profile (decisions.md §1.36).
+///
+/// # Safety
+///
+/// `out` writable for one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otls_key_pair_generate_composite(
+    algorithm: c_int,
+    out: *mut *mut OtlsKeyPair,
+) -> c_int {
+    ffi::call(|| {
+        // SAFETY: `out` writable for one pointer (contract).
+        unsafe {
+            out_handle(out, || {
+                Ok(OtlsKeyPair {
+                    inner: KeyPair::generate_composite(composite(algorithm)?)?,
+                })
+            })
+        }
+    })
+}
+
+/// `OTLS_COMPOSITE_*` of a key pair, `OTLS_COMPOSITE_UNKNOWN` if it is not
+/// a composite key.
+///
+/// # Safety
+///
+/// `key` a live `otls_key_pair`; `out` writable for one `int`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otls_key_pair_composite_algorithm(
+    key: *const OtlsKeyPair,
+    out: *mut c_int,
+) -> c_int {
+    ffi::call(|| {
+        // SAFETY: `key` a live handle (contract).
+        let k = unsafe { ffi::handle(key, "key") }?;
+        // SAFETY: `out` writable for one `int` (contract).
+        unsafe { out_value(out, || Ok(composite_code(k.inner.composite_algorithm()))) }
+    })
+}
+
+/// `OTLS_COMPOSITE_*` of a public key, `OTLS_COMPOSITE_UNKNOWN` if it is
+/// not a composite key.
+///
+/// # Safety
+///
+/// `key` a live `otls_public_key`; `out` writable for one `int`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otls_public_key_composite_algorithm(
+    key: *const OtlsPublicKey,
+    out: *mut c_int,
+) -> c_int {
+    ffi::call(|| {
+        // SAFETY: `key` a live handle (contract).
+        let k = unsafe { ffi::handle(key, "key") }?;
+        // SAFETY: `out` writable for one `int` (contract).
+        unsafe { out_value(out, || Ok(composite_code(k.inner.composite_algorithm()))) }
     })
 }
 

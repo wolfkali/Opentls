@@ -34,10 +34,13 @@ use crypto_core::curve25519::{
 };
 use crypto_core::digest::{DigestAlgorithm, Hasher};
 use crypto_core::ec::{EcCurve, EcPrivateKey, EcPublicKey, EcdsaNonce};
+use crypto_core::pqc::hbs::{HSS_MAX_SIGNATURE_LEN, HssPublicKey, XmssMtPublicKey, XmssPublicKey};
 use crypto_core::pqc::{
-    HybridDecapsKey, HybridEncapsKey, HybridKemParams, MlDsaParams, MlDsaPrivateKey,
-    MlDsaPublicKey, MlKemDecapsKey, MlKemEncapsKey, MlKemParams, SlhDsaParams, SlhDsaPrivateKey,
-    SlhDsaPublicKey,
+    CompositeMlDsaParams, CompositeMlDsaPrivateKey, CompositeMlDsaPublicKey, FnDsaParams,
+    FnDsaPrivateKey, FnDsaPublicKey, HqcDecapsKey, HqcEncapsKey, HqcParams, HybridDecapsKey,
+    HybridEncapsKey, HybridKemParams, McElieceDecapsKey, McElieceEncapsKey, McElieceParams,
+    MlDsaParams, MlDsaPrivateKey, MlDsaPublicKey, MlKemDecapsKey, MlKemEncapsKey, MlKemParams,
+    SlhDsaParams, SlhDsaPrivateKey, SlhDsaPublicKey,
 };
 use crypto_core::rsa::{PssSaltLen, RsaCrtComponents, RsaPrivateKey, RsaPublicKey};
 use crypto_core::secret::SecretBytes;
@@ -47,6 +50,8 @@ use crate::ffi;
 use crate::params::{self, OsslParam};
 
 pub mod lowlevel;
+#[cfg(test)]
+mod s136_tests;
 
 /// `EVP_PKEY_X25519`.
 const NID_X25519: c_int = 1034;
@@ -100,6 +105,21 @@ enum Kind {
     SlhDsa(SlhDsaParams),
     /// TLS hybrid KEM (`X25519MLKEM768`…).
     Hybrid(HybridKemParams),
+    /// HQC KEM (specification v5.1; OpenTLS name, OpenSSL 4.0 has none).
+    Hqc(HqcParams),
+    /// Classic McEliece KEM (round-4 specification; OpenTLS name).
+    McEliece(McElieceParams),
+    /// FN-DSA (Falcon round 3, raw keys only; OpenTLS name).
+    FnDsa(FnDsaParams),
+    /// Composite ML-DSA (RFC 10073; OpenTLS names, OpenSSL 4.0 has none).
+    Composite(CompositeMlDsaParams),
+    /// LMS / HSS (RFC 8554), verification only, as OpenSSL's `LMS` type:
+    /// the parameter set comes from the public key.
+    Lms,
+    /// XMSS (RFC 8391), verification only (OpenTLS name).
+    Xmss,
+    /// XMSS^MT (RFC 8391), verification only (OpenTLS name).
+    XmssMt,
     /// HMAC key (`EVP_PKEY_new_mac_key`): `EVP_DigestSign*` only.
     Hmac,
     /// HKDF through `EVP_PKEY_derive` (`EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF)`):
@@ -242,6 +262,324 @@ const PQ: &[(Kind, &CStr, &CStr, &str)] = &[
         c"X448+ML-KEM-1024 TLS hybrid implementation",
         "",
     ),
+    (
+        Kind::Hqc(HqcParams::Hqc1),
+        c"HQC-1",
+        c"OpenTLS HQC-1 implementation",
+        "",
+    ),
+    (
+        Kind::Hqc(HqcParams::Hqc3),
+        c"HQC-3",
+        c"OpenTLS HQC-3 implementation",
+        "",
+    ),
+    (
+        Kind::Hqc(HqcParams::Hqc5),
+        c"HQC-5",
+        c"OpenTLS HQC-5 implementation",
+        "",
+    ),
+    (
+        Kind::McEliece(McElieceParams::McEliece348864),
+        c"mceliece348864",
+        c"OpenTLS Classic McEliece mceliece348864 implementation",
+        "",
+    ),
+    (
+        Kind::McEliece(McElieceParams::McEliece348864f),
+        c"mceliece348864f",
+        c"OpenTLS Classic McEliece mceliece348864f implementation",
+        "",
+    ),
+    (
+        Kind::McEliece(McElieceParams::McEliece460896),
+        c"mceliece460896",
+        c"OpenTLS Classic McEliece mceliece460896 implementation",
+        "",
+    ),
+    (
+        Kind::McEliece(McElieceParams::McEliece460896f),
+        c"mceliece460896f",
+        c"OpenTLS Classic McEliece mceliece460896f implementation",
+        "",
+    ),
+    (
+        Kind::McEliece(McElieceParams::McEliece6688128),
+        c"mceliece6688128",
+        c"OpenTLS Classic McEliece mceliece6688128 implementation",
+        "",
+    ),
+    (
+        Kind::McEliece(McElieceParams::McEliece6688128f),
+        c"mceliece6688128f",
+        c"OpenTLS Classic McEliece mceliece6688128f implementation",
+        "",
+    ),
+    (
+        Kind::McEliece(McElieceParams::McEliece6960119),
+        c"mceliece6960119",
+        c"OpenTLS Classic McEliece mceliece6960119 implementation",
+        "",
+    ),
+    (
+        Kind::McEliece(McElieceParams::McEliece6960119f),
+        c"mceliece6960119f",
+        c"OpenTLS Classic McEliece mceliece6960119f implementation",
+        "",
+    ),
+    (
+        Kind::McEliece(McElieceParams::McEliece8192128),
+        c"mceliece8192128",
+        c"OpenTLS Classic McEliece mceliece8192128 implementation",
+        "",
+    ),
+    (
+        Kind::McEliece(McElieceParams::McEliece8192128f),
+        c"mceliece8192128f",
+        c"OpenTLS Classic McEliece mceliece8192128f implementation",
+        "",
+    ),
+    (
+        Kind::FnDsa(FnDsaParams::FnDsa512),
+        c"FN-DSA-512",
+        c"OpenTLS FN-DSA-512 implementation",
+        "",
+    ),
+    (
+        Kind::FnDsa(FnDsaParams::FnDsa1024),
+        c"FN-DSA-1024",
+        c"OpenTLS FN-DSA-1024 implementation",
+        "",
+    ),
+    (
+        Kind::Composite(CompositeMlDsaParams::MlDsa44Rsa2048Pss),
+        c"MLDSA44-RSA2048-PSS-SHA256",
+        c"OpenTLS MLDSA44-RSA2048-PSS-SHA256 implementation",
+        CompositeMlDsaParams::MlDsa44Rsa2048Pss.oid(),
+    ),
+    (
+        Kind::Composite(CompositeMlDsaParams::MlDsa44Rsa2048Pkcs15),
+        c"MLDSA44-RSA2048-PKCS15-SHA256",
+        c"OpenTLS MLDSA44-RSA2048-PKCS15-SHA256 implementation",
+        CompositeMlDsaParams::MlDsa44Rsa2048Pkcs15.oid(),
+    ),
+    (
+        Kind::Composite(CompositeMlDsaParams::MlDsa44Ed25519),
+        c"MLDSA44-Ed25519-SHA512",
+        c"OpenTLS MLDSA44-Ed25519-SHA512 implementation",
+        CompositeMlDsaParams::MlDsa44Ed25519.oid(),
+    ),
+    (
+        Kind::Composite(CompositeMlDsaParams::MlDsa44EcdsaP256),
+        c"MLDSA44-ECDSA-P256-SHA256",
+        c"OpenTLS MLDSA44-ECDSA-P256-SHA256 implementation",
+        CompositeMlDsaParams::MlDsa44EcdsaP256.oid(),
+    ),
+    (
+        Kind::Composite(CompositeMlDsaParams::MlDsa65Rsa3072Pss),
+        c"MLDSA65-RSA3072-PSS-SHA512",
+        c"OpenTLS MLDSA65-RSA3072-PSS-SHA512 implementation",
+        CompositeMlDsaParams::MlDsa65Rsa3072Pss.oid(),
+    ),
+    (
+        Kind::Composite(CompositeMlDsaParams::MlDsa65Rsa3072Pkcs15),
+        c"MLDSA65-RSA3072-PKCS15-SHA512",
+        c"OpenTLS MLDSA65-RSA3072-PKCS15-SHA512 implementation",
+        CompositeMlDsaParams::MlDsa65Rsa3072Pkcs15.oid(),
+    ),
+    (
+        Kind::Composite(CompositeMlDsaParams::MlDsa65Rsa4096Pss),
+        c"MLDSA65-RSA4096-PSS-SHA512",
+        c"OpenTLS MLDSA65-RSA4096-PSS-SHA512 implementation",
+        CompositeMlDsaParams::MlDsa65Rsa4096Pss.oid(),
+    ),
+    (
+        Kind::Composite(CompositeMlDsaParams::MlDsa65Rsa4096Pkcs15),
+        c"MLDSA65-RSA4096-PKCS15-SHA512",
+        c"OpenTLS MLDSA65-RSA4096-PKCS15-SHA512 implementation",
+        CompositeMlDsaParams::MlDsa65Rsa4096Pkcs15.oid(),
+    ),
+    (
+        Kind::Composite(CompositeMlDsaParams::MlDsa65EcdsaP256),
+        c"MLDSA65-ECDSA-P256-SHA512",
+        c"OpenTLS MLDSA65-ECDSA-P256-SHA512 implementation",
+        CompositeMlDsaParams::MlDsa65EcdsaP256.oid(),
+    ),
+    (
+        Kind::Composite(CompositeMlDsaParams::MlDsa65EcdsaP384),
+        c"MLDSA65-ECDSA-P384-SHA512",
+        c"OpenTLS MLDSA65-ECDSA-P384-SHA512 implementation",
+        CompositeMlDsaParams::MlDsa65EcdsaP384.oid(),
+    ),
+    (
+        Kind::Composite(CompositeMlDsaParams::MlDsa65Ed25519),
+        c"MLDSA65-Ed25519-SHA512",
+        c"OpenTLS MLDSA65-Ed25519-SHA512 implementation",
+        CompositeMlDsaParams::MlDsa65Ed25519.oid(),
+    ),
+    (
+        Kind::Composite(CompositeMlDsaParams::MlDsa87EcdsaP384),
+        c"MLDSA87-ECDSA-P384-SHA512",
+        c"OpenTLS MLDSA87-ECDSA-P384-SHA512 implementation",
+        CompositeMlDsaParams::MlDsa87EcdsaP384.oid(),
+    ),
+    (
+        Kind::Composite(CompositeMlDsaParams::MlDsa87Ed448),
+        c"MLDSA87-Ed448-SHAKE256",
+        c"OpenTLS MLDSA87-Ed448-SHAKE256 implementation",
+        CompositeMlDsaParams::MlDsa87Ed448.oid(),
+    ),
+    (
+        Kind::Composite(CompositeMlDsaParams::MlDsa87Rsa3072Pss),
+        c"MLDSA87-RSA3072-PSS-SHA512",
+        c"OpenTLS MLDSA87-RSA3072-PSS-SHA512 implementation",
+        CompositeMlDsaParams::MlDsa87Rsa3072Pss.oid(),
+    ),
+    (
+        Kind::Composite(CompositeMlDsaParams::MlDsa87Rsa4096Pss),
+        c"MLDSA87-RSA4096-PSS-SHA512",
+        c"OpenTLS MLDSA87-RSA4096-PSS-SHA512 implementation",
+        CompositeMlDsaParams::MlDsa87Rsa4096Pss.oid(),
+    ),
+    (
+        Kind::Lms,
+        c"LMS",
+        c"OpenSSL LMS implementation",
+        "1.2.840.113549.1.9.16.3.17",
+    ),
+    (
+        Kind::Xmss,
+        c"XMSS",
+        c"OpenTLS XMSS implementation",
+        "1.3.6.1.5.5.7.6.34",
+    ),
+    (
+        Kind::XmssMt,
+        c"XMSSMT",
+        c"OpenTLS XMSS^MT implementation",
+        "1.3.6.1.5.5.7.6.35",
+    ),
+];
+
+/// Other names of the OpenTLS-specific types (compared without hyphens,
+/// case-insensitively, like the names of [`PQ`]): the HQC names of the
+/// round-4 submission (`HQC-128`…, liboqs / oqs-provider `hqc128`),
+/// liboqs's `Classic-McEliece-…`, Falcon (`Falcon-512`, oqs-provider
+/// `falcon512`), the RFC 10073 names with `id-` (handled by the lookup) and
+/// oqs-provider's composite names (`mldsa65_p256`…), the RFC 8708 / RFC 9802
+/// identifiers of the hash-based types.
+const ALIASES: &[(&str, Kind)] = &[
+    ("HQC-128", Kind::Hqc(HqcParams::Hqc1)),
+    ("HQC-192", Kind::Hqc(HqcParams::Hqc3)),
+    ("HQC-256", Kind::Hqc(HqcParams::Hqc5)),
+    (
+        "Classic-McEliece-348864",
+        Kind::McEliece(McElieceParams::McEliece348864),
+    ),
+    (
+        "Classic-McEliece-348864f",
+        Kind::McEliece(McElieceParams::McEliece348864f),
+    ),
+    (
+        "Classic-McEliece-460896",
+        Kind::McEliece(McElieceParams::McEliece460896),
+    ),
+    (
+        "Classic-McEliece-460896f",
+        Kind::McEliece(McElieceParams::McEliece460896f),
+    ),
+    (
+        "Classic-McEliece-6688128",
+        Kind::McEliece(McElieceParams::McEliece6688128),
+    ),
+    (
+        "Classic-McEliece-6688128f",
+        Kind::McEliece(McElieceParams::McEliece6688128f),
+    ),
+    (
+        "Classic-McEliece-6960119",
+        Kind::McEliece(McElieceParams::McEliece6960119),
+    ),
+    (
+        "Classic-McEliece-6960119f",
+        Kind::McEliece(McElieceParams::McEliece6960119f),
+    ),
+    (
+        "Classic-McEliece-8192128",
+        Kind::McEliece(McElieceParams::McEliece8192128),
+    ),
+    (
+        "Classic-McEliece-8192128f",
+        Kind::McEliece(McElieceParams::McEliece8192128f),
+    ),
+    ("Falcon-512", Kind::FnDsa(FnDsaParams::FnDsa512)),
+    ("Falcon-1024", Kind::FnDsa(FnDsaParams::FnDsa1024)),
+    (
+        "mldsa44_pss2048",
+        Kind::Composite(CompositeMlDsaParams::MlDsa44Rsa2048Pss),
+    ),
+    (
+        "mldsa44_rsa2048",
+        Kind::Composite(CompositeMlDsaParams::MlDsa44Rsa2048Pkcs15),
+    ),
+    (
+        "mldsa44_ed25519",
+        Kind::Composite(CompositeMlDsaParams::MlDsa44Ed25519),
+    ),
+    (
+        "mldsa44_p256",
+        Kind::Composite(CompositeMlDsaParams::MlDsa44EcdsaP256),
+    ),
+    (
+        "mldsa65_pss3072",
+        Kind::Composite(CompositeMlDsaParams::MlDsa65Rsa3072Pss),
+    ),
+    (
+        "mldsa65_rsa3072",
+        Kind::Composite(CompositeMlDsaParams::MlDsa65Rsa3072Pkcs15),
+    ),
+    (
+        "mldsa65_pss4096",
+        Kind::Composite(CompositeMlDsaParams::MlDsa65Rsa4096Pss),
+    ),
+    (
+        "mldsa65_rsa4096",
+        Kind::Composite(CompositeMlDsaParams::MlDsa65Rsa4096Pkcs15),
+    ),
+    (
+        "mldsa65_p256",
+        Kind::Composite(CompositeMlDsaParams::MlDsa65EcdsaP256),
+    ),
+    (
+        "mldsa65_p384",
+        Kind::Composite(CompositeMlDsaParams::MlDsa65EcdsaP384),
+    ),
+    (
+        "mldsa65_ed25519",
+        Kind::Composite(CompositeMlDsaParams::MlDsa65Ed25519),
+    ),
+    (
+        "mldsa87_p384",
+        Kind::Composite(CompositeMlDsaParams::MlDsa87EcdsaP384),
+    ),
+    (
+        "mldsa87_ed448",
+        Kind::Composite(CompositeMlDsaParams::MlDsa87Ed448),
+    ),
+    (
+        "mldsa87_pss3072",
+        Kind::Composite(CompositeMlDsaParams::MlDsa87Rsa3072Pss),
+    ),
+    (
+        "mldsa87_pss4096",
+        Kind::Composite(CompositeMlDsaParams::MlDsa87Rsa4096Pss),
+    ),
+    ("HSS", Kind::Lms),
+    ("alg-hss-lms-hashsig", Kind::Lms),
+    ("alg-xmss-hashsig", Kind::Xmss),
+    ("XMSS-MT", Kind::XmssMt),
+    ("alg-xmssmt-hashsig", Kind::XmssMt),
 ];
 
 /// Entry of the post-quantum table for a type.
@@ -261,6 +599,35 @@ impl Kind {
         Self::RsaPss,
     ];
 
+    /// Type of the post-quantum table ([`PQ`])?
+    const fn is_pq(self) -> bool {
+        matches!(
+            self,
+            Self::MlKem(_)
+                | Self::MlDsa(_)
+                | Self::SlhDsa(_)
+                | Self::Hybrid(_)
+                | Self::Hqc(_)
+                | Self::McEliece(_)
+                | Self::FnDsa(_)
+                | Self::Composite(_)
+                | Self::Lms
+                | Self::Xmss
+                | Self::XmssMt
+        )
+    }
+
+    /// Verification-only hash-based type (stateful private keys refused,
+    /// decisions.md §1.35)?
+    const fn is_hash_based(self) -> bool {
+        matches!(self, Self::Lms | Self::Xmss | Self::XmssMt)
+    }
+
+    /// Variable-length raw keys (composite, hash-based)?
+    const fn raw_variable(self) -> bool {
+        matches!(self, Self::Composite(_)) || self.is_hash_based()
+    }
+
     /// RSA or RSA-PSS (same arithmetic)?
     const fn is_rsa(self) -> bool {
         matches!(self, Self::Rsa | Self::RsaPss)
@@ -270,7 +637,7 @@ impl Kind {
     /// OpenSSL).
     const fn nid(self) -> c_int {
         match self {
-            Self::MlKem(_) | Self::MlDsa(_) | Self::SlhDsa(_) | Self::Hybrid(_) => -1,
+            k if k.is_pq() => -1,
             Self::X25519 => NID_X25519,
             Self::X448 => NID_X448,
             Self::Ed25519 => NID_ED25519,
@@ -280,15 +647,14 @@ impl Kind {
             Self::RsaPss => NID_RSA_PSS,
             Self::Hmac => lowlevel::NID_HMAC,
             Self::Hkdf => lowlevel::NID_HKDF,
+            _ => -1,
         }
     }
 
     /// Name (`EVP_PKEY_get0_type_name`).
     fn name(self) -> &'static CStr {
         match self {
-            Self::MlKem(_) | Self::MlDsa(_) | Self::SlhDsa(_) | Self::Hybrid(_) => {
-                pq_info(self).map_or(c"", |e| e.1)
-            }
+            k if k.is_pq() => pq_info(self).map_or(c"", |e| e.1),
             Self::X25519 => c"X25519",
             Self::X448 => c"X448",
             Self::Ed25519 => c"ED25519",
@@ -298,6 +664,7 @@ impl Kind {
             Self::RsaPss => c"RSA-PSS",
             Self::Hmac => c"HMAC",
             Self::Hkdf => c"HKDF",
+            _ => c"",
         }
     }
 
@@ -305,9 +672,7 @@ impl Kind {
     /// contract).
     fn description(self) -> &'static CStr {
         match self {
-            Self::MlKem(_) | Self::MlDsa(_) | Self::SlhDsa(_) | Self::Hybrid(_) => {
-                pq_info(self).map_or(c"", |e| e.2)
-            }
+            k if k.is_pq() => pq_info(self).map_or(c"", |e| e.2),
             Self::X25519 => c"OpenSSL X25519 implementation",
             Self::X448 => c"OpenSSL X448 implementation",
             Self::Ed25519 => c"OpenSSL ED25519 implementation",
@@ -317,15 +682,14 @@ impl Kind {
             Self::RsaPss => c"OpenSSL RSA-PSS implementation",
             Self::Hmac => c"OpenSSL HMAC via EVP_PKEY implementation",
             Self::Hkdf => c"OpenSSL HKDF via EVP_PKEY implementation",
+            _ => c"",
         }
     }
 
     /// OID.
     fn oid(self) -> &'static str {
         match self {
-            Self::MlKem(_) | Self::MlDsa(_) | Self::SlhDsa(_) | Self::Hybrid(_) => {
-                pq_info(self).map_or("", |e| e.3)
-            }
+            k if k.is_pq() => pq_info(self).map_or("", |e| e.3),
             Self::X25519 => "1.3.101.110",
             Self::X448 => "1.3.101.111",
             Self::Ed25519 => "1.3.101.112",
@@ -335,6 +699,7 @@ impl Kind {
             Self::RsaPss => "1.2.840.113549.1.1.10",
             Self::Hmac => "1.3.6.1.5.5.8.1.2",
             Self::Hkdf => "1.2.840.113549.1.9.16.3.28",
+            _ => "",
         }
     }
 
@@ -354,6 +719,11 @@ impl Kind {
                 Self::hybrid_raw(self)
             }
             Self::Hybrid(_) => None,
+            Self::Hqc(p) => Some((p.dk_len(), p.ek_len())),
+            Self::McEliece(p) => Some((p.sk_len(), p.pk_len())),
+            Self::FnDsa(p) => Some((p.sk_len(), p.pk_len())),
+            // Variable lengths (`raw_variable`): checked by the parsers.
+            Self::Composite(_) | Self::Lms | Self::Xmss | Self::XmssMt => Some((0, 0)),
         }
     }
 
@@ -376,12 +746,20 @@ impl Kind {
                 | Self::RsaPss
                 | Self::MlDsa(_)
                 | Self::SlhDsa(_)
+                | Self::FnDsa(_)
+                | Self::Composite(_)
+                | Self::Lms
+                | Self::Xmss
+                | Self::XmssMt
         )
     }
 
     /// Key encapsulation (KEM)?
     const fn is_kem(self) -> bool {
-        matches!(self, Self::MlKem(_) | Self::Hybrid(_))
+        matches!(
+            self,
+            Self::MlKem(_) | Self::Hybrid(_) | Self::Hqc(_) | Self::McEliece(_)
+        )
     }
 
     /// Type of a name (case-insensitive, OID included).
@@ -404,6 +782,9 @@ impl Kind {
             name.eq_ignore_ascii_case(n) || squash(&name) == want || (!e.3.is_empty() && e.3 == n)
         }) {
             return Some(e.0);
+        }
+        if let Some(a) = ALIASES.iter().find(|a| squash(a.0) == want) {
+            return Some(a.1);
         }
         Self::ALL
             .into_iter()
@@ -526,6 +907,40 @@ enum Key {
     },
     /// HMAC secret (`EVP_PKEY_new_mac_key`).
     Hmac(SecretBytes),
+    /// HQC.
+    Hqc {
+        /// Decapsulation key.
+        sk: Option<Box<HqcDecapsKey>>,
+        /// Encapsulation key.
+        pk: Box<HqcEncapsKey>,
+    },
+    /// Classic McEliece (public keys of 261 KB to 1.3 MB).
+    McEliece {
+        /// Decapsulation key.
+        sk: Option<Box<McElieceDecapsKey>>,
+        /// Encapsulation key.
+        pk: Box<McElieceEncapsKey>,
+    },
+    /// FN-DSA.
+    FnDsa {
+        /// Private key.
+        sk: Option<Box<FnDsaPrivateKey>>,
+        /// Public key.
+        pk: Box<FnDsaPublicKey>,
+    },
+    /// Composite ML-DSA.
+    Composite {
+        /// Private key.
+        sk: Option<Box<CompositeMlDsaPrivateKey>>,
+        /// Public key.
+        pk: Box<CompositeMlDsaPublicKey>,
+    },
+    /// LMS / HSS public key (no private key: verification only).
+    Hss(Box<HssPublicKey>),
+    /// XMSS public key (verification only).
+    Xmss(Box<XmssPublicKey>),
+    /// XMSS^MT public key (verification only).
+    XmssMt(Box<XmssMtPublicKey>),
 }
 
 /// Restrictions of an RSA-PSS key (the key's `RSASSA-PSS-params`,
@@ -597,6 +1012,13 @@ impl Key {
             Self::SlhDsa { pk, .. } => Some(Kind::SlhDsa(pk.params())),
             Self::Hybrid { pk, .. } => Some(Kind::Hybrid(pk.params())),
             Self::Hmac(_) => Some(Kind::Hmac),
+            Self::Hqc { pk, .. } => Some(Kind::Hqc(pk.params())),
+            Self::McEliece { pk, .. } => Some(Kind::McEliece(pk.params())),
+            Self::FnDsa { pk, .. } => Some(Kind::FnDsa(pk.params())),
+            Self::Composite { pk, .. } => Some(Kind::Composite(pk.params())),
+            Self::Hss(_) => Some(Kind::Lms),
+            Self::Xmss(_) => Some(Kind::Xmss),
+            Self::XmssMt(_) => Some(Kind::XmssMt),
         }
     }
 
@@ -678,6 +1100,69 @@ impl Key {
                     _ => (1024, 256),
                 };
                 (bits, sec, c_int::try_from(p.ct_len()).unwrap_or(0))
+            }
+            Self::Hqc { pk, .. } => {
+                let p = pk.params();
+                let sec = match p {
+                    HqcParams::Hqc1 => 128,
+                    HqcParams::Hqc3 => 192,
+                    HqcParams::Hqc5 => 256,
+                };
+                (bits_of(p.ek_len()), sec, len_int(p.ct_len()))
+            }
+            Self::McEliece { pk, .. } => {
+                let p = pk.params();
+                let sec = match p {
+                    McElieceParams::McEliece348864 | McElieceParams::McEliece348864f => 128,
+                    McElieceParams::McEliece460896 | McElieceParams::McEliece460896f => 192,
+                    _ => 256,
+                };
+                (bits_of(p.pk_len()), sec, len_int(p.ct_len()))
+            }
+            Self::FnDsa { pk, .. } => {
+                let p = pk.params();
+                let sec = match p {
+                    FnDsaParams::FnDsa512 => 128,
+                    FnDsaParams::FnDsa1024 => 256,
+                };
+                (bits_of(p.pk_len()), sec, len_int(p.sig_len()))
+            }
+            Self::Composite { pk, .. } => {
+                let p = pk.params();
+                let sec = match p.mldsa() {
+                    MlDsaParams::MlDsa44 => 128,
+                    MlDsaParams::MlDsa65 => 192,
+                    MlDsaParams::MlDsa87 => 256,
+                };
+                (
+                    bits_of(pk.as_bytes().len()),
+                    sec,
+                    len_int(p.max_signature_len()),
+                )
+            }
+            Self::Hss(pk) => {
+                // `L ‖ type ‖ otstype ‖ I ‖ T[1]`: m = length − 28.
+                let m = pk.as_bytes().len().saturating_sub(28);
+                let top = pk.top();
+                let one = 4
+                    + top.lmots_params().signature_len()
+                    + 4
+                    + top.lms_params().m() * top.lms_params().height() as usize;
+                let max = if pk.levels() == 1 {
+                    4 + one
+                } else {
+                    HSS_MAX_SIGNATURE_LEN
+                };
+                (bits_of(m), bits_of(m), len_int(max))
+            }
+            Self::Xmss(pk) => {
+                // `oid ‖ root ‖ SEED`: n = (length − 4) / 2.
+                let n = pk.as_bytes().len().saturating_sub(4) / 2;
+                (bits_of(n), bits_of(n), len_int(pk.params().signature_len()))
+            }
+            Self::XmssMt(pk) => {
+                let n = pk.as_bytes().len().saturating_sub(4) / 2;
+                (bits_of(n), bits_of(n), len_int(pk.params().signature_len()))
             }
         })
     }
@@ -761,6 +1246,13 @@ impl Key {
             Self::MlDsa { pk, .. } => Some(pk.as_bytes().to_vec()),
             Self::SlhDsa { pk, .. } => Some(pk.as_bytes().to_vec()),
             Self::Hybrid { pk, .. } => Some(pk.as_bytes().to_vec()),
+            Self::Hqc { pk, .. } => Some(pk.as_bytes().to_vec()),
+            Self::McEliece { pk, .. } => Some(pk.as_bytes().to_vec()),
+            Self::FnDsa { pk, .. } => Some(pk.as_bytes().to_vec()),
+            Self::Composite { pk, .. } => Some(pk.as_bytes().to_vec()),
+            Self::Hss(pk) => Some(pk.as_bytes().to_vec()),
+            Self::Xmss(pk) => Some(pk.as_bytes().to_vec()),
+            Self::XmssMt(pk) => Some(pk.as_bytes().to_vec()),
         }
     }
 
@@ -785,6 +1277,10 @@ impl Key {
             Self::MlDsa { sk: Some(k), .. } => Some(k.to_bytes()),
             Self::SlhDsa { sk: Some(k), .. } => Some(k.to_bytes()),
             Self::Hybrid { sk: Some(k), .. } => Some(k.to_bytes()),
+            Self::Hqc { sk: Some(k), .. } => Some(k.to_bytes()),
+            Self::McEliece { sk: Some(k), .. } => Some(k.to_bytes()),
+            Self::FnDsa { sk: Some(k), .. } => Some(k.to_bytes()),
+            Self::Composite { sk: Some(k), .. } => k.to_bytes().ok(),
             _ => None,
         }
     }
@@ -846,7 +1342,51 @@ impl Key {
                     pk,
                 }
             }
+            Kind::Hqc(p) => Self::hqc(HqcDecapsKey::from_bytes(p, raw).ok()?),
+            Kind::McEliece(p) => Self::mceliece(McElieceDecapsKey::from_bytes(p, raw).ok()?)?,
+            Kind::FnDsa(p) => Self::fn_dsa(FnDsaPrivateKey::from_bytes(p, raw).ok()?),
+            Kind::Composite(p) => {
+                Self::composite(CompositeMlDsaPrivateKey::from_bytes(p, raw).ok()?)
+            }
+            // Stateful private keys are refused (decisions.md §1.35).
+            Kind::Lms | Kind::Xmss | Kind::XmssMt => return None,
         })
+    }
+
+    /// HQC key pair.
+    fn hqc(sk: HqcDecapsKey) -> Self {
+        let pk = Box::new(sk.encaps_key());
+        Self::Hqc {
+            sk: Some(Box::new(sk)),
+            pk,
+        }
+    }
+
+    /// Classic McEliece key pair.
+    fn mceliece(sk: McElieceDecapsKey) -> Option<Self> {
+        let pk = Box::new(sk.encaps_key().ok()?);
+        Some(Self::McEliece {
+            sk: Some(Box::new(sk)),
+            pk,
+        })
+    }
+
+    /// FN-DSA key pair.
+    fn fn_dsa(sk: FnDsaPrivateKey) -> Self {
+        let pk = Box::new(sk.public_key().clone());
+        Self::FnDsa {
+            sk: Some(Box::new(sk)),
+            pk,
+        }
+    }
+
+    /// Composite ML-DSA key pair.
+    fn composite(sk: CompositeMlDsaPrivateKey) -> Self {
+        let pk = Box::new(sk.public_key().clone());
+        Self::Composite {
+            sk: Some(Box::new(sk)),
+            pk,
+        }
     }
 
     /// Key from a seed (`seed`: ML-KEM 64 bytes, ML-DSA 32).
@@ -916,6 +1456,25 @@ impl Key {
                 sk: None,
                 pk: Box::new(HybridEncapsKey::from_bytes(p, raw).ok()?),
             },
+            Kind::Hqc(p) => Self::Hqc {
+                sk: None,
+                pk: Box::new(HqcEncapsKey::from_bytes(p, raw).ok()?),
+            },
+            Kind::McEliece(p) => Self::McEliece {
+                sk: None,
+                pk: Box::new(McElieceEncapsKey::from_bytes(p, raw).ok()?),
+            },
+            Kind::FnDsa(p) => Self::FnDsa {
+                sk: None,
+                pk: Box::new(FnDsaPublicKey::from_bytes(p, raw).ok()?),
+            },
+            Kind::Composite(p) => Self::Composite {
+                sk: None,
+                pk: Box::new(CompositeMlDsaPublicKey::from_bytes(p, raw).ok()?),
+            },
+            Kind::Lms => Self::Hss(Box::new(HssPublicKey::from_bytes(raw).ok()?)),
+            Kind::Xmss => Self::Xmss(Box::new(XmssPublicKey::from_bytes(raw).ok()?)),
+            Kind::XmssMt => Self::XmssMt(Box::new(XmssMtPublicKey::from_bytes(raw).ok()?)),
         })
     }
 
@@ -992,9 +1551,24 @@ impl Key {
                     pk,
                 }
             }
-            Kind::Hmac | Kind::Hkdf => return None,
+            Kind::Hqc(p) => Self::hqc(HqcDecapsKey::generate(p).ok()?),
+            Kind::McEliece(p) => Self::mceliece(McElieceDecapsKey::generate(p).ok()?)?,
+            Kind::FnDsa(p) => Self::fn_dsa(FnDsaPrivateKey::generate(p).ok()?),
+            Kind::Composite(p) => Self::composite(CompositeMlDsaPrivateKey::generate(p).ok()?),
+            // Verification only: no stateful key generation (§1.35).
+            Kind::Hmac | Kind::Hkdf | Kind::Lms | Kind::Xmss | Kind::XmssMt => return None,
         })
     }
+}
+
+/// Size in bits of `n` bytes, as a C `int`.
+fn bits_of(n: usize) -> c_int {
+    c_int::try_from(n.saturating_mul(8)).unwrap_or(c_int::MAX)
+}
+
+/// Length as a C `int`.
+fn len_int(n: usize) -> c_int {
+    c_int::try_from(n).unwrap_or(c_int::MAX)
 }
 
 /// RSA components (big-endian) of an import.
@@ -1426,7 +2000,7 @@ fn new_raw(kind: Option<Kind>, raw: Option<&[u8]>, private: bool) -> *mut EvpPke
             )
         );
     }
-    let key = if raw.len() == want {
+    let key = if raw.len() == want || kind.raw_variable() {
         if private {
             Key::from_private(kind, raw)
         } else {
@@ -1636,7 +2210,14 @@ pub unsafe extern "C" fn EVP_PKEY_get_octet_string_param(
             Some(b"encoded-pub-key")
                 if !matches!(
                     k.key.kind(),
-                    Some(Kind::Rsa | Kind::RsaPss | Kind::MlDsa(_) | Kind::SlhDsa(_))
+                    Some(
+                        Kind::Rsa
+                            | Kind::RsaPss
+                            | Kind::MlDsa(_)
+                            | Kind::SlhDsa(_)
+                            | Kind::FnDsa(_)
+                            | Kind::Composite(_)
+                    )
                 ) =>
             {
                 k.key.public().map(SecretBytes::from_vec)
@@ -2394,7 +2975,15 @@ pub unsafe extern "C" fn EVP_PKEY_fromdata(
                 }
             }
         }
-        let key = match (get(b"priv"), get(b"pub")) {
+        let public = get(b"pub").or_else(|| {
+            // OpenSSL's LMS example imports `encoded-pub-key` (XDR).
+            if c.kind.is_hash_based() {
+                get(b"encoded-pub-key")
+            } else {
+                None
+            }
+        });
+        let key = match (get(b"priv"), public) {
             (Some(sk), pk) => Key::from_private(c.kind, sk)
                 .filter(|k| pk.is_none_or(|pk| k.public().as_deref() == Some(pk))),
             (None, Some(pk)) => Key::from_public(c.kind, pk),
@@ -2757,12 +3346,41 @@ unsafe fn sigver_init(
         }
         st.md = Some(alg);
         st.hasher = Some(Hasher::new(alg));
-    } else if matches!(c.kind, Kind::MlDsa(_) | Kind::SlhDsa(_)) {
-        let (func, fam) = if matches!(c.kind, Kind::MlDsa(_)) {
-            (c"ml_dsa_digest_signverify_init", "ML-DSA")
-        } else {
-            (c"slh_dsa_digest_signverify_init", "SLH-DSA")
+    } else if matches!(
+        c.kind,
+        Kind::MlDsa(_)
+            | Kind::SlhDsa(_)
+            | Kind::FnDsa(_)
+            | Kind::Composite(_)
+            | Kind::Lms
+            | Kind::Xmss
+            | Kind::XmssMt
+    ) {
+        let (func, fam) = match c.kind {
+            Kind::MlDsa(_) => (c"ml_dsa_digest_signverify_init", "ML-DSA"),
+            Kind::SlhDsa(_) => (c"slh_dsa_digest_signverify_init", "SLH-DSA"),
+            Kind::FnDsa(_) => (c"fn_dsa_digest_signverify_init", "FN-DSA"),
+            Kind::Composite(_) => (c"composite_digest_signverify_init", "composite ML-DSA"),
+            Kind::Lms => (c"lms_digest_verify_init", "LMS"),
+            Kind::Xmss => (c"xmss_digest_verify_init", "XMSS"),
+            _ => (c"xmssmt_digest_verify_init", "XMSS^MT"),
         };
+        // Stateful hash-based signatures: verification only (decisions.md
+        // §1.35), as OpenSSL's LMS.
+        if sign && c.kind.is_hash_based() {
+            raise!(
+                lib::EVP,
+                reason::EVP_OPERATION_NOT_SUPPORTED_FOR_KEYTYPE,
+                c"do_sigver_init",
+                &format!("{fam} digest_sign_init")
+            );
+            return 0;
+        }
+        // FN-DSA and the hash-based types take no context string.
+        let takes_context = matches!(
+            c.kind,
+            Kind::MlDsa(_) | Kind::SlhDsa(_) | Kind::Composite(_)
+        );
         let has_md = match md {
             MdChoice::Object(p) => !p.is_null(),
             MdChoice::Name(n) => !n.is_null(),
@@ -2781,7 +3399,7 @@ unsafe fn sigver_init(
                 b"context-string" => {
                     let Some(v) = p.octets() else { return 0 };
                     let v = v.unwrap_or(&[]);
-                    if v.len() > 255 {
+                    if v.len() > 255 || (!takes_context && !v.is_empty()) {
                         raise!(lib::PROV, reason::PASSED_INVALID_ARGUMENT, func);
                         return 0;
                     }
@@ -3307,6 +3925,8 @@ pub unsafe extern "C" fn EVP_DigestSign(
             Some(Key::SlhDsa { sk: Some(sk), .. }) => {
                 sk.sign(msg, &st.context, st.deterministic).ok()
             }
+            Some(Key::FnDsa { sk: Some(sk), .. }) => sk.sign(msg).ok(),
+            Some(Key::Composite { sk: Some(sk), .. }) => sk.sign(msg, &st.context).ok(),
             _ => None,
         };
         let Some(sig) = sig else {
@@ -3377,6 +3997,11 @@ pub unsafe extern "C" fn EVP_DigestVerify(
                 .is_ok_and(|s| pk.verify(msg, s, Ed448Variant::Pure(&st.context)).is_ok()),
             Some(Key::MlDsa { pk, .. }) => pk.verify(msg, &st.context, s).is_ok(),
             Some(Key::SlhDsa { pk, .. }) => pk.verify(msg, &st.context, s).is_ok(),
+            Some(Key::FnDsa { pk, .. }) => pk.verify(msg, s).is_ok(),
+            Some(Key::Composite { pk, .. }) => pk.verify(msg, &st.context, s).is_ok(),
+            Some(Key::Hss(pk)) => pk.verify(msg, s).is_ok(),
+            Some(Key::Xmss(pk)) => pk.verify(msg, s).is_ok(),
+            Some(Key::XmssMt(pk)) => pk.verify(msg, s).is_ok(),
             _ => false,
         };
         if !ok {
@@ -3861,6 +4486,11 @@ fn kem_sizes(key: &Key) -> (usize, usize) {
     match key {
         Key::MlKem { pk, .. } => (pk.params().ct_len(), 32),
         Key::Hybrid { pk, .. } => (pk.params().ct_len(), pk.params().ss_len()),
+        Key::Hqc { pk, .. } => (pk.params().ct_len(), pk.params().ss_len()),
+        Key::McEliece { pk, .. } => (
+            pk.params().ct_len(),
+            crypto_core::pqc::mceliece::MCELIECE_SS_LEN,
+        ),
         _ => (0, 0),
     }
 }
@@ -3937,6 +4567,12 @@ pub unsafe extern "C" fn EVP_PKEY_encapsulate(
                 .encapsulate()
                 .map(|(ct, ss)| (ct, SecretBytes::from_slice(ss.expose_secret()))),
             Key::Hybrid { pk, .. } => pk.encapsulate(),
+            Key::Hqc { pk, .. } => pk
+                .encapsulate()
+                .map(|(ct, ss)| (ct, SecretBytes::from_slice(ss.expose_secret()))),
+            Key::McEliece { pk, .. } => pk
+                .encapsulate()
+                .map(|(ct, ss)| (ct, SecretBytes::from_slice(ss.expose_secret()))),
             _ => Err(crypto_core::Error::Unsupported),
         };
         let Ok((ct, ss)) = r else {
@@ -4014,6 +4650,12 @@ pub unsafe extern "C" fn EVP_PKEY_decapsulate(
                 .decapsulate(ct)
                 .map(|s| SecretBytes::from_slice(s.expose_secret())),
             Key::Hybrid { sk: Some(sk), .. } => sk.decapsulate(ct),
+            Key::Hqc { sk: Some(sk), .. } => sk
+                .decapsulate(ct)
+                .map(|s| SecretBytes::from_slice(s.expose_secret())),
+            Key::McEliece { sk: Some(sk), .. } => sk
+                .decapsulate(ct)
+                .map(|s| SecretBytes::from_slice(s.expose_secret())),
             _ => Err(crypto_core::Error::Unsupported),
         };
         let Ok(ss) = ss else {
@@ -5070,7 +5712,17 @@ fn default_digest(k: &Key) -> (&'static CStr, c_int, Option<DigestAlgorithm>) {
     }
     match k.kind() {
         Some(Kind::Rsa | Kind::RsaPss | Kind::Ec) => (c"SHA256", 1, Some(DigestAlgorithm::Sha256)),
-        Some(Kind::Ed25519 | Kind::Ed448 | Kind::MlDsa(_) | Kind::SlhDsa(_)) => (c"UNDEF", 2, None),
+        Some(
+            Kind::Ed25519
+            | Kind::Ed448
+            | Kind::MlDsa(_)
+            | Kind::SlhDsa(_)
+            | Kind::FnDsa(_)
+            | Kind::Composite(_)
+            | Kind::Lms
+            | Kind::Xmss
+            | Kind::XmssMt,
+        ) => (c"UNDEF", 2, None),
         _ => (c"", -2, None),
     }
 }
@@ -5273,8 +5925,13 @@ pub(crate) enum Family {
     MlDsa(&'static str),
     /// SLH-DSA.
     SlhDsa,
-    /// Hybrid KEM: no encoding (no encoder in OpenSSL 4.0).
+    /// Hybrid KEM: no encoding (no encoder in OpenSSL 4.0); also HQC,
+    /// Classic McEliece and FN-DSA, which have no standard container.
     Hybrid,
+    /// Other PKCS#8 / SubjectPublicKeyInfo types without an OpenSSL 4.0
+    /// encoder (composite ML-DSA; LMS, XMSS, XMSS^MT public keys): type
+    /// name.
+    Other(&'static str),
 }
 
 impl EvpPkey {
@@ -5292,7 +5949,13 @@ impl EvpPkey {
             Key::MlKem { pk, .. } => Family::MlKem(pk.params().name()),
             Key::MlDsa { pk, .. } => Family::MlDsa(pk.params().name()),
             Key::SlhDsa { .. } => Family::SlhDsa,
-            Key::Hybrid { .. } => Family::Hybrid,
+            Key::Hybrid { .. } | Key::Hqc { .. } | Key::McEliece { .. } | Key::FnDsa { .. } => {
+                Family::Hybrid
+            }
+            Key::Composite { pk, .. } => Family::Other(pk.params().name()),
+            Key::Hss(_) => Family::Other("LMS"),
+            Key::Xmss(_) => Family::Other("XMSS"),
+            Key::XmssMt(_) => Family::Other("XMSSMT"),
         }
     }
 
@@ -5366,6 +6029,13 @@ impl EvpPkey {
             Key::SlhDsa { sk: Some(k), pk } => P::SlhDsa(
                 SlhDsaPrivateKey::from_bytes(pk.params(), k.to_bytes().expose_secret()).ok()?,
             ),
+            Key::Composite { sk: Some(k), pk } => P::CompositeMlDsa(Box::new(
+                CompositeMlDsaPrivateKey::from_bytes(
+                    pk.params(),
+                    k.to_bytes().ok()?.expose_secret(),
+                )
+                .ok()?,
+            )),
             _ => return None,
         })
     }
@@ -5400,7 +6070,17 @@ impl EvpPkey {
             Key::MlKem { pk, .. } => P::MlKem(pk.clone()),
             Key::MlDsa { pk, .. } => P::MlDsa(pk.clone()),
             Key::SlhDsa { pk, .. } => P::SlhDsa(pk.clone()),
-            Key::Empty | Key::Hybrid { .. } | Key::EcParams(_) | Key::Hmac(_) => return None,
+            Key::Composite { pk, .. } => P::CompositeMlDsa(pk.clone()),
+            Key::Hss(pk) => P::Hss((**pk).clone()),
+            Key::Xmss(pk) => P::Xmss((**pk).clone()),
+            Key::XmssMt(pk) => P::XmssMt((**pk).clone()),
+            Key::Empty
+            | Key::Hybrid { .. }
+            | Key::Hqc { .. }
+            | Key::McEliece { .. }
+            | Key::FnDsa { .. }
+            | Key::EcParams(_)
+            | Key::Hmac(_) => return None,
         })
     }
 
@@ -5441,7 +6121,16 @@ pub(crate) unsafe fn raise_item_verify_failure(pkey: *const EvpPkey) {
             c"EVP_DigestVerifyFinal",
             "ECDSA digest_verify_final:"
         ),
-        Some(k @ (Kind::Ed25519 | Kind::Ed448 | Kind::MlDsa(_))) => raise!(
+        Some(
+            k @ (Kind::Ed25519
+            | Kind::Ed448
+            | Kind::MlDsa(_)
+            | Kind::FnDsa(_)
+            | Kind::Composite(_)
+            | Kind::Lms
+            | Kind::Xmss
+            | Kind::XmssMt),
+        ) => raise!(
             lib::EVP,
             reason::EVP_PROVIDER_SIGNATURE_FAILURE,
             c"EVP_DigestVerify",
@@ -5561,6 +6250,7 @@ pub(crate) fn from_store_private(
                 pk,
             }
         }
+        P::CompositeMlDsa(sk) => Key::composite(*sk),
         _ => return None,
     };
     Some(new_pkey(key))
@@ -5592,6 +6282,10 @@ pub(crate) fn from_store_public(
         P::MlKem(pk) => Key::MlKem { sk: None, pk },
         P::MlDsa(pk) => Key::MlDsa { sk: None, pk },
         P::SlhDsa(pk) => Key::SlhDsa { sk: None, pk },
+        P::CompositeMlDsa(pk) => Key::Composite { sk: None, pk },
+        P::Hss(pk) => Key::Hss(Box::new(pk)),
+        P::Xmss(pk) => Key::Xmss(Box::new(pk)),
+        P::XmssMt(pk) => Key::XmssMt(Box::new(pk)),
         _ => return None,
     };
     Some(new_pkey(key))
