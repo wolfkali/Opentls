@@ -370,8 +370,6 @@ struct Lanes {
     res512: [[u64; 8]; 8],
     /// Keccak states (`ks[j][l]`).
     ks: [[u64; 8]; 25],
-    /// SHAKE block being built.
-    kblk: [u8; 136],
 }
 
 impl Lanes {
@@ -387,7 +385,6 @@ impl Lanes {
             blocks512: [[0; 128]; 8],
             res512: [[0; 8]; 8],
             ks: [[0; 8]; 25],
-            kblk: [0; 136],
         }
     }
 }
@@ -402,7 +399,6 @@ impl Drop for Lanes {
             crate::sys::zeroize(self.blocks512.as_flattened_mut());
             crate::sys::zeroize(self.res512.as_flattened_mut());
             crate::sys::zeroize(self.ks.as_flattened_mut());
-            crate::sys::zeroize(&mut self.kblk);
         }
     }
 }
@@ -740,44 +736,39 @@ impl Ctx<'_> {
 
     /// [`Ctx::run_keccak`] for `n = N` (fixed-size copies).
     fn run_keccak_n<const N: usize>(&self, lz: &mut Lanes, two: bool) {
+        // `n` is a multiple of 8: every field starts on a state word, so the
+        // words are placed directly (no byte block).
         let ilen = if two { 2 * N } else { N };
+        let (sw, iw) = (N / 8, ilen / 8);
         let Lanes {
-            adrs,
-            inp,
-            out,
-            ks,
-            kblk: b,
-            ..
+            adrs, inp, out, ks, ..
         } = lz;
-        for row in ks.iter_mut() {
-            *row = [0; 8];
-        }
         let mut seed = [0u8; N];
         seed.copy_clamped(self.pk_seed);
+        for (row, c) in ks.iter_mut().zip(seed.as_chunks::<8>().0) {
+            *row = [u64::from_le_bytes(*c); 8];
+        }
+        for row in ks.iter_mut().skip(sw + 4 + iw) {
+            *row = [0; 8];
+        }
         for (l, (a, i)) in adrs.iter().zip(inp.iter()).enumerate().take(8) {
-            *b = [0u8; 136];
-            if let Some(d) = b.get_mut(..N) {
-                d.copy_from_slice(&seed);
-            }
-            if let Some(d) = b.get_mut(N..N + 32) {
-                d.copy_from_slice(&a.0);
-            }
-            if two {
-                if let (Some(d), Some(x)) = (b.get_mut(N + 32..N + 32 + 2 * N), i.get(..2 * N)) {
-                    d.copy_from_slice(x);
-                }
-            } else if let (Some(d), Some(x)) = (b.get_mut(N + 32..2 * N + 32), i.get(..N)) {
-                d.copy_from_slice(x);
-            }
-            if let Some(x) = b.get_mut(N + 32 + ilen) {
-                *x ^= 0x1f;
-            }
-            b[135] ^= 0x80;
-            for (row, c) in ks.iter_mut().zip(b.as_chunks::<8>().0) {
+            let words =
+                a.0.as_chunks::<8>()
+                    .0
+                    .iter()
+                    .chain(i.as_chunks::<8>().0.iter().take(iw));
+            for (row, c) in ks.iter_mut().skip(sw).zip(words) {
                 if let Some(x) = row.get_mut(l) {
                     *x = u64::from_le_bytes(*c);
                 }
             }
+        }
+        // SHAKE padding: `0x1F` after the message, `0x80` in byte 135.
+        if let Some(row) = ks.get_mut(sw + 4 + iw) {
+            *row = [0x1f; 8];
+        }
+        for x in &mut ks[16] {
+            *x ^= 0x80 << 56;
         }
         arch::keccak_f1600_x8(ks);
         for (l, o) in out.iter_mut().enumerate().take(8) {
