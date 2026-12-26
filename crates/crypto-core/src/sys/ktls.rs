@@ -89,7 +89,7 @@ pub(crate) fn set_option(
 }
 
 /// `sendmsg` of `data` with the control buffer `control` (already
-/// encoded, 8-byte aligned); retries after `EINTR`.
+/// encoded, 8-byte aligned; empty: none); retries after `EINTR`.
 pub(crate) fn send_with_control(
     fd: BorrowedFd<'_>,
     data: &[u8],
@@ -99,12 +99,18 @@ pub(crate) fn send_with_control(
         base: data.as_ptr().cast_mut().cast(),
         len: data.len(),
     };
+    // No control message: a null pointer with a zero length.
+    let control_ptr = if control.is_empty() {
+        core::ptr::null_mut()
+    } else {
+        control.as_mut_ptr().cast()
+    };
     let msg = MsgHdr {
         name: core::ptr::null_mut(),
         namelen: 0,
         iov: &raw mut iov,
         iovlen: 1,
-        control: control.as_mut_ptr().cast(),
+        control: control_ptr,
         controllen: size_of_val(control),
         flags: 0,
     };
@@ -112,7 +118,8 @@ pub(crate) fn send_with_control(
         // SAFETY: (a) `fd` is borrowed (open); `msg` points to locals that
         // outlive the call: one `iovec` describing `data` (read only by
         // `sendmsg`, despite the `*mut` of the C type) and the aligned
-        // `control` buffer of `controllen` bytes; (b) both lengths are those
+        // `control` buffer of `controllen` bytes (null with a zero length when
+        // empty); (b) both lengths are those
         // of the live slices; (c) nothing is retained after the call.
         let r = unsafe { sendmsg(fd.as_raw_fd(), &raw const msg, 0) };
         match check(r) {

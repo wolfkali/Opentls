@@ -281,7 +281,8 @@ fn record_type_control(record_type: u8) -> [u64; 3] {
     out
 }
 
-/// Sends `data` as records of type `record_type` (alert, handshake) on a
+/// Sends `data` as records of type `record_type` (alert, handshake; for
+/// [`RECORD_APPLICATION_DATA`], a plain send without control message) on a
 /// socket whose sending direction is in the kernel; returns the bytes taken.
 ///
 /// # Errors
@@ -290,6 +291,9 @@ fn record_type_control(record_type: u8) -> [u64; 3] {
 pub fn send_record(fd: BorrowedFd<'_>, record_type: u8, data: &[u8]) -> io::Result<usize> {
     if !SUPPORTED {
         return Err(unsupported());
+    }
+    if record_type == RECORD_APPLICATION_DATA {
+        return imp::send_with_control(fd, data, &mut []);
     }
     let mut control = record_type_control(record_type);
     imp::send_with_control(fd, data, &mut control)
