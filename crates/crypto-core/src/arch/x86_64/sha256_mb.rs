@@ -28,6 +28,7 @@ use core::arch::x86_64::{
     _mm512_castsi512_si256, _mm512_loadu_si512, _mm512_set_epi8, _mm512_set1_epi32,
     _mm512_setzero_si512, _mm512_shuffle_epi8, _mm512_shuffle_i32x4, _mm512_storeu_si512,
     _mm512_unpackhi_epi32, _mm512_unpackhi_epi64, _mm512_unpacklo_epi32, _mm512_unpacklo_epi64,
+    _mm512_zextsi256_si512,
 };
 
 use crate::digest::sha2::sha256::K;
@@ -452,6 +453,63 @@ pub(crate) fn compress_x16_blocks(
         z0,
     ];
     for (o, r) in out.iter_mut().zip(transpose16(&fin)) {
+        let lo = _mm512_castsi512_si256(r);
+        // SAFETY: `o` points to 32 writable bytes, exclusive access;
+        // `storeu` needs no alignment.
+        unsafe { _mm256_storeu_si256(o.as_mut_ptr().cast(), lo) }
+    }
+}
+
+/// One block for each of 16 messages, each from **its own** state
+/// (`state[l]` = state of lane `l`, updated in place; batch hashing,
+/// decisions.md §1.38): states and blocks are interleaved in registers
+/// (16 × 16 transpositions), as in [`compress_x16_blocks`].
+#[target_feature(enable = "avx512f,avx512bw")]
+pub(crate) fn compress_x16_lanes(state: &mut [[u32; 8]; 16], blocks: &[[u8; 64]; 16]) {
+    // Reverses the bytes of each 32-bit word.
+    let bswap = _mm512_set_epi8(
+        60, 61, 62, 63, 56, 57, 58, 59, 52, 53, 54, 55, 48, 49, 50, 51, 44, 45, 46, 47, 40, 41, 42,
+        43, 36, 37, 38, 39, 32, 33, 34, 35, 28, 29, 30, 31, 24, 25, 26, 27, 20, 21, 22, 23, 16, 17,
+        18, 19, 12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3,
+    );
+    let rows: [__m512i; 16] = blocks.each_ref().map(|b| {
+        // SAFETY: `b` points to 64 readable bytes; `loadu` needs no
+        // alignment.
+        let v = unsafe { _mm512_loadu_si512(b.as_ptr().cast()) };
+        _mm512_shuffle_epi8(v, bswap)
+    });
+    let mut m = transpose16(&rows);
+    let srows: [__m512i; 16] = state.each_ref().map(|s| {
+        // SAFETY: `s` points to 32 readable bytes; `loadu` needs no
+        // alignment.
+        let lo = unsafe { _mm256_loadu_si256(s.as_ptr().cast()) };
+        _mm512_zextsi256_si512(lo)
+    });
+    let [i0, i1, i2, i3, i4, i5, i6, i7, ..] = transpose16(&srows);
+    let iv = [i0, i1, i2, i3, i4, i5, i6, i7];
+    let mut v = iv;
+    rounds!(z, m, v);
+    let z0 = _mm512_setzero_si512();
+    let [a, b, c, d, e, f, g, h] = v;
+    let fin = [
+        _mm512_add_epi32(a, i0),
+        _mm512_add_epi32(b, i1),
+        _mm512_add_epi32(c, i2),
+        _mm512_add_epi32(d, i3),
+        _mm512_add_epi32(e, i4),
+        _mm512_add_epi32(f, i5),
+        _mm512_add_epi32(g, i6),
+        _mm512_add_epi32(h, i7),
+        z0,
+        z0,
+        z0,
+        z0,
+        z0,
+        z0,
+        z0,
+        z0,
+    ];
+    for (o, r) in state.iter_mut().zip(transpose16(&fin)) {
         let lo = _mm512_castsi512_si256(r);
         // SAFETY: `o` points to 32 writable bytes, exclusive access;
         // `storeu` needs no alignment.

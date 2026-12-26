@@ -116,15 +116,12 @@ macro_rules! rounds512 {
     };
 }
 
-/// One block for each of 8 messages starting from the same state `init`,
-/// blocks given as bytes (`blocks[l]` = block of lane `l`); `out[l]` = new
-/// state of lane `l`.
+/// The 80 rounds on 8 interleaved states `iv` (`iv[j]` = word `j` of every
+/// lane) and the 8 byte blocks `blocks`; returns the new interleaved states
+/// (feed-forward included).
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw")]
-pub(crate) fn compress_x8_blocks(
-    init: &[u64; 8],
-    blocks: &[[u8; 128]; 8],
-    out: &mut [[u64; 8]; 8],
-) {
+fn rounds_x8(iv: [__m512i; 8], blocks: &[[u8; 128]; 8]) -> [__m512i; 8] {
     // Reverses the bytes of each 64-bit word.
     let bswap = _mm512_set_epi8(
         56, 57, 58, 59, 60, 61, 62, 63, 48, 49, 50, 51, 52, 53, 54, 55, 40, 41, 42, 43, 44, 45, 46,
@@ -145,14 +142,13 @@ pub(crate) fn compress_x8_blocks(
     let mut m = [
         m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15,
     ];
-    let iv: [__m512i; 8] = init.map(|x| _mm512_set1_epi64(x as i64));
     let mut v = iv;
     for (c, kc) in K.as_chunks::<16>().0.iter().enumerate() {
         rounds512!(m, v, c, kc, 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
     }
     let [a, b, c, d, e, f, g, h] = v;
     let [ia, ib, ic, id, ie, if_, ig, ih] = iv;
-    let fin = transpose8([
+    [
         add(a, ia),
         add(b, ib),
         add(c, ic),
@@ -161,8 +157,39 @@ pub(crate) fn compress_x8_blocks(
         add(f, if_),
         add(g, ig),
         add(h, ih),
-    ]);
+    ]
+}
+
+/// One block for each of 8 messages starting from the same state `init`,
+/// blocks given as bytes (`blocks[l]` = block of lane `l`); `out[l]` = new
+/// state of lane `l`.
+#[target_feature(enable = "avx512f,avx512bw")]
+pub(crate) fn compress_x8_blocks(
+    init: &[u64; 8],
+    blocks: &[[u8; 128]; 8],
+    out: &mut [[u64; 8]; 8],
+) {
+    let iv: [__m512i; 8] = init.map(|x| _mm512_set1_epi64(x as i64));
+    let fin = transpose8(rounds_x8(iv, blocks));
     for (o, r) in out.iter_mut().zip(fin) {
+        // SAFETY: `o` points to 64 writable bytes, exclusive access;
+        // `storeu` needs no alignment.
+        unsafe { _mm512_storeu_si512(o.as_mut_ptr().cast(), r) }
+    }
+}
+
+/// One block for each of 8 messages, each from **its own** state
+/// (`state[l]` = state of lane `l`, updated in place; batch hashing,
+/// decisions.md §1.38).
+#[target_feature(enable = "avx512f,avx512bw")]
+pub(crate) fn compress_x8_lanes(state: &mut [[u64; 8]; 8], blocks: &[[u8; 128]; 8]) {
+    let rows: [__m512i; 8] = state.each_ref().map(|s| {
+        // SAFETY: `s` points to 64 readable bytes; `loadu` needs no
+        // alignment.
+        unsafe { _mm512_loadu_si512(s.as_ptr().cast()) }
+    });
+    let fin = transpose8(rounds_x8(transpose8(rows), blocks));
+    for (o, r) in state.iter_mut().zip(fin) {
         // SAFETY: `o` points to 64 writable bytes, exclusive access;
         // `storeu` needs no alignment.
         unsafe { _mm512_storeu_si512(o.as_mut_ptr().cast(), r) }

@@ -652,6 +652,72 @@ otls_status otls_password_verify(const uint8_t *hash, size_t hash_len,
                                  const uint8_t *password,
                                  size_t password_len);
 
+/* ----------------------------------------- batch API (decisions.md §1.38) */
+
+/*
+ * Many independent messages in one call (SIMD lanes across messages). Each
+ * item has its own status; the call returns OTLS_OK only if every item
+ * succeeded, else the first failed item's status (the other items are
+ * processed all the same). Buffers, tags written by sealing and the item
+ * array must not overlap each other nor any input: overlaps are refused
+ * with OTLS_ERR_INVALID_INPUT before any item is touched. Nonces are 12
+ * bytes and tags 16 bytes; never reuse a nonce with one key.
+ */
+#define OTLS_AEAD_AES_128_GCM 1
+#define OTLS_AEAD_AES_256_GCM 2
+#define OTLS_AEAD_CHACHA20_POLY1305 3
+
+typedef struct otls_aead_key otls_aead_key;
+
+/** Keyed AEAD context (16-byte key for AES-128-GCM, 32 otherwise). */
+otls_status otls_aead_key_new(int algorithm, const uint8_t *key,
+                              size_t key_len, otls_aead_key **out);
+void otls_aead_key_free(otls_aead_key *key);
+
+/** One message of a batch. */
+typedef struct otls_aead_item {
+    const otls_aead_key *key;
+    const uint8_t *nonce; /* 12 bytes */
+    const uint8_t *aad;   /* NULL allowed if aad_len is 0 */
+    size_t aad_len;
+    uint8_t *buf; /* encrypted / decrypted in place */
+    size_t len;
+    uint8_t *tag;       /* 16 bytes: written by seal, read by open */
+    otls_status status; /* set by the call */
+} otls_aead_item;
+
+/** Encrypts every `buf` in place and writes its tag. */
+otls_status otls_aead_seal_many(otls_aead_item *items, size_t count);
+/**
+ * Verifies every tag (constant time), then decrypts the valid items; an
+ * item with a wrong tag keeps its ciphertext (status OTLS_ERR_DECRYPTION).
+ */
+otls_status otls_aead_open_many(otls_aead_item *items, size_t count);
+
+#define OTLS_HASH_SHA256 1
+#define OTLS_HASH_SHA384 2
+#define OTLS_HASH_SHA512 3
+#define OTLS_HASH_SHA3_256 4
+#define OTLS_HASH_SHA3_384 5
+#define OTLS_HASH_SHA3_512 6
+#define OTLS_HASH_SHAKE128 7
+#define OTLS_HASH_SHAKE256 8
+
+/** One message of otls_hash_many. */
+typedef struct otls_hash_input {
+    const uint8_t *data; /* NULL allowed if len is 0 */
+    size_t len;
+} otls_hash_input;
+
+/**
+ * Digest i of `messages[i]` at `out + i * output_len`; `output_len` is the
+ * digest size (32, 48, 64) or any length for SHAKE, and `out_len` must be
+ * `count * output_len`.
+ */
+otls_status otls_hash_many(int algorithm, const otls_hash_input *messages,
+                           size_t count, size_t output_len, uint8_t *out,
+                           size_t out_len);
+
 /* ------------------- key encapsulation, raw and external signatures */
 
 /*

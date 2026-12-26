@@ -231,6 +231,68 @@ pub(crate) fn sha512_x8_blocks(init: &[u64; 8], blocks: &[[u8; 128]; 8], out: &m
     }
 }
 
+/// One SHA-256 block for each of 16 independent messages, each from its own
+/// state (`state[l]` = state of lane `l`, updated in place; batch hashing,
+/// decisions.md §1.38). AVX-512F/BW: interleaving in registers; AVX2:
+/// through [`sha256_x16`]; otherwise one compression per lane. Same result,
+/// lane by lane, whatever the backend.
+#[allow(unsafe_code)]
+pub(crate) fn sha256_x16_lanes(imp: Sha256Mb, state: &mut [[u32; 8]; 16], blocks: &[[u8; 64]; 16]) {
+    #[cfg(target_arch = "x86_64")]
+    if imp == Sha256Mb::Avx512 && x86_64::has_avx512bw() {
+        // SAFETY: AVX-512F and AVX-512BW detected just above.
+        unsafe { x86_64::sha256_mb::compress_x16_lanes(state, blocks) };
+        return;
+    }
+    if imp == Sha256Mb::Portable {
+        let c = sha256_compress();
+        for (s, b) in state.iter_mut().zip(blocks) {
+            c(s, core::slice::from_ref(b));
+        }
+        return;
+    }
+    let mut st = [[0u32; 16]; 8];
+    let mut w = [[0u32; 16]; 16];
+    for (l, (s, b)) in state.iter().zip(blocks).enumerate() {
+        for (row, x) in st.iter_mut().zip(s) {
+            if let Some(d) = row.get_mut(l) {
+                *d = *x;
+            }
+        }
+        for (row, c) in w.iter_mut().zip(b.as_chunks::<4>().0) {
+            if let Some(d) = row.get_mut(l) {
+                *d = u32::from_be_bytes(*c);
+            }
+        }
+    }
+    sha256_x16(imp, &mut st, &w);
+    for (l, s) in state.iter_mut().enumerate() {
+        for (x, row) in s.iter_mut().zip(&st) {
+            *x = row.get(l).copied().unwrap_or(0);
+        }
+    }
+    crate::sys::zeroize(w.as_flattened_mut());
+    crate::sys::zeroize(st.as_flattened_mut());
+}
+
+/// One SHA-512 block for each of 8 independent messages, each from its own
+/// state (`state[l]` = state of lane `l`, updated in place; batch hashing,
+/// decisions.md §1.38): AVX-512F/BW kernel if [`sha512_mb_available`], else
+/// one compression per lane (same result).
+#[allow(unsafe_code)]
+pub(crate) fn sha512_x8_lanes(state: &mut [[u64; 8]; 8], blocks: &[[u8; 128]; 8]) {
+    #[cfg(target_arch = "x86_64")]
+    if sha512_mb_available() {
+        // SAFETY: AVX-512F and AVX-512BW detected (`sha512_mb_available`).
+        unsafe { x86_64::sha512_mb::compress_x8_lanes(state, blocks) };
+        return;
+    }
+    let c = sha512_compress();
+    for (s, b) in state.iter_mut().zip(blocks) {
+        c(s, core::slice::from_ref(b));
+    }
+}
+
 /// Portable twin of [`sha256_x16`]: sixteen calls of the portable
 /// compression.
 pub(crate) fn sha256_x16_portable(state: &mut [[u32; 16]; 8], w: &[[u32; 16]; 16]) {
@@ -414,6 +476,34 @@ pub(crate) fn aes_ctr32_hw(
             unsafe { aarch64::aes_ce::ctr32_xor(rk, rounds, ctr, buf) };
             true
         }
+    }
+}
+
+/// Encrypts `blocks[i]` with its own key schedule `keys[i]` (all with
+/// `rounds` rounds), eight keys interleaved (batch API, decisions.md §1.38);
+/// returns `false` doing nothing for [`AesImpl::Portable`] or if `keys` and
+/// `blocks` differ in length.
+#[allow(unsafe_code)]
+pub(crate) fn aes_encrypt_multi_key(
+    imp: AesImpl,
+    keys: &[&AesRoundKeys],
+    rounds: usize,
+    blocks: &mut [[u8; 16]],
+) -> bool {
+    if keys.len() != blocks.len() || !(10..=14).contains(&rounds) {
+        return false;
+    }
+    match imp {
+        AesImpl::Portable => false,
+        #[cfg(target_arch = "x86_64")]
+        AesImpl::Ni | AesImpl::Vaes256 | AesImpl::Vaes512 => {
+            // SAFETY: yielded by `aes_impl` after detecting AES-NI and
+            // SSE2 (required by every hardware variant).
+            unsafe { x86_64::aes_ni::encrypt_multi_key(keys, rounds, blocks) };
+            true
+        } // No multi-key kernel on aarch64 yet: the batch path loops.
+        #[cfg(target_arch = "aarch64")]
+        AesImpl::Ce => false,
     }
 }
 
@@ -819,6 +909,83 @@ pub(crate) fn chacha20_keystream8(imp: ChaChaImpl, state: &[u32; 16], out: &mut 
     }
 }
 
+/// Number of independent ChaCha20 states one [`chacha20_blocks_multi`] call
+/// handles (16 in AVX-512, 8 in AVX2, 0 without a vector path).
+pub(crate) fn chacha20_multi_lanes(imp: ChaChaImpl) -> usize {
+    match imp {
+        ChaChaImpl::Portable => 0,
+        #[cfg(target_arch = "x86_64")]
+        ChaChaImpl::Avx2 => 8,
+        #[cfg(target_arch = "x86_64")]
+        ChaChaImpl::Avx512 => 16,
+        // No multi-state kernel on aarch64 yet: the batch path loops.
+        #[cfg(target_arch = "aarch64")]
+        ChaChaImpl::Neon => 0,
+    }
+}
+
+/// One keystream block for each of up to [`chacha20_multi_lanes`]
+/// independent states (batch API, decisions.md §1.38): `out[l]` = block of
+/// `states[l]`, same bytes as `cipher::chacha20::block`. Returns `false`
+/// doing nothing for [`ChaChaImpl::Portable`] or if there are more states
+/// than lanes. The interleaved copies of the states are wiped.
+#[allow(unsafe_code)]
+pub(crate) fn chacha20_blocks_multi(
+    imp: ChaChaImpl,
+    states: &[[u32; 16]],
+    out: &mut [[u8; 64]],
+) -> bool {
+    if states.len() > chacha20_multi_lanes(imp) || out.len() < states.len() {
+        return false;
+    }
+    match imp {
+        ChaChaImpl::Portable => false,
+        #[cfg(target_arch = "x86_64")]
+        ChaChaImpl::Avx2 => {
+            let mut cols = [[0u32; 8]; 16];
+            for (l, st) in states.iter().enumerate() {
+                for (c, w) in cols.iter_mut().zip(st) {
+                    if let Some(x) = c.get_mut(l) {
+                        *x = *w;
+                    }
+                }
+            }
+            let mut ks = [[0u8; 64]; 8];
+            // SAFETY: yielded by `chacha_impl` after detecting AVX2.
+            unsafe { x86_64::chacha20_simd::blocks_multi_avx2(&cols, &mut ks) };
+            for (o, k) in out.iter_mut().zip(&ks).take(states.len()) {
+                *o = *k;
+            }
+            crate::sys::zeroize(cols.as_flattened_mut());
+            crate::sys::zeroize(ks.as_flattened_mut());
+            true
+        }
+        #[cfg(target_arch = "x86_64")]
+        ChaChaImpl::Avx512 => {
+            let mut cols = [[0u32; 16]; 16];
+            for (l, st) in states.iter().enumerate() {
+                for (c, w) in cols.iter_mut().zip(st) {
+                    if let Some(x) = c.get_mut(l) {
+                        *x = *w;
+                    }
+                }
+            }
+            let mut ks = [[0u8; 64]; 16];
+            // SAFETY: yielded by `chacha_impl` after detecting AVX2 and
+            // AVX-512F.
+            unsafe { x86_64::chacha20_simd::blocks_multi_avx512(&cols, &mut ks) };
+            for (o, k) in out.iter_mut().zip(&ks).take(states.len()) {
+                *o = *k;
+            }
+            crate::sys::zeroize(cols.as_flattened_mut());
+            crate::sys::zeroize(ks.as_flattened_mut());
+            true
+        }
+        #[cfg(target_arch = "aarch64")]
+        ChaChaImpl::Neon => false,
+    }
+}
+
 /// Poly1305 implementation selected for this process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Poly1305Impl {
@@ -863,6 +1030,35 @@ pub(crate) fn poly1305_hw(
             // SAFETY: yielded by `poly1305_impl` after detecting
             // AVX-512F and AVX-512 IFMA.
             unsafe { x86_64::poly1305_ifma::blocks(h, pow, data) }
+        }
+    }
+}
+
+/// One Horner step per lane on 8 independent Poly1305 messages, `lo.len()`
+/// times (batch API, decisions.md §1.38; layout in
+/// `x86_64::poly1305_ifma::multi_steps`); returns `false` doing nothing for
+/// [`Poly1305Impl::Portable`] or if the step slices differ in length.
+#[allow(unsafe_code)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
+pub(crate) fn poly1305_multi_steps(
+    imp: Poly1305Impl,
+    h: &mut [[u64; 8]; 3],
+    r: &[[u64; 8]; 5],
+    lo: &[[u64; 8]],
+    hi: &[[u64; 8]],
+    active: &[u8],
+) -> bool {
+    if lo.len() != hi.len() || lo.len() != active.len() {
+        return false;
+    }
+    match imp {
+        Poly1305Impl::Portable => false,
+        #[cfg(target_arch = "x86_64")]
+        Poly1305Impl::Ifma => {
+            // SAFETY: yielded by `poly1305_impl` after detecting
+            // AVX-512F and AVX-512 IFMA.
+            unsafe { x86_64::poly1305_ifma::multi_steps(h, r, lo, hi, active) };
+            true
         }
     }
 }
@@ -1567,6 +1763,142 @@ mod tests {
             super::sha512_x8_blocks(&init, &blocks, &mut out);
             assert_eq!(out, expect);
         }
+    }
+
+    /// Batch kernels with one state per lane ≡ one compression per lane,
+    /// for every backend available on this CPU.
+    #[test]
+    fn lane_state_kernels_match_portable() {
+        for seed in 1..12u64 {
+            let bytes = test_blocks(64, seed);
+            let flat: Vec<u8> = bytes.iter().flatten().copied().collect();
+            let st256: [[u32; 8]; 16] = core::array::from_fn(|l| {
+                core::array::from_fn(|i| {
+                    u32::from_be_bytes(flat[32 * l + 4 * i..32 * l + 4 * i + 4].try_into().unwrap())
+                })
+            });
+            let blk256: [[u8; 64]; 16] =
+                core::array::from_fn(|l| flat[1024 + 64 * l..1088 + 64 * l].try_into().unwrap());
+            let expect: [[u32; 8]; 16] = core::array::from_fn(|l| {
+                let mut s = st256[l];
+                sha256::compress(&mut s, &[blk256[l]]);
+                s
+            });
+            #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+            let mut imps = vec![super::Sha256Mb::Portable];
+            #[cfg(target_arch = "x86_64")]
+            {
+                if super::x86_64::has_avx2() {
+                    imps.push(super::Sha256Mb::Avx2);
+                }
+                if super::x86_64::has_avx512bw() {
+                    imps.push(super::Sha256Mb::Avx512);
+                }
+            }
+            for imp in imps {
+                let mut s = st256;
+                super::sha256_x16_lanes(imp, &mut s, &blk256);
+                assert_eq!(s, expect, "{imp:?}");
+            }
+            let st512: [[u64; 8]; 8] = core::array::from_fn(|l| {
+                core::array::from_fn(|i| {
+                    u64::from_be_bytes(flat[64 * l + 8 * i..64 * l + 8 * i + 8].try_into().unwrap())
+                })
+            });
+            let blk512: [[u8; 128]; 8] =
+                core::array::from_fn(|l| flat[2048 + 128 * l..2176 + 128 * l].try_into().unwrap());
+            let mut s = st512;
+            super::sha512_x8_lanes(&mut s, &blk512);
+            for l in 0..8 {
+                let mut e = st512[l];
+                sha512::compress(&mut e, &[blk512[l]]);
+                assert_eq!(s[l], e);
+            }
+        }
+    }
+
+    /// Multi-key AES ≡ one key at a time, for 1 to 17 blocks and every key
+    /// size (each block with its own key).
+    #[test]
+    fn aes_multi_key_matches_single() {
+        let imp = super::aes_impl();
+        if imp == super::AesImpl::Portable {
+            assert!(!super::aes_encrypt_multi_key(imp, &[], 10, &mut []));
+            return;
+        }
+        for (klen, rounds) in [(16usize, 10usize), (24, 12), (32, 14)] {
+            let raw = test_blocks(17, klen as u64);
+            let rks: Vec<super::AesRoundKeys> = raw
+                .iter()
+                .map(|b| {
+                    let mut rk = [[0u8; 16]; 15];
+                    assert!(super::aes_expand_key_hw(imp, &b[..klen], &mut rk));
+                    rk
+                })
+                .collect();
+            for n in 1..=17 {
+                let keys: Vec<&super::AesRoundKeys> = rks.iter().take(n).collect();
+                let pts: Vec<[u8; 16]> = raw
+                    .iter()
+                    .take(n)
+                    .map(|b| b[16..32].try_into().unwrap())
+                    .collect();
+                let mut got = pts.clone();
+                assert!(super::aes_encrypt_multi_key(imp, &keys, rounds, &mut got));
+                for ((g, p), k) in got.iter().zip(&pts).zip(&keys) {
+                    let mut e = [*p];
+                    super::aes_hw(imp, k, rounds, &mut e, false);
+                    assert_eq!(*g, e[0], "klen={klen} n={n}");
+                }
+            }
+        }
+    }
+
+    /// Multi-state ChaCha20 blocks ≡ the portable block function, for every
+    /// lane count up to the kernel width and every vector backend.
+    #[test]
+    fn chacha_multi_matches_portable() {
+        use crate::cipher::chacha20::{block, initial_state};
+        let bytes = test_blocks(16, 99);
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+        let mut imps = Vec::new();
+        #[cfg(target_arch = "x86_64")]
+        {
+            if super::x86_64::has_avx2() {
+                imps.push(super::ChaChaImpl::Avx2);
+            }
+            if super::x86_64::has_avx512f() {
+                imps.push(super::ChaChaImpl::Avx512);
+            }
+        }
+        for imp in imps {
+            let lanes = super::chacha20_multi_lanes(imp);
+            for n in 0..=lanes {
+                let states: Vec<[u32; 16]> = (0..n)
+                    .map(|l| {
+                        let b = &bytes[l];
+                        initial_state(
+                            b[..32].try_into().unwrap(),
+                            u32::from_le_bytes(b[32..36].try_into().unwrap()),
+                            b[36..48].try_into().unwrap(),
+                        )
+                    })
+                    .collect();
+                let mut out = vec![[0u8; 64]; n];
+                assert!(super::chacha20_blocks_multi(imp, &states, &mut out));
+                for (o, st) in out.iter().zip(&states) {
+                    assert_eq!(*o, block(st), "{imp:?} n={n}");
+                }
+            }
+            let too_many = vec![[0u32; 16]; lanes + 1];
+            let mut out = vec![[0u8; 64]; lanes + 1];
+            assert!(!super::chacha20_blocks_multi(imp, &too_many, &mut out));
+        }
+        assert!(!super::chacha20_blocks_multi(
+            super::ChaChaImpl::Portable,
+            &[],
+            &mut []
+        ));
     }
 
     #[cfg(target_arch = "x86_64")]

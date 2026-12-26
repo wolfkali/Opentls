@@ -25,9 +25,9 @@
 
 use core::arch::x86_64::{
     __m512i, _mm512_add_epi64, _mm512_and_si512, _mm512_loadu_si512, _mm512_madd52hi_epu64,
-    _mm512_madd52lo_epu64, _mm512_or_si512, _mm512_permutex2var_epi64, _mm512_reduce_add_epi64,
-    _mm512_set1_epi64, _mm512_setr_epi64, _mm512_setzero_si512, _mm512_slli_epi64,
-    _mm512_srli_epi64,
+    _mm512_madd52lo_epu64, _mm512_mask_blend_epi64, _mm512_or_si512, _mm512_permutex2var_epi64,
+    _mm512_reduce_add_epi64, _mm512_set1_epi64, _mm512_setr_epi64, _mm512_setzero_si512,
+    _mm512_slli_epi64, _mm512_srli_epi64, _mm512_storeu_si512,
 };
 
 /// 44-bit mask.
@@ -201,4 +201,53 @@ pub(crate) fn blocks(h: [u64; 3], pow: &[[u64; 5]; 9], data: &[[u8; 16]]) -> ([u
     let f = mul(acc, &lanes);
     let out = f.map(|v| _mm512_reduce_add_epi64(v) as u64);
     (out, 8 * groups.len())
+}
+
+/// Batch API (decisions.md §1.38): one Horner step per lane on 8
+/// **independent** messages, `steps` times. Lane `l` has its own key
+/// (`r[k][l]` = limb `k` of `[r₀, r₁, r₂, 20·r₁, 20·r₂]`) and accumulator
+/// (`h[k][l]`, limbs as left by [`mul`]); at step `j`, `lo[j][l]` /
+/// `hi[j][l]` are the two little-endian words of the full block of lane `l`
+/// (bit 128 added here), and lane `l` takes `h ← (h + m)·r` only if bit `l`
+/// of `active[j]` is set (otherwise it keeps its accumulator). Same limb
+/// arithmetic and bounds as [`blocks`]: the canonical final reduction gives
+/// the portable tag.
+#[target_feature(enable = "avx512f,avx512ifma")]
+pub(crate) fn multi_steps(
+    h: &mut [[u64; 8]; 3],
+    r: &[[u64; 8]; 5],
+    lo: &[[u64; 8]],
+    hi: &[[u64; 8]],
+    active: &[u8],
+) {
+    let ld = |x: &[u64; 8]| {
+        // SAFETY: `x` points to 64 readable bytes; `loadu` needs no
+        // alignment.
+        unsafe { _mm512_loadu_si512(x.as_ptr().cast()) }
+    };
+    let p: Mul = r.each_ref().map(ld);
+    let mut acc: [__m512i; 3] = h.each_ref().map(ld);
+    let m44 = bc(M44);
+    let top = bc(1 << 40);
+    for ((t0, t1), &mask) in lo.iter().zip(hi).zip(active) {
+        let t0 = ld(t0);
+        let t1 = ld(t1);
+        let m = [
+            _mm512_and_si512(t0, m44),
+            _mm512_and_si512(
+                _mm512_or_si512(_mm512_srli_epi64::<44>(t0), _mm512_slli_epi64::<20>(t1)),
+                m44,
+            ),
+            _mm512_or_si512(_mm512_srli_epi64::<24>(t1), top),
+        ];
+        let next = mul(add(acc, m), &p);
+        for (a, n) in acc.iter_mut().zip(next) {
+            *a = _mm512_mask_blend_epi64(mask, *a, n);
+        }
+    }
+    for (o, a) in h.iter_mut().zip(acc) {
+        // SAFETY: `o` points to 64 writable bytes, exclusive access;
+        // `storeu` needs no alignment.
+        unsafe { _mm512_storeu_si512(o.as_mut_ptr().cast(), a) }
+    }
 }

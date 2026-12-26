@@ -18,4 +18,7 @@ pub(crate) use cmac::Cmac;
 pub(crate) use cmac::dbl as cmac_dbl;
 pub use hmac::{Hmac, HmacAny, MacDigest};
 pub(crate) use poly1305::Poly1305;
+pub(crate) use poly1305::{
+    key_limbs as poly1305_key_limbs, tag_from_limbs as poly1305_tag_from_limbs,
+};
 pub(crate) use polyval::{GHash, Polyval};

@@ -1,12 +1,20 @@
 //! Batch operations of the native API (`docs/specs/opentls-ffi.md` §15,
 //! decisions.md §1.38): `otls_verify_many`, batch signature verification
-//! over `opentls::batch::verify_many`.
+//! over `opentls::batch::verify_many`; batch AEAD and hashing in [`aead`]
+//! (`otls_aead_seal_many`, `otls_aead_open_many`, `otls_hash_many`).
 //!
 //! Inputs are parallel arrays (keys, data, data lengths, signature
 //! envelopes, signature lengths) of `count` items, at most
 //! `OTLS_MAX_BATCH`; every pointer and length is checked before any
 //! verification, and the verdict array may not overlap the input arrays
 //! (CLAUDE.md §0.3).
+
+pub mod aead;
+
+pub use aead::{
+    OtlsAeadItem, OtlsAeadKey, OtlsHashInput, otls_aead_key_free, otls_aead_key_new,
+    otls_aead_open_many, otls_aead_seal_many, otls_hash_many,
+};
 
 use crate::error::{self, Failure};
 use crate::ffi;

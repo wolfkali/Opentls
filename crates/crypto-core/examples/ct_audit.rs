@@ -54,7 +54,11 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use crypto_core::aead::{AesGcmSiv, AesSiv, ChaCha20Poly1305, Gcm};
+use crypto_core::aead::{AesGcm, AesGcmSiv, AesSiv, ChaCha20Poly1305, Gcm};
+use crypto_core::batch::{
+    OpenItem, SealItem, aes_gcm_open_many, aes_gcm_seal_many, chacha20poly1305_open_many,
+    chacha20poly1305_seal_many,
+};
 use crypto_core::bignum::{self, Operand};
 use crypto_core::cipher::{Aes, keywrap, pbes2_cbc};
 use crypto_core::ct;
@@ -718,6 +722,170 @@ fn main() {
             |t| {
                 let mut b = ct;
                 black_box(gcm.open_in_place(&[1u8; 12], b"aad", &mut b, t).is_ok());
+            },
+        );
+    }
+    if want("batch") {
+        // Batch API (decisions.md §1.38), 8 messages of 256 bytes. Open:
+        // every tag wrong at the first byte (class 0) / at the last (class
+        // 1), so the multi-lane MAC and the per-item comparison must not
+        // reveal the position. Seal: fixed keys / random keys.
+        let msg = [0x5au8; 256];
+        let nonces: Vec<[u8; 12]> = (0..8u8).map(|i| [i; 12]).collect();
+        let ccs: Vec<ChaCha20Poly1305> =
+            (0..8u8).map(|i| ChaCha20Poly1305::new(&[i; 32])).collect();
+        let gcms: Vec<AesGcm> = (0..8u8)
+            .filter_map(|i| Aes::new(&[i; 16]).ok().map(Gcm::new))
+            .collect();
+        let mut cts = vec![msg; 8];
+        let mut items: Vec<SealItem<'_, ChaCha20Poly1305>> = ccs
+            .iter()
+            .zip(&nonces)
+            .zip(cts.iter_mut())
+            .map(|((k, n), b)| SealItem {
+                key: k,
+                nonce: n,
+                aad: b"aad",
+                buf: b,
+            })
+            .collect();
+        let tags: Vec<[u8; 16]> = chacha20poly1305_seal_many(&mut items)
+            .into_iter()
+            .map(|t| t.unwrap_or_default())
+            .collect();
+        drop(items);
+        let mut gcts = vec![msg; 8];
+        let mut gitems: Vec<SealItem<'_, AesGcm>> = gcms
+            .iter()
+            .zip(&nonces)
+            .zip(gcts.iter_mut())
+            .map(|((k, n), b)| SealItem {
+                key: k,
+                nonce: n,
+                aad: b"aad",
+                buf: b,
+            })
+            .collect();
+        let gtags: Vec<[u8; 16]> = aes_gcm_seal_many(&mut gitems)
+            .into_iter()
+            .map(|t| t.unwrap_or_default())
+            .collect();
+        drop(gitems);
+        let bad = |tags: &[[u8; 16]], c: u8| -> Vec<[u8; 16]> {
+            tags.iter()
+                .map(|t| {
+                    let mut t = *t;
+                    t[if c == 0 { 0 } else { 15 }] ^= 1;
+                    t
+                })
+                .collect()
+        };
+        audit(
+            "batch ChaCha20-Poly1305 open x8 (bad tag start / end)",
+            50_000,
+            2,
+            |c, _| bad(&tags, c),
+            |t| {
+                let mut bufs = cts.clone();
+                let mut items: Vec<OpenItem<'_, ChaCha20Poly1305>> = ccs
+                    .iter()
+                    .zip(&nonces)
+                    .zip(bufs.iter_mut())
+                    .zip(t)
+                    .map(|(((k, n), b), t)| OpenItem {
+                        key: k,
+                        nonce: n,
+                        aad: b"aad",
+                        buf: b,
+                        tag: t,
+                    })
+                    .collect();
+                black_box(chacha20poly1305_open_many(&mut items));
+            },
+        );
+        audit(
+            "batch AES-128-GCM open x8 (bad tag start / end)",
+            50_000,
+            2,
+            |c, _| bad(&gtags, c),
+            |t| {
+                let mut bufs = gcts.clone();
+                let mut items: Vec<OpenItem<'_, AesGcm>> = gcms
+                    .iter()
+                    .zip(&nonces)
+                    .zip(bufs.iter_mut())
+                    .zip(t)
+                    .map(|(((k, n), b), t)| OpenItem {
+                        key: k,
+                        nonce: n,
+                        aad: b"aad",
+                        buf: b,
+                        tag: t,
+                    })
+                    .collect();
+                black_box(aes_gcm_open_many(&mut items));
+            },
+        );
+        audit(
+            "batch ChaCha20-Poly1305 seal x8 (fixed / random keys)",
+            20_000,
+            2,
+            |c, r| {
+                (0..8u8)
+                    .map(|i| {
+                        let mut k = [i; 32];
+                        if c == 1 {
+                            r.fill(&mut k);
+                        }
+                        ChaCha20Poly1305::new(&k)
+                    })
+                    .collect::<Vec<_>>()
+            },
+            |keys| {
+                let mut bufs = vec![msg; 8];
+                let mut items: Vec<SealItem<'_, ChaCha20Poly1305>> = keys
+                    .iter()
+                    .zip(&nonces)
+                    .zip(bufs.iter_mut())
+                    .map(|((k, n), b)| SealItem {
+                        key: k,
+                        nonce: n,
+                        aad: b"aad",
+                        buf: b,
+                    })
+                    .collect();
+                black_box(chacha20poly1305_seal_many(&mut items));
+            },
+        );
+        audit(
+            "batch AES-128-GCM seal x8 (fixed / random keys)",
+            10_000,
+            2,
+            |c, r| {
+                (0..8u8)
+                    .filter_map(|i| {
+                        let mut k = [i; 16];
+                        if c == 1 {
+                            r.fill(&mut k);
+                        }
+                        Aes::new(&k).ok().map(Gcm::new)
+                    })
+                    .collect::<Vec<AesGcm>>()
+            },
+            |keys| {
+                let mut bufs = vec![msg; 8];
+                let mut items: Vec<SealItem<'_, AesGcm>> = keys
+                    .iter()
+                    .zip(&nonces)
+                    .zip(bufs.iter_mut())
+                    .map(|((k, n), b)| SealItem {
+                        key: k,
+                        nonce: n,
+                        aad: b"aad",
+                        buf: b,
+                    })
+                    .collect();
+                black_box(aes_gcm_seal_many(&mut items));
             },
         );
     }

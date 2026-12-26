@@ -915,3 +915,64 @@ pub(crate) fn cbc_decrypt_vaes256(
     let rest = blocks.get_mut(16 * ngroups..).unwrap_or_default();
     cbc_decrypt(dk, rounds, iv, rest);
 }
+
+/// Batch API (decisions.md §1.38): encrypts `blocks[i]` with **its own**
+/// key schedule `keys[i]` (all with `rounds` rounds), eight blocks of
+/// different keys interleaved per iteration so that the `AESENC` latency of
+/// one message is hidden by the others (round keys read from memory, one
+/// load per round and block). Missing keys (fewer keys than blocks) leave
+/// the extra blocks untouched.
+#[target_feature(enable = "aes,sse2")]
+pub(crate) fn encrypt_multi_key(keys: &[&RoundKeys], rounds: usize, blocks: &mut [[u8; 16]]) {
+    let zero = [0u8; 16];
+    for (kc, bc) in keys.chunks(8).zip(blocks.chunks_mut(8)) {
+        let Some(&k0) = kc.first() else { continue };
+        // Eight lanes always (unused lanes repeat the first key on a zero
+        // block): explicit unrolling keeps the eight states in registers,
+        // results of unused lanes are discarded.
+        let key = |i: usize| kc.get(i).copied().unwrap_or(k0);
+        let (q0, q1, q2, q3, q4, q5, q6, q7) = (
+            key(0),
+            key(1),
+            key(2),
+            key(3),
+            key(4),
+            key(5),
+            key(6),
+            key(7),
+        );
+        let blk = |i: usize| load(bc.get(i).unwrap_or(&zero));
+        let rk = |k: &RoundKeys, r: usize| load(k.get(r).unwrap_or(&zero));
+        let mut x0 = _mm_xor_si128(blk(0), rk(q0, 0));
+        let mut x1 = _mm_xor_si128(blk(1), rk(q1, 0));
+        let mut x2 = _mm_xor_si128(blk(2), rk(q2, 0));
+        let mut x3 = _mm_xor_si128(blk(3), rk(q3, 0));
+        let mut x4 = _mm_xor_si128(blk(4), rk(q4, 0));
+        let mut x5 = _mm_xor_si128(blk(5), rk(q5, 0));
+        let mut x6 = _mm_xor_si128(blk(6), rk(q6, 0));
+        let mut x7 = _mm_xor_si128(blk(7), rk(q7, 0));
+        for r in 1..rounds.min(14) {
+            x0 = _mm_aesenc_si128(x0, rk(q0, r));
+            x1 = _mm_aesenc_si128(x1, rk(q1, r));
+            x2 = _mm_aesenc_si128(x2, rk(q2, r));
+            x3 = _mm_aesenc_si128(x3, rk(q3, r));
+            x4 = _mm_aesenc_si128(x4, rk(q4, r));
+            x5 = _mm_aesenc_si128(x5, rk(q5, r));
+            x6 = _mm_aesenc_si128(x6, rk(q6, r));
+            x7 = _mm_aesenc_si128(x7, rk(q7, r));
+        }
+        let x = [
+            _mm_aesenclast_si128(x0, rk(q0, rounds)),
+            _mm_aesenclast_si128(x1, rk(q1, rounds)),
+            _mm_aesenclast_si128(x2, rk(q2, rounds)),
+            _mm_aesenclast_si128(x3, rk(q3, rounds)),
+            _mm_aesenclast_si128(x4, rk(q4, rounds)),
+            _mm_aesenclast_si128(x5, rk(q5, rounds)),
+            _mm_aesenclast_si128(x6, rk(q6, rounds)),
+            _mm_aesenclast_si128(x7, rk(q7, rounds)),
+        ];
+        for (b, v) in bc.iter_mut().zip(x) {
+            store(b, v);
+        }
+    }
+}

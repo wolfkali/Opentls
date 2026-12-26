@@ -209,6 +209,34 @@ Backed by `opentls-api.md` §6.2.1 and §6.2.2 (`src/pqc.rs`).
   `KeyPair.composite_algorithm`, `PublicKey.composite_algorithm`,
   `composite_algorithm_name`, `COMPOSITE_*`.
 
+### 6.2.2 Batch AEAD and hashing (decisions.md §1.38)
+
+`otls_aead_key_new(OTLS_AEAD_*, key)` (`AES_128_GCM` 1, `AES_256_GCM` 2,
+`CHACHA20_POLY1305` 3; wiped by `otls_aead_key_free`).
+`otls_aead_seal_many(items, count)` / `otls_aead_open_many(items, count)`
+over an array of `otls_aead_item` (`key`, 12-byte `nonce`, `aad` /
+`aad_len`, `buf` / `len` processed in place, 16-byte `tag` written by
+sealing and read by opening, `status` written by the call): one status
+per item; the call returns `OTLS_OK` only if every item succeeded, else
+the first failed item's status (with its last error), the other items
+being processed all the same. Opening verifies every tag in constant time
+before decrypting: an item with a wrong tag keeps its ciphertext
+(`OTLS_ERR_DECRYPTION`). `otls_hash_many(OTLS_HASH_*, inputs, count,
+output_len, out, out_len)` over `otls_hash_input` (`data`, `len`): digest
+`i` at `out + i·output_len`, `out_len` exactly `count·output_len`.
+
+Like `otls_verify_many`'s verdicts (§6.1.1), these write into caller
+memory (§5): the batch works in place, as `opentls::batch` does
+(`batch/aead.rs`). Before any slice is built, the call checks every
+pointer (NULL only with a zero length), the caps (`OTLS_MAX_BATCH` items,
+64 MiB per buffer) and that
+the regions it writes (item array, buffers, tags of sealing, hash output)
+are pairwise disjoint and overlap none of the regions it reads (nonces,
+AAD, tags of opening, messages, input array): otherwise
+`OTLS_ERR_INVALID_INPUT` and nothing is touched. These two structs are the
+only `#[repr(C)]` types of the header; the ABI snapshot records their
+fields.
+
 ### 6.3 PKI and validation (API block 4)
 
 - `otls_certificate_chain`: `from_pem` (end entity first), `len`, `get`,
@@ -582,7 +610,12 @@ exposed.
   out of range, one side only) (`test_tls_ext.c`). The test PKI adds a CRL
   revoking the client certificate and an OCSP response for the server,
   plus `other.example`, `DelegationUsage` and composite ML-DSA
-  certificates.
+  certificates. Batch AEAD and hashing (`test_batch_aead.c`): the RFC 8439 §2.8.2 vector
+  through a batch of one, 21 items over mixed algorithms equal to batches
+  of one, two forged tags failing alone with their ciphertext kept,
+  NULL / overlapping / bad-length refusals, `otls_hash_many` against a
+  known digest and per-message calls for every algorithm. Fuzz target
+  `ffi-batch-open` (`fuzz/fuzz_targets/ffi_batch_open.rs`).
 - Python tests (`bindings/python/tests/test_opentls.py`, `python3 -I`):
   the same scenarios through the `ctypes` binding.
 - Thread safety (`test_threads.c`): 8 threads run handshakes on shared
@@ -633,7 +666,9 @@ handles are freed when the Python object is collected or by `close()` /
 `CsrBuilder`, `CertificateRequest`, `Crl`, `OcspResponse`,
 `DtlsClientConnection`, `DtlsServerConnection`, `QuicTlsClient`,
 `QuicTlsServer`, `QuicKeys`, `Session`, `DecapsulationKey`,
-`EncapsulationKey` (with `KEM_*`), and the functions `envelope_kind`,
+`EncapsulationKey` (with `KEM_*`), `AeadKey` (with `AEAD_*`), and the
+functions `seal_many`, `open_many` (per entry a result or an
+`OpenTLSError` instance), `hash_many` (`HASH_*`), `envelope_kind`,
 `kem_algorithm_name`, `signature_from_raw`, `signature_raw_value`,
 `verify_many`,
 `password_hash`, `password_verify`, `revocation_check`,

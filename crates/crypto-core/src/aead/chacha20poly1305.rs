@@ -49,8 +49,25 @@ impl ChaCha20Poly1305 {
         let mut block0 = block(&initial_state(&self.key, 0, nonce));
         let mut otk = Wiped::new([0u8; 32]);
         crate::util::copy_at(&mut otk, 0, &block0);
-        let mut p = Poly1305::new(&otk.0);
         zeroize(&mut block0);
+        Self::mac_with_otk(&otk.0, aad, ct)
+    }
+
+    /// Key bytes (batch API, `crate::batch`: the states of several messages
+    /// are built side by side).
+    pub(crate) fn key_bytes(&self) -> &[u8; 32] {
+        &self.key
+    }
+
+    /// RFC 8439 length bound, for the batch API.
+    pub(crate) fn check_len_batch(len: usize) -> Result<(), Error> {
+        Self::check_len(len)
+    }
+
+    /// Poly1305 tag of [`Self::mac`] from an already computed one-time key
+    /// `otk` (first 32 bytes of keystream block 0).
+    pub(crate) fn mac_with_otk(otk: &[u8; 32], aad: &[u8], ct: &[u8]) -> [u8; 16] {
+        let mut p = Poly1305::new(otk);
         p.update(aad);
         p.pad16();
         p.update(ct);

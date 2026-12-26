@@ -84,6 +84,11 @@ impl Failure {
         Self::plain(INVALID_INPUT, format!("{what}: {why}"))
     }
 
+    /// `otls_status` value of this failure.
+    pub(crate) fn status(&self) -> c_int {
+        self.status
+    }
+
     /// `failed` of `count` signatures of a batch did not verify.
     pub(crate) fn bad_signatures(failed: usize, count: usize) -> Self {
         Self::plain(

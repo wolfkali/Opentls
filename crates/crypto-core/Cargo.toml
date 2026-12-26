@@ -22,5 +22,9 @@ fuzzing-rng = []
 name = "primitives"
 harness = false
 
+[[bench]]
+name = "batch"
+harness = false
+
 [lints]
 workspace = true

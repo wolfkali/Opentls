@@ -11,6 +11,8 @@
 //!
 //! - [`ffi`], panic guard, pointer / length / C string checks, handles;
 //! - [`error`], status codes, last error, version;
+//! - [`batch`], batch AEAD sealing / opening and hashing (decisions.md
+//!   §1.38);
 //! - [`buffer`], `otls_buffer`;
 //! - [`pki`], certificates, trust stores, identities;
 //! - [`config`], client and server configurations;
