@@ -81,7 +81,7 @@ packages keep carrying the C libraries only.
 | `ClientConfig::builder()` | `trust_anchors` or `shared_trust_anchors` (one required), `alpn_protocols`, `client_identity`, `protocol_versions`, `key_exchange_groups`, `ech_config_list`, `enable_early_data`, `request_ocsp_stapling`, `max_fragment_length` (RFC 6066 §4), `build` | `tls_proto::config::ClientConfig`, `tls_proto::verify::WebPkiVerifier` |
 | `ServerConfig::builder(identity)` | `add_sni_identity(name, identity)`, `alpn_protocols`, `client_auth(ClientAuth::{Required, Optional, RequiredShared, OptionalShared})`, `session_tickets(bool)` (on by default), `early_data(max)`, `protocol_versions`, `key_exchange_groups`, `ech_keys`, `build` | `tls_proto::config::ServerConfig`, `SingleCert` or a private `ResolvesServerCert` (SNI lookup), `AeadTicketer` (rotating key, 2 h), `StrikeRegister` |
 | `EchKey` | `generate`, `from_pem` (`openssl ech` format), `config_list` | `tls_proto::ech::EchKey` |
-| `ProtocolVersions`, `ProtocolVersion`, `CipherSuite`, `KeyExchangeGroup` | parameters, with names and IANA code points | `tls_proto::suites`, `tls_proto::kx` |
+| `ProtocolVersions`, `ProtocolVersion`, `CipherSuite`, `KeyExchangeGroup` | parameters, with names and IANA code points; `KeyExchangeGroup` also has nine `#[doc(hidden)]` experimental HQC variants (`HqcKem128` … `HqcKem256MlKem1024X448`, decisions.md §1.36): private-use, provisional code points `0xFE30`–`0xFE38`, not interoperable, no semver promise, never default, outside both post-quantum security profiles, usable only through `key_exchange_groups` under `SecurityProfile::Standard` | `tls_proto::suites`, `tls_proto::kx` |
 | `MaxFragmentLength` | `Bytes512`, `Bytes1024`, `Bytes2048`, `Bytes4096`, `bytes()`: record plaintext limit requested by a client (`ClientConfigBuilder::max_fragment_length`), reported by `max_fragment_length()` on both connections once the server accepted it (a server always does, unless the client also sent `record_size_limit`) | `tls_proto::config::MaxFragmentLength` |
 | `ClientConnection`, `ServerConnection` | I/O-free connections: `read_tls`, `process`, `take_tls` / `write_tls`, `send`, `recv`, `close`, `key_update`, negotiated version / suite / group / ALPN / `max_fragment_length`, `peer_certificates`, `is_resumed`, `export_keying_material`; client: `new`, `resume`, `take_sessions`, `write_early_data`, `ech_status`; server: `server_name`, `read_early_data` | `tls_proto::client`, `tls_proto::server` |
 | `Session` | opaque resumable session (secret, wiped on drop) | `tls_proto::ticket::StoredSession` |
@@ -373,7 +373,9 @@ Each item is also exposed through `opentls-ffi` (§7).
 
 KEMs outside TLS: ML-KEM (FIPS 203), HQC (specification v5.1) and Classic
 McEliece (round-4 specification, the ten non-`pc` sets). HQC and Classic
-McEliece have no TLS group (§1.35) and no standard key container, so this
+McEliece have no standard TLS group (HQC's experimental groups, §1.36, are
+the hidden `KeyExchangeGroup::HqcKem*` variants; Classic McEliece cannot
+have one) and no standard key container, so this
 block names its algorithm where the bytes need one; requests by intent
 still go through the profile. **Implemented** (`src/kem.rs`).
 
@@ -571,7 +573,7 @@ in this workspace (no Tokio dependency).
   identities chosen by SNI (exact, case, wildcard, default fallback, one
   label only), hardened TLS 1.2 only when opted in (against
   core TLS 1.2-only peers), configured groups (pure ML-KEM, `MLKEM1024X448`,
-  `secp384r1`), invalid configurations, ticket resumption (tickets on by
+  `secp384r1`, experimental HQC), invalid configurations, ticket resumption (tickets on by
   default, off on request), 0-RTT, ECH,
   identities from every key form (wrong password, mismatched key, legacy PEM
   encryption prohibited), files, certificates, chain verification outside TLS.

@@ -71,7 +71,8 @@
 //!
 //! Secrets (`seed_KEM`, `σ`, supports, dense secret vectors, decoder
 //! state) live in wiped containers; the shared secret is a
-//! [`SecretArray`]. No TLS group (decisions.md §1.35).
+//! [`SecretArray`]. TLS: experimental groups with private-use code points
+//! in `tls-proto` (`kx::HQC_GROUPS`, decisions.md §1.36).
 //!
 //! Validation: `tests::kat_*` (official KAT subset, NIST CTR_DRBG seeding),
 //! `tests/pqc_hqc.rs` (API, implicit rejection, strict lengths).
