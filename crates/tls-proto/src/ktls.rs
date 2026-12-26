@@ -1,5 +1,5 @@
 //! Linux kernel TLS (kTLS) offload of an established connection
-//! (decisions.md §1.38, `docs/specs/tls-proto.md` §2.4).
+//! (decisions.md §1.38, `docs/specs/tls-proto.md` §2.3).
 //!
 //! The I/O-free connection never makes a system call: it **exports** the
 //! record protection state of one direction ([`KtlsKeys`]: AEAD, key, IV,

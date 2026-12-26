@@ -3,7 +3,7 @@
 `crypto-core` provides OpenTLS's cryptographic primitives, random generation (CSPRNG), constant-time utilities and hardware/SIMD acceleration routines.
 
 - **Dependencies**: no external dependency (Rust + `std` only, see decision 1.3); no dependency on `formats-store`, `pki-x509`, `tls-proto`, `compat-openssl` or `cli`.
-- **Safety**: `#![deny(unsafe_code)]` at the crate root; `unsafe` allowed only via `#[allow(unsafe_code)]` in the submodules `arch/` (intrinsics/SIMD with a single, frozen runtime selection) and `sys/` (`getrandom(2)`, `pthread_atfork`, `write_volatile` + `compiler_fence`), with a mandatory `// SAFETY:` justification (decision 1.4). No `unwrap`/`expect`/`panic!`/`slice[i]` in production; `Secret*` / `ZeroizeOnDrop` on every secret or sensitive state (decision 1.1).
+- **Safety**: `#![deny(unsafe_code)]` at the crate root; `unsafe` allowed only via `#[allow(unsafe_code)]` in the submodules `arch/` (intrinsics/SIMD with a single, frozen runtime selection) and `sys/` (`getrandom(2)`, `pthread_atfork`, `write_volatile` + `compiler_fence`, kernel TLS `setsockopt` / `sendmsg` / `recvmsg` / `sendfile` behind the safe `ktls` module, §1.38), with a mandatory `// SAFETY:` justification (decision 1.4). No `unwrap`/`expect`/`panic!`/`slice[i]` in production; `Secret*` / `ZeroizeOnDrop` on every secret or sensitive state (decision 1.1).
 
 ---
 

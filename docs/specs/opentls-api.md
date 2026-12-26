@@ -368,6 +368,23 @@ FFI (`otls_connection_peek_plaintext`, `otls_connection_consume_plaintext`,
 `otls_connection_read_buffer`, `otls_connection_commit_read`). Benchmark:
 `cargo bench -p opentls`.
 
+### 3.10 Linux kernel TLS (decisions.md §1.38)
+
+Opt-in, per stream: `TlsStream::enable_ktls(&mut self) -> Result<KernelTls>`
+(transport `Read + Write + AsFd`: a connected, blocking TCP socket) hands
+the record protection of the established connection to the kernel, direction
+by direction (AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305; TLS 1.3 and
+hardened TLS 1.2), and returns the directions offloaded (`KernelTls { send,
+receive }`, also `TlsStream::kernel_tls()`). Nothing offloaded (no `tls`
+module, other system, record size limit below 2^14 bytes for sending, data
+not processed yet) is not an error: the stream keeps working in user space.
+Afterwards `Read` / `Write` / `BufRead` behave as before, including session
+tickets, key updates in both directions (the kernel is rekeyed; Linux ≥
+6.14) and `close_notify`; the keys handed over are wiped from user space.
+`AsyncTlsStream` and the I/O-free connections do not offload (the core's
+`ktls_*` methods stay internal). Not in `opentls-ffi`. Test:
+`tests/ktls.rs` (skipped without the kernel module).
+
 ## 4. Not exposed yet (existing in the core)
 
 Kept out of the first version to stay small; each can be added without a
