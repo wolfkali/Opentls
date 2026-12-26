@@ -19,10 +19,14 @@ use std::time::Instant;
 
 use crypto_core::aead::{AesGcm, ChaCha20Poly1305};
 use crypto_core::cipher::Aes;
-use crypto_core::curve25519::{Ed25519PrivateKey, Ed25519Variant, X25519PrivateKey};
+use crypto_core::curve25519::{
+    Ed25519PrivateKey, Ed25519Variant, X25519PrivateKey, ed25519_verify_batch,
+};
 use crypto_core::digest::{DigestAlgorithm, hash};
 use crypto_core::ec::{EcCurve, EcPrivateKey, EcdsaNonce};
-use crypto_core::pqc::{MlDsaParams, MlDsaPrivateKey, MlKemDecapsKey, MlKemParams};
+use crypto_core::pqc::{
+    MlDsaParams, MlDsaPrivateKey, MlKemDecapsKey, MlKemParams, mldsa_verify_batch,
+};
 
 /// Benchmark context: filter and iteration scale.
 struct Bench {
@@ -102,6 +106,21 @@ fn main() {
         edpk.verify(black_box(&msg), &sig, Ed25519Variant::Pure)
             .unwrap();
     });
+    // Batch verification (one key, 64 items): ns per batch / 64 = per
+    // signature.
+    let msgs: Vec<Vec<u8>> = (0..64u8).map(|i| vec![i; 64]).collect();
+    let sigs: Vec<[u8; 64]> = msgs
+        .iter()
+        .map(|m| ed.sign(m, Ed25519Variant::Pure).unwrap())
+        .collect();
+    let items: Vec<_> = msgs
+        .iter()
+        .zip(&sigs)
+        .map(|(m, s)| (&edpk, m.as_slice(), s))
+        .collect();
+    b.run("ed25519 verify batch64", 20, || {
+        black_box(ed25519_verify_batch(&items).unwrap());
+    });
     for (name, curve, iters) in [("p256", EcCurve::P256, 1000), ("p384", EcCurve::P384, 300)] {
         let k = EcPrivateKey::from_bytes(curve, &[0x11; 32]).unwrap();
         let peer = EcPrivateKey::from_bytes(curve, &[0x22; 32]).unwrap();
@@ -153,6 +172,18 @@ fn main() {
         });
         b.run(&format!("{name} verify"), 1000, || {
             pk.verify(black_box(&msg), &[], &sig).unwrap();
+        });
+        let sigs: Vec<Vec<u8>> = (0..64u8)
+            .map(|i| k.sign(&[i; 64], &[], true).unwrap())
+            .collect();
+        let msgs: Vec<[u8; 64]> = (0..64u8).map(|i| [i; 64]).collect();
+        let items: Vec<_> = msgs
+            .iter()
+            .zip(&sigs)
+            .map(|(m, s)| (pk, &m[..], s.as_slice()))
+            .collect();
+        b.run(&format!("{name} verify batch64"), 20, || {
+            black_box(mldsa_verify_batch(&items).unwrap());
         });
     }
 }

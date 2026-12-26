@@ -12,5 +12,5 @@ compress_certs 0
 set0_tmp_dh_pkey 0
 [dh] error:0A0000B5:SSL routines::no ciphers available (finite-field DH is prohibited by the OpenTLS security policy: ECDHE groups (X25519, P-256, hybrids) are used)
 sendfile -1
-[sendfile] error:0A000102:SSL routines::unsupported protocol (SSL_sendfile is not provided by OpenTLS (no kernel TLS): use SSL_write)
+[sendfile] error:0A000114:SSL routines::uninitialized
 builtin sigalgs ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ed25519:ed448:rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:rsa_pss_pss_sha256:rsa_pss_pss_sha384:rsa_pss_pss_sha512:mldsa44:mldsa65:mldsa87

@@ -101,6 +101,55 @@ pub(crate) unsafe fn bytes_mut<'a>(
     Ok(unsafe { core::slice::from_raw_parts_mut(ptr, len) })
 }
 
+/// Read-only array of `count` values of type `T` (arrays of pointers or
+/// lengths). `count == 0` gives an empty slice without reading `ptr`
+/// (which may then be NULL); otherwise NULL, a misaligned pointer and
+/// `count` above `max` are refused.
+///
+/// # Safety
+///
+/// If `count > 0` and `ptr` is non-null and aligned, `ptr` must be
+/// readable for `count` values of `T`, not modified during `'a`.
+pub(crate) unsafe fn array<'a, T>(
+    ptr: *const T,
+    count: usize,
+    max: usize,
+    what: &'static str,
+) -> Result<&'a [T], Failure> {
+    if count == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() {
+        return Err(Failure::null(what));
+    }
+    if count > max
+        || count
+            .checked_mul(size_of::<T>())
+            .is_none_or(|b| b > MAX_INPUT)
+    {
+        return Err(Failure::too_large(what));
+    }
+    if !ptr.is_aligned() {
+        return Err(Failure::invalid(what, "misaligned array"));
+    }
+    // SAFETY: (a) `ptr` non-null and aligned (checked); (b) `count` values,
+    // at most MAX_INPUT bytes < isize::MAX, readable (caller contract);
+    // (c) read only during `'a`, no concurrent write (C contract).
+    Ok(unsafe { core::slice::from_raw_parts(ptr, count) })
+}
+
+/// Byte range `[ptr, ptr + count·size_of::<T>())` of an array, for
+/// overlap checks.
+pub(crate) fn span<T>(ptr: *const T, count: usize) -> core::ops::Range<usize> {
+    let start = ptr.addr();
+    start..start.saturating_add(count.saturating_mul(size_of::<T>()))
+}
+
+/// Do two byte ranges overlap?
+pub(crate) fn overlaps(a: &core::ops::Range<usize>, b: &core::ops::Range<usize>) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
 /// Reads a NUL-terminated UTF-8 C string of at most [`MAX_CSTRING`] bytes.
 /// NULL, a missing terminator within the bound (reading stops at
 /// `MAX_CSTRING + 1` bytes) and invalid UTF-8 are refused.

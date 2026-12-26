@@ -450,3 +450,17 @@ path = "fuzz_targets/ffi_batch_open.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ktls-cmsg"
+path = "fuzz_targets/ktls_cmsg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "batch-verify"
+path = "fuzz_targets/batch_verify.rs"
+test = false
+doc = false
+bench = false

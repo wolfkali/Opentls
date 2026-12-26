@@ -57,6 +57,9 @@ pub struct RecordCipher {
     alg: AeadAlgorithm,
     /// Traffic IV.
     iv: SecretArray<12>,
+    /// Raw key (first `alg.key_len()` bytes), kept for the kernel TLS export
+    /// (`crate::ktls`); boxed to keep the record path compact.
+    raw_key: Box<SecretArray<32>>,
     /// Sequence number of the next record.
     seq: u64,
     /// TLS 1.2 format (otherwise TLS 1.3).
@@ -87,6 +90,12 @@ impl RecordCipher {
     /// `crypto-core` error (key size).
     pub fn tls13(keys: &TrafficKeys) -> Result<Self, Error> {
         let alg = keys.aead();
+        let mut raw_key = Box::new(SecretArray::<32>::zeroed());
+        raw_key
+            .expose_secret_mut()
+            .get_mut(..keys.expose_key().len())
+            .ok_or(Error::internal("key size"))?
+            .copy_from_slice(keys.expose_key());
         let key = match alg {
             AeadAlgorithm::Aes128Gcm | AeadAlgorithm::Aes256Gcm => {
                 AeadKey::Gcm(Box::new(AesGcm::new(Aes::new(keys.expose_key())?)))
@@ -101,6 +110,7 @@ impl RecordCipher {
             key,
             alg,
             iv: SecretArray::new(*keys.expose_iv()),
+            raw_key,
             seq: 0,
             tls12: false,
         })
@@ -127,6 +137,25 @@ impl RecordCipher {
         let keys = TrafficKeys::from_parts(alg, key, full)?;
         let mut c = Self::tls13(&keys)?;
         c.tls12 = true;
+        Ok(c)
+    }
+
+    /// Record layer rebuilt from an exported kernel TLS state (tests: a
+    /// user-space stand-in for the kernel).
+    #[cfg(test)]
+    pub(crate) fn from_ktls(k: &crate::ktls::KtlsKeys) -> Result<Self, Error> {
+        let iv = k.expose_iv();
+        let mut c = if k.is_tls12() {
+            let n = if k.aead() == AeadAlgorithm::ChaCha20Poly1305 {
+                12
+            } else {
+                4
+            };
+            Self::tls12(k.aead(), k.expose_key(), iv.get(..n).unwrap_or_default())?
+        } else {
+            Self::tls13(&TrafficKeys::from_parts(k.aead(), k.expose_key(), *iv)?)?
+        };
+        c.seq = k.sequence();
         Ok(c)
     }
 
@@ -161,6 +190,21 @@ impl RecordCipher {
     #[must_use]
     pub const fn algorithm(&self) -> AeadAlgorithm {
         self.alg
+    }
+
+    /// State of this direction for the kernel (`crate::ktls`): what the
+    /// next record would be protected with.
+    ///
+    /// # Errors
+    ///
+    /// `internal_error` on an inconsistent key size.
+    pub(crate) fn ktls_keys(&self) -> Result<crate::ktls::KtlsKeys, Error> {
+        let key = self
+            .raw_key
+            .expose_secret()
+            .get(..self.alg.key_len())
+            .ok_or(Error::internal("key size"))?;
+        crate::ktls::KtlsKeys::new(self.tls12, self.alg, key, self.iv.expose_secret(), self.seq)
     }
 
     /// The key is approaching its limit (7/8 of the confidentiality limit):

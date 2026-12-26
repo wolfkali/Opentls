@@ -368,9 +368,26 @@ FFI (`otls_connection_peek_plaintext`, `otls_connection_consume_plaintext`,
 `otls_connection_read_buffer`, `otls_connection_commit_read`). Benchmark:
 `cargo bench -p opentls`.
 
-### 3.10 Batch API (decisions.md §1.38)
+### 3.10 Linux kernel TLS (decisions.md §1.38)
 
-Module `opentls::batch`: many independent messages in one call, the
+Opt-in, per stream: `TlsStream::enable_ktls(&mut self) -> Result<KernelTls>`
+(transport `Read + Write + AsFd`: a connected, blocking TCP socket) hands
+the record protection of the established connection to the kernel, direction
+by direction (AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305; TLS 1.3 and
+hardened TLS 1.2), and returns the directions offloaded (`KernelTls { send,
+receive }`, also `TlsStream::kernel_tls()`). Nothing offloaded (no `tls`
+module, other system, record size limit below 2^14 bytes for sending, data
+not processed yet) is not an error: the stream keeps working in user space.
+Afterwards `Read` / `Write` / `BufRead` behave as before, including session
+tickets, key updates in both directions (the kernel is rekeyed; Linux ≥
+6.14) and `close_notify`; the keys handed over are wiped from user space.
+`AsyncTlsStream` and the I/O-free connections do not offload (the core's
+`ktls_*` methods stay internal). Not in `opentls-ffi`. Test:
+`tests/ktls.rs` (skipped without the kernel module).
+
+### 3.11 Batch AEAD and hashing (decisions.md §1.38)
+
+Module `opentls::batch` (with `verify_many`, §6.6): many independent messages in one call, the
 SIMD lanes of the core running across messages (`crypto_core::batch`).
 
 - `AeadKey::new(AeadAlgorithm, key)` (`Aes128Gcm`, `Aes256Gcm`,
@@ -414,7 +431,7 @@ As decided in §1.38: a feature that needs a new API (Exported
 Authenticators RFC 9261 (done, §3.7), Raw Public Keys RFC 7250 (done, §3.4), certificate compression
 RFC 8879, Delegated Credentials RFC 9345 (done, §3.7), PSK importer RFC 9258 and DTLS
 connection IDs (done, §3.7), LMS / XMSS (verification done, §6.2.2), DANE / TLSA without I/O (done, §3.5),
-Certificate Transparency (done, §3.6), batch APIs (AEAD and hashing done, §3.10), named validation profiles) is promoted
+Certificate Transparency (done, §3.6), batch APIs (AEAD and hashing done, §3.11; signature verification done, §6.6), named validation profiles) is promoted
 by its own entry in `decisions.md`, implemented in the core crate that owns
 it, then exposed **first** in `opentls` (new builder method or type, the
 façade's own types only). It reaches the C ABI only if OpenSSL has the same
@@ -602,6 +619,23 @@ category is taken from the alert, never from a message. A peer without a
 profile sees its usual category (`AlertReceived` or `Protocol`). The
 profiles are compatible with each other: every pair of profiles negotiates
 (`tests/profiles.rs`).
+
+### 6.6 Batch signature verification (`decisions.md` §1.38)
+
+Module `opentls::batch` (file `batch/verify.rs`; other batch operations
+join the same module). Additions under the semver rules of §2.
+
+| Item | Contract | Core mapping |
+| :--- | :--- | :--- |
+| `batch::verify_many(&[(&PublicKey, &[u8], &Signature)]) -> BatchVerdict` | item `i` is valid exactly when `key.verify(data, signature)` (`Verifier`) accepts it, with the same error otherwise; items may mix keys and algorithms. Ed25519 and ML-DSA items go through the core's batch verifiers, the others one by one; an item a batch verifier refuses is verified again alone for its exact error. **Implemented** | `crypto_core::curve25519::ed25519_verify_batch`, `crypto_core::pqc::mldsa_verify_batch` |
+| `BatchVerdict` | `all_valid()` (fast path; true for an empty batch), `len()`, `is_empty()`, `is_valid(i)` (false past the end), `invalid_indices()`, `error(i)`, `into_results()`. `Debug`, `Send + Sync`. **Implemented** | — |
+
+Verdicts are never weaker than one call per item: the Ed25519 batch is
+one-by-one verification with shared work (keys decoded once, final
+inversions merged), the ML-DSA batch the same computation with keys
+expanded once and hashes 8 items per Keccak permutation. Gains:
+`docs/performance-x86_64.md`, "Batch signature verification". C ABI:
+`otls_verify_many` (`opentls-ffi.md` §6.1.1).
 
 ## 7. C FFI (`opentls-ffi`, `decisions.md` §1.34)
 

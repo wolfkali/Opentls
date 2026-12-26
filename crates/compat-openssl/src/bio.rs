@@ -24,7 +24,9 @@
 //!   (`BIO_push`) are supported; the only filter is `BIO_f_base64` (`b64`
 //!   module). Reading PEM / DER from a custom or filter BIO pulls up to the
 //!   usual input cap and keeps the unread remainder for the next read.
-//! - Descriptor BIO: no kernel TLS (kTLS), no connection or name resolution
+//! - Descriptor BIO: kernel TLS (kTLS) on socket BIOs only, switched on by
+//!   `libssl` (`SSL_OP_ENABLE_KTLS`, `BIO_get_ktls_send` /
+//!   `BIO_get_ktls_recv`, as OpenSSL); no connection or name resolution
 //!   (`BIO_s_connect`: blocking network call, CLAUDE.md §0.1); PEM / DER
 //!   reading (`PEM_read_bio_*`) is not supported on it.
 
@@ -59,6 +61,16 @@ const FLAGS_MEM_RDONLY: c_int = 0x200;
 const FLAGS_NONCLEAR_RST: c_int = 0x400;
 /// `BIO_FLAGS_MEM_LEGACY_EOF` (interne).
 const FLAGS_MEM_LEGACY_EOF: c_int = 0x1000;
+/// `BIO_FLAGS_KTLS_RX` (OpenSSL internal value): receiving direction of the
+/// socket in kernel TLS.
+const FLAGS_KTLS_RX: c_int = 0x2000;
+/// `BIO_FLAGS_KTLS_TX` (OpenSSL internal value): sending direction in
+/// kernel TLS.
+const FLAGS_KTLS_TX: c_int = 0x4000;
+/// `BIO_CTRL_GET_KTLS_SEND`.
+const CTRL_GET_KTLS_SEND: c_int = 73;
+/// `BIO_CTRL_GET_KTLS_RECV`.
+const CTRL_GET_KTLS_RECV: c_int = 76;
 
 /// `BIO_CLOSE`.
 const CLOSE: c_long = 0x01;
@@ -938,6 +950,30 @@ impl Bio {
         }
     }
 
+    /// Socket BIO: records the directions handed to kernel TLS by `libssl`
+    /// (`BIO_get_ktls_send` / `BIO_get_ktls_recv`); `false` for any other
+    /// BIO.
+    pub(crate) fn set_ktls(&mut self, tx: bool, rx: bool) -> bool {
+        if self.method.kind != Kind::Socket {
+            return false;
+        }
+        if tx {
+            self.flags |= FLAGS_KTLS_TX;
+        }
+        if rx {
+            self.flags |= FLAGS_KTLS_RX;
+        }
+        true
+    }
+
+    /// Socket BIO with a descriptor: the descriptor (kernel TLS).
+    pub(crate) fn socket_fd(&self) -> Option<c_int> {
+        if self.method.kind != Kind::Socket {
+            return None;
+        }
+        self.fd().filter(|&f| f >= 0)
+    }
+
     /// Descriptor set, if any (`BIO_get_fd`).
     pub(crate) fn fd(&self) -> Option<c_int> {
         match self.io {
@@ -963,6 +999,9 @@ impl Bio {
         let seekable = self.method.kind == Kind::Fd;
         let fd = self.fd();
         match cmd {
+            // `BIO_get_ktls_send` / `BIO_get_ktls_recv` (socket BIOs only).
+            CTRL_GET_KTLS_SEND => c_long::from(self.flags & FLAGS_KTLS_TX != 0),
+            CTRL_GET_KTLS_RECV => c_long::from(self.flags & FLAGS_KTLS_RX != 0),
             CTRL_RESET | C_FILE_SEEK if seekable => {
                 let off = if cmd == CTRL_RESET { 0 } else { num };
                 // SAFETY: descriptor set by the application.
@@ -980,6 +1019,7 @@ impl Bio {
                 // SAFETY: `ptr`: readable `int *` (`BIO_set_fd` contract).
                 let v = unsafe { ptr.cast::<c_int>().read_unaligned() };
                 self.io = Io::Desc(v);
+                self.flags &= !(FLAGS_KTLS_TX | FLAGS_KTLS_RX);
                 self.shutdown = c_int::try_from(num).unwrap_or(0);
                 self.init = true;
                 1

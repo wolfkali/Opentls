@@ -1,22 +1,17 @@
-//! Batch API (decisions.md §1.38, `docs/specs/opentls-api.md` §3.10): many
-//! **independent** messages in one call, for servers that handle many
-//! sessions at once.
-//!
-//! - [`seal_many`] / [`open_many`]: AEAD sealing and opening of a list of
-//!   [`SealRequest`] / [`OpenRequest`], each with its own [`AeadKey`]
-//!   (AES-128-GCM, AES-256-GCM or ChaCha20-Poly1305, freely mixed), nonce,
-//!   associated data and buffer, encrypted or decrypted in place. Every
-//!   request has its own result: a forged or malformed request fails alone,
-//!   its buffer keeps the ciphertext, and the others are unaffected.
-//! - [`hash_many`]: one digest per message ([`HashAlgorithm`]).
+//! Batch AEAD (decisions.md §1.38, `docs/specs/opentls-api.md` §3.11):
+//! [`seal_many`] / [`open_many`] over a list of [`SealRequest`] /
+//! [`OpenRequest`], each with its own [`AeadKey`] (AES-128-GCM,
+//! AES-256-GCM or ChaCha20-Poly1305, freely mixed), nonce, associated data
+//! and buffer, encrypted or decrypted in place. Every request has its own
+//! result: a forged or malformed request fails alone, its buffer keeps the
+//! ciphertext, and the others are unaffected.
 //!
 //! Results are byte-identical to one-by-one processing; the core
 //! (`crypto_core::batch`) spreads messages over SIMD lanes (ChaCha20 blocks
 //! 16 or 8 messages wide, Poly1305 8 messages wide, AES rounds of 8 keys
-//! interleaved, SHA-2 / SHA-3 multi-buffer) and falls back to one-by-one
-//! processing below the measured break-even. Unlike the five blocks of
-//! §6, this is a low-level API: the caller chooses algorithms and nonces
-//! (never reuse a nonce with one key).
+//! interleaved) and falls back to one-by-one processing below the measured
+//! break-even. Unlike the five blocks of §6, this is a low-level API: the
+//! caller chooses algorithms and nonces (never reuse a nonce with one key).
 //!
 //! Validation: this module's tests (batch versus single, mixed algorithms,
 //! failures); `crypto-core` `tests/batch.rs` (random differential tests).
@@ -24,7 +19,6 @@
 use crate::error::{Error, ErrorKind, Result};
 use crypto_core::aead::{AesGcm, ChaCha20Poly1305};
 use crypto_core::cipher::Aes;
-use crypto_core::digest::DigestAlgorithm;
 
 /// Nonce size of every [`AeadAlgorithm`], in bytes.
 pub const NONCE_LEN: usize = 12;
@@ -158,7 +152,7 @@ impl core::fmt::Debug for OpenRequest<'_> {
 }
 
 /// Translates a core error of one item.
-fn core_error(e: crypto_core::Error) -> Error {
+pub(super) fn core_error(e: crypto_core::Error) -> Error {
     match e {
         crypto_core::Error::VerificationFailed => {
             Error::new(ErrorKind::Decryption, "decryption failed")
@@ -281,82 +275,6 @@ pub fn open_many(requests: &mut [OpenRequest<'_>]) -> Vec<Result<()>> {
         .collect()
 }
 
-/// Hash function of [`hash_many`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum HashAlgorithm {
-    /// SHA-256.
-    Sha256,
-    /// SHA-384.
-    Sha384,
-    /// SHA-512.
-    Sha512,
-    /// SHA3-256.
-    Sha3_256,
-    /// SHA3-384.
-    Sha3_384,
-    /// SHA3-512.
-    Sha3_512,
-    /// SHAKE128 (extendable output).
-    Shake128,
-    /// SHAKE256 (extendable output).
-    Shake256,
-}
-
-impl HashAlgorithm {
-    /// Digest size in bytes; `None` for an extendable-output function,
-    /// whose length the caller chooses.
-    #[must_use]
-    pub const fn output_len(self) -> Option<usize> {
-        match self {
-            Self::Sha256 | Self::Sha3_256 => Some(32),
-            Self::Sha384 | Self::Sha3_384 => Some(48),
-            Self::Sha512 | Self::Sha3_512 => Some(64),
-            Self::Shake128 | Self::Shake256 => None,
-        }
-    }
-
-    /// Core identifier.
-    fn core(self) -> DigestAlgorithm {
-        match self {
-            Self::Sha256 => DigestAlgorithm::Sha256,
-            Self::Sha384 => DigestAlgorithm::Sha384,
-            Self::Sha512 => DigestAlgorithm::Sha512,
-            Self::Sha3_256 => DigestAlgorithm::Sha3_256,
-            Self::Sha3_384 => DigestAlgorithm::Sha3_384,
-            Self::Sha3_512 => DigestAlgorithm::Sha3_512,
-            Self::Shake128 => DigestAlgorithm::Shake128,
-            Self::Shake256 => DigestAlgorithm::Shake256,
-        }
-    }
-}
-
-/// Hashes every message; digest `i` is `out[i·len .. (i+1)·len]` of the
-/// returned vector, with `len` = `output_len` (which must be
-/// [`HashAlgorithm::output_len`] for a fixed-length hash; any length for
-/// SHAKE). Same bytes as hashing the messages one by one.
-///
-/// # Errors
-///
-/// [`ErrorKind::InvalidInput`] if `output_len` does not suit the algorithm
-/// or the total output size overflows.
-pub fn hash_many(alg: HashAlgorithm, messages: &[&[u8]], output_len: usize) -> Result<Vec<u8>> {
-    if alg.output_len().is_some_and(|n| n != output_len) {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            "output length does not match the hash",
-        ));
-    }
-    let total = messages
-        .len()
-        .checked_mul(output_len)
-        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "output too large"))?;
-    let mut out = vec![0u8; total];
-    crypto_core::batch::hash_many(alg.core(), messages, output_len, &mut out)
-        .map_err(core_error)?;
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
@@ -431,25 +349,12 @@ mod tests {
     }
 
     #[test]
-    fn key_and_hash_errors() {
+    fn key_errors() {
         assert_eq!(
             AeadKey::new(AeadAlgorithm::Aes256Gcm, &[0; 16])
                 .unwrap_err()
                 .kind(),
             ErrorKind::InvalidInput
         );
-        let msgs: [&[u8]; 3] = [b"", b"abc", &[7; 300]];
-        assert_eq!(
-            hash_many(HashAlgorithm::Sha256, &msgs, 31)
-                .unwrap_err()
-                .kind(),
-            ErrorKind::InvalidInput
-        );
-        let d = hash_many(HashAlgorithm::Sha256, &msgs, 32).unwrap();
-        let mut one = [0u8; 32];
-        crypto_core::digest::hash(DigestAlgorithm::Sha256, b"abc", &mut one).unwrap();
-        assert_eq!(&d[32..64], &one);
-        let x = hash_many(HashAlgorithm::Shake256, &msgs, 100).unwrap();
-        assert_eq!(x.len(), 300);
     }
 }

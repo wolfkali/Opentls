@@ -134,8 +134,13 @@ impl Signature {
 
     /// The signature value (DER `Ecdsa-Sig-Value`, or the algorithm's raw
     /// signature).
-    fn value(&self) -> &[u8] {
+    pub(crate) fn value(&self) -> &[u8] {
         self.envelope.field(0).unwrap_or_default()
+    }
+
+    /// The algorithm named by the envelope.
+    pub(crate) fn algorithm(&self) -> Algorithm {
+        self.envelope.algorithm()
     }
 }
 
@@ -214,7 +219,7 @@ const fn fn_dsa_algorithm(params: FnDsaParams) -> Algorithm {
 }
 
 /// Envelope algorithm of any public key.
-fn envelope_algorithm(key: &PublicMaterial) -> Result<Algorithm> {
+pub(crate) fn envelope_algorithm(key: &PublicMaterial) -> Result<Algorithm> {
     match key {
         PublicMaterial::Core(k) => Ok(algorithm_for(k)?.0),
         PublicMaterial::FnDsa(k) => Ok(fn_dsa_algorithm(k.params())),
@@ -257,7 +262,7 @@ impl Signer for Identity {
 }
 
 /// Verifies `signature` over `data` with `key`.
-fn verify_with(key: &PublicMaterial, data: &[u8], signature: &Signature) -> Result<()> {
+pub(crate) fn verify_with(key: &PublicMaterial, data: &[u8], signature: &Signature) -> Result<()> {
     if signature.envelope.algorithm() != envelope_algorithm(key)? {
         return Err(Error::new(
             crate::ErrorKind::BadSignature,

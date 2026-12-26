@@ -39,13 +39,12 @@
 //! - **strict** verification identical to OpenSSL: `S < L`, then
 //!   `ENC([h](−A) + [S]B) == R` byte for byte; same context rules.
 //!   Rejected: "cofactored" verification (`[8]...`), not used by OpenSSL;
-//!   batch verification (Bos–Coster) — a batch equation with random
-//!   coefficients is not equivalent to strict cofactorless verification (an
-//!   order-8 component passes with probability ≈ 1/8, chosen signatures can
-//!   cancel out), contrary to §1.1/§1.2. Re-examined on 2026-12-05 (batch
-//!   14) and upheld: a strictly equivalent batch would require proving `A`
-//!   and `R` torsion-free (`[L]P = O` or three point halvings by square
-//!   root), at least as costly as individual verification.
+//! - batch verification (`batch`, decisions.md §1.38): one-by-one
+//!   verification sharing key decoding and the final inversions (default),
+//!   or a random linear combination made exact by per-item checks (`S < L`,
+//!   canonical `R`, torsion-free `A` and `R`), slower here because of the
+//!   per-item torsion check `[L]R` (re-examined 2026-12-26: a plain batch
+//!   equation is not equivalent to strict cofactorless verification).
 //!
 //! Validation: `tests/curve25519.rs` (`rfc7748_vectors`, `rfc8032_vectors`,
 //! `verification_rules`, `ed25519_signatures_are_identical_to_openssl`,
@@ -87,6 +86,9 @@ macro_rules! with_arith {
         }
     }};
 }
+
+mod batch;
+pub use batch::{Ed25519BatchItem, ed25519_verify_batch, ed25519_verify_batch_with};
 
 // ---------------------------------------------------------------------------
 // X25519
@@ -1084,7 +1086,7 @@ impl<E: Copy + Default> Ge<E> {
 
     /// `k·P` in **variable time** (width-5 NAF): `k` and `P` public. Test
     /// reference for [`Self::straus_vartime`].
-    #[cfg(test)]
+    #[cfg(all(test, target_arch = "x86_64"))]
     fn mul_vartime<A: Arith<E = E>>(&self, k: &[u64], f: A, d2: &E) -> Self {
         let mut odd = [*self; 8];
         let p2 = self.double(f);
@@ -1510,6 +1512,7 @@ mod tests {
     /// portable formulas: `ENC(k·B)` (AVX2 table lookup included),
     /// `ENC([k](−A) + [S]B)` and the X25519 `u`, for random and extreme scalars
     /// (0, 1, `2²⁵⁵ − 1`, `L − 1`).
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn edwards64_matches_portable() {
         use super::{Arith, Ge, L, Port, consts, lift_ge, mul_base};
@@ -1570,6 +1573,7 @@ mod tests {
     /// 4-lane Edwards formulas (AVX-512 IFMA) against the portable arithmetic:
     /// `k·B` (encoding and X25519 `u`) and Straus, random and extreme scalars,
     /// various starting points (without IFMA: nothing to compare).
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn edwards_ifma_matches_portable() {
         use super::{Arith, L, Port, consts, mul_base, mul_base_ifma, straus_ifma};

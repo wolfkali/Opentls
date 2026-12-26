@@ -361,6 +361,7 @@ mod tests {
     /// calls.
     #[test]
     fn ifma_matches_portable_bit_for_bit() {
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut imps = Vec::new();
         #[cfg(target_arch = "x86_64")]
         {

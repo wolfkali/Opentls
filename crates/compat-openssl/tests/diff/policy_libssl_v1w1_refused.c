@@ -7,7 +7,7 @@
  * - no compression: SSL_get_current_compression NULL, empty method list,
  *   COMP_get_type 0, SSL_CTX_compress_certs 0, SSL_SESSION_get_compress_id 0;
  * - SSL_CTX_set0_tmp_dh_pkey refused (finite-field DH removed);
- * - SSL_sendfile refused (-1, no kernel TLS);
+ * - SSL_sendfile without kernel TLS: -1, uninitialized (as OpenSSL);
  * - SSL_get1_builtin_sigalgs: active-core schemes only.
  */
 #define OPENSSL_SUPPRESS_DEPRECATED

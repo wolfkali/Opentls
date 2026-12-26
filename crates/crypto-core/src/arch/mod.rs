@@ -20,6 +20,9 @@ use crate::digest::sha3::keccak;
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod aarch64;
+
 /// SHA-256 compression of a batch of 64-byte blocks.
 pub(crate) type Sha256Compress = fn(&mut [u32; 8], &[[u8; 64]]);
 /// SHA-512 compression of a batch of 128-byte blocks.
@@ -33,6 +36,10 @@ pub(crate) fn sha256_compress() -> Sha256Compress {
         #[cfg(target_arch = "x86_64")]
         if x86_64::has_sha_ni() {
             return x86_64::sha256_compress_shani;
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if aarch64::has_sha2() {
+            return aarch64::sha256_compress_ce;
         }
         sha256::compress
     })
@@ -50,6 +57,10 @@ pub(crate) fn sha512_compress() -> Sha512Compress {
         #[cfg(target_arch = "x86_64")]
         if x86_64::has_sha512_avx2() {
             return x86_64::sha512_compress_avx2;
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if aarch64::has_sha3() {
+            return aarch64::sha512_compress_ce;
         }
         sha512::compress
     })
@@ -315,6 +326,9 @@ pub(crate) enum AesImpl {
     /// AVX-512 VAES (16 blocks per iteration), AES-NI fallback.
     #[cfg(target_arch = "x86_64")]
     Vaes512,
+    /// Armv8 Cryptography Extensions (`AESE`/`AESMC`), 8 interleaved blocks.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    Ce,
 }
 
 /// Selected AES implementation (detected once).
@@ -332,6 +346,10 @@ pub(crate) fn aes_impl() -> AesImpl {
             if x86_64::has_aes_ni() {
                 return AesImpl::Ni;
             }
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if aarch64::has_aes() {
+            return AesImpl::Ce;
         }
         AesImpl::Portable
     })
@@ -351,6 +369,12 @@ pub(crate) fn aes_dec_keys(imp: AesImpl, ek: &AesRoundKeys, rounds: usize) -> Op
             // SAFETY: `aes_impl` only yields a hardware `imp` after detecting
             // AES-NI and SSE2 on the current CPU.
             Some(unsafe { x86_64::aes_ni::dec_keys(ek, rounds) })
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        AesImpl::Ce => {
+            // SAFETY: `aes_impl` only yields `Ce` after detecting FEAT_AES
+            // and FEAT_PMULL (`aarch64::has_aes`).
+            Some(unsafe { aarch64::aes_ce::dec_keys(ek, rounds) })
         }
     }
 }
@@ -400,6 +424,16 @@ pub(crate) fn aes_hw(
             // SSE2, AVX-512F and VAES.
             unsafe { x86_64::aes_ni::decrypt_vaes(rk, rounds, blocks) }
         }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        (AesImpl::Ce, false) => {
+            // SAFETY: yielded by `aes_impl` after detecting FEAT_AES.
+            unsafe { aarch64::aes_ce::encrypt(rk, rounds, blocks) }
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        (AesImpl::Ce, true) => {
+            // SAFETY: yielded by `aes_impl` after detecting FEAT_AES.
+            unsafe { aarch64::aes_ce::decrypt(rk, rounds, blocks) }
+        }
     }
 }
 
@@ -436,6 +470,12 @@ pub(crate) fn aes_ctr32_hw(
             unsafe { x86_64::aes_ni::ctr32_xor_vaes(rk, rounds, ctr, buf) };
             true
         }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        AesImpl::Ce => {
+            // SAFETY: yielded by `aes_impl` after detecting FEAT_AES.
+            unsafe { aarch64::aes_ce::ctr32_xor(rk, rounds, ctr, buf) };
+            true
+        }
     }
 }
 
@@ -461,11 +501,14 @@ pub(crate) fn aes_encrypt_multi_key(
             // SSE2 (required by every hardware variant).
             unsafe { x86_64::aes_ni::encrypt_multi_key(keys, rounds, blocks) };
             true
-        }
+        } // No multi-key kernel on aarch64 yet: the batch path loops.
+        #[cfg(target_arch = "aarch64")]
+        AesImpl::Ce => false,
     }
 }
 
 /// Does the CPU support the stitched AES-GCM loop?
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn gcm_stitched_available() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
@@ -502,6 +545,12 @@ pub(crate) fn aes_gcm_seal_hw(
             // SSE4.1, PCLMULQDQ, AVX2, AVX-512F/BW/VL, VAES and VPCLMULQDQ.
             unsafe { x86_64::gcm_stitched::seal(rk, rounds, ctr, pow, s, buf) }
         }
+        // No stitched loop on aarch64: CTR32 then PMULL GHASH (two passes).
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        AesImpl::Ce => {
+            let _ = (rk, rounds, ctr, pow, s, buf);
+            0
+        }
     }
 }
 
@@ -522,6 +571,12 @@ pub(crate) fn aes_cbc_mac_hw(
             // SAFETY: yielded by `aes_impl` after detecting AES-NI and
             // SSE2 (required by every hardware variant).
             unsafe { x86_64::aes_ni::cbc_mac(rk, rounds, state, blocks) };
+            true
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        AesImpl::Ce => {
+            // SAFETY: yielded by `aes_impl` after detecting FEAT_AES.
+            unsafe { aarch64::aes_ce::cbc_mac(rk, rounds, state, blocks) };
             true
         }
     }
@@ -553,6 +608,17 @@ pub(crate) fn aes_kw_hw(
             }
             true
         }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        AesImpl::Ce => {
+            if unwrap {
+                // SAFETY: yielded by `aes_impl` after detecting FEAT_AES.
+                unsafe { aarch64::aes_ce::kw_unwrap(rk, rounds, dec, a, r) };
+            } else {
+                // SAFETY: idem.
+                unsafe { aarch64::aes_ce::kw_wrap(rk, rounds, dec, a, r) };
+            }
+            true
+        }
     }
 }
 
@@ -568,6 +634,11 @@ pub(crate) fn aes_expand_key_hw(imp: AesImpl, key: &[u8], rk: &mut AesRoundKeys)
             // SAFETY: yielded by `aes_impl` after detecting AES-NI and
             // SSE2.
             unsafe { x86_64::aes_ni::expand_key(key, rk) }
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        AesImpl::Ce => {
+            // SAFETY: yielded by `aes_impl` after detecting FEAT_AES.
+            unsafe { aarch64::aes_ce::expand_key(key, rk) }
         }
     }
 }
@@ -589,6 +660,12 @@ pub(crate) fn aes_cbc_encrypt_hw(
             // SAFETY: yielded by `aes_impl` after detecting AES-NI and
             // SSE2.
             unsafe { x86_64::aes_ni::cbc_encrypt(rk, rounds, iv, blocks) };
+            true
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        AesImpl::Ce => {
+            // SAFETY: yielded by `aes_impl` after detecting FEAT_AES.
+            unsafe { aarch64::aes_ce::cbc_encrypt(rk, rounds, iv, blocks) };
             true
         }
     }
@@ -627,6 +704,12 @@ pub(crate) fn aes_cbc_decrypt_hw(
             unsafe { x86_64::aes_ni::cbc_decrypt_vaes(dk, rounds, iv, blocks) };
             true
         }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        AesImpl::Ce => {
+            // SAFETY: yielded by `aes_impl` after detecting FEAT_AES.
+            unsafe { aarch64::aes_ce::cbc_decrypt(dk, rounds, iv, blocks) };
+            true
+        }
     }
 }
 
@@ -641,6 +724,9 @@ pub(crate) enum ClmulImpl {
     /// VPCLMULQDQ AVX-512, groups of 16 blocks.
     #[cfg(target_arch = "x86_64")]
     Vpclmul512,
+    /// Armv8 `PMULL` / `PMULL2`, groups of 8 blocks.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    Pmull,
 }
 
 /// Selected POLYVAL implementation (detected once).
@@ -655,6 +741,10 @@ pub(crate) fn clmul_impl() -> ClmulImpl {
             if x86_64::has_pclmul() {
                 return ClmulImpl::Pclmul;
             }
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if aarch64::has_aes() {
+            return ClmulImpl::Pmull;
         }
         ClmulImpl::Portable
     })
@@ -674,6 +764,12 @@ pub(crate) fn polyval_powers_hw(imp: ClmulImpl, h: (u64, u64)) -> Option<Polyval
             // SAFETY: `clmul_impl` only yields a hardware `imp` after detecting
             // PCLMULQDQ, SSE2 and SSE4.1 (`has_pclmul`).
             Some(unsafe { x86_64::polyval_clmul::powers(h) })
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        ClmulImpl::Pmull => {
+            // SAFETY: `clmul_impl` only yields `Pmull` after detecting
+            // FEAT_AES and FEAT_PMULL (`aarch64::has_aes`).
+            Some(unsafe { aarch64::polyval_pmull::powers(h) })
         }
     }
 }
@@ -702,6 +798,11 @@ pub(crate) fn polyval_hw(
             // PCLMULQDQ, SSE2/SSSE3/SSE4.1, AVX2, AVX-512F/BW and VPCLMULQDQ.
             unsafe { x86_64::polyval_clmul::blocks_vpclmul(pow, s, data, be) }
         }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        ClmulImpl::Pmull => {
+            // SAFETY: yielded by `clmul_impl` after detecting FEAT_PMULL.
+            unsafe { aarch64::polyval_pmull::blocks(pow, s, data, be) }
+        }
     }
 }
 
@@ -716,6 +817,9 @@ pub(crate) enum ChaChaImpl {
     /// AVX-512F, 16 blocks per iteration (then AVX2).
     #[cfg(target_arch = "x86_64")]
     Avx512,
+    /// NEON (baseline on aarch64), 4 blocks per iteration.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    Neon,
 }
 
 /// Selected ChaCha20 implementation (detected once).
@@ -730,6 +834,10 @@ pub(crate) fn chacha_impl() -> ChaChaImpl {
             if x86_64::has_avx2() {
                 return ChaChaImpl::Avx2;
             }
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if aarch64::has_neon() {
+            return ChaChaImpl::Neon;
         }
         ChaChaImpl::Portable
     })
@@ -766,6 +874,12 @@ pub(crate) fn chacha20_xor_hw(imp: ChaChaImpl, state: &[u32; 16], data: &mut [u8
             crate::sys::zeroize(&mut st);
             n + m
         }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        ChaChaImpl::Neon => {
+            // SAFETY: `chacha_impl` only yields `Neon` after detecting NEON
+            // (`aarch64::has_neon`).
+            unsafe { aarch64::chacha20_neon::xor_blocks(state, data) }
+        }
     }
 }
 
@@ -786,6 +900,12 @@ pub(crate) fn chacha20_keystream8(imp: ChaChaImpl, state: &[u32; 16], out: &mut 
             // detecting AVX2.
             unsafe { x86_64::chacha20_simd::xor_blocks_avx2(state, out) == 8 }
         }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        ChaChaImpl::Neon => {
+            out.fill(0);
+            // SAFETY: yielded by `chacha_impl` after detecting NEON.
+            unsafe { aarch64::chacha20_neon::xor_blocks(state, out) == 8 }
+        }
     }
 }
 
@@ -798,6 +918,9 @@ pub(crate) fn chacha20_multi_lanes(imp: ChaChaImpl) -> usize {
         ChaChaImpl::Avx2 => 8,
         #[cfg(target_arch = "x86_64")]
         ChaChaImpl::Avx512 => 16,
+        // No multi-state kernel on aarch64 yet: the batch path loops.
+        #[cfg(target_arch = "aarch64")]
+        ChaChaImpl::Neon => 0,
     }
 }
 
@@ -858,6 +981,8 @@ pub(crate) fn chacha20_blocks_multi(
             crate::sys::zeroize(ks.as_flattened_mut());
             true
         }
+        #[cfg(target_arch = "aarch64")]
+        ChaChaImpl::Neon => false,
     }
 }
 
@@ -896,7 +1021,10 @@ pub(crate) fn poly1305_hw(
     data: &[[u8; 16]],
 ) -> ([u64; 3], usize) {
     match imp {
-        Poly1305Impl::Portable => (h, 0),
+        Poly1305Impl::Portable => {
+            let _ = (pow, data);
+            (h, 0)
+        }
         #[cfg(target_arch = "x86_64")]
         Poly1305Impl::Ifma => {
             // SAFETY: yielded by `poly1305_impl` after detecting
@@ -911,6 +1039,7 @@ pub(crate) fn poly1305_hw(
 /// `x86_64::poly1305_ifma::multi_steps`); returns `false` doing nothing for
 /// [`Poly1305Impl::Portable`] or if the step slices differ in length.
 #[allow(unsafe_code)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
 pub(crate) fn poly1305_multi_steps(
     imp: Poly1305Impl,
     h: &mut [[u64; 8]; 3],
@@ -1045,6 +1174,7 @@ pub(crate) fn mldsa_products_avx2(a: &[[u32; 256]], b: &[[u32; 256]]) -> Option<
 
 /// One modular exponentiation `out ← base^exp mod n` handed to a hardware
 /// path.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) struct ModexpJob<'a> {
     /// Odd modulus (base 2⁶⁴).
     pub(crate) n: &'a [u64],
@@ -1419,6 +1549,10 @@ pub(crate) fn keccak_f1600(a: &mut [u64; 25]) {
         if x86_64::has_bmi12() {
             return x86_64::keccak_f1600_bmi as F;
         }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if aarch64::has_sha3() {
+            return aarch64::keccak_f1600_sha3 as F;
+        }
         keccak::f1600_body as F
     });
     f(a);
@@ -1464,6 +1598,15 @@ pub(crate) fn keccak_f1600_x8(st: &mut [[u64; 8]; 25]) {
     }
     let _ = fast;
     if keccak_f1600_x8_avx2(st) {
+        return;
+    }
+    // aarch64: four passes of two states (SHA-3 instructions if present,
+    // plain NEON otherwise).
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if aarch64::has_neon() {
+        // SAFETY: NEON detected just above; the SHA-3 kernel is only entered
+        // after its own detection inside `f1600_x8`.
+        unsafe { aarch64::keccak_sha3::f1600_x8(st, true) };
         return;
     }
     for i in 0..8 {
@@ -1641,6 +1784,7 @@ mod tests {
                 sha256::compress(&mut s, &[blk256[l]]);
                 s
             });
+            #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
             let mut imps = vec![super::Sha256Mb::Portable];
             #[cfg(target_arch = "x86_64")]
             {
@@ -1716,6 +1860,7 @@ mod tests {
     fn chacha_multi_matches_portable() {
         use crate::cipher::chacha20::{block, initial_state};
         let bytes = test_blocks(16, 99);
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut imps = Vec::new();
         #[cfg(target_arch = "x86_64")]
         {
@@ -1756,6 +1901,7 @@ mod tests {
         ));
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn sha_ni_matches_portable_bit_for_bit() {
         if !super::x86_64::has_sha_ni() {
@@ -1879,5 +2025,187 @@ mod tests {
             super::x86_64::keccak_f1600_bmi(&mut b);
             assert_eq!(a, b);
         }
+    }
+
+    /// Hex string to bytes (tests only).
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len() / 2)
+            .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// aarch64 SHA-256 / SHA-512 kernels: bit-identical to the portable
+    /// compressions (varied initial states, 0 to 40 blocks, then 255 and
+    /// 1,024), plus the FIPS 180-4 "abc" vectors on one padded block.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[test]
+    fn sha2_ce_matches_portable_bit_for_bit() {
+        use super::aarch64;
+        let mut abc = [0u8; 128];
+        abc[..3].copy_from_slice(b"abc");
+        abc[3] = 0x80;
+        if aarch64::has_sha2() {
+            for (i, n) in (0..40).chain([255, 1024]).enumerate() {
+                let blocks = test_blocks(n, i as u64 + 7);
+                let mut a = [0x6a09e667u32 ^ i as u32, 1, 2, 3, 4, 5, 6, 0x5be0cd19];
+                let mut b = a;
+                sha256::compress(&mut a, &blocks);
+                aarch64::sha256_compress_ce(&mut b, &blocks);
+                assert_eq!(a, b, "SHA-256, {n} blocks");
+            }
+            let mut blk = [0u8; 64];
+            blk.copy_from_slice(&abc[..64]);
+            blk[63] = 24;
+            let mut st = [
+                0x6a09e667u32,
+                0xbb67ae85,
+                0x3c6ef372,
+                0xa54ff53a,
+                0x510e527f,
+                0x9b05688c,
+                0x1f83d9ab,
+                0x5be0cd19,
+            ];
+            aarch64::sha256_compress_ce(&mut st, &[blk]);
+            let got: Vec<u8> = st.iter().flat_map(|w| w.to_be_bytes()).collect();
+            assert_eq!(
+                got,
+                hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+            );
+        } else {
+            eprintln!("SHA-2 extension absent: SHA-256 part skipped");
+        }
+        if aarch64::has_sha3() {
+            for (i, n) in (0..40usize).chain([255]).enumerate() {
+                let flat = test_blocks(2 * n, i as u64 + 11);
+                let blocks: Vec<[u8; 128]> = flat
+                    .chunks(2)
+                    .map(|p| core::array::from_fn(|j| p[j / 64][j % 64]))
+                    .collect();
+                let mut a = [0x6a09e667f3bcc908u64 ^ i as u64, 1, 2, 3, 4, 5, 6, 7];
+                let mut b = a;
+                sha512::compress(&mut a, &blocks);
+                aarch64::sha512_compress_ce(&mut b, &blocks);
+                assert_eq!(a, b, "SHA-512, {n} blocks");
+            }
+            let mut blk = abc;
+            blk[127] = 24;
+            let mut st = [
+                0x6a09e667f3bcc908u64,
+                0xbb67ae8584caa73b,
+                0x3c6ef372fe94f82b,
+                0xa54ff53a5f1d36f1,
+                0x510e527fade682d1,
+                0x9b05688c2b3e6c1f,
+                0x1f83d9abfb41bd6b,
+                0x5be0cd19137e2179,
+            ];
+            aarch64::sha512_compress_ce(&mut st, &[blk]);
+            let got: Vec<u8> = st.iter().flat_map(|w| w.to_be_bytes()).collect();
+            assert_eq!(
+                got,
+                hex(concat!(
+                    "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a",
+                    "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+                ))
+            );
+        } else {
+            eprintln!("SHA-512 extension absent: SHA-512 part skipped");
+        }
+    }
+
+    /// aarch64 Keccak: single state (SHA-3 instructions, and the plain NEON
+    /// fallback) and eight states, against the portable permutation; plus the
+    /// known first lane of Keccak-f[1600] on the zero state.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[test]
+    #[allow(unsafe_code)]
+    fn keccak_aarch64_matches_portable() {
+        use super::aarch64::keccak_sha3;
+        let mut x = 0x0123_4567_89ab_cdefu64;
+        let mut rnd = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for sha3 in [false, true] {
+            let mut z = [0u64; 25];
+            // SAFETY: NEON is a baseline feature on aarch64 Linux; SHA-3 is
+            // detected inside `f1600`.
+            unsafe { keccak_sha3::f1600(&mut z, sha3) };
+            assert_eq!(z[0], 0xF125_8F79_40E1_DDE7, "zero state, sha3 = {sha3}");
+            for _ in 0..50 {
+                let st: [u64; 25] = core::array::from_fn(|_| rnd());
+                let (mut a, mut b) = (st, st);
+                keccak::f1600_body(&mut a);
+                // SAFETY: idem.
+                unsafe { keccak_sha3::f1600(&mut b, sha3) };
+                assert_eq!(a, b, "sha3 = {sha3}");
+            }
+            let st: [[u64; 8]; 25] = core::array::from_fn(|_| core::array::from_fn(|_| rnd()));
+            let mut v = st;
+            // SAFETY: idem.
+            unsafe { keccak_sha3::f1600_x8(&mut v, sha3) };
+            for i in 0..8 {
+                let mut one: [u64; 25] = core::array::from_fn(|j| st[j][i]);
+                keccak::f1600_body(&mut one);
+                let got: [u64; 25] = core::array::from_fn(|j| v[j][i]);
+                assert_eq!(one, got, "x8 lane {i}, sha3 = {sha3}");
+            }
+        }
+        let mut a = [7u64; 25];
+        let mut b = a;
+        super::keccak_f1600(&mut a);
+        keccak::f1600_body(&mut b);
+        assert_eq!(a, b, "dispatched permutation");
+    }
+
+    /// aarch64 AES and POLYVAL kernels on official vectors: FIPS 197
+    /// appendix C (AES-128 / 192 / 256 encryption and decryption) and
+    /// RFC 8452 appendix A (POLYVAL of two blocks). The bit-for-bit comparison
+    /// with the portable code is in `cipher::aes` and `mac::polyval`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[test]
+    #[allow(unsafe_code)]
+    fn aes_polyval_ce_official_vectors() {
+        use super::aarch64::{self, aes_ce, polyval_pmull};
+        if !aarch64::has_aes() {
+            eprintln!("AES / PMULL extension absent: test skipped");
+            return;
+        }
+        let pt: [u8; 16] = hex("00112233445566778899aabbccddeeff").try_into().unwrap();
+        for (klen, ct) in [
+            (16usize, "69c4e0d86a7b0430d8cdb78070b4c55a"),
+            (24, "dda97ca4864cdfe06eaf70a0ec0d7191"),
+            (32, "8ea2b7ca516745bfeafc49904b496089"),
+        ] {
+            let key: Vec<u8> = (0..klen as u8).collect();
+            let rounds = klen / 4 + 6;
+            let mut rk = [[0u8; 16]; 15];
+            // SAFETY: FEAT_AES detected above (`has_aes`).
+            assert!(unsafe { aes_ce::expand_key(&key, &mut rk) });
+            let mut b = [pt; 3];
+            // SAFETY: idem.
+            unsafe { aes_ce::encrypt(&rk, rounds, &mut b) };
+            assert_eq!(b[2].to_vec(), hex(ct), "AES-{}", klen * 8);
+            // SAFETY: idem.
+            let dk = unsafe { aes_ce::dec_keys(&rk, rounds) };
+            // SAFETY: idem.
+            unsafe { aes_ce::decrypt(&dk, rounds, &mut b) };
+            assert_eq!(b, [pt; 3], "AES-{} decryption", klen * 8);
+        }
+        let h: [u8; 16] = hex("25629347589242761d31f826ba4b757b").try_into().unwrap();
+        let x1: [u8; 16] = hex("4f4f95668c83dfb6401762bb2d01a262").try_into().unwrap();
+        let x2: [u8; 16] = hex("d1a24ddd2721d006bbe45f20d3c9f362").try_into().unwrap();
+        let hw = u128::from_le_bytes(h);
+        // SAFETY: FEAT_PMULL detected above (`has_aes`).
+        let pow = unsafe { polyval_pmull::powers((hw as u64, (hw >> 64) as u64)) };
+        let mut s = (0u64, 0u64);
+        // SAFETY: idem.
+        unsafe { polyval_pmull::blocks(&pow, &mut s, &[x1, x2], false) };
+        let out = (u128::from(s.1) << 64 | u128::from(s.0)).to_le_bytes();
+        assert_eq!(out.to_vec(), hex("f7a3b47b846119fae5b7866cf5e5b77e"));
     }
 }

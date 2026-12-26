@@ -462,6 +462,12 @@ mod batch_tests {
                 imps.push(AesImpl::Vaes512);
             }
         }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if std::arch::is_aarch64_feature_detected!("aes")
+            && std::arch::is_aarch64_feature_detected!("pmull")
+        {
+            imps.push(AesImpl::Ce);
+        }
         let mut st = 0x0123_4567_cafe_f00du64;
         let mut rnd = || {
             st ^= st << 13;
@@ -540,6 +546,12 @@ mod batch_tests {
             {
                 imps.push(AesImpl::Vaes512);
             }
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if std::arch::is_aarch64_feature_detected!("aes")
+            && std::arch::is_aarch64_feature_detected!("pmull")
+        {
+            imps.push(AesImpl::Ce);
         }
         let mut st = 0x9e37_79b9_7f4a_7c15u64;
         let mut rnd = || {

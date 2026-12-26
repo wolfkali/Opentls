@@ -179,7 +179,7 @@ pub use quic::{EncryptionLevel, QuicKeys, QuicTlsClient, QuicTlsServer};
 pub use revocation::{Crl, OcspResponse, RevocationReason, RevocationSource, RevocationStatus};
 pub use seal::{PasswordHash, PasswordKdf, SealingKey, Secret};
 pub use sign::{Signature, Signer, Verifier};
-pub use stream::{AsyncTlsStream, AsyncTransport, TlsStream};
+pub use stream::{AsyncTlsStream, AsyncTransport, KernelTls, TlsStream};
 pub use verify::VerifiedChain;
 
 #[cfg(test)]

@@ -135,6 +135,27 @@ a signature envelope. Key pairs imported from PKCS#8 also cover the twelve
 SLH-DSA sets (FIPS 205; `envelope.md` §3), which no profile generates
 (`profile` returns `OTLS_PROFILE_UNKNOWN`).
 
+#### 6.1.1 Batch signature verification (decisions.md §1.38)
+
+`otls_verify_many(keys, data, data_lens, signatures, signature_lens,
+count, verdicts)` (`batch.rs`) verifies `count` items given as parallel
+arrays: item `i` is `keys[i]`, `data[i]` over `data_lens[i]` bytes and the
+signature envelope `signatures[i]` over `signature_lens[i]` bytes;
+`verdicts[i]` receives the status `otls_public_key_verify` would return for
+the item (`OTLS_OK`, `OTLS_ERR_BAD_SIGNATURE`, `OTLS_ERR_INVALID_INPUT` for
+malformed envelope bytes). Return value: `OTLS_OK` when every item
+verified (also `count == 0`, where every array may be NULL),
+`OTLS_ERR_BAD_SIGNATURE` when at least one did not (last error: "N of M
+signatures did not verify"), otherwise an argument error with `verdicts`
+untouched: NULL array, key or data pointer (`OTLS_ERR_NULL_POINTER`),
+`count` above `OTLS_MAX_BATCH` (65 536), misaligned array, or `verdicts`
+overlapping one of the input arrays (`OTLS_ERR_INVALID_INPUT`). Every
+pointer and length is checked before any verification; the verdicts are
+written last, once no reference into the caller's memory remains. Over
+`opentls::batch::verify_many` (opentls-api.md §6.6): Ed25519 and ML-DSA
+items verified together, other algorithms one by one. Python:
+`verify_many(items)` → list of statuses.
+
 ### 6.2 Encryption at rest and passwords (API block 2)
 
 `otls_sealing_key`: `generate`, `id` (8 bytes), `seal(plaintext, aad)` →
@@ -188,7 +209,7 @@ Backed by `opentls-api.md` §6.2.1 and §6.2.2 (`src/pqc.rs`).
   `KeyPair.composite_algorithm`, `PublicKey.composite_algorithm`,
   `composite_algorithm_name`, `COMPOSITE_*`.
 
-### 6.2.2 Batch API (decisions.md §1.38)
+### 6.2.2 Batch AEAD and hashing (decisions.md §1.38)
 
 `otls_aead_key_new(OTLS_AEAD_*, key)` (`AES_128_GCM` 1, `AES_256_GCM` 2,
 `CHACHA20_POLY1305` 3; wiped by `otls_aead_key_free`).
@@ -204,10 +225,11 @@ before decrypting: an item with a wrong tag keeps its ciphertext
 output_len, out, out_len)` over `otls_hash_input` (`data`, `len`): digest
 `i` at `out + i·output_len`, `out_len` exactly `count·output_len`.
 
-These are the only caller-provided output buffers besides receive buffers
-(§5): the batch writes in place, as `opentls::batch` does. Before any
-slice is built, the call checks every pointer (NULL only with a zero
-length), the caps (`MAX_ITEMS` = 2^20 items, 64 MiB per buffer) and that
+Like `otls_verify_many`'s verdicts (§6.1.1), these write into caller
+memory (§5): the batch works in place, as `opentls::batch` does
+(`batch/aead.rs`). Before any slice is built, the call checks every
+pointer (NULL only with a zero length), the caps (`OTLS_MAX_BATCH` items,
+64 MiB per buffer) and that
 the regions it writes (item array, buffers, tags of sealing, hash output)
 are pairwise disjoint and overlap none of the regions it reads (nonces,
 AAD, tags of opening, messages, input array): otherwise
@@ -557,7 +579,9 @@ exposed.
   profiles, signatures (`OTLS_ERR_BAD_SIGNATURE`), encrypted PKCS#8 and
   PKCS#12 round trips with wrong passwords, sealing (wrong AAD, other key,
   tampered envelope), protected export, password hashes and KDF, code
-  names (`test_keys.c`); chain verification per purpose and its refusals,
+  names (`test_keys.c`); batch verification with Ed25519, ML-DSA and
+  ECDSA items mixed, one invalid item at every position, malformed
+  envelopes and every argument error (`test_batch.c`); chain verification per purpose and its refusals,
   SAN, CSR, CRL and OCSP revocation including stale and unrelated data
   (`test_pki.c`); DTLS with a lost flight and the retransmission timer, the
   audit hook, shared trust store replacement, QUIC secrets, transport
@@ -586,7 +610,7 @@ exposed.
   out of range, one side only) (`test_tls_ext.c`). The test PKI adds a CRL
   revoking the client certificate and an OCSP response for the server,
   plus `other.example`, `DelegationUsage` and composite ML-DSA
-  certificates. Batch API (`test_batch.c`): the RFC 8439 §2.8.2 vector
+  certificates. Batch AEAD and hashing (`test_batch_aead.c`): the RFC 8439 §2.8.2 vector
   through a batch of one, 21 items over mixed algorithms equal to batches
   of one, two forged tags failing alone with their ciphertext kept,
   NULL / overlapping / bad-length refusals, `otls_hash_many` against a
@@ -646,6 +670,7 @@ handles are freed when the Python object is collected or by `close()` /
 functions `seal_many`, `open_many` (per entry a result or an
 `OpenTLSError` instance), `hash_many` (`HASH_*`), `envelope_kind`,
 `kem_algorithm_name`, `signature_from_raw`, `signature_raw_value`,
+`verify_many`,
 `password_hash`, `password_verify`, `revocation_check`,
 `protocol_version_name`, `cipher_suite_name`, `key_exchange_group_name`.
 `audit_hook=` on `ClientConfig` / `ServerConfig` takes a Python callable

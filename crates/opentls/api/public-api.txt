@@ -51,6 +51,7 @@ impl !panic::RefUnwindSafe for opentls::QuicTlsServer
 impl !panic::RefUnwindSafe for opentls::ServerConfig
 impl !panic::RefUnwindSafe for opentls::ServerConfigBuilder
 impl !panic::RefUnwindSafe for opentls::ServerConnection
+impl !panic::RefUnwindSafe for opentls::batch::BatchVerdict
 impl !panic::UnwindSafe for opentls::ClientConfig
 impl !panic::UnwindSafe for opentls::ClientConfigBuilder
 impl !panic::UnwindSafe for opentls::ClientConnection
@@ -64,6 +65,7 @@ impl !panic::UnwindSafe for opentls::QuicTlsServer
 impl !panic::UnwindSafe for opentls::ServerConfig
 impl !panic::UnwindSafe for opentls::ServerConfigBuilder
 impl !panic::UnwindSafe for opentls::ServerConnection
+impl !panic::UnwindSafe for opentls::batch::BatchVerdict
 impl clone::Clone for opentls::Certificate
 impl clone::Clone for opentls::CertificateChain
 impl clone::Clone for opentls::CertificateError
@@ -97,6 +99,7 @@ impl clone::Clone for opentls::HandshakeParallelism
 impl clone::Clone for opentls::Identity
 impl clone::Clone for opentls::ImportedPsk
 impl clone::Clone for opentls::KemAlgorithm
+impl clone::Clone for opentls::KernelTls
 impl clone::Clone for opentls::KeyExchangeGroup
 impl clone::Clone for opentls::KeyPair
 impl clone::Clone for opentls::MaxFragmentLength
@@ -153,6 +156,7 @@ impl cmp::Eq for opentls::ExportedAuthenticator
 impl cmp::Eq for opentls::ExportedAuthenticatorRequest
 impl cmp::Eq for opentls::HandshakeParallelism
 impl cmp::Eq for opentls::KemAlgorithm
+impl cmp::Eq for opentls::KernelTls
 impl cmp::Eq for opentls::KeyExchangeGroup
 impl cmp::Eq for opentls::MaxFragmentLength
 impl cmp::Eq for opentls::OcspResponse
@@ -205,6 +209,7 @@ impl cmp::PartialEq for opentls::ExportedAuthenticator
 impl cmp::PartialEq for opentls::ExportedAuthenticatorRequest
 impl cmp::PartialEq for opentls::HandshakeParallelism
 impl cmp::PartialEq for opentls::KemAlgorithm
+impl cmp::PartialEq for opentls::KernelTls
 impl cmp::PartialEq for opentls::KeyExchangeGroup
 impl cmp::PartialEq for opentls::MaxFragmentLength
 impl cmp::PartialEq for opentls::OcspResponse
@@ -244,6 +249,7 @@ impl default::Default for opentls::CsrBuilder
 impl default::Default for opentls::EarlyDataStatus
 impl default::Default for opentls::EchStatus
 impl default::Default for opentls::HandshakeParallelism
+impl default::Default for opentls::KernelTls
 impl default::Default for opentls::PasswordKdf
 impl default::Default for opentls::PeerIdentity
 impl default::Default for opentls::ProtocolVersions
@@ -289,6 +295,7 @@ impl fmt::Debug for opentls::HandshakeParallelism
 impl fmt::Debug for opentls::Identity
 impl fmt::Debug for opentls::ImportedPsk
 impl fmt::Debug for opentls::KemAlgorithm
+impl fmt::Debug for opentls::KernelTls
 impl fmt::Debug for opentls::KeyExchangeGroup
 impl fmt::Debug for opentls::KeyPair
 impl fmt::Debug for opentls::MaxFragmentLength
@@ -328,6 +335,7 @@ impl fmt::Debug for opentls::TrustStore
 impl fmt::Debug for opentls::VerifiedChain
 impl fmt::Debug for opentls::batch::AeadAlgorithm
 impl fmt::Debug for opentls::batch::AeadKey
+impl fmt::Debug for opentls::batch::BatchVerdict
 impl fmt::Debug for opentls::batch::HashAlgorithm
 impl fmt::Debug for opentls::batch::OpenRequest<'_>
 impl fmt::Debug for opentls::batch::SealRequest<'_>
@@ -353,6 +361,7 @@ impl hash::Hash for opentls::EnvelopeKind
 impl hash::Hash for opentls::ErrorKind
 impl hash::Hash for opentls::HandshakeParallelism
 impl hash::Hash for opentls::KemAlgorithm
+impl hash::Hash for opentls::KernelTls
 impl hash::Hash for opentls::KeyExchangeGroup
 impl hash::Hash for opentls::MaxFragmentLength
 impl hash::Hash for opentls::PeerIdentity
@@ -388,6 +397,7 @@ impl marker::Copy for opentls::EnvelopeKind
 impl marker::Copy for opentls::ErrorKind
 impl marker::Copy for opentls::HandshakeParallelism
 impl marker::Copy for opentls::KemAlgorithm
+impl marker::Copy for opentls::KernelTls
 impl marker::Copy for opentls::KeyExchangeGroup
 impl marker::Copy for opentls::MaxFragmentLength
 impl marker::Copy for opentls::PasswordKdf
@@ -442,6 +452,7 @@ impl marker::Send for opentls::HandshakeParallelism
 impl marker::Send for opentls::Identity
 impl marker::Send for opentls::ImportedPsk
 impl marker::Send for opentls::KemAlgorithm
+impl marker::Send for opentls::KernelTls
 impl marker::Send for opentls::KeyExchangeGroup
 impl marker::Send for opentls::KeyPair
 impl marker::Send for opentls::MaxFragmentLength
@@ -481,6 +492,7 @@ impl marker::Send for opentls::TrustStore
 impl marker::Send for opentls::VerifiedChain
 impl marker::Send for opentls::batch::AeadAlgorithm
 impl marker::Send for opentls::batch::AeadKey
+impl marker::Send for opentls::batch::BatchVerdict
 impl marker::Send for opentls::batch::HashAlgorithm
 impl marker::Sync for opentls::Certificate
 impl marker::Sync for opentls::CertificateChain
@@ -520,6 +532,7 @@ impl marker::Sync for opentls::HandshakeParallelism
 impl marker::Sync for opentls::Identity
 impl marker::Sync for opentls::ImportedPsk
 impl marker::Sync for opentls::KemAlgorithm
+impl marker::Sync for opentls::KernelTls
 impl marker::Sync for opentls::KeyExchangeGroup
 impl marker::Sync for opentls::KeyPair
 impl marker::Sync for opentls::MaxFragmentLength
@@ -559,6 +572,7 @@ impl marker::Sync for opentls::TrustStore
 impl marker::Sync for opentls::VerifiedChain
 impl marker::Sync for opentls::batch::AeadAlgorithm
 impl marker::Sync for opentls::batch::AeadKey
+impl marker::Sync for opentls::batch::BatchVerdict
 impl marker::Sync for opentls::batch::HashAlgorithm
 impl marker::Unpin for opentls::Certificate
 impl marker::Unpin for opentls::CertificateChain
@@ -598,6 +612,7 @@ impl marker::Unpin for opentls::HandshakeParallelism
 impl marker::Unpin for opentls::Identity
 impl marker::Unpin for opentls::ImportedPsk
 impl marker::Unpin for opentls::KemAlgorithm
+impl marker::Unpin for opentls::KernelTls
 impl marker::Unpin for opentls::KeyExchangeGroup
 impl marker::Unpin for opentls::KeyPair
 impl marker::Unpin for opentls::MaxFragmentLength
@@ -637,6 +652,7 @@ impl marker::Unpin for opentls::TrustStore
 impl marker::Unpin for opentls::VerifiedChain
 impl marker::Unpin for opentls::batch::AeadAlgorithm
 impl marker::Unpin for opentls::batch::AeadKey
+impl marker::Unpin for opentls::batch::BatchVerdict
 impl marker::Unpin for opentls::batch::HashAlgorithm
 impl opentls::Signer for opentls::Identity
 impl opentls::Signer for opentls::KeyPair
@@ -672,6 +688,7 @@ impl panic::RefUnwindSafe for opentls::ExportedAuthenticatorRequest
 impl panic::RefUnwindSafe for opentls::HandshakeParallelism
 impl panic::RefUnwindSafe for opentls::ImportedPsk
 impl panic::RefUnwindSafe for opentls::KemAlgorithm
+impl panic::RefUnwindSafe for opentls::KernelTls
 impl panic::RefUnwindSafe for opentls::KeyExchangeGroup
 impl panic::RefUnwindSafe for opentls::KeyPair
 impl panic::RefUnwindSafe for opentls::MaxFragmentLength
@@ -737,6 +754,7 @@ impl panic::UnwindSafe for opentls::ExportedAuthenticatorRequest
 impl panic::UnwindSafe for opentls::HandshakeParallelism
 impl panic::UnwindSafe for opentls::ImportedPsk
 impl panic::UnwindSafe for opentls::KemAlgorithm
+impl panic::UnwindSafe for opentls::KernelTls
 impl panic::UnwindSafe for opentls::KeyExchangeGroup
 impl panic::UnwindSafe for opentls::KeyPair
 impl panic::UnwindSafe for opentls::MaxFragmentLength
@@ -1311,9 +1329,11 @@ pub fn opentls::Signer::sign(&self, data: &[u8]) -> opentls::Result<opentls::Sig
 pub fn opentls::TlsStream<T>::accept(config: &opentls::ServerConfig, transport: T) -> opentls::Result<Self> where T: io::Read + io::Write
 pub fn opentls::TlsStream<T>::connect(config: &opentls::ClientConfig, server_name: &str, transport: T) -> opentls::Result<Self> where T: io::Read + io::Write
 pub fn opentls::TlsStream<T>::connect_with_session(config: &opentls::ClientConfig, server_name: &str, session: opentls::Session, transport: T) -> opentls::Result<Self> where T: io::Read + io::Write
+pub fn opentls::TlsStream<T>::enable_ktls(&mut self) -> opentls::Result<opentls::KernelTls> where T: io::Read + io::Write + os::AsFd
 pub fn opentls::TlsStream<T>::handshake_with(connection: opentls::Connection, transport: T) -> opentls::Result<Self> where T: io::Read + io::Write
 pub fn opentls::TlsStream<T>::info(&self) -> opentls::ConnectionInfo where T: io::Read + io::Write
 pub fn opentls::TlsStream<T>::into_parts(self) -> (opentls::Connection, T) where T: io::Read + io::Write
+pub fn opentls::TlsStream<T>::kernel_tls(&self) -> opentls::KernelTls where T: io::Read + io::Write
 pub fn opentls::TlsStream<T>::shutdown(&mut self) -> opentls::Result<()> where T: io::Read + io::Write
 pub fn opentls::TlsStream<T>::take_sessions(&mut self) -> vec::Vec<opentls::Session> where T: io::Read + io::Write
 pub fn opentls::TlsaRecord::data(&self) -> &[u8]
@@ -1335,9 +1355,17 @@ pub fn opentls::VerifiedChain::end_entity(&self) -> option::Option<&opentls::Cer
 pub fn opentls::Verifier::verify(&self, data: &[u8], signature: &opentls::Signature) -> opentls::Result<()> [required]
 pub fn opentls::batch::AeadKey::algorithm(&self) -> opentls::batch::AeadAlgorithm
 pub fn opentls::batch::AeadKey::new(alg: opentls::batch::AeadAlgorithm, key: &[u8]) -> opentls::Result<Self>
+pub fn opentls::batch::BatchVerdict::all_valid(&self) -> bool
+pub fn opentls::batch::BatchVerdict::error(&self, index: usize) -> option::Option<&opentls::Error>
+pub fn opentls::batch::BatchVerdict::into_results(self) -> vec::Vec<opentls::Result<()>>
+pub fn opentls::batch::BatchVerdict::invalid_indices(&self) -> vec::Vec<usize>
+pub fn opentls::batch::BatchVerdict::is_empty(&self) -> bool
+pub fn opentls::batch::BatchVerdict::is_valid(&self, index: usize) -> bool
+pub fn opentls::batch::BatchVerdict::len(&self) -> usize
 pub fn opentls::batch::hash_many(alg: opentls::batch::HashAlgorithm, messages: &[&[u8]], output_len: usize) -> opentls::Result<vec::Vec<u8>>
 pub fn opentls::batch::open_many(requests: &mut [opentls::batch::OpenRequest<'_>]) -> vec::Vec<opentls::Result<()>>
 pub fn opentls::batch::seal_many(requests: &mut [opentls::batch::SealRequest<'_>]) -> vec::Vec<opentls::Result<[u8; 16]>>
+pub fn opentls::batch::verify_many(items: &[(&opentls::PublicKey, &[u8], &opentls::Signature)]) -> opentls::batch::BatchVerdict
 pub mod opentls
 pub mod opentls::batch
 pub mod opentls::verify
@@ -1446,6 +1474,8 @@ pub opentls::KemAlgorithm::McEliece8192128f
 pub opentls::KemAlgorithm::MlKem1024
 pub opentls::KemAlgorithm::MlKem512
 pub opentls::KemAlgorithm::MlKem768
+pub opentls::KernelTls::receive: bool
+pub opentls::KernelTls::send: bool
 pub opentls::KeyExchangeGroup::MlKem1024
 pub opentls::KeyExchangeGroup::MlKem1024X448
 pub opentls::KeyExchangeGroup::MlKem512
@@ -1559,6 +1589,7 @@ pub struct opentls::Error { .. }
 pub struct opentls::ExportedAuthenticatorRequest { .. }
 pub struct opentls::Identity { .. }
 pub struct opentls::ImportedPsk { .. }
+pub struct opentls::KernelTls
 pub struct opentls::KeyPair { .. }
 pub struct opentls::OcspResponse { .. }
 pub struct opentls::PasswordHash { .. }
@@ -1582,6 +1613,7 @@ pub struct opentls::TlsaRecord { .. }
 pub struct opentls::TrustStore { .. }
 pub struct opentls::VerifiedChain { .. }
 pub struct opentls::batch::AeadKey { .. }
+pub struct opentls::batch::BatchVerdict { .. }
 pub struct opentls::batch::OpenRequest<'a>
 pub struct opentls::batch::SealRequest<'a>
 pub struct opentls::verify::VerifiedChain { .. }

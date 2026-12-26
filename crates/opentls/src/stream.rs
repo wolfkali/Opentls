@@ -14,8 +14,12 @@
 //! `Read` / `Write` implementations; [`Error::from`] restores their
 //! category.
 //!
+//! [`TlsStream::enable_ktls`] hands the record protection of an established
+//! TCP connection to Linux kernel TLS (opt-in, decisions.md §1.38).
+//!
 //! Validation: `tests/loopback.rs` (TCP sockets and threads, minimal
-//! executor), `tests/openssl_interop.rs`.
+//! executor), `tests/openssl_interop.rs`, `tests/ktls.rs` (skipped without
+//! the kernel `tls` module).
 
 use crate::config::{ClientConfig, ServerConfig};
 use crate::conn::{ClientConnection, Connection, Driver, ServerConnection, Session};
@@ -175,10 +179,65 @@ impl<T: Read + Write> TlsStream<T> {
         Ok(self.inner.shutdown()?)
     }
 
-    /// Separates the connection and the transport.
+    /// Separates the connection and the transport. Directions handed to
+    /// the kernel by [`TlsStream::enable_ktls`] stay there.
     pub fn into_parts(self) -> (Connection, T) {
         let (d, t) = self.inner.into_parts();
         (d.0, t)
+    }
+
+    /// Directions handed to Linux kernel TLS by [`TlsStream::enable_ktls`].
+    #[must_use]
+    pub fn kernel_tls(&self) -> KernelTls {
+        let s = self.inner.ktls_status();
+        KernelTls {
+            send: s.tx,
+            receive: s.rx,
+        }
+    }
+}
+
+/// Directions of a [`TlsStream`] whose record protection is done by Linux
+/// kernel TLS (decisions.md §1.38).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct KernelTls {
+    /// Sending: the kernel seals the records.
+    pub send: bool,
+    /// Receiving: the kernel opens the records.
+    pub receive: bool,
+}
+
+#[cfg(unix)]
+impl<T: Read + Write + std::os::fd::AsFd> TlsStream<T> {
+    /// **Opt-in**: hands the record protection of the established
+    /// connection to Linux kernel TLS (`setsockopt(TCP_ULP, "tls")`,
+    /// `TLS_TX` / `TLS_RX`), direction by direction, for AES-128-GCM,
+    /// AES-256-GCM and ChaCha20-Poly1305 in TLS 1.3 and TLS 1.2; the
+    /// transport must be a connected TCP socket in blocking mode. Returns the
+    /// directions offloaded: none when the kernel has no `tls` module (it is
+    /// loaded with `modprobe tls`, which needs `CAP_NET_ADMIN`), on other
+    /// systems, or when the connection cannot be handed over exactly (record
+    /// size limit below 2^14 bytes for sending, data not processed yet), in
+    /// which case the stream simply keeps working in user space.
+    ///
+    /// After the offload, reading and writing work as before (session
+    /// tickets, key updates in both directions with the kernel rekeyed,
+    /// post-handshake messages, `close_notify`); the keys handed to the kernel
+    /// are wiped from user space. TLS 1.3 key updates need Linux 6.14 or
+    /// later (an older kernel refuses the new key: the connection fails).
+    ///
+    /// # Errors
+    ///
+    /// Handshake or transport error; a failure after the kernel took a key
+    /// (the connection is then unusable).
+    pub fn enable_ktls(&mut self) -> Result<KernelTls> {
+        use std::os::fd::AsFd;
+        let fd = self.inner.transport_mut().as_fd().try_clone_to_owned()?;
+        let s = self.inner.enable_ktls(fd.as_fd())?;
+        Ok(KernelTls {
+            send: s.tx,
+            receive: s.rx,
+        })
     }
 }
 

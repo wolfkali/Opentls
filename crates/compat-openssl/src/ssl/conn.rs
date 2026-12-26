@@ -206,6 +206,8 @@ macro_rules! on_conn {
     };
 }
 
+mod ktls;
+pub use ktls::SSL_sendfile;
 mod hooks_v1;
 pub use hooks_v1::{
     SSL_client_hello_get0_ext, SSL_get_ciphers, SSL_get_client_ciphers, SSL_get_finished,
@@ -637,6 +639,8 @@ pub(crate) struct Inner {
     ct: ct::ConnCt,
     /// DANE TLSA records and match (`SSL_DANE`).
     dane: dane::ConnDane,
+    /// Kernel TLS (`SSL_OP_ENABLE_KTLS`).
+    ktls: ktls::ConnKtls,
 }
 
 impl Drop for Inner {
@@ -1543,6 +1547,9 @@ impl Inner {
         // by the next `append_tls`).
         self.out.clear();
         self.out_pos = 0;
+        // Kernel TLS: alerts and handshake messages after the data before
+        // them.
+        self.ktls_flush_control(c"ssl3_write_bytes")?;
         if bio_flush
             && wrote
             && let Io::Bio(b) = self.wio
@@ -1918,7 +1925,11 @@ impl Inner {
             };
             let done = match goal {
                 Goal::Handshake => !c.r().is_handshaking(),
-                Goal::Read => on_conn!(c, |x| x.pending_plaintext()) > 0 || c.r().peer_has_closed(),
+                Goal::Read => {
+                    on_conn!(c, |x| x.pending_plaintext()) > 0
+                        || !self.peeked.is_empty()
+                        || c.r().peer_has_closed()
+                }
                 Goal::Shutdown => {
                     // Data received while waiting for close_notify: ignored.
                     let mut sink = [0u8; 4096];
@@ -1935,6 +1946,10 @@ impl Inner {
                     let _ = self.flush();
                 }
                 return Ok(());
+            }
+            if self.ktls.rx {
+                self.ktls_fill(goal, func)?;
+                continue;
             }
             if self.inbuf.is_empty() {
                 self.fill()?;
@@ -2016,6 +2031,7 @@ impl Inner {
                     super::mfl::stamp(self.sh().v1.session(), mfl);
                     self.resume_offer = None;
                     self.events.push((CB_HANDSHAKE_DONE, 1));
+                    self.ktls_after_handshake(func);
                 }
                 1
             }
@@ -2116,12 +2132,18 @@ impl Inner {
                 Err(s) => Err(self.stop(s, func)),
             };
         }
-        let sent = self
-            .conn
-            .as_mut()
-            .map_or(Err(Error::internal("missing connection")), |c| {
-                c.c().send(data)
-            });
+        let sent = if self.ktls.tx {
+            // Kernel TLS: the plaintext goes to the socket as is (same
+            // partial-write rules as records).
+            self.out.extend_from_slice(data);
+            self.ktls_sent(data.len())
+        } else {
+            self.conn
+                .as_mut()
+                .map_or(Err(Error::internal("missing connection")), |c| {
+                    c.c().send(data)
+                })
+        };
         if let Err(e) = sent {
             let s = self.fatal(&e, func);
             return Err(self.stop(s, func));
@@ -2282,6 +2304,7 @@ pub unsafe extern "C" fn SSL_new(ctx: *mut SslCtx) -> *mut Ssl {
                 rpk: rpk::ConnRpk::default(),
                 ct: ct::ConnCt::default(),
                 dane: dane::ConnDane::new(c.dane.flags),
+                ktls: ktls::ConnKtls::default(),
             }),
             sh: Shared {
                 ctx: Cell::new(ctx),

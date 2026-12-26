@@ -527,6 +527,27 @@ otls_status otls_public_key_verify(const otls_public_key *key,
                                    size_t signature_len);
 void otls_public_key_free(otls_public_key *key);
 
+/** Largest batch of otls_verify_many (65 536 items). */
+#define OTLS_MAX_BATCH ((size_t)1 << 16)
+/**
+ * Batch signature verification (section 1.38): item i is keys[i],
+ * data[i] over data_lens[i] bytes and the signature envelope
+ * signatures[i] over signature_lens[i] bytes. verdicts[i] receives the
+ * status otls_public_key_verify would return for the item. Returns OTLS_OK
+ * when every item verified (also for count 0, where the arrays may be
+ * NULL), OTLS_ERR_BAD_SIGNATURE when at least one did not (see verdicts),
+ * or an argument error (NULL array, key or data pointer, count above
+ * OTLS_MAX_BATCH, verdicts overlapping an input) with verdicts untouched.
+ * Ed25519 and ML-DSA items are verified together (faster than one call
+ * each), other algorithms one by one.
+ */
+otls_status otls_verify_many(const otls_public_key *const *keys,
+                             const uint8_t *const *data,
+                             const size_t *data_lens,
+                             const uint8_t *const *signatures,
+                             const size_t *signature_lens, size_t count,
+                             int *verdicts);
+
 otls_status otls_certificate_public_key(const otls_certificate *cert,
                                         otls_public_key **out);
 /** Verifies with the certificate's key (the certificate is not validated). */

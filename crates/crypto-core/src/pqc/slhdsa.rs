@@ -1882,6 +1882,7 @@ mod tests {
     #[test]
     fn multibuffer_matches_scalar() {
         use crate::arch::Sha256Mb;
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut sha = vec![Mb::Sha256(Sha256Mb::Portable)];
         #[cfg(target_arch = "x86_64")]
         {

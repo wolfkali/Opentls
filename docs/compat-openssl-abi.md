@@ -818,7 +818,8 @@ match OpenSSL 4.0, within the supported set.
   flags as OpenSSL (`errno` reset before each system call), line-by-line
   `BIO_gets` on `BIO_s_fd` and `unsupported method` (−2) on `BIO_s_socket`,
   `BIO_CLOSE` closes the descriptor. No `BIO_s_connect` / `BIO_s_accept`
-  (blocking resolution and connection, CLAUDE.md §0.1), no kTLS; PEM reading
+  (blocking resolution and connection, CLAUDE.md §0.1); kernel TLS on socket
+  BIOs only (section "Linux kernel TLS"); PEM reading
   from a descriptor BIO is not supported.
 - `SSL_set_fd`, `SSL_set_rfd`, `SSL_set_wfd` install a `BIO_NOCLOSE` socket BIO
   (returned by `SSL_get_rbio`), reused across directions for the same
@@ -1538,7 +1539,6 @@ session DER; TLS 1.2 session identifiers).
 | `SSL_renegotiate` | 0, `SSL_R_NO_RENEGOTIATION` (prohibited, CLAUDE.md §0.2) |
 | `SSL_get_current_compression`, `SSL_COMP_get_compression_methods`, `COMP_get_type` (libcrypto), `SSL_CTX_compress_certs` | NULL, an empty list, 0, 0 with `SSL_R_UNSUPPORTED_COMPRESSION_ALGORITHM` |
 | `SSL_CTX_set0_tmp_dh_pkey` | 0 (key left to the caller), finite-field DH removed (§1.12) |
-| `SSL_sendfile` | -1, no kernel TLS: the caller falls back to `SSL_write` (nginx, Apache) |
 
 ### Deviations
 
@@ -1839,3 +1839,26 @@ Deviations:
 - the CT error reason strings (`ERR_LIB_CT`) are absent from the error
   string table: codes are exact, `ERR_error_string` prints them as
   numbers.
+
+## Linux kernel TLS (decisions.md §1.38) (2026-12-26)
+
+No new symbol: `SSL_OP_ENABLE_KTLS`, `SSL_sendfile` and the `BIO_ctrl`
+commands behind `BIO_get_ktls_send` / `BIO_get_ktls_recv` (73, 76) already
+existed; they now take effect as in OpenSSL 4.0 (`ssl/record/methods/
+ktls_meth.c`, `crypto/bio/bss_sock.c`). Core: `tls-proto` §2.3.
+
+| Call | OpenTLS |
+|---|---|
+| `SSL_CTX_set_options` / `SSL_set_options(SSL_OP_ENABLE_KTLS)` | at the end of the handshake, each direction whose BIO is a socket BIO (`SSL_set_fd`, `BIO_new_socket`) is handed to the kernel when possible: `tls` module present, AES-128-GCM / AES-256-GCM / ChaCha20-Poly1305 in TLS 1.3 or hardened TLS 1.2, no partial record buffered (completed first when the socket allows it), no record size limit below 2^14 for sending; otherwise the connection silently stays in user space, as OpenSSL |
+| `BIO_get_ktls_send`, `BIO_get_ktls_recv` | 1 on the socket BIO of an offloaded direction, 0 otherwise (and on every other BIO type); `BIO_set_fd` clears them |
+| `SSL_write`, `SSL_read`, `SSL_peek`, `SSL_pending`, `SSL_shutdown`, `SSL_key_update`, `SSL_verify_client_post_handshake` | unchanged behaviour and return codes over the kernel: plaintext written with the same partial-write / `SSL_ERROR_WANT_WRITE` rules, alerts and handshake messages sent with `TLS_SET_RECORD_TYPE`, non-data records received with `TLS_GET_RECORD_TYPE` handed back to the TLS state machine (tickets, `KeyUpdate`, post-handshake authentication, alerts), kernel rekeyed after each TLS 1.3 key update (Linux ≥ 6.14) |
+| `SSL_sendfile` | `sendfile(2)` on the socket when the sending direction is in the kernel (pending records and alerts flushed first; `EAGAIN` / `EINTR` / `EBUSY`: -1, `SSL_ERROR_WANT_WRITE`; other errors: `ERR_LIB_SYS` "ktls_sendfile failure"); otherwise -1 with `SSL_R_UNINITIALIZED` (`SSL_R_PROTOCOL_IS_SHUTDOWN` after `close_notify`), as OpenSSL: callers (nginx, Apache) fall back to `SSL_write`. `flags` ignored on Linux, as by OpenSSL |
+
+Deviations: `SSL_OP_ENABLE_KTLS_TX_ZEROCOPY_SENDFILE` is accepted with no
+effect (zero-copy `sendfile` seals pages the application may still change);
+DTLS and the QUIC interface never use kernel TLS (as OpenSSL). Keys handed to
+the kernel are wiped from user space. Validation: `tests/diff/libssl_ktls.c`
+(identical output with OpenSSL whether or not the module is loaded: flags,
+300 000 bytes each way, key updates both ways, `SSL_sendfile`,
+`close_notify`), `policy_libssl_v1w1_refused.c` (`SSL_sendfile` without
+kernel TLS).

@@ -93,6 +93,7 @@ define OTLS_LEVEL_HANDSHAKE 1
 define OTLS_LEVEL_INITIAL 0
 define OTLS_LEVEL_ONE_RTT 2
 define OTLS_LEVEL_ZERO_RTT 3
+define OTLS_MAX_BATCH ((size_t) 1 << 16)
 define OTLS_MAX_CSTRING 4096
 define OTLS_MAX_INPUT ((size_t) 64 << 20)
 define OTLS_OK 0
@@ -416,6 +417,7 @@ function otls_verified_chain_end_entity(const otls_verified_chain *, otls_certif
 function otls_verified_chain_free(otls_verified_chain *) -> void
 function otls_verified_chain_get(const otls_verified_chain *, size_t, otls_certificate **) -> otls_status
 function otls_verified_chain_len(const otls_verified_chain *, size_t *) -> otls_status
+function otls_verify_many(const otls_public_key * const *, const uint8_t * const *, const size_t *, const uint8_t * const *, const size_t *, size_t, int *) -> otls_status
 function otls_version(void) -> const char *
 soname libopentls.so.0
 symbol otls_aead_key_free@@OPENTLS_0 func
@@ -716,6 +718,7 @@ symbol otls_verified_chain_end_entity@@OPENTLS_0 func
 symbol otls_verified_chain_free@@OPENTLS_0 func
 symbol otls_verified_chain_get@@OPENTLS_0 func
 symbol otls_verified_chain_len@@OPENTLS_0 func
+symbol otls_verify_many@@OPENTLS_0 func
 symbol otls_version@@OPENTLS_0 func
 typedef int (* otls_transport_parameters_callback) (void *, const uint8_t *, size_t, uint8_t *, size_t, size_t *)
 typedef int otls_status

@@ -314,6 +314,10 @@ mod tests {
                 }
             }
         }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            imps.push(ChaChaImpl::Neon);
+        }
         let mut st = 0x1234_5678_9abc_def1u64;
         let mut rnd = || {
             st ^= st << 13;
