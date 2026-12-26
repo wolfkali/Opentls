@@ -790,6 +790,16 @@ impl ClientConnection {
         )
     }
 
+    /// **Experimental** (module [`crate::trust_anchors`]): was the server's
+    /// Merkle Tree certificate, issued by a configured CA, refused (§5.6:
+    /// a path chaining to a trusted anchor but rejected; the retry then
+    /// avoids that CA's IDs)?
+    #[doc(hidden)]
+    #[must_use]
+    pub fn refused_merkle_tree_certificate(&self) -> bool {
+        !self.info.trust_anchor_exclusions.is_empty()
+    }
+
     /// **Experimental**: [`Self::trust_anchor_retry`] as a whole client
     /// configuration (this connection's, with the new trust settings), for
     /// the application's new connection to the same endpoint.
