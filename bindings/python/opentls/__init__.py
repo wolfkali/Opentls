@@ -299,6 +299,12 @@ _SIGS = {
     "otls_connection_take_tls": (_I, [_H.connection, _PP]),
     "otls_connection_send": (_I, [_H.connection, _B, _S]),
     "otls_connection_recv": (_I, [_H.connection, ctypes.c_void_p, _S, ctypes.POINTER(_S)]),
+    "otls_connection_peek_plaintext": (_I, [_H.connection, ctypes.POINTER(ctypes.c_void_p),
+                                            ctypes.POINTER(_S)]),
+    "otls_connection_consume_plaintext": (_I, [_H.connection, _S]),
+    "otls_connection_read_buffer": (_I, [_H.connection, ctypes.POINTER(ctypes.c_void_p),
+                                         ctypes.POINTER(_S)]),
+    "otls_connection_commit_read": (_I, [_H.connection, _S]),
     "otls_connection_close": (_I, [_H.connection]),
     "otls_connection_is_handshaking": (_I, [_H.connection, ctypes.POINTER(_I)]),
     "otls_connection_wants_write": (_I, [_H.connection, ctypes.POINTER(_I)]),
@@ -1189,6 +1195,33 @@ class _Connection(_ExportedAuthenticators, _Handle):
         got = ctypes.c_size_t()
         _check(_lib.otls_connection_recv(self._h, buf, size, ctypes.byref(got)))
         return buf.raw[:got.value]
+
+    def peek_plaintext(self):
+        """Next decrypted data (one record at most) as bytes, without
+        consuming it (the C library lends it without copy; Python copies it
+        into the returned bytes). Release it with consume_plaintext."""
+        ptr = ctypes.c_void_p()
+        n = ctypes.c_size_t()
+        _check(_lib.otls_connection_peek_plaintext(self._h, ctypes.byref(ptr), ctypes.byref(n)))
+        return ctypes.string_at(ptr.value, n.value) if n.value else b""
+
+    def consume_plaintext(self, n):
+        """Marks n bytes of decrypted data as read."""
+        _check(_lib.otls_connection_consume_plaintext(self._h, n))
+
+    def read_tls_in_place(self, data):
+        """Like read_tls, copying `data` straight into the connection's input
+        buffer (otls_connection_read_buffer / commit_read); returns how many
+        bytes were accepted."""
+        data = bytes(data)
+        space = ctypes.c_void_p()
+        room = ctypes.c_size_t()
+        _check(_lib.otls_connection_read_buffer(self._h, ctypes.byref(space), ctypes.byref(room)))
+        n = min(room.value, len(data))
+        if n:
+            ctypes.memmove(space.value, data, n)
+        _check(_lib.otls_connection_commit_read(self._h, n))
+        return n
 
     def close_notify(self):
         """Queues close_notify."""

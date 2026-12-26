@@ -163,6 +163,8 @@ function otls_client_connection_new(const otls_client_config *, const char *, ot
 function otls_client_connection_resume(const otls_client_config *, const char *, otls_session *, otls_connection **) -> otls_status
 function otls_composite_algorithm_name(int, otls_buffer **) -> otls_status
 function otls_connection_close(otls_connection *) -> otls_status
+function otls_connection_commit_read(otls_connection *, size_t) -> otls_status
+function otls_connection_consume_plaintext(otls_connection *, size_t) -> otls_status
 function otls_connection_export_keying_material(const otls_connection *, const uint8_t *, size_t, const uint8_t *, size_t, size_t, otls_buffer **) -> otls_status
 function otls_connection_exported_authenticator(otls_connection *, const uint8_t *, size_t, const otls_identity *, otls_buffer **) -> otls_status
 function otls_connection_exported_authenticator_request(otls_connection *, const char *, const otls_trust_store *, otls_buffer **) -> otls_status
@@ -187,10 +189,12 @@ function otls_connection_info_protocol_version(const otls_connection_info *, uin
 function otls_connection_info_security_profile(const otls_connection_info *, int *) -> otls_status
 function otls_connection_is_handshaking(const otls_connection *, int *) -> otls_status
 function otls_connection_key_update(otls_connection *, int) -> otls_status
+function otls_connection_peek_plaintext(const otls_connection *, const uint8_t **, size_t *) -> otls_status
 function otls_connection_peer_delegated_credential(const otls_connection *, otls_buffer **) -> otls_status
 function otls_connection_peer_has_closed(const otls_connection *, int *) -> otls_status
 function otls_connection_pending_plaintext(const otls_connection *, size_t *) -> otls_status
 function otls_connection_process(otls_connection *) -> otls_status
+function otls_connection_read_buffer(otls_connection *, uint8_t **, size_t *) -> otls_status
 function otls_connection_read_tls(otls_connection *, const uint8_t *, size_t, size_t *) -> otls_status
 function otls_connection_recv(otls_connection *, uint8_t *, size_t, size_t *) -> otls_status
 function otls_connection_send(otls_connection *, const uint8_t *, size_t) -> otls_status
@@ -454,6 +458,8 @@ symbol otls_client_connection_new@@OPENTLS_0 func
 symbol otls_client_connection_resume@@OPENTLS_0 func
 symbol otls_composite_algorithm_name@@OPENTLS_0 func
 symbol otls_connection_close@@OPENTLS_0 func
+symbol otls_connection_commit_read@@OPENTLS_0 func
+symbol otls_connection_consume_plaintext@@OPENTLS_0 func
 symbol otls_connection_export_keying_material@@OPENTLS_0 func
 symbol otls_connection_exported_authenticator@@OPENTLS_0 func
 symbol otls_connection_exported_authenticator_request@@OPENTLS_0 func
@@ -478,10 +484,12 @@ symbol otls_connection_info_protocol_version@@OPENTLS_0 func
 symbol otls_connection_info_security_profile@@OPENTLS_0 func
 symbol otls_connection_is_handshaking@@OPENTLS_0 func
 symbol otls_connection_key_update@@OPENTLS_0 func
+symbol otls_connection_peek_plaintext@@OPENTLS_0 func
 symbol otls_connection_peer_delegated_credential@@OPENTLS_0 func
 symbol otls_connection_peer_has_closed@@OPENTLS_0 func
 symbol otls_connection_pending_plaintext@@OPENTLS_0 func
 symbol otls_connection_process@@OPENTLS_0 func
+symbol otls_connection_read_buffer@@OPENTLS_0 func
 symbol otls_connection_read_tls@@OPENTLS_0 func
 symbol otls_connection_recv@@OPENTLS_0 func
 symbol otls_connection_send@@OPENTLS_0 func

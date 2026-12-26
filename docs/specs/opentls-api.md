@@ -83,10 +83,10 @@ packages keep carrying the C libraries only.
 | `EchKey` | `generate`, `from_pem` (`openssl ech` format), `config_list` | `tls_proto::ech::EchKey` |
 | `ProtocolVersions`, `ProtocolVersion`, `CipherSuite`, `KeyExchangeGroup` | parameters, with names and IANA code points; `KeyExchangeGroup` also has nine `#[doc(hidden)]` experimental HQC variants (`HqcKem128` … `HqcKem256MlKem1024X448`, decisions.md §1.36): private-use, provisional code points `0xFE30`–`0xFE38`, not interoperable, no semver promise, never default, outside both post-quantum security profiles, usable only through `key_exchange_groups` under `SecurityProfile::Standard` | `tls_proto::suites`, `tls_proto::kx` |
 | `MaxFragmentLength` | `Bytes512`, `Bytes1024`, `Bytes2048`, `Bytes4096`, `bytes()`: record plaintext limit requested by a client (`ClientConfigBuilder::max_fragment_length`), reported by `max_fragment_length()` on both connections (TLS and DTLS) once the server accepted it (a server always does, unless the client also sent `record_size_limit`); not used on QUIC-TLS endpoints | `tls_proto::config::MaxFragmentLength` |
-| `ClientConnection`, `ServerConnection` | I/O-free connections: `read_tls`, `process`, `take_tls` / `write_tls`, `send`, `recv`, `close`, `key_update`, negotiated version / suite / group / ALPN / `max_fragment_length`, `peer_certificates`, `is_resumed`, `export_keying_material`; client: `new`, `resume`, `take_sessions`, `write_early_data`, `ech_status`; server: `server_name`, `read_early_data` | `tls_proto::client`, `tls_proto::server` |
+| `ClientConnection`, `ServerConnection` | I/O-free connections: `read_tls`, `process`, `take_tls` / `write_tls`, `send`, `recv`, zero-copy data path (`tls_read_buffer` + `commit_tls_read`: receive straight into the input buffer; `peek_plaintext` + `consume_plaintext`: decrypted data lent from where its record was decrypted in place; `append_tls`: output buffer swapped, no copy; see §3.8), `close`, `key_update`, negotiated version / suite / group / ALPN / `max_fragment_length`, `peer_certificates`, `is_resumed`, `export_keying_material`; client: `new`, `resume`, `take_sessions`, `write_early_data`, `ech_status`; server: `server_name`, `read_early_data` | `tls_proto::client`, `tls_proto::server` |
 | `Session` | opaque resumable session (secret, wiped on drop) | `tls_proto::ticket::StoredSession` |
 | `Connection` | either side, as held by the streams | — |
-| `TlsStream<T: Read + Write>` | blocking: `connect`, `connect_with_session`, `accept`, `handshake_with`, `Read` / `Write`, `shutdown`, `connection`, `take_sessions`, `into_parts` | `tls_proto::stream::Stream` |
+| `TlsStream<T: Read + Write>` | blocking: `connect`, `connect_with_session`, `accept`, `handshake_with`, `Read` / `BufRead` (zero copy) / `Write`, `shutdown`, `connection`, `take_sessions`, `into_parts` | `tls_proto::stream::Stream` |
 | `AsyncTlsStream<T: AsyncTransport>`, `AsyncTransport` | `Poll`-based stream without executor dependency: `connect`, `accept`, `poll_*` and `async fn handshake / read / write_all / shutdown` | `tls_proto::stream::{AsyncStream, AsyncTransport}` through a private adapter |
 | `verify::verify_server_chain`, `verify::verify_client_chain`, `VerifiedChain` | RFC 5280 path validation for the TLS server / client usage, RFC 9525 host check, optional verification time | `pki_x509::verify`, `pki_x509::hostname` |
 
@@ -327,6 +327,32 @@ a refusal per feature), unit tests of each module.
   merkle_tree_verified }`. Post-handshake requests need no façade item
   (post-handshake authentication is not exposed, §4). Validation:
   `tests/experimental_mtc.rs`.
+
+### 3.8 Zero-copy data path
+
+Received records are decrypted **in place** in the connection's input
+buffer and their application data stays there until it is read (core:
+`tls_proto::record::inbuf`). Per direction, the copies are:
+
+- receive: transport → input buffer (none with `tls_read_buffer` /
+  `commit_tls_read`, which `TlsStream` / `AsyncTlsStream` use; one with
+  `read_tls`), decryption in place, then input buffer → caller with `recv`
+  (one copy) or nothing with `peek_plaintext` / `consume_plaintext` and
+  `TlsStream`'s `BufRead::fill_buf` / `consume`;
+- send: caller → record buffer (one copy, encrypted in place there), then
+  the record buffer is handed over without copy (`take_tls` moves it,
+  `append_tls` swaps it with an empty caller vector whose capacity is then
+  reused; the streams do the same with their transport buffer).
+
+Back-pressure is unchanged in spirit: decryption pauses while unread data
+spans 64 KiB of records or 64 records; the input buffer is bounded (two
+records of unprocessed bytes, compaction amortised). Validation:
+`tests/loopback.rs` (`zero_copy_io_free_data_path`, `tls_stream_buf_read`),
+`tls-proto` unit tests (fragmented records, short reads, `KeyUpdate` and
+`close_notify` between records, back-pressure), C and Python tests of the
+FFI (`otls_connection_peek_plaintext`, `otls_connection_consume_plaintext`,
+`otls_connection_read_buffer`, `otls_connection_commit_read`). Benchmark:
+`cargo bench -p opentls`.
 
 ## 4. Not exposed yet (existing in the core)
 
