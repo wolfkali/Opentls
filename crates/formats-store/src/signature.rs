@@ -10,6 +10,7 @@
 //! | ML-DSA (FIPS 204, RFC 9881) | `id-ml-dsa-*` | absent | message (pure, empty context) |
 //! | SLH-DSA (FIPS 205, RFC 9909) | `id-slh-dsa-*` | absent | message (pure, empty context) |
 //! | Composite ML-DSA (RFC 10073) | `id-MLDSA*-*` (`1.3.6.1.5.5.7.6.37`–`.53`) | absent | message (empty context) |
+//! | FN-DSA (**experimental**, decisions.md §1.36) | provisional private OIDs ([`crate::experimental`]) | absent | message (pure, padded signature) |
 //!
 //! ## Guarantees and choices (decisions.md §1.1, §1.7, §1.9)
 //!
@@ -41,7 +42,7 @@ use crypto_core::curve448::Ed448Variant;
 use crypto_core::curve25519::Ed25519Variant;
 use crypto_core::digest::{DigestAlgorithm, Hasher};
 use crypto_core::ec::EcdsaNonce;
-use crypto_core::pqc::{CompositeMlDsaParams, MlDsaParams, SlhDsaParams};
+use crypto_core::pqc::{CompositeMlDsaParams, FnDsaParams, MlDsaParams, SlhDsaParams};
 use crypto_core::rsa::PssSaltLen;
 
 use crate::Error;
@@ -308,6 +309,10 @@ pub enum SignatureAlgorithm {
     /// Composite ML-DSA + classical signature (RFC 10073); empty
     /// application context in X.509 (§5.2).
     CompositeMlDsa(CompositeMlDsaParams),
+    /// Pure FN-DSA, **experimental**: provisional private OIDs
+    /// ([`crate::experimental`], decisions.md §1.36), not interoperable;
+    /// callers refuse it without an explicit opt-in.
+    FnDsa(FnDsaParams),
 }
 
 impl SignatureAlgorithm {
@@ -348,6 +353,8 @@ impl SignatureAlgorithm {
             Some(Self::XmssMt)
         } else if let Some(p) = crate::composite::params_from_oid(alg.oid) {
             Some(Self::CompositeMlDsa(p))
+        } else if let Some(p) = crate::experimental::fn_dsa_from_oid(alg.oid) {
+            Some(Self::FnDsa(p))
         } else {
             key::find(&key::SLH_DSA, alg.oid).map(Self::SlhDsa)
         };
@@ -400,6 +407,7 @@ impl SignatureAlgorithm {
             PublicKey::Xmss(_) => Self::Xmss,
             PublicKey::XmssMt(_) => Self::XmssMt,
             PublicKey::CompositeMlDsa(k) => Self::CompositeMlDsa(k.params()),
+            PublicKey::FnDsa(k) => Self::FnDsa(k.params()),
             _ => return Err(Error::UnsupportedParameters),
         })
     }
@@ -455,6 +463,7 @@ impl SignatureAlgorithm {
             Self::Xmss => f(&bare(oid::XMSS_HASHSIG)),
             Self::XmssMt => f(&bare(oid::XMSSMT_HASHSIG)),
             Self::CompositeMlDsa(p) => f(&bare(crate::composite::oid_of(*p))),
+            Self::FnDsa(p) => f(&bare(crate::experimental::fn_dsa_oid(*p))),
         })
     }
 
@@ -480,6 +489,7 @@ impl SignatureAlgorithm {
             (Self::MlDsa(p), PublicKey::MlDsa(k)) => k.params() == *p,
             (Self::SlhDsa(p), PublicKey::SlhDsa(k)) => k.params() == *p,
             (Self::CompositeMlDsa(p), PublicKey::CompositeMlDsa(k)) => k.params() == *p,
+            (Self::FnDsa(p), PublicKey::FnDsa(k)) => k.params() == *p,
             _ => false,
         }
     }
@@ -628,6 +638,7 @@ impl PrivateKey {
             {
                 Ok(k.sign(msg, &[])?)
             }
+            (Self::FnDsa(k), SignatureAlgorithm::FnDsa(p)) if k.params() == *p => Ok(k.sign(msg)?),
             _ => Err(mismatch),
         }
     }
@@ -707,6 +718,9 @@ impl PublicKey {
                 if k.params() == *p =>
             {
                 k.verify(msg, &[], sig).map_err(bad)
+            }
+            (Self::FnDsa(k), SignatureAlgorithm::FnDsa(p)) if k.params() == *p => {
+                k.verify(msg, sig).map_err(bad)
             }
             _ => Err(Error::UnsupportedParameters),
         }

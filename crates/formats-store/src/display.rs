@@ -351,6 +351,12 @@ fn public_body(t: &mut Text<'_>, key: &PublicKey, header: bool) -> Result<(), Er
                 t.s(&format!("{} Public-Key:\n", key.algorithm()))?;
             }
             labeled_buf(t, "pub:", k.as_bytes())
+        } // Experimental (provisional OIDs, decisions.md §1.36): same layout.
+        PublicKey::FnDsa(k) => {
+            if header {
+                t.s(&format!("{} Public-Key (experimental):\n", key.algorithm()))?;
+            }
+            labeled_buf(t, "pub:", k.as_bytes())
         }
     }
 }
@@ -454,6 +460,14 @@ pub fn private_key_text(key: &PrivateKey, indent: usize) -> Result<SecretBytes, 
         PrivateKey::CompositeMlDsa(k) => {
             t.s(&format!("{} Private-Key:\n", key.algorithm()))?;
             labeled_buf(t, "priv:", k.to_bytes()?.expose_secret())?;
+            public_body(t, &pk, false)
+        }
+        PrivateKey::FnDsa(k) => {
+            t.s(&format!(
+                "{} Private-Key (experimental):\n",
+                key.algorithm()
+            ))?;
+            labeled_buf(t, "priv:", k.to_bytes().expose_secret())?;
             public_body(t, &pk, false)
         }
     })

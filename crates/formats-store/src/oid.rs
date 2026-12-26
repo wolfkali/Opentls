@@ -196,7 +196,8 @@ impl Oid {
         })
     }
 
-    /// Encodes a dotted form at compile time (arcs ≤ `u64::MAX`).
+    /// Encodes a dotted form at compile time (arcs ≤ `u128::MAX`, enough
+    /// for `2.25.<UUID>` arcs).
     ///
     /// Intended for constants: an invalid form gives an empty OID (which
     /// the registry tests detect), never a panic. Indexing
@@ -213,10 +214,10 @@ impl Oid {
         let mut len = 0usize;
         let mut i = 0usize;
         let mut arc_index = 0usize;
-        let mut first = 0u64;
+        let mut first = 0u128;
         while i <= s.len() {
             // Reading of a decimal arc.
-            let mut v: u64 = 0;
+            let mut v: u128 = 0;
             let mut digits = 0;
             while i < s.len() && s[i] != b'.' {
                 let c = s[i];
@@ -224,7 +225,7 @@ impl Oid {
                     return INVALID;
                 }
                 v = match v.checked_mul(10) {
-                    Some(x) => match x.checked_add((c - b'0') as u64) {
+                    Some(x) => match x.checked_add((c - b'0') as u128) {
                         Some(y) => y,
                         None => return INVALID,
                     },
@@ -258,7 +259,7 @@ impl Oid {
             arc_index += 1;
             // Base 128, most significant groups first.
             let mut groups = 1;
-            while groups < 10 && (sub >> (7 * groups)) != 0 {
+            while groups < 19 && (sub >> (7 * groups)) != 0 {
                 groups += 1;
             }
             if len + groups > MAX_CONST_OID_LEN {
@@ -1138,7 +1139,10 @@ mod tests {
         let enc = encode_dotted(big).unwrap();
         let oid = ObjectIdentifier::from_content(&enc).unwrap();
         assert_eq!(oid.to_string(), big);
-        assert_eq!(Oid::from_dotted(big).as_bytes(), [] as [u8; 0]);
+        // Constant form: arcs up to u128 (UUID arcs), beyond: invalid.
+        assert_eq!(Oid::from_dotted(big).as_bytes(), enc.as_slice());
+        let too_big = "2.25.340282366920938463463374607431768211456";
+        assert_eq!(Oid::from_dotted(too_big).as_bytes(), [] as [u8; 0]);
     }
 
     /// Invalid dotted forms and contents.
