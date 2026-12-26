@@ -199,6 +199,12 @@ fn no_private(f: Family) {
             c"ossl_ml_dsa_i2d_prvkey",
             &format!("no {n} private key data available")
         ),
+        Family::Other(n) => raise!(
+            lib::PROV,
+            reason::PROV_NOT_A_PRIVATE_KEY,
+            c"key_to_p8info",
+            &format!("no {n} private key data available")
+        ),
         Family::Empty | Family::Hybrid => {}
     }
     raise!(lib::PROV, lib_reason(lib::ASN1), c"key_to_p8info");
@@ -1058,7 +1064,11 @@ pub unsafe extern "C" fn PEM_write_bio_PrivateKey_traditional(
                 // copy fails first.
                 if matches!(
                     f,
-                    Family::MlKem(_) | Family::MlDsa(_) | Family::SlhDsa | Family::Hybrid
+                    Family::MlKem(_)
+                        | Family::MlDsa(_)
+                        | Family::SlhDsa
+                        | Family::Hybrid
+                        | Family::Other(_)
                 ) {
                     raise!(lib::EVP, EVP_R_UNSUPPORTED_ALGORITHM, c"pkey_set_type");
                 }
