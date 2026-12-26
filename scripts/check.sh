@@ -29,13 +29,16 @@
 #   --ffi-sanitize C ABI of the native API under ASan / UBSan / LSan, TSan,
 #                  valgrind, and the header as C99-C17 / C++17
 #                  (scripts/opentls-ffi-tests.sh --sanitize, about 10 min);
+#   --aarch64      crypto-core test suite under QEMU user-mode emulation,
+#                  QEMU_CPU=max and cortex-a53 (scripts/test-aarch64.sh,
+#                  needs qemu-aarch64; decisions.md §1.38);
 #   --all          all of the above.
 # Usage: scripts/check.sh [--quick] [--fuzz-smoke] [--ct-audit] [--math]
-#                         [--mathref] [--ffi-sanitize] [--all]
+#                         [--mathref] [--ffi-sanitize] [--aarch64] [--all]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-quick=0 fuzz_smoke=0 ct_audit=0 math=0 mathref=0 ffi_sanitize=0
+quick=0 fuzz_smoke=0 ct_audit=0 math=0 mathref=0 ffi_sanitize=0 aarch64=0
 for arg in "$@"; do
     case $arg in
         --quick) quick=1 ;;
@@ -44,12 +47,13 @@ for arg in "$@"; do
         --math) math=1 ;;
         --mathref) mathref=1 ;;
         --ffi-sanitize) ffi_sanitize=1 ;;
-        --all) fuzz_smoke=1 ct_audit=1 math=1 mathref=1 ffi_sanitize=1 ;;
-        -h | --help) sed -n '2,34p' "$0"; exit 0 ;;
+        --aarch64) aarch64=1 ;;
+        --all) fuzz_smoke=1 ct_audit=1 math=1 mathref=1 ffi_sanitize=1 aarch64=1 ;;
+        -h | --help) sed -n '2,37p' "$0"; exit 0 ;;
         *) echo "check.sh: unknown option '$arg'" >&2; exit 2 ;;
     esac
 done
-if ((quick && (fuzz_smoke || ct_audit || math || mathref || ffi_sanitize))); then
+if ((quick && (fuzz_smoke || ct_audit || math || mathref || ffi_sanitize || aarch64))); then
     echo "check.sh: --quick cannot be combined with the heavy steps" >&2
     exit 2
 fi
@@ -112,6 +116,13 @@ print(" ".join(sorted(hit)))
 
 step fmt cargo fmt --all -- --check
 step clippy cargo clippy --workspace --all-targets -- -D warnings
+# aarch64 backends of crypto-core (decisions.md §1.38): cross lints, no
+# linker needed (`rustup target add aarch64-unknown-linux-gnu`).
+if rustup target list --installed 2> /dev/null | grep -qx aarch64-unknown-linux-gnu; then
+    step clippy-aarch64 cargo clippy --target aarch64-unknown-linux-gnu -p crypto-core --all-targets -- -D warnings
+else
+    echo "clippy-aarch64: skipped (rustup target add aarch64-unknown-linux-gnu)"
+fi
 # C boundaries (compat-openssl, opentls-ffi): every entry point catches
 # panics (CLAUDE.md §0.3); opentls.h matches the exported functions.
 step ffi-guard python3 scripts/check-ffi-guard.py
@@ -219,6 +230,13 @@ if ((ffi_sanitize)); then
         step ffi-sanitize scripts/opentls-ffi-tests.sh --sanitize
     else
         echo "opentls-ffi: sanitizer checks skipped (cc missing)"
+    fi
+fi
+if ((aarch64)); then
+    if command -v qemu-aarch64-static > /dev/null || command -v qemu-aarch64 > /dev/null; then
+        step test-aarch64 scripts/test-aarch64.sh --no-clippy
+    else
+        echo "aarch64: emulated tests skipped (sudo dnf install qemu-user-static-aarch64)"
     fi
 fi
 if ((fuzz_smoke)); then
