@@ -294,6 +294,113 @@ struct Ctx<'a> {
     c256: arch::Sha256Compress,
     /// SHA-512 compression selected for this process.
     c512: arch::Sha512Compress,
+    /// Multi-buffer backend of the one-block hashes ([`Ctx::run`]).
+    mb: Mb,
+}
+
+/// Multi-buffer backend of the one-block tweakable hashes (F, PRF, and H when
+/// it uses SHA-256 or SHAKE).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mb {
+    /// One [`Ctx::thash`] per lane (reference path).
+    Scalar,
+    /// Sixteen SHA-256 blocks per call ([`arch::sha256_x16`]).
+    Sha256(arch::Sha256Mb),
+    /// Eight Keccak-f\[1600\] permutations per call
+    /// ([`arch::keccak_f1600_x8`]).
+    Keccak,
+}
+
+impl Mb {
+    /// Backend chosen for this CPU: SHA-256 multi-buffer when it beats one
+    /// compression per block ([`arch::sha256_mb_preferred`]), Keccak ×8 with
+    /// AVX2 or AVX-512F, otherwise scalar.
+    fn detect(sha2: bool) -> Self {
+        #[cfg(test)]
+        if let Some(m) = FORCE_MB.with(core::cell::Cell::get) {
+            return m;
+        }
+        if sha2 {
+            if arch::sha256_mb_preferred() {
+                return Self::Sha256(arch::sha256_mb());
+            }
+        } else if arch::avx2_available() {
+            return Self::Keccak;
+        }
+        Self::Scalar
+    }
+
+    /// Number of lanes processed together.
+    const fn lanes(self) -> usize {
+        match self {
+            Self::Keccak => 8,
+            Self::Scalar | Self::Sha256(_) => MAXL,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Backend imposed by the tests (multi-buffer ≡ scalar comparison).
+    static FORCE_MB: core::cell::Cell<Option<Mb>> = const { core::cell::Cell::new(None) };
+}
+
+/// Maximum number of lanes.
+const MAXL: usize = 16;
+
+/// Work area of the multi-buffer hashes: per-lane address, input and output,
+/// and the word-interleaved SIMD buffers. Holds secrets when signing: wiped on
+/// `Drop` if `secret`.
+struct Lanes {
+    /// Wipe on `Drop`.
+    secret: bool,
+    /// Address of each lane.
+    adrs: [Adrs; MAXL],
+    /// Input of each lane (`n` or `2n` bytes used).
+    inp: [[u8; 64]; MAXL],
+    /// Output of each lane (`n` bytes used).
+    out: [[u8; 32]; MAXL],
+    /// SHA-256 message words (`w[j][l]`).
+    w: [[u32; 16]; 16],
+    /// SHA-256 states (`st[i][l]`).
+    st: [[u32; 16]; 8],
+    /// Keccak states (`ks[j][l]`).
+    ks: [[u64; 8]; 25],
+    /// SHA-256 block being built.
+    blk: [u8; 64],
+    /// SHAKE block being built.
+    kblk: [u8; 136],
+}
+
+impl Lanes {
+    /// Zeroed work area.
+    fn new(secret: bool) -> Self {
+        Self {
+            secret,
+            adrs: [Adrs::default(); MAXL],
+            inp: [[0; 64]; MAXL],
+            out: [[0; 32]; MAXL],
+            w: [[0; 16]; 16],
+            st: [[0; 16]; 8],
+            ks: [[0; 8]; 25],
+            blk: [0; 64],
+            kblk: [0; 136],
+        }
+    }
+}
+
+impl Drop for Lanes {
+    fn drop(&mut self) {
+        if self.secret {
+            crate::sys::zeroize(self.inp.as_flattened_mut());
+            crate::sys::zeroize(self.out.as_flattened_mut());
+            crate::sys::zeroize(self.w.as_flattened_mut());
+            crate::sys::zeroize(self.st.as_flattened_mut());
+            crate::sys::zeroize(self.ks.as_flattened_mut());
+            crate::sys::zeroize(&mut self.blk);
+            crate::sys::zeroize(&mut self.kblk);
+        }
+    }
 }
 
 impl<'a> Ctx<'a> {
@@ -331,6 +438,7 @@ impl<'a> Ctx<'a> {
             st512,
             c256,
             c512,
+            mb: Mb::detect(p.sha2),
         }
     }
 }
@@ -468,41 +576,260 @@ impl Ctx<'_> {
         }
     }
 
+    /// The `cnt` first lanes of `lz`: `out[l] = T(adrs[l], inp[l][..ilen])`
+    /// (`ilen = n`: F or PRF; `ilen = 2n`: H). Multi-buffer backends
+    /// compute every lane (the extra lanes are ignored); the SHA-512 H of
+    /// the `n > 16` sets stays one call per lane.
+    fn run(&self, lz: &mut Lanes, cnt: usize, ilen: usize) {
+        let n = self.p.n;
+        let big = ilen > n;
+        match self.mb {
+            Mb::Sha256(imp) if !(big && n > 16) => self.run_sha256(imp, lz, ilen),
+            Mb::Keccak => self.run_keccak(lz, ilen),
+            _ => {
+                for ((a, i), o) in lz.adrs.iter().zip(&lz.inp).zip(&mut lz.out).take(cnt) {
+                    self.thash(
+                        a,
+                        &[i.get(..ilen).unwrap_or(&[])],
+                        big,
+                        o.get_mut(..n).unwrap_or(&mut []),
+                    );
+                }
+            }
+        }
+    }
+
+    /// [`Ctx::run`] with SHA-256, sixteen lanes: one block per lane
+    /// (`22 + ilen ≤ 55` bytes), compressed from the precomputed state.
+    fn run_sha256(&self, imp: arch::Sha256Mb, lz: &mut Lanes, ilen: usize) {
+        let Lanes {
+            adrs,
+            inp,
+            out,
+            w,
+            st,
+            blk,
+            ..
+        } = lz;
+        for (l, (a, i)) in adrs.iter().zip(inp.iter()).enumerate() {
+            blk.fill(0);
+            let end = fill(blk, 0, &[&a.compressed()]);
+            fill(blk, end, &[i.get(..ilen).unwrap_or(&[])]);
+            pad256(blk, 22 + ilen);
+            for (row, c) in w.iter_mut().zip(blk.as_chunks::<4>().0) {
+                if let Some(x) = row.get_mut(l) {
+                    *x = u32::from_be_bytes(*c);
+                }
+            }
+        }
+        for (row, &v) in st.iter_mut().zip(&self.st256) {
+            *row = [v; 16];
+        }
+        arch::sha256_x16(imp, st, w);
+        let n = self.p.n;
+        for (l, o) in out.iter_mut().enumerate() {
+            for (ob, row) in o
+                .get_mut(..n)
+                .unwrap_or(&mut [])
+                .chunks_mut(4)
+                .zip(st.iter())
+            {
+                ob.copy_clamped(&row.get(l).copied().unwrap_or(0).to_be_bytes());
+            }
+        }
+    }
+
+    /// [`Ctx::run`] with SHAKE256, eight lanes: `PK.seed ‖ ADRS ‖ input`
+    /// fits in one 136-byte block (`n + 32 + ilen ≤ 128`).
+    fn run_keccak(&self, lz: &mut Lanes, ilen: usize) {
+        let n = self.p.n;
+        let Lanes {
+            adrs,
+            inp,
+            out,
+            ks,
+            kblk,
+            ..
+        } = lz;
+        for row in ks.iter_mut() {
+            *row = [0; 8];
+        }
+        for (l, (a, i)) in adrs.iter().zip(inp.iter()).enumerate().take(8) {
+            kblk.fill(0);
+            let end = fill(kblk, 0, &[self.pk_seed, &a.0]);
+            fill(kblk, end, &[i.get(..ilen).unwrap_or(&[])]);
+            if let Some(b) = kblk.get_mut(n + 32 + ilen) {
+                *b ^= 0x1f;
+            }
+            kblk[135] ^= 0x80;
+            for (row, c) in ks.iter_mut().zip(kblk.as_chunks::<8>().0) {
+                if let Some(x) = row.get_mut(l) {
+                    *x = u64::from_le_bytes(*c);
+                }
+            }
+        }
+        arch::keccak_f1600_x8(ks);
+        for (l, o) in out.iter_mut().enumerate().take(8) {
+            for (ob, row) in o
+                .get_mut(..n)
+                .unwrap_or(&mut [])
+                .chunks_mut(8)
+                .zip(ks.iter())
+            {
+                ob.copy_clamped(&row.get(l).copied().unwrap_or(0).to_le_bytes());
+            }
+        }
+    }
+
+    /// `count` independent hashes in groups of lanes: `setup(state, i,
+    /// adrs, input)` prepares hash `i` (`ilen`-byte input), `finish(state,
+    /// i, output)` receives its `n`-byte result. All the inputs of a group are
+    /// read before its results are delivered (in-place updates are safe when
+    /// result `i` does not overwrite an input of a later hash).
+    fn batch<S: ?Sized>(
+        &self,
+        lz: &mut Lanes,
+        state: &mut S,
+        count: usize,
+        ilen: usize,
+        setup: impl Fn(&S, usize, &mut Adrs, &mut [u8]),
+        mut finish: impl FnMut(&mut S, usize, &[u8]),
+    ) {
+        let n = self.p.n;
+        let lanes = self.mb.lanes();
+        let mut base = 0;
+        while base < count {
+            let cnt = (count - base).min(lanes);
+            for (l, (a, i)) in lz.adrs.iter_mut().zip(&mut lz.inp).enumerate().take(cnt) {
+                setup(state, base + l, a, i.get_mut(..ilen).unwrap_or(&mut []));
+            }
+            self.run(lz, cnt, ilen);
+            for (l, o) in lz.out.iter().enumerate().take(cnt) {
+                finish(state, base + l, o.get(..n).unwrap_or(&[]));
+            }
+            base += cnt;
+        }
+    }
+
+    /// One Merkle level, in place: node `j < count` becomes
+    /// `H(adrs(height h, index idx0 + j), nodes[2j], nodes[2j + 1])`.
+    fn level(
+        &self,
+        lz: &mut Lanes,
+        nodes: &mut [u8],
+        h: u32,
+        count: usize,
+        idx0: u32,
+        adrs: &Adrs,
+    ) {
+        let n = self.p.n;
+        let mut a0 = *adrs;
+        a0.set_tree_height(h);
+        self.batch(
+            lz,
+            nodes,
+            count,
+            2 * n,
+            |nodes, j, a, inp| {
+                *a = a0;
+                a.set_tree_index(idx0 + j as u32);
+                inp.copy_clamped(nodes.get(2 * j * n..(2 * j + 2) * n).unwrap_or(&[]));
+            },
+            |nodes, j, o| {
+                crate::util::copy_at(nodes, j * n, o);
+            },
+        );
+    }
+
     /// Internal levels of a Merkle tree (XMSS or FORS): `nodes`
     /// holds the `2^z` leaves of the subtree whose first one has
     /// index `first`; at each level `h`, node `j` replaces in place
     /// the pair `(2j, 2j + 1)`. The root ends up in the first `n`
     /// bytes. `adrs` already carries the type and the key pair.
-    fn merkle_levels(&self, nodes: &mut [u8], first: u32, z: u32, adrs: &Adrs) {
-        let n = self.p.n;
-        let mut a = *adrs;
-        let mut res = [0u8; 32];
+    fn merkle_levels(&self, lz: &mut Lanes, nodes: &mut [u8], first: u32, z: u32, adrs: &Adrs) {
         for h in 1..=z {
-            a.set_tree_height(h);
-            for j in 0..1usize << (z - h) {
-                a.set_tree_index((first >> h) + j as u32);
-                let r = res.get_mut(..n).unwrap_or(&mut []);
-                let l = nodes.get(2 * j * n..(2 * j + 1) * n).unwrap_or(&[]);
-                let rr = nodes.get((2 * j + 1) * n..(2 * j + 2) * n).unwrap_or(&[]);
-                self.thash(&a, &[l, rr], true, r);
-                crate::util::copy_at(nodes, j * n, r);
-            }
+            self.level(lz, nodes, h, 1usize << (z - h), first >> h, adrs);
         }
     }
 
-    /// F (FIPS 205 §11): single-input hash.
-    fn f(&self, adrs: &Adrs, m: &[u8], out: &mut [u8]) {
-        self.thash(adrs, &[m], false, out);
+    /// chain (FIPS 205 algorithm 5), in place, on many chains at once:
+    /// chain `c` (value `vals[c·n..]`) belongs to the WOTS+ pair
+    /// `bases[c / len]` (type WOTS_HASH, key pair set) with chain index
+    /// `c mod len`, starts at `start[c]` and takes `steps[c]` steps. Each
+    /// lane takes the next pending chain as soon as its own is done, so the
+    /// lanes stay busy whatever the chain lengths. The values never leave
+    /// `vals` and `lz` (wiped if secret).
+    fn chains(
+        &self,
+        lz: &mut Lanes,
+        vals: &mut [u8],
+        bases: &[Adrs],
+        len: usize,
+        start: &[u32],
+        steps: &[u32],
+    ) {
+        /// Idle lane.
+        const IDLE: usize = usize::MAX;
+        let n = self.p.n;
+        let lanes = self.mb.lanes();
+        let count = start.len().min(steps.len());
+        // (chain, current step, end step) per lane.
+        let mut slot = [(IDLE, 0u32, 0u32); MAXL];
+        let mut next = 0;
+        loop {
+            let mut active = 0;
+            for (l, s) in slot.iter_mut().enumerate().take(lanes) {
+                while s.0 == IDLE && next < count {
+                    let (s0, st) = (
+                        start.get(next).copied().unwrap_or(0),
+                        steps.get(next).copied().unwrap_or(0),
+                    );
+                    if st > 0 {
+                        *s = (next, s0, s0 + st);
+                        if let Some(i) = lz.inp.get_mut(l) {
+                            i.get_mut(..n)
+                                .unwrap_or(&mut [])
+                                .copy_clamped(vals.get(next * n..(next + 1) * n).unwrap_or(&[]));
+                        }
+                    }
+                    next += 1;
+                }
+                if s.0 != IDLE {
+                    active = l + 1;
+                    if let Some(a) = lz.adrs.get_mut(l) {
+                        *a = bases.get(s.0 / len.max(1)).copied().unwrap_or_default();
+                        a.set_chain((s.0 % len.max(1)) as u32);
+                        a.set_hash(s.1);
+                    }
+                }
+            }
+            if active == 0 {
+                break;
+            }
+            self.run(lz, active, n);
+            for (s, (i, o)) in slot
+                .iter_mut()
+                .zip(lz.inp.iter_mut().zip(&lz.out))
+                .take(lanes)
+            {
+                if s.0 == IDLE {
+                    continue;
+                }
+                i.get_mut(..n)
+                    .unwrap_or(&mut [])
+                    .copy_clamped(o.get(..n).unwrap_or(&[]));
+                s.1 += 1;
+                if s.1 == s.2 {
+                    crate::util::copy_at(vals, s.0 * n, i.get(..n).unwrap_or(&[]));
+                    s.0 = IDLE;
+                }
+            }
+        }
     }
 
     /// H: hash of two nodes.
     fn h(&self, adrs: &Adrs, l: &[u8], r: &[u8], out: &mut [u8]) {
         self.thash(adrs, &[l, r], true, out);
-    }
-
-    /// PRF: secret key of a WOTS+/FORS element (secret).
-    fn prf(&self, adrs: &Adrs, sk_seed: &[u8], out: &mut [u8]) {
-        self.thash(adrs, &[sk_seed], false, out);
     }
 }
 
@@ -671,29 +998,6 @@ where
 // WOTS+, XMSS, hypertree, FORS
 // ---------------------------------------------------------------------------
 
-/// chain (FIPS 205 algorithm 5), in place, on all chains of a
-/// WOTS+ pair: `buf` holds one `n`-byte value per chain; chain
-/// `k` starts at index `start[k]` and takes `steps[k]` steps (chain
-/// address `k`). Intermediate values (secret when signing) never
-/// leave `buf` and the work buffer, wiped if `c.secret`.
-fn chains(c: &Ctx<'_>, buf: &mut [u8], start: &[u32], steps: &[u32], adrs: &Adrs) {
-    let n = c.p.n;
-    let mut a = *adrs;
-    let mut tmp = [0u8; 32];
-    for (k, (val, (&s0, &st))) in buf.chunks_mut(n).zip(start.iter().zip(steps)).enumerate() {
-        a.set_chain(k as u32);
-        for j in s0..s0 + st {
-            a.set_hash(j);
-            let t = tmp.get_mut(..n).unwrap_or(&mut []);
-            c.f(&a, val, t);
-            val.copy_clamped(t);
-        }
-    }
-    if c.secret {
-        crate::sys::zeroize(&mut tmp);
-    }
-}
-
 /// WOTS+ message: `len1` digits of M then the checksum.
 fn wots_msg(ps: SlhDsaParams, m: &[u8]) -> Vec<u32> {
     let len1 = 2 * ps.p().n;
@@ -703,52 +1007,94 @@ fn wots_msg(ps: SlhDsaParams, m: &[u8]) -> Vec<u32> {
     msg
 }
 
-/// WOTS+ secret keys of the pair `adrs.keypair()` (PRF), written into
-/// `buf` (one `n`-byte value per chain).
-fn wots_sks(c: &Ctx<'_>, sk_seed: &[u8], adrs: &Adrs, buf: &mut [u8]) {
-    let mut sk_adrs = *adrs;
-    sk_adrs.set_type_and_clear(WOTS_PRF);
-    sk_adrs.set_keypair(adrs.keypair());
-    for (i, slot) in (0u32..).zip(buf.chunks_mut(c.p.n)) {
-        sk_adrs.set_chain(i);
-        c.prf(&sk_adrs, sk_seed, slot);
+/// WOTS+ secret keys (PRF, FIPS 205 algorithm 6 line 4) of the pairs
+/// `bases` (one per pair, type WOTS_HASH, key pair set), `len` per pair,
+/// written into `vals`.
+fn wots_sks(c: &Ctx<'_>, lz: &mut Lanes, sk_seed: &[u8], bases: &[Adrs], vals: &mut [u8]) {
+    let (n, len) = (c.p.n, c.ps.len());
+    c.batch(
+        lz,
+        vals,
+        bases.len() * len,
+        n,
+        |_, i, a, inp| {
+            let b = bases.get(i / len).copied().unwrap_or_default();
+            *a = b;
+            a.set_type_and_clear(WOTS_PRF);
+            a.set_keypair(b.keypair());
+            a.set_chain((i % len) as u32);
+            inp.copy_clamped(sk_seed);
+        },
+        |vals, i, o| {
+            crate::util::copy_at(vals, i * n, o);
+        },
+    );
+}
+
+/// Number of WOTS+ public keys computed together (chains of several pairs
+/// share the lanes): at most 8, and never more than one XMSS tree.
+fn leaf_group(p: P) -> usize {
+    (1usize << p.hp).min(8)
+}
+
+/// wots_pkGen (FIPS 205 algorithm 6) for the `out.len() / n` consecutive
+/// pairs `first…` of the XMSS tree designated by `tree` (layer and tree
+/// address): their public keys are written into `out`. The secret keys are
+/// replaced in place by the chain ends (public), in a buffer wiped on
+/// `Drop`.
+fn wots_pk_gen(
+    c: &Ctx<'_>,
+    lz: &mut Lanes,
+    sk_seed: &[u8],
+    tree: &Adrs,
+    first: u32,
+    out: &mut [u8],
+) {
+    let (n, len) = (c.p.n, c.ps.len());
+    let g = out.len() / n;
+    let bases: Vec<Adrs> = (first..)
+        .take(g)
+        .map(|k| {
+            let mut a = *tree;
+            a.set_type_and_clear(WOTS_HASH);
+            a.set_keypair(k);
+            a
+        })
+        .collect();
+    let mut vals = crate::secret::SecretBuf::zeroed(g * len * n);
+    wots_sks(c, lz, sk_seed, &bases, &mut vals);
+    let starts = vec![0u32; g * len];
+    let steps = vec![W - 1; g * len];
+    c.chains(lz, &mut vals, &bases, len, &starts, &steps);
+    for ((b, pk), v) in bases
+        .iter()
+        .zip(out.chunks_mut(n))
+        .zip(vals.chunks(len * n))
+    {
+        let mut pk_adrs = *b;
+        pk_adrs.set_type_and_clear(WOTS_PK);
+        pk_adrs.set_keypair(b.keypair());
+        c.thash(&pk_adrs, &[v], true, pk);
     }
 }
 
-/// wots_pkGen (FIPS 205 algorithm 6).
-fn wots_pk_gen(c: &Ctx<'_>, sk_seed: &[u8], adrs: &mut Adrs, out: &mut [u8]) {
-    let n = c.p.n;
-    let len = c.ps.len();
-    // The secret keys are replaced in place by the chain ends
-    // (public): none survives after `chains`.
-    let mut buf = [0u8; 67 * 32];
-    let vals = buf.get_mut(..len * n).unwrap_or(&mut []);
-    wots_sks(c, sk_seed, adrs, vals);
-    let starts = [0u32; 67];
-    let steps = [W - 1; 67];
-    chains(
-        c,
-        vals,
-        starts.get(..len).unwrap_or(&[]),
-        steps.get(..len).unwrap_or(&[]),
-        adrs,
-    );
-    let mut pk_adrs = *adrs;
-    pk_adrs.set_type_and_clear(WOTS_PK);
-    pk_adrs.set_keypair(adrs.keypair());
-    c.thash(&pk_adrs, &[vals], true, out);
-}
-
-/// wots_sign (FIPS 205 algorithm 7).
-fn wots_sign(c: &Ctx<'_>, m: &[u8], sk_seed: &[u8], adrs: &mut Adrs, sig: &mut [u8]) {
+/// wots_sign (FIPS 205 algorithm 7); `adrs`: type WOTS_HASH, key pair set.
+fn wots_sign(c: &Ctx<'_>, lz: &mut Lanes, m: &[u8], sk_seed: &[u8], adrs: &Adrs, sig: &mut [u8]) {
     let msg = wots_msg(c.ps, m);
-    wots_sks(c, sk_seed, adrs, sig);
-    let starts = [0u32; 67];
-    chains(c, sig, starts.get(..msg.len()).unwrap_or(&[]), &msg, adrs);
+    wots_sks(c, lz, sk_seed, &[*adrs], sig);
+    let starts = vec![0u32; msg.len()];
+    c.chains(lz, sig, &[*adrs], c.ps.len(), &starts, &msg);
 }
 
 /// wots_pkFromSig (FIPS 205 algorithm 8).
-fn wots_pk_from_sig(c: &Ctx<'_>, sig: &[u8], m: &[u8], adrs: &mut Adrs, out: &mut [u8]) {
+fn wots_pk_from_sig(
+    c: &Ctx<'_>,
+    lz: &mut Lanes,
+    sig: &[u8],
+    m: &[u8],
+    adrs: &mut Adrs,
+    out: &mut [u8],
+) {
     let n = c.p.n;
     let len = c.ps.len();
     let msg = wots_msg(c.ps, m);
@@ -756,7 +1102,7 @@ fn wots_pk_from_sig(c: &Ctx<'_>, sig: &[u8], m: &[u8], adrs: &mut Adrs, out: &mu
     let vals = buf.get_mut(..len * n).unwrap_or(&mut []);
     crate::util::copy_at(vals, 0, sig);
     let steps: Vec<u32> = msg.iter().map(|&v| W - 1 - v).collect();
-    chains(c, vals, &msg, &steps, adrs);
+    c.chains(lz, vals, &[*adrs], len, &msg, &steps);
     let mut pk_adrs = *adrs;
     pk_adrs.set_type_and_clear(WOTS_PK);
     pk_adrs.set_keypair(adrs.keypair());
@@ -764,33 +1110,24 @@ fn wots_pk_from_sig(c: &Ctx<'_>, sig: &[u8], m: &[u8], adrs: &mut Adrs, out: &mu
 }
 
 /// xmss_node (FIPS 205 algorithm 9), computed level by level: the
-/// `2^z` leaves (WOTS+ public keys), then the internal nodes
-/// ([`Ctx::merkle_levels`]). Same result
-/// as the standard's recursion.
+/// `2^z` leaves (WOTS+ public keys, by groups of [`leaf_group`]), then the
+/// internal nodes ([`Ctx::merkle_levels`]). Same result as the standard's
+/// recursion.
 fn xmss_node(c: &Ctx<'_>, sk_seed: &[u8], i: u32, z: u32, adrs: &mut Adrs, out: &mut [u8]) {
     let n = c.p.n;
     let first = i << z;
     let mut nodes = vec![0u8; (1usize << z) * n];
-    adrs.set_type_and_clear(WOTS_HASH);
-    let base = *adrs;
-    // Independent leaves: in parallel from 4 leaves upwards.
-    for_each_chunk(&mut nodes, n, c.secret && z >= 2, |k, leaf| {
-        let mut a = base;
-        a.set_keypair(first + k as u32);
-        wots_pk_gen(c, sk_seed, &mut a, leaf);
+    let g = leaf_group(c.p).min(1 << z);
+    let tree = *adrs;
+    // Independent groups of leaves: in parallel.
+    for_each_chunk(&mut nodes, g * n, c.secret, |k, leaves| {
+        let mut lz = Lanes::new(c.secret);
+        wots_pk_gen(c, &mut lz, sk_seed, &tree, first + (k * g) as u32, leaves);
     });
     adrs.set_type_and_clear(TREE);
-    c.merkle_levels(&mut nodes, first, z, adrs);
+    let mut lz = Lanes::new(c.secret);
+    c.merkle_levels(&mut lz, &mut nodes, first, z, adrs);
     out.copy_clamped(nodes.get(..n).unwrap_or(&[]));
-}
-
-/// Leaves (WOTS+ public keys) of the XMSS tree designated by `adrs`
-/// (layer and tree), written into `out` (`2^h′·n` bytes).
-fn xmss_leaves(c: &Ctx<'_>, sk_seed: &[u8], adrs: &Adrs, k: usize, leaf: &mut [u8]) {
-    let mut a = *adrs;
-    a.set_type_and_clear(WOTS_HASH);
-    a.set_keypair(k as u32);
-    wots_pk_gen(c, sk_seed, &mut a, leaf);
 }
 
 /// xmss_sign (FIPS 205 algorithm 10) from the `2^h′` leaves already
@@ -798,8 +1135,10 @@ fn xmss_leaves(c: &Ctx<'_>, sk_seed: &[u8], adrs: &Adrs, k: usize, leaf: &mut [u
 /// recording the sibling node of each level (authentication path);
 /// the root ends up in the first `n` bytes of `nodes`. Same result
 /// as algorithm 10 (which recomputes one subtree per level).
+#[allow(clippy::too_many_arguments)]
 fn xmss_sign(
     c: &Ctx<'_>,
+    lz: &mut Lanes,
     m: &[u8],
     sk_seed: &[u8],
     idx: u32,
@@ -813,49 +1152,49 @@ fn xmss_sign(
     let (wsig, auth) = sig.split_at_mut_clamped(wlen.min(sig.len()));
     let mut tree = *adrs;
     tree.set_type_and_clear(TREE);
-    let mut res = [0u8; 32];
     for (j, slot) in auth.chunks_mut(n).enumerate().take(c.p.hp) {
         let sib = ((idx >> j) ^ 1) as usize;
         slot.copy_clamped(nodes.get(sib * n..(sib + 1) * n).unwrap_or(&[]));
         // Level j → j + 1, in place.
         let h = j as u32 + 1;
-        tree.set_tree_height(h);
-        for i in 0..1usize << (hp - h) {
-            tree.set_tree_index(i as u32);
-            let r = res.get_mut(..n).unwrap_or(&mut []);
-            let l = nodes.get(2 * i * n..(2 * i + 1) * n).unwrap_or(&[]);
-            let rr = nodes.get((2 * i + 1) * n..(2 * i + 2) * n).unwrap_or(&[]);
-            c.h(&tree, l, rr, r);
-            crate::util::copy_at(nodes, i * n, r);
-        }
+        c.level(lz, nodes, h, 1usize << (hp - h), 0, &tree);
     }
     adrs.set_type_and_clear(WOTS_HASH);
     adrs.set_keypair(idx);
-    wots_sign(c, m, sk_seed, adrs, wsig);
+    wots_sign(c, lz, m, sk_seed, adrs, wsig);
 }
 
 /// xmss_pkFromSig (FIPS 205 algorithm 11).
-fn xmss_pk_from_sig(c: &Ctx<'_>, idx: u32, sig: &[u8], m: &[u8], adrs: &mut Adrs, out: &mut [u8]) {
+fn xmss_pk_from_sig(
+    c: &Ctx<'_>,
+    lz: &mut Lanes,
+    idx: u32,
+    sig: &[u8],
+    m: &[u8],
+    adrs: &mut Adrs,
+    out: &mut [u8],
+) {
     let n = c.p.n;
     let wlen = c.ps.len() * n;
     let (wsig, auth) = sig.split_at_clamped(wlen.min(sig.len()));
     adrs.set_type_and_clear(WOTS_HASH);
     adrs.set_keypair(idx);
     let mut node = [0u8; 32];
-    wots_pk_from_sig(c, wsig, m, adrs, node.get_mut(..n).unwrap_or(&mut []));
+    wots_pk_from_sig(c, lz, wsig, m, adrs, node.get_mut(..n).unwrap_or(&mut []));
     adrs.set_type_and_clear(TREE);
     adrs.set_tree_index(idx);
     let mut tmp = [0u8; 32];
     for (k, a) in auth.chunks(n).enumerate().take(c.p.hp) {
         adrs.set_tree_height(k as u32 + 1);
-        let cur = node.get(..n).unwrap_or(&[]).to_vec();
+        let cur = node;
+        let cur = cur.get(..n).unwrap_or(&[]);
         let t = tmp.get_mut(..n).unwrap_or(&mut []);
         if (idx >> k) & 1 == 0 {
             adrs.set_tree_index(adrs.tree_index() / 2);
-            c.h(adrs, &cur, a, t);
+            c.h(adrs, cur, a, t);
         } else {
             adrs.set_tree_index((adrs.tree_index() - 1) / 2);
-            c.h(adrs, a, &cur, t);
+            c.h(adrs, a, cur, t);
         }
         node.get_mut(..n).unwrap_or(&mut []).copy_clamped(t);
     }
@@ -864,11 +1203,11 @@ fn xmss_pk_from_sig(c: &Ctx<'_>, idx: u32, sig: &[u8], m: &[u8], adrs: &mut Adrs
 
 /// ht_sign (FIPS 205 algorithm 12). The XMSS tree of each layer only
 /// depends on `(layer, idx_tree)`, not on the signed message: the leaves
-/// of the `d` trees are computed **in a single batch** (in parallel, see
-/// [`set_signing_threads`]), then each layer is reduced and signs the
-/// root of the previous one. The root of a layer is that of its tree
-/// (equal to the standard's `xmss_pkFromSig`). Same result as algorithm
-/// 12.
+/// of the `d` trees are computed **in a single batch** (groups of
+/// [`leaf_group`] leaves, in parallel, see [`set_signing_threads`]), then
+/// each layer is reduced and signs the root of the previous one. The root
+/// of a layer is that of its tree (equal to the standard's
+/// `xmss_pkFromSig`). Same result as algorithm 12.
 fn ht_sign(c: &Ctx<'_>, m: &[u8], sk_seed: &[u8], idx_tree: u64, idx_leaf: u32, sig: &mut [u8]) {
     let n = c.p.n;
     let (d, hp) = (c.p.d, c.p.hp);
@@ -887,12 +1226,24 @@ fn ht_sign(c: &Ctx<'_>, m: &[u8], sk_seed: &[u8], idx_tree: u64, idx_leaf: u32, 
         layers.push((a, l));
     }
     let tree_len = (1usize << hp) * n;
+    let g = leaf_group(c.p);
     let mut leaves = vec![0u8; d * tree_len];
-    for_each_chunk(&mut leaves, n, true, |k, leaf| {
-        if let Some((a, _)) = layers.get(k >> hp) {
-            xmss_leaves(c, sk_seed, a, k & ((1 << hp) - 1), leaf);
+    // A group never straddles two trees (`g` divides `2^h′`).
+    for_each_chunk(&mut leaves, g * n, true, |k, group| {
+        let first = k * g;
+        if let Some((a, _)) = layers.get(first >> hp) {
+            let mut lz = Lanes::new(true);
+            wots_pk_gen(
+                c,
+                &mut lz,
+                sk_seed,
+                a,
+                (first & ((1 << hp) - 1)) as u32,
+                group,
+            );
         }
     });
+    let mut lz = Lanes::new(true);
     let mut msg = [0u8; 32];
     crate::util::copy_at(&mut msg, 0, m);
     for ((part, (a, l)), nodes) in sig
@@ -903,6 +1254,7 @@ fn ht_sign(c: &Ctx<'_>, m: &[u8], sk_seed: &[u8], idx_tree: u64, idx_leaf: u32, 
         let mut adrs = *a;
         xmss_sign(
             c,
+            &mut lz,
             msg.get(..n).unwrap_or(&[]),
             sk_seed,
             *l,
@@ -925,9 +1277,12 @@ fn ht_verify(
 ) -> bool {
     let n = c.p.n;
     let xlen = (c.p.hp + c.ps.len()) * n;
+    let mut lz = Lanes::new(false);
     let mut adrs = Adrs::default();
     adrs.set_tree(idx_tree);
-    let mut node = m.to_vec();
+    let mut node = [0u8; 32];
+    crate::util::copy_at(&mut node, 0, m);
+    let mut r = [0u8; 32];
     for (j, part) in sig.chunks(xlen).enumerate().take(c.p.d) {
         if j > 0 {
             idx_leaf = (idx_tree & ((1u64 << c.p.hp) - 1)) as u32;
@@ -935,105 +1290,140 @@ fn ht_verify(
             adrs.set_layer(j as u32);
             adrs.set_tree(idx_tree);
         }
-        let mut r = vec![0u8; n];
-        xmss_pk_from_sig(c, idx_leaf, part, &node, &mut adrs, &mut r);
+        xmss_pk_from_sig(
+            c,
+            &mut lz,
+            idx_leaf,
+            part,
+            node.get(..n).unwrap_or(&[]),
+            &mut adrs,
+            r.get_mut(..n).unwrap_or(&mut []),
+        );
         node = r;
     }
-    crate::ct::eq(&node, pk_root)
+    crate::ct::eq(node.get(..n).unwrap_or(&[]), pk_root)
 }
 
-/// fors_skGen (FIPS 205 algorithm 14).
-fn fors_sk(c: &Ctx<'_>, sk_seed: &[u8], adrs: &Adrs, idx: u32, out: &mut [u8]) {
-    let mut sk_adrs = *adrs;
-    sk_adrs.set_type_and_clear(FORS_PRF);
-    sk_adrs.set_keypair(adrs.keypair());
-    sk_adrs.set_tree_index(idx);
-    c.prf(&sk_adrs, sk_seed, out);
-}
-
-/// fors_node (FIPS 205 algorithm 15), computed level by level: the
-/// `2^z` secret keys (PRF, in a buffer wiped on `Drop`) replaced in
-/// place by the leaves `F(sk)`, then the internal nodes
-/// ([`Ctx::merkle_levels`]). Same result as the standard's recursion.
-fn fors_node(c: &Ctx<'_>, sk_seed: &[u8], i: u32, z: u32, adrs: &mut Adrs, out: &mut [u8]) {
-    let n = c.p.n;
-    let first = i << z;
-    let mut nodes = crate::secret::SecretBuf::zeroed((1usize << z) * n);
-    let mut sk = [0u8; 32];
-    adrs.set_tree_height(0);
-    for (k, leaf) in (first..).zip(nodes.chunks_mut(n)) {
-        let skn = sk.get_mut(..n).unwrap_or(&mut []);
-        fors_sk(c, sk_seed, adrs, k, skn);
-        adrs.set_tree_index(k);
-        c.f(adrs, skn, leaf);
-    }
-    crate::sys::zeroize(&mut sk);
-    c.merkle_levels(&mut nodes, first, z, adrs);
-    adrs.set_tree_height(z);
-    adrs.set_tree_index(i);
-    out.copy_clamped(nodes.get(..n).unwrap_or(&[]));
-}
-
-/// fors_sign (FIPS 205 algorithm 16).
+/// fors_sign (FIPS 205 algorithm 16). Each of the `k` trees is computed
+/// whole (the `2^a` secret keys by PRF (algorithm 14), the leaves `F(sk)`,
+/// then the levels, in a buffer wiped on `Drop`), recording the revealed
+/// secret key and the authentication path: same result as the standard,
+/// which recomputes one subtree per level (algorithm 15).
 fn fors_sign(c: &Ctx<'_>, md: &[u8], sk_seed: &[u8], adrs: &mut Adrs, sig: &mut [u8]) {
     let (n, a) = (c.p.n, c.p.a);
     let idx = base_2b(md, a, c.p.k);
     let base = *adrs;
     // The k FORS trees are independent: one thread per group of trees.
     for_each_chunk(sig, (a + 1) * n, true, |i, part| {
-        let v = idx.get(i).copied().unwrap_or(0);
-        let mut ad = base;
+        let v = idx.get(i).copied().unwrap_or(0) as usize;
+        let off = (i << a) as u32;
+        let mut lz = Lanes::new(true);
+        let mut nodes = crate::secret::SecretBuf::zeroed((1usize << a) * n);
         let (sk, auth) = part.split_at_mut_clamped(n.min(part.len()));
-        fors_sk(c, sk_seed, &ad, ((i << a) as u32) + v, sk);
+        c.batch(
+            &mut lz,
+            &mut *nodes,
+            1 << a,
+            n,
+            |_, j, ad, inp| {
+                *ad = base;
+                ad.set_type_and_clear(FORS_PRF);
+                ad.set_keypair(base.keypair());
+                ad.set_tree_index(off + j as u32);
+                inp.copy_clamped(sk_seed);
+            },
+            |nodes, j, o| {
+                crate::util::copy_at(nodes, j * n, o);
+            },
+        );
+        sk.copy_clamped(nodes.get(v * n..(v + 1) * n).unwrap_or(&[]));
+        let mut leaf = base;
+        leaf.set_tree_height(0);
+        c.batch(
+            &mut lz,
+            &mut *nodes,
+            1 << a,
+            n,
+            |nodes, j, ad, inp| {
+                *ad = leaf;
+                ad.set_tree_index(off + j as u32);
+                inp.copy_clamped(nodes.get(j * n..(j + 1) * n).unwrap_or(&[]));
+            },
+            |nodes, j, o| {
+                crate::util::copy_at(nodes, j * n, o);
+            },
+        );
         for (j, slot) in auth.chunks_mut(n).enumerate().take(a) {
-            let s = (v >> j) ^ 1;
-            fors_node(
-                c,
-                sk_seed,
-                ((i << (a - j)) as u32) + s,
-                j as u32,
-                &mut ad,
-                slot,
+            let sib = (v >> j) ^ 1;
+            slot.copy_clamped(nodes.get(sib * n..(sib + 1) * n).unwrap_or(&[]));
+            let h = j as u32 + 1;
+            c.level(
+                &mut lz,
+                &mut nodes,
+                h,
+                1usize << (a - j - 1),
+                off >> h,
+                &base,
             );
         }
     });
     *adrs = base;
 }
 
-/// fors_pkFromSig (FIPS 205 algorithm 17).
+/// fors_pkFromSig (FIPS 205 algorithm 17): the `k` paths progress together,
+/// one level at a time (independent hashes, multi-buffer).
 fn fors_pk_from_sig(c: &Ctx<'_>, sig: &[u8], md: &[u8], adrs: &mut Adrs, out: &mut [u8]) {
     let (n, a, k) = (c.p.n, c.p.a, c.p.k);
     let idx = base_2b(md, a, k);
+    let part = (a + 1) * n;
     let mut roots = vec![0u8; k * n];
-    let mut tmp = [0u8; 32];
-    for (i, ((part, &v), root)) in sig
-        .chunks((a + 1) * n)
-        .zip(&idx)
-        .zip(roots.chunks_mut(n))
-        .enumerate()
-    {
-        let (sk, auth) = part.split_at_clamped(n.min(part.len()));
-        adrs.set_tree_height(0);
-        adrs.set_tree_index(((i << a) as u32) + v);
-        let mut node = vec![0u8; n];
-        c.f(adrs, sk, &mut node);
-        for (j, aj) in auth.chunks(n).enumerate().take(a) {
-            adrs.set_tree_height(j as u32 + 1);
-            let t = tmp.get_mut(..n).unwrap_or(&mut []);
-            if (v >> j) & 1 == 0 {
-                adrs.set_tree_index(adrs.tree_index() / 2);
-                c.h(adrs, &node, aj, t);
-            } else {
-                adrs.set_tree_index((adrs.tree_index() - 1) / 2);
-                c.h(adrs, aj, &node, t);
-            }
-            node.copy_clamped(t);
-        }
-        root.copy_clamped(&node);
+    let mut lz = Lanes::new(false);
+    let base = *adrs;
+    let leaf_index = |i: usize| ((i << a) as u32) + idx.get(i).copied().unwrap_or(0);
+    c.batch(
+        &mut lz,
+        &mut *roots,
+        k,
+        n,
+        |_, i, ad, inp| {
+            *ad = base;
+            ad.set_tree_height(0);
+            ad.set_tree_index(leaf_index(i));
+            inp.copy_clamped(sig.get(i * part..i * part + n).unwrap_or(&[]));
+        },
+        |roots, i, o| {
+            crate::util::copy_at(roots, i * n, o);
+        },
+    );
+    for j in 0..a {
+        c.batch(
+            &mut lz,
+            &mut *roots,
+            k,
+            2 * n,
+            |roots, i, ad, inp| {
+                *ad = base;
+                ad.set_tree_height(j as u32 + 1);
+                ad.set_tree_index(leaf_index(i) >> (j + 1));
+                let node = roots.get(i * n..(i + 1) * n).unwrap_or(&[]);
+                let at = i * part + (j + 1) * n;
+                let aj = sig.get(at..at + n).unwrap_or(&[]);
+                let (l, r) = if (leaf_index(i) >> j) & 1 == 0 {
+                    (node, aj)
+                } else {
+                    (aj, node)
+                };
+                let end = crate::util::copy_at(inp, 0, l);
+                crate::util::copy_at(inp, end, r);
+            },
+            |roots, i, o| {
+                crate::util::copy_at(roots, i * n, o);
+            },
+        );
     }
-    let mut pk_adrs = *adrs;
+    let mut pk_adrs = base;
     pk_adrs.set_type_and_clear(FORS_ROOTS);
-    pk_adrs.set_keypair(adrs.keypair());
+    pk_adrs.set_keypair(base.keypair());
     c.thash(&pk_adrs, &[&roots], true, out);
 }
 
@@ -1364,6 +1754,56 @@ mod tests {
             set_signing_threads(0);
             assert_eq!(one, four);
             assert!(k.public_key().verify(b"msg", b"ctx", &four).is_ok());
+        }
+    }
+
+    /// Every multi-buffer backend available on this CPU (SHA-256 ×16 in
+    /// AVX-512F, in two AVX2 passes and portable; Keccak ×8) gives the same
+    /// keys and signatures, byte for byte, as the scalar path, for the twelve
+    /// sets (deterministic signature, then cross verification).
+    #[test]
+    fn multibuffer_matches_scalar() {
+        use crate::arch::Sha256Mb;
+        let mut sha = vec![Mb::Sha256(Sha256Mb::Portable)];
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::is_x86_feature_detected!("avx2") {
+                sha.push(Mb::Sha256(Sha256Mb::Avx2));
+                if std::is_x86_feature_detected!("avx512f") {
+                    sha.push(Mb::Sha256(Sha256Mb::Avx512));
+                }
+            }
+        }
+        let with = |mb: Mb, ps: SlhDsaParams, seed: &[u8]| {
+            FORCE_MB.with(|f| f.set(Some(mb)));
+            let k = SlhDsaPrivateKey::from_seed(ps, seed).unwrap();
+            let sig = k.sign(b"multi-buffer", b"ctx", true).unwrap();
+            let ok = k.public_key().verify(b"multi-buffer", b"ctx", &sig).is_ok();
+            let mut bad = sig.clone();
+            bad[sig.len() / 2] ^= 1;
+            let ko = k
+                .public_key()
+                .verify(b"multi-buffer", b"ctx", &bad)
+                .is_err();
+            FORCE_MB.with(|f| f.set(None));
+            (k.public_key().as_bytes().to_vec(), sig, ok, ko)
+        };
+        for ps in SlhDsaParams::ALL {
+            // The `s` sets are slow in debug: only the fast ones there.
+            if cfg!(debug_assertions) && matches!(ps.p().hp, 8 | 9) {
+                continue;
+            }
+            let seed: Vec<u8> = (0..3 * ps.n() as u8).collect();
+            let reference = with(Mb::Scalar, ps, &seed);
+            assert!(reference.2 && reference.3);
+            let backends = if ps.p().sha2 {
+                sha.clone()
+            } else {
+                vec![Mb::Keccak]
+            };
+            for mb in backends {
+                assert_eq!(with(mb, ps, &seed), reference, "{} {mb:?}", ps.name());
+            }
         }
     }
 
