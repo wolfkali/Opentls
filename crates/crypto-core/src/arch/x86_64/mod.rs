@@ -43,6 +43,8 @@ pub(crate) mod mont6_adx;
 #[allow(unsafe_code)]
 pub(crate) mod p256_adx;
 #[allow(unsafe_code)]
+pub(crate) mod p256_ifma;
+#[allow(unsafe_code)]
 pub(crate) mod poly1305_ifma;
 #[allow(unsafe_code)]
 pub(crate) mod polyval_clmul;

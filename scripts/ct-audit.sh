@@ -7,7 +7,8 @@
 #      HQC sparse product / sampling / decoding / decapsulation,
 #      Classic McEliece decapsulation (valid / rejected) / encoding /
 #      control bits / key generation, RSA-OAEP decoding on chosen encoded messages (failure
-#      causes, plaintext length), P-256 inversion (`ec::modinv`), retried
+#      causes, plaintext length), P-256 inversion (`ec::modinv`) and scalar
+#      multiplications on every path (`ec::point`), retried
 #      up to twice before failing;
 #   3. public API (`examples/ct_audit.rs`), section by section (including
 #      `bignum` and `ec-lowlevel`, the arithmetic behind the BN_* and

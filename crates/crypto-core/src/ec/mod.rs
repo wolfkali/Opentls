@@ -11,8 +11,8 @@
 //!   *divsteps*, masks only, `modinv`) for P-256, by Pornin's binary GCD
 //!   for P-384;
 //! - scalar recoded to a **fixed length** (`k + n` or `k + 2n`, top bit
-//!   always set): no zero leading windows and no extended computations
-//!   on the point at infinity;
+//!   always set) for a variable point, into **odd digits** for the generator: no
+//!   zero leading windows and no computation on the point at infinity;
 //! - **masks opaque to the optimiser** (`black_box`) on all
 //!   secret-dependent selections: otherwise LLVM turned a
 //!   table selection into a branch (see the `recode` module);
@@ -22,9 +22,12 @@
 //!   `Drop` (`Wiped`, `WipedCell`), including on early returns.
 //!
 //! *Integrity*
-//! - **complete addition formulas** (Renes–Costello–Batina 2016),
-//!   including the mixed addition and the specialised doublings: no
-//!   exceptional case, no exceptional-point attack;
+//! - **no exceptional case**, hence no exceptional-point attack: Jacobian
+//!   additions only where a proof valid for every scalar and every point
+//!   excludes infinity and `P = ±Q` (window by window, `point` module
+//!   documentation), **complete addition formulas** (Renes–Costello–Batina
+//!   2016) everywhere else, including the last addition of each secret
+//!   multiplication;
 //! - **systematic validation** of received points (coordinates < p, point
 //!   on the curve, not infinity; cofactor 1 for all these
 //!   curves);
@@ -39,20 +42,20 @@
 //! - CIOS Montgomery product without a per-product barrier, with a **constant
 //!   modulus** for each known prime (dispatch through an `enum` chosen at
 //!   construction), MULX/ADX kernels on x86_64;
-//! - `k·G` through a fixed affine Booth table (one aligned row of 16 points
-//!   per window, batched inversion at construction), mixed addition;
+//! - `k·G` through a fixed affine table (one aligned row of 32 odd multiples
+//!   per 6-bit window, batched inversion at construction), mixed additions;
+//! - P-256 `k·P` in 4-lane AVX-512 IFMA when the CPU has it
+//!   (`arch::x86_64::p256_ifma`);
 //! - ECDSA verification in **variable time on public data**
 //!   only (interleaved width-7 / width-5 NAFs, Jacobian–affine additions)
 //!   and projective comparison `X = r·Z` without inversion;
 //! - public-exponent exponentiation with a 5-bit sliding window.
 //!
-//! - runs of doublings in Jacobian coordinates, complete homogeneous
-//!   additions (branch-free conversions around the additions).
+//! - doublings and proven additions in Jacobian coordinates.
 //!
-//! Rejected: Jacobian additions (incomplete), windows with a
+//! Rejected: Jacobian additions without such a proof, windows with a
 //! table indexed by the secret, Solinas reduction for P-256/P-384
-//! (marginal gain over the constant modulus, riskier code) — the next
-//! step is hardware acceleration (MULX/ADX, phase 2).
+//! (marginal gain over the constant modulus, riskier code).
 //!
 //! Validation: `tests/ec_oracles.rs`
 //! (`deterministic_ecdsa_is_identical_to_openssl`,
