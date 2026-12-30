@@ -19,6 +19,10 @@
 //! On x86_64 with BMI2 and ADX, P-384 (`p` and `n`) uses a 6-word
 //! MULX/ADX Montgomery product (`arch::x86_64::mont6_adx`).
 //!
+//! On aarch64 (little-endian): the same dispatch, without detection, to A64
+//! assembly (`MUL` / `UMULH` / `ADCS`, `arch::aarch64::ec_a64`), plus a
+//! dedicated P-384 product and square and 6-word addition / subtraction.
+//!
 //! Validation: test `specialised_kernels_match_generic` (specialised kernels
 //! against generic Montgomery), `adx_kernels_match_portable` (MULX/ADX
 //! kernels against the portable kernel, edge values included); constant time:
@@ -44,6 +48,9 @@ enum Kind {
     P256Adx(EcAdx),
     /// `p` of P-384.
     P384,
+    /// `p` of P-384, dedicated aarch64 kernels.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    P384A64(EcAdx),
     /// Arbitrary 4-word modulus, generic MULX/ADX kernel (BMI2 + ADX
     /// detected at construction, proved by the token): scalar field of P-256.
     Any4Adx(EcAdx),
@@ -99,6 +106,12 @@ macro_rules! kernels {
                 }
                 return o;
             }
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            if let Kind::P384A64(hw) = kind
+                && let Some(r) = p384_hw(a, b, |a, b| hw.p384_mul(a, b))
+            {
+                return r;
+            }
             match kind {
                 $(Kind::$kind => {
                     if let (Ok(a4), Ok(b4)) = (
@@ -115,6 +128,8 @@ macro_rules! kernels {
                     }
                 })*
                 Kind::Generic | Kind::P256Adx(_) | Kind::Any4Adx(_) | Kind::Any6Adx(_) => {}
+                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                Kind::P384A64(_) => {}
             }
             if let Kind::Any4Adx(adx) = kind
                 && let (Ok(a4), Ok(b4), Ok(m4)) = (
@@ -193,7 +208,10 @@ fn p256_sqr_kind(kind: Kind, a: &[u64; 4]) -> [u64; 4] {
 }
 
 /// Applies a 4-word P-256 kernel (`a`, `b` of length `L = 4`).
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
 #[inline(always)]
 fn p256_hw<const L: usize>(
     a: &[u64; L],
@@ -203,6 +221,24 @@ fn p256_hw<const L: usize>(
     let a4 = <&[u64; 4]>::try_from(a.as_slice()).ok()?;
     let b4 = <&[u64; 4]>::try_from(b.as_slice()).ok()?;
     let r = f(a4, b4);
+    let mut o = [0u64; L];
+    for (o, r) in o.iter_mut().zip(r) {
+        *o = r;
+    }
+    Some(o)
+}
+
+/// Applies a 6-word kernel (`a`, `b` of length `L = 6`).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+fn p384_hw<const L: usize>(
+    a: &[u64; L],
+    b: &[u64; L],
+    f: impl Fn(&[u64; 6], &[u64; 6]) -> [u64; 6],
+) -> Option<[u64; L]> {
+    let a6 = <&[u64; 6]>::try_from(a.as_slice()).ok()?;
+    let b6 = <&[u64; 6]>::try_from(b.as_slice()).ok()?;
+    let r = f(a6, b6);
     let mut o = [0u64; L];
     for (o, r) in o.iter_mut().zip(r) {
         *o = r;
@@ -255,7 +291,13 @@ impl<const L: usize> Field<L> {
             } else if f.kind == Kind::Generic && L == 4 {
                 f.kind = Kind::Any4Adx(adx);
             } else if matches!(f.kind, Kind::Generic | Kind::P384) && L == 6 {
+                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                let any6 = f.kind == Kind::Generic;
                 f.kind = Kind::Any6Adx(adx);
+                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                if !any6 {
+                    f.kind = Kind::P384A64(adx);
+                }
             }
         }
         f.rrr = f.mul(&f.rr, &f.rr);
@@ -270,9 +312,19 @@ impl<const L: usize> Field<L> {
     /// `a + b mod m` (a, b < m).
     #[inline(always)]
     pub(crate) fn add(&self, a: &Fe<L>, b: &Fe<L>) -> Fe<L> {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        ))]
         if matches!(self.kind, Kind::P256 | Kind::P256Adx(_))
             && let Some(r) = p256_hw(a, b, crate::arch::p256_add)
+        {
+            return r;
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if matches!(self.kind, Kind::P384A64(_) | Kind::Any6Adx(_))
+            && let Ok(m) = <&[u64; 6]>::try_from(self.m.as_slice())
+            && let Some(r) = p384_hw(a, b, |a, b| crate::arch::mont6_add(a, b, m))
         {
             return r;
         }
@@ -292,9 +344,19 @@ impl<const L: usize> Field<L> {
     /// `a − b mod m`.
     #[inline(always)]
     pub(crate) fn sub(&self, a: &Fe<L>, b: &Fe<L>) -> Fe<L> {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        ))]
         if matches!(self.kind, Kind::P256 | Kind::P256Adx(_))
             && let Some(r) = p256_hw(a, b, crate::arch::p256_sub)
+        {
+            return r;
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if matches!(self.kind, Kind::P384A64(_) | Kind::Any6Adx(_))
+            && let Ok(m) = <&[u64; 6]>::try_from(self.m.as_slice())
+            && let Some(r) = p384_hw(a, b, |a, b| crate::arch::mont6_sub(a, b, m))
         {
             return r;
         }
@@ -315,7 +377,10 @@ impl<const L: usize> Field<L> {
     /// over `64·L + 1` bits; the parity mask is opaque to the optimiser.
     #[inline(always)]
     pub(crate) fn half(&self, a: &Fe<L>) -> Fe<L> {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        ))]
         if matches!(self.kind, Kind::P256 | Kind::P256Adx(_))
             && let Some(r) = p256_hw(a, a, |a, _| crate::arch::p256_half(a))
         {
@@ -361,6 +426,12 @@ impl<const L: usize> Field<L> {
                 *o = r;
             }
             return o;
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if let Kind::P384A64(hw) = self.kind
+            && let Some(r) = p384_hw(a, a, |a, _| hw.p384_sqr(a))
+        {
+            return r;
         }
         self.mul(a, a)
     }
@@ -699,6 +770,9 @@ mod tests {
                     || (kind == Kind::Generic && matches!(f.kind, Kind::Any4Adx(_)))
                     || (matches!(kind, Kind::Generic | Kind::P384)
                         && matches!(f.kind, Kind::Any6Adx(_)))
+                    || (cfg!(target_arch = "aarch64")
+                        && kind == Kind::P384
+                        && !matches!(f.kind, Kind::Generic | Kind::Any6Adx(_)))
             );
             // Reference: generic Montgomery (R = 2^(64L)).
             let g = {

@@ -1294,12 +1294,40 @@ pub(crate) fn opaque_u64(mut x: u64) -> u64 {
 #[cfg(target_arch = "x86_64")]
 pub(crate) use x86_64::p256_adx::{add as p256_add, half as p256_half, sub as p256_sub};
 
+/// aarch64 field arithmetic (base A64 instructions, no detection), under the
+/// names of the MULX/ADX items below, which it replaces: P-256 and P-384
+/// kernels behind the [`EcAdx`] token, `2²⁵⁵ − 19` in 4 × 64 bits.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) use aarch64::{
+    ec_a64::EcAdx,
+    fe25519_a64::{
+        Fe64 as Fe25519Adx, add as fe25519_add, sub as fe25519_sub, to_bytes as fe25519_to_bytes,
+    },
+    p256_a64::{add as p256_add, half as p256_half, sub as p256_sub},
+    p384_a64::{add as mont6_add, sub as mont6_sub},
+};
+
+/// 4 × 64-bit field operations of `2²⁵⁵ − 19` (always available).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[allow(clippy::unnecessary_wraps)] // same signature as on x86_64
+pub(crate) fn fe25519_adx() -> Option<Fe25519Adx> {
+    Some(Fe25519Adx::new())
+}
+
+/// X25519 Montgomery ladder in 4 × 64 bits for an already clamped scalar.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[allow(clippy::unnecessary_wraps)] // same signature as on x86_64
+pub(crate) fn x25519_ladder_hw(k: &[u8; 32], u: &[u8; 32]) -> Option<[u8; 32]> {
+    Some(aarch64::fe25519_a64::x25519_ladder(k, u))
+}
+
 /// 20 packed divsteps of the 256-bit constant-time inversion
 /// (`ec::modinv`), `CMOV` selections (base x86_64 instructions).
 #[cfg(target_arch = "x86_64")]
 pub(crate) use x86_64::divsteps::divsteps_20 as divsteps_20_packed;
 
 /// Does the CPU have MULX and ADCX/ADOX (detected once)?
+#[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
 pub(crate) fn adx_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
@@ -1354,6 +1382,7 @@ pub(crate) fn ct_lookup4<const C: usize>(
 /// X25519 Montgomery ladder in 4 × 64 bits (MULX/ADX) for an already clamped
 /// scalar; `None` without BMI2/ADX (the caller keeps the portable 5 × 51-bit
 /// ladder).
+#[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
 #[allow(unsafe_code)]
 pub(crate) fn x25519_ladder_hw(k: &[u8; 32], u: &[u8; 32]) -> Option<[u8; 32]> {
     if !adx_available() {
@@ -1454,11 +1483,16 @@ pub(crate) fn fe25519_adx() -> Option<Fe25519Adx> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct EcAdx(());
 
-/// Uninhabited on other architectures: the MULX/ADX variants are never built.
-#[cfg(not(target_arch = "x86_64"))]
+/// Uninhabited on other architectures (except aarch64, see
+/// `aarch64::ec_a64`): the MULX/ADX variants are never built.
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+)))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum EcAdx {}
 
+#[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
 impl EcAdx {
     /// The token if the CPU has BMI2 and ADX (detected once).
     pub(crate) fn detect() -> Option<Self> {

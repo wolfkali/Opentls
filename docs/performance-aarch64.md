@@ -28,8 +28,8 @@ below are to be filled on real hardware.
 Not accelerated on aarch64 (portable code): Poly1305 (the scalar 64-bit
 code already compiles to `MUL` / `UMULH`), the stitched AES-GCM loop (CTR32
 and GHASH run as two passes), multi-buffer SHA-256 / SHA-512, NTTs (ML-KEM,
-ML-DSA), Argon2, P-256 / P-384 / X25519 / Ed25519 field arithmetic, RSA. SVE /
-SVE2 are not used.
+ML-DSA), Argon2, RSA. Curve fields: section "Field arithmetic"; SVE / SVE2:
+section "SVE2".
 
 ## Security
 
@@ -70,6 +70,114 @@ On the x86_64 development machine (2026-12-26, rustc 1.96.1):
     and plain NEON, zero-state vector),
     `aes_polyval_ce_official_vectors` (FIPS 197 appendix C, RFC 8452
     appendix A).
+
+## Field arithmetic (P-256, P-384, Curve25519) and SVE2
+
+### Field arithmetic: what the compiler produces, and the decision per field
+
+Method (2026-12-30): the portable kernels of `ec::field` and
+`curve25519::field`, copied verbatim into a file of non-inlined functions, compiled by
+rustc 1.96.1 (`aarch64-unknown-linux-gnu`, `-C opt-level=3`); instructions
+counted in the assembly (P-384 loops counted over their 6 iterations), then
+`llvm-mca` 23.1.8 on 200 iterations. **The cycle figures are static estimates
+of a scheduling model, not measurements**, and say nothing about cache or
+branch effects; they only support the choice of kernel.
+
+Findings: LLVM does use `MUL` / `UMULH`, but loses the carry chain between
+the rows of the `u128` code: carries are rebuilt with `CINC` / `CSET` (31 in
+the P-256 product), the flags are saved and restored through `MRS` / `MSR
+NZCV`, the 257-bit conditional subtraction becomes a series of `ASR` + `CINC`,
+the selection mask goes through memory (`black_box`). The P-256 and P-384
+reductions keep 4 `UMULH` (per operation for P-256, per word for P-384) that
+shifts replace. In the 5 × 51-bit field the `×19` factors are widened to 128
+bits (extra `UMULH` + `MADD`) and the product does not fit in the registers
+(52 loads and stores).
+
+| Operation | Instructions, compiler → `asm!` | Multiplications | Estimated cycles per operation, Cortex-A53 | Neoverse N1 | Neoverse V2 |
+|---|---|---|---|---|---|
+| P-256 product | 175 → 121 | 36 → 32 | 213 → 197 | 137 → 116 | 36 → 28 |
+| P-256 square | 161 → 96 | 24 → 20 | 201 → 157 | 96 → 80 | 34 → 29 |
+| P-256 addition / subtraction | 56 / 33 → 22 / 17 | – | 77 / 55 → 40 / 35 | 22 / 15 → 15 / 10 | 14 / 7 → 12 / 10 |
+| P-256 halving | 19 → 16 | – | 29 → 24 | 11 → 10 | 5 → 4 |
+| 4-word product, any modulus (orders of P-256, Ed25519) | 240 → 158 | 68 → 64 | 297 → 246 | 246 → 237 | 57 → 56 |
+| P-384 product | 518 → 268 | 96 → 72 | 654 → 454 | 396 → 284 | 90 → 62 |
+| P-384 square (portable: the product) | 518 → 212 | 96 → 42 | 654 → 363 | 396 → 176 | 90 → 45 |
+| 6-word product, any modulus (order of P-384) | 570 → 336 | 150 → 144 | 729 → 539 | 548 → 506 | 108 → 78 |
+| P-384 addition / subtraction | 83 / 61 → 36 / 30 | – | 122 / 97 → 71 / 55 | 34 / 28 → 24 / 18 | 25 / 13 → 9 / 7 |
+| `2²⁵⁵ − 19` product, 5 × 51 → 4 × 64 bits | 195 → 98 | 71 → 41 | 215 → 155 | 248 → 155 | 44 → 35 |
+| `2²⁵⁵ − 19` square | 136 → 73 | 53 → 29 | 150 → 117 | 183 → 101 | 34 → 20 |
+| X25519 ladder step (without the swaps) | 1661 → 866 | 522 → 330 | 2023 → 1409 | 1848 → 1190 | 337 → 214 |
+
+(Counts include the loads and stores of the function wrapper.)
+
+Decision:
+
+- **P-256: assembly** (`arch::aarch64::p256_a64`): product, square, addition,
+  subtraction, halving; multiplication-free reduction (Gueron and Krasnov,
+  as OpenSSL's `ecp_nistz256-armv8`). The one estimate that goes the wrong
+  way is the subtraction on V2 (7 → 10 cycles in throughput; its latency
+  drops, 28 → 17). The product for any 4-word modulus gains little on
+  N1 / V2 (its cost is the 64 multiplications): kept because the instruction
+  count drops by a third and the Cortex-A53 estimate by 17 %.
+- **P-384: assembly** (`arch::aarch64::p384_a64`): dedicated product and
+  square modulo `p` (multiplication-free reduction), product for any 6-word
+  modulus (order `n`), addition and subtraction. Halving is left to the
+  compiler (39 instructions, one per doubling).
+- **Curve25519: assembly, and 4 × 64 bits instead of 5 × 51**
+  (`arch::aarch64::fe25519_a64`), for the X25519 ladder and the Ed25519
+  formulas, with the same representation and code path as the MULX/ADX
+  backend. A portable product with 64-bit `×19` factors would only go from
+  195 to 181 instructions (57 multiplications, N1 estimate 202 cycles).
+- Base instructions only: no run-time detection. The point formulas, the
+  inversion (`ec::modinv`, portable on aarch64) and the constant-time table
+  lookups are unchanged.
+- Not retained: Karatsuba and scalar / NEON interleaved products
+  (s2n-bignum's kernels for cores with a slow `UMULH`, such as Neoverse N1):
+  choosing between them and the plain product needs measurements.
+
+Constant time: no branch and no address depends on a value; selections by
+`CSEL` / `CSETM`; the multiplications are the same `MUL` / `UMULH` as in the
+portable code (both in the `FEAT_DIT` list). Not audited on hardware.
+
+Validation, under QEMU only: `arch::aarch64::ec_a64::tests` (every pair of
+edge values: 0, 1, 2, `p − 2` … `p + 1`, all patterns of limbs all ones or
+zero, then 40,000 random values, against `ec::field::mont_mul`; also
+moduli next to 2²⁵⁶ and 2³⁸⁴), `arch::aarch64::fe25519_a64::tests` (whole
+unreduced range against a `u128` reference), `ec::field::tests`,
+`ec::field::proofs` and `curve25519::tests` (also run on aarch64), then the
+ECDH, ECDSA, X25519 and Ed25519 vectors, Wycheproof included.
+
+### SVE2: evaluated, not retained (2026-12-30)
+
+Compiler support, by compile tests with the pinned rustc 1.96.1 (stable):
+
+| Item | Result |
+|---|---|
+| Intrinsics (`svld1_u32`, `svptrue_b32`, `svcntw`) and types (`svuint32_t`, `svbool_t`) in `core::arch::aarch64` | absent (E0425, E0432); no feature gate of that name either (`stdarch_aarch64_sve`: E0635) |
+| `#[target_feature(enable = "sve2")]`, `"sve2-aes"`, `"sve2-sha3"` and their run-time detection | accepted |
+| `asm!` with SVE2 instructions (`RDVL`, `LD1W`, `XAR`), clobbers `v0`…, `p0` | accepted; `z` / `p` registers cannot be operands, so a kernel must be one `asm!` block from load to store |
+| Emulation at several vector lengths | works: `qemu-aarch64-static -cpu max,sve-default-vector-length=N` gives `RDVL` = 128, 256, 512, 1024, 2048 bits for N = 16 … 256 |
+
+An SVE2 kernel is thus possible (assembly only) and testable. What it would
+bring at 128 bits, the vector length of Neoverse N2, V2, N3, V3 and
+Cortex-A510 (static `llvm-mca` estimates on these five models):
+
+| Kernel | SVE2 against the NEON kernel at 128 bits |
+|---|---|
+| Keccak (`EOR3`, `RAX1`, `XAR`, `BCAX`) | same four instructions as `FEAT_SHA3`, same estimated throughput on the five cores: no gain |
+| AES (`AESE` / `AESMC`) | same width, same estimate: no gain. `PMULL`: same 128-bit operation, not estimated |
+| ChaCha20 | 32-bit `XAR` replaces `EOR` + rotation: 112 → 64 instructions per double round of 4 blocks, estimate 56 → 32 cycles on N2 / V2 / N3 / V3, 275 → 131 on Cortex-A510. The NEON figure is bound by dependencies; on N2 and V2 `XAR` runs once per cycle, so 32 cycles is also the SVE2 floor however many blocks are interleaved |
+| Field arithmetic | scalar `MUL` / `UMULH`: not concerned |
+
+Conclusion: not implemented. A wider vector would be the real reason for SVE2, and
+none of the cores above has one; at 128 bits only ChaCha20 could gain, on
+cores that all have the AES instructions as an option and where AES-GCM is
+then the faster suite. A whole-loop `asm!` kernel, with a second one to test
+per vector length, is not justified by an estimate alone. The item is closed;
+reopen it if (a) measurements on an SVE2 machine show ChaCha20-Poly1305
+matters there, starting with the `XAR` rotation, or (b) a target with SVE2
+vectors of 256 bits or more is to be supported (multi-buffer Keccak and
+ChaCha20 first).
 
 ## Results
 
