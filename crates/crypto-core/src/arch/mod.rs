@@ -517,14 +517,16 @@ pub(crate) fn gcm_stitched_available() -> bool {
         *OK.get_or_init(x86_64::has_gcm_stitched)
     }
     #[cfg(not(target_arch = "x86_64"))]
-    false
+    {
+        aes_impl() != AesImpl::Portable
+    }
 }
 
 /// Stitched AES-GCM (encryption): CTR32 keystream and GHASH over the 256-byte
-/// groups of `buf` in one pass (`x86_64::gcm_stitched`); advances `ctr` and the
-/// GHASH accumulator `s` (powers `pow`). Returns the number of bytes processed
-/// (0 without a stitched path or for fewer than 512 bytes: the caller then does
-/// the two passes).
+/// groups of `buf` in one pass (`x86_64::gcm_stitched`; 128-byte groups in
+/// `aarch64::gcm_stitched`); advances `ctr` and the GHASH accumulator `s`
+/// (powers `pow`). Returns the number of bytes processed (0 without a stitched
+/// path or for fewer than two groups: the caller then does the two passes).
 #[allow(unsafe_code)]
 pub(crate) fn aes_gcm_seal_hw(
     imp: AesImpl,
@@ -546,11 +548,11 @@ pub(crate) fn aes_gcm_seal_hw(
             // SSE4.1, PCLMULQDQ, AVX2, AVX-512F/BW/VL, VAES and VPCLMULQDQ.
             unsafe { x86_64::gcm_stitched::seal(rk, rounds, ctr, pow, s, buf) }
         }
-        // No stitched loop on aarch64: CTR32 then PMULL GHASH (two passes).
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         AesImpl::Ce => {
-            let _ = (rk, rounds, ctr, pow, s, buf);
-            0
+            // SAFETY: yielded by `aes_impl` after detecting FEAT_AES and
+            // FEAT_PMULL (`aarch64::has_aes`).
+            unsafe { aarch64::gcm_stitched::seal(rk, rounds, ctr, pow, s, buf) }
         }
     }
 }
@@ -995,6 +997,23 @@ pub(crate) enum Poly1305Impl {
     /// AVX-512 IFMA, 8 blocks per iteration.
     #[cfg(target_arch = "x86_64")]
     Ifma,
+    /// NEON (baseline on aarch64), 26-bit limbs, 8 blocks per iteration.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    Neon,
+}
+
+impl Poly1305Impl {
+    /// Does [`poly1305_multi_steps`] have a kernel for this implementation?
+    pub(crate) fn has_multi(self) -> bool {
+        match self {
+            Self::Portable => false,
+            #[cfg(target_arch = "x86_64")]
+            Self::Ifma => true,
+            // No multi-message kernel on aarch64 yet: the batch path loops.
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            Self::Neon => false,
+        }
+    }
 }
 
 /// Selected Poly1305 implementation (detected once).
@@ -1006,6 +1025,10 @@ pub(crate) fn poly1305_impl() -> Poly1305Impl {
             if x86_64::has_avx512ifma() {
                 return Poly1305Impl::Ifma;
             }
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if aarch64::has_neon() {
+            return Poly1305Impl::Neon;
         }
         Poly1305Impl::Portable
     })
@@ -1032,13 +1055,20 @@ pub(crate) fn poly1305_hw(
             // AVX-512F and AVX-512 IFMA.
             unsafe { x86_64::poly1305_ifma::blocks(h, pow, data) }
         }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        Poly1305Impl::Neon => {
+            // SAFETY: yielded by `poly1305_impl` after detecting NEON
+            // (`aarch64::has_neon`).
+            unsafe { aarch64::poly1305_neon::blocks(h, pow, data) }
+        }
     }
 }
 
 /// One Horner step per lane on 8 independent Poly1305 messages, `lo.len()`
 /// times (batch API, decisions.md §1.38; layout in
 /// `x86_64::poly1305_ifma::multi_steps`); returns `false` doing nothing for
-/// [`Poly1305Impl::Portable`] or if the step slices differ in length.
+/// an implementation without a multi-message kernel
+/// ([`Poly1305Impl::has_multi`]) or if the step slices differ in length.
 #[allow(unsafe_code)]
 #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
 pub(crate) fn poly1305_multi_steps(
@@ -1061,6 +1091,8 @@ pub(crate) fn poly1305_multi_steps(
             unsafe { x86_64::poly1305_ifma::multi_steps(h, r, lo, hi, active) };
             true
         }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        Poly1305Impl::Neon => false,
     }
 }
 

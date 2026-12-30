@@ -12,13 +12,16 @@
 //! (`BlockCipher::ctr32_xor`: AES-NI / VAES, counters in registers); GHASH in
 //! PCLMULQDQ / VPCLMULQDQ with powers of `H` precomputed once per key (field
 //! `ghash`, cloned for each message). Encryption: "stitched" CTR + GHASH
-//! loop in one pass over 256-byte groups when the CPU allows it
-//! (`BlockCipher::gcm_seal_stitched`, `arch::x86_64::gcm_stitched`), the rest
+//! loop in one pass over 256-byte groups (128-byte groups on aarch64) when the
+//! CPU allows it (`BlockCipher::gcm_seal_stitched`,
+//! `arch::x86_64::gcm_stitched`, `arch::aarch64::gcm_stitched`), the rest
 //! in two passes; opening stays two-pass (tag verified before any decryption).
 //!
 //! Validation: `tests/aes_aead.rs` (`aead_modes_match_cryptography`,
-//! `parameter_validation`), `tests::stitched_matches_two_pass`; constant
-//! time: `examples/ct_audit` (sections `ghash`, `gcm-cousu`).
+//! `parameter_validation`), `tests::stitched_matches_two_pass`,
+//! `tests::stitched_matches_fully_portable`, `tests::stitched_counter_wraps`,
+//! `tests::tampered_messages_write_nothing`,
+//! `tests::long_message_known_answers`; constant time: `examples/ct_audit` (sections `ghash`, `gcm-cousu`).
 
 use crate::Error;
 use crate::cipher::BlockCipher;
@@ -456,7 +459,151 @@ impl<C: BlockCipher<16>> core::fmt::Debug for Gcm<C> {
 mod tests {
     use super::Gcm;
     use crate::Error;
-    use crate::cipher::Aes;
+    use crate::cipher::{Aes, BlockCipher};
+    use crate::mac::GHash;
+
+    /// AES-GCM context with both AES and GHASH forced onto the portable code.
+    fn portable(key: &[u8]) -> Gcm<Aes> {
+        let cipher = Aes::new_portable(key).unwrap();
+        let mut h = [0u8; 16];
+        cipher.encrypt_blocks(crate::cipher::RAW, core::slice::from_mut(&mut h));
+        let ghash = GHash::with_impl(&h, crate::arch::ClmulImpl::Portable);
+        Gcm { cipher, h, ghash }
+    }
+
+    /// Sealing on the selected implementation equals the fully portable twin
+    /// (AES and GHASH) around every group boundary, on unaligned buffers, with
+    /// AAD of varied lengths; the bytes around the message are untouched.
+    #[test]
+    fn stitched_matches_fully_portable() {
+        let mut x = 0xD1B5_4A32_D192_ED03_u64;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        };
+        let mut lens = vec![0usize, 1, 15, 16, 17, 16383, 16384, 16385];
+        for g in 1..=8usize {
+            let e = 128 * g;
+            lens.extend([e - 17, e - 16, e - 1, e, e + 1, e + 15, e + 16, e + 17]);
+        }
+        for klen in [16, 24, 32] {
+            for (i, &len) in lens.iter().enumerate() {
+                let key: Vec<u8> = (0..klen).map(|_| rnd()).collect();
+                let iv: Vec<u8> = (0..12).map(|_| rnd()).collect();
+                let aad_len = [0, 1, 15, 16, 17, 127, 128, 129, 300][i % 9];
+                let aad: Vec<u8> = (0..aad_len).map(|_| rnd()).collect();
+                let off = i % 17;
+                let orig: Vec<u8> = (0..off + len + 16).map(|_| rnd()).collect();
+                let (mut a, mut b) = (orig.clone(), orig.clone());
+                let hw = Gcm::new(Aes::new(&key).unwrap());
+                let sw = portable(&key);
+                let ta = hw.seal_in_place(&iv, &aad, &mut a[off..off + len]).unwrap();
+                let tb = sw.seal_in_place(&iv, &aad, &mut b[off..off + len]).unwrap();
+                assert_eq!((&a, ta), (&b, tb), "klen={klen} len={len} aad={aad_len}");
+                assert_eq!(a[..off], orig[..off]);
+                assert_eq!(a[off + len..], orig[off + len..]);
+                hw.open_in_place(&iv, &aad, &mut a[off..off + len], &ta)
+                    .unwrap();
+                assert_eq!(a, orig);
+            }
+        }
+    }
+
+    /// The stitched loop called directly with a 32-bit counter that wraps at
+    /// every block position of the first groups: ciphertext, GHASH accumulator
+    /// and final counter equal the portable passes.
+    #[test]
+    fn stitched_counter_wraps() {
+        for klen in [16, 24, 32] {
+            let key = vec![0x6b; klen];
+            let (hw, sw) = (Aes::new(&key).unwrap(), portable(&key));
+            for k in 0..=70u32 {
+                let mut ctr = [0xc3u8; 16];
+                ctr[12..].copy_from_slice(&(u32::MAX - k).to_be_bytes());
+                let start = ctr;
+                let mut a: Vec<u8> = (0..1100u32).map(|i| (i ^ k) as u8).collect();
+                let mut b = a.clone();
+                let mut g = GHash::new(&sw.h);
+                g.update_padded(&[k as u8; 16]);
+                let Some((pow, s)) = g.stitch_parts() else {
+                    return;
+                };
+                let n = hw.gcm_seal_stitched(crate::cipher::RAW, &mut ctr, pow, s, &mut a);
+                assert!(!crate::arch::gcm_stitched_available() || n == 1024);
+                sw.gctr(start, &mut b[..n]);
+                assert_eq!(a, b, "klen={klen} k={k}");
+                let mut want = start;
+                super::add32(&mut want, (n / 16) as u32);
+                assert_eq!(ctr, want, "klen={klen} k={k}");
+                let mut p = sw.ghash.clone();
+                p.update_padded(&[k as u8; 16]);
+                p.update_padded(&b[..n]);
+                assert_eq!(g.finalize(), p.finalize(), "klen={klen} k={k}");
+            }
+        }
+    }
+
+    /// One flipped bit in the tag, the ciphertext or the AAD: opening fails
+    /// and the buffer still holds the ciphertext, byte for byte.
+    #[test]
+    fn tampered_messages_write_nothing() {
+        for klen in [16, 24, 32] {
+            let gcm = Gcm::new(Aes::new(&vec![0x3c; klen]).unwrap());
+            for len in [0usize, 1, 128, 256, 257, 1024, 4099] {
+                let mut ct: Vec<u8> = (0..len).map(|i| i as u8).collect();
+                let aad = [7u8; 20];
+                let tag = gcm.seal_in_place(&[9; 12], &aad, &mut ct).unwrap();
+                let refused = |aad: &[u8], sent: &[u8], tag: &[u8]| {
+                    let mut buf = sent.to_vec();
+                    let r = gcm.open_in_place(&[9; 12], aad, &mut buf, tag);
+                    assert_eq!(r, Err(Error::VerificationFailed), "{klen} {len}");
+                    assert_eq!(buf, sent, "{klen} {len}");
+                };
+                for bit in 0..128 {
+                    let mut t = tag;
+                    t[bit / 8] ^= 1 << (bit % 8);
+                    refused(&aad, &ct, &t);
+                }
+                for at in [0, len / 2, len.saturating_sub(1)] {
+                    let mut c = ct.clone();
+                    if let Some(b) = c.get_mut(at) {
+                        *b ^= 0x80;
+                        refused(&aad, &c, &tag);
+                    }
+                }
+                refused(&aad[1..], &ct, &tag);
+            }
+        }
+    }
+
+    /// Tags of long messages (long enough for the stitched loop) computed by
+    /// OpenSSL 4.0.4 through Python `cryptography`: key `00 01 02…`, nonce
+    /// `40 41 … 4b`, byte `i` of the message `7i + ⌊i / 256⌋ mod 256`.
+    #[test]
+    fn long_message_known_answers() {
+        let cases: [(usize, usize, u128); 9] = [
+            (1000, 16, 0x8a46d3c9e8a8426afc6da44998d79527),
+            (1000, 24, 0xcecc487b5a7ed3f8929652b860cb6734),
+            (1000, 32, 0x86fd8aa327d93cc72c6f6d69c190aece),
+            (16384, 16, 0xb9f754686514a2aaaf767f370d5ec6f3),
+            (16384, 24, 0x3fbf335da61034d071c3c766ff371df7),
+            (16384, 32, 0xd5a2b698a599c293314f53d5b659ade6),
+            (16401, 16, 0xa27898a03240cae23af6fdfb74616318),
+            (16401, 24, 0x2f374789f784efa54384269bd9a5dcdc),
+            (16401, 32, 0x65037eac24d1d8f68cca2ad8f70283ad),
+        ];
+        let nonce: [u8; 12] = core::array::from_fn(|i| 0x40 + i as u8);
+        for (len, klen, want) in cases {
+            let key: Vec<u8> = (0..klen as u8).collect();
+            let mut m: Vec<u8> = (0..len).map(|i| (i * 7 + (i >> 8)) as u8).collect();
+            let tag = Gcm::new(Aes::new(&key).unwrap())
+                .seal_in_place(&nonce, b"opentls long message", &mut m)
+                .unwrap();
+            assert_eq!(u128::from_be_bytes(tag), want, "{len} {klen}");
+        }
+    }
 
     /// `duplicate` (explicit copy, no `Clone`) gives an independent context
     /// producing the same output, also through the streaming sealer.

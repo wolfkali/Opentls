@@ -252,7 +252,7 @@ fn macs(jobs: &[MacJob<'_>]) -> Vec<[u8; 16]> {
                 .is_some_and(|(_, a, c)| mac_blocks(a, c) <= POLY_SHORT_MAX)
         })
         .collect();
-    let multi = imp != Poly1305Impl::Portable && short.len() >= POLY_MIN_LANES;
+    let multi = imp.has_multi() && short.len() >= POLY_MIN_LANES;
     for (i, ((k, a, c), t)) in jobs.iter().zip(tags.iter_mut()).enumerate() {
         if !(multi && short.binary_search(&i).is_ok()) {
             *t = ChaCha20Poly1305::mac_with_otk(k, a, c);

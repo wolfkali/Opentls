@@ -24,7 +24,7 @@
 #
 # Usage: scripts/test-aarch64.sh [--gnu] [--release] [--cpu NAME]...
 #                                [--no-clippy] [-- cargo-test-args...]
-#   e.g. scripts/test-aarch64.sh -- --lib arch:: cipher:: mac::polyval
+#   e.g. scripts/test-aarch64.sh -- --lib -- arch:: cipher:: mac::polyval
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
