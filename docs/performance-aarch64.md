@@ -27,9 +27,60 @@ below are to be filled on real hardware.
 
 Not accelerated on aarch64 (portable code): Poly1305 (the scalar 64-bit
 code already compiles to `MUL` / `UMULH`), the stitched AES-GCM loop (CTR32
-and GHASH run as two passes), multi-buffer SHA-256 / SHA-512, NTTs (ML-KEM,
-ML-DSA), Argon2, RSA. Curve fields: section "Field arithmetic"; SVE / SVE2:
+and GHASH run as two passes), multi-buffer SHA-256 / SHA-512, Argon2,
+RSA. ML-KEM / ML-DSA: next section. Curve fields: section "Field arithmetic"; SVE / SVE2:
 section "SVE2".
+
+## ML-KEM and ML-DSA polynomial arithmetic (NEON)
+
+| Operation | Feature (detection) | Kernel | Fallback |
+|---|---|---|---|
+| ML-KEM NTT, inverse NTT, inner product `Σ f∘g` (at most 4 terms) | `neon` (baseline) | `arch::aarch64::mlkem_ntt`: 8 lanes of 16 bits | portable `pqc::mlkem` |
+| ML-DSA NTT, inverse NTT, products `Σ a∘b mod q` (at most 8 terms) | `neon` (baseline) | `arch::aarch64::mldsa_ntt`: 4 lanes of 32 bits | portable `pqc::mldsa` |
+
+- **Products by the roots**: Barrett multiplication by a constant (Becker et
+  al., "Neon NTT", TCHES 2022(1)): `MUL`, `SQRDMULH`, `MLS`. Exception: the
+  ML-KEM inverse NTT, whose portable output is only reduced to `|x| < q`,
+  keeps the portable Montgomery product and Barrett reductions so that the
+  output is the same integer (`MUL`, two `SQDMULH`, `SHSUB`).
+- **Merged levels**: ML-KEM 3 + 4, ML-DSA 4 + 4; each coefficient is loaded
+  and stored twice.
+- **Reductions**: none inside either forward NTT nor inside the ML-DSA inverse
+  NTT (`|x| ≤ 2ᵏ·q` after `k` levels, `256·q < 2³¹`), whose factor `256⁻¹` is
+  folded into the last level; one reduction per coefficient for sums of
+  products.
+- The bounds of every level, the sources and the rejected alternatives are at
+  the top of each module; the tests `bounds` recompute them with integers.
+- Constant time by construction: the only branches of the generated code are
+  the direction of the transform, term counts and loop counters.
+
+**Tests** (`scripts/test-aarch64.sh`, `QEMU_CPU=max` and `cortex-a53`), kernels
+against the portable code, exact equality:
+`pqc::mlkem::tests::{ntt_hw_matches_portable, ntt_hw_extremes,
+inner_hw_matches_portable}`, `pqc::mldsa::tests::{ntt_hw_matches_portable,
+ntt_hw_extremes, products_hw_match_portable}` (random inputs; constant and
+alternating extremes of the input domain; every single non-zero coefficient;
+round trips); `arch::aarch64::mlkem_ntt::tests::products_on_whole_domain` (the
+65 536 values of a coefficient), `arch::aarch64::mldsa_ntt::tests::{
+barrett_product_bound, reduce64_is_canonical}`; then, through the
+dispatcher, the Wycheproof vectors in the repository (ML-KEM-768 decapsulation,
+ML-DSA-44 verification, ML-DSA-65 signing) and the comparisons with the
+`openssl` tool and the Go standard library (`tests/pqc_mlkem.rs`,
+`tests/pqc_mldsa.rs`, `tests/go_oracles.rs`).
+
+**Static estimates, not measurements**: cycles per transform predicted by
+`llvm-mca` 23.1.8 from the compiled loops (sum over the loops of cycles per
+iteration × iterations; every load hits L1, post-indexed addresses split from
+their stores, function entry and exit ignored). They rank code variants and
+say nothing certain about real cores; no comparison with the portable code or
+OpenSSL is made.
+
+| Transform | Cortex-A53 | Neoverse N1 | Neoverse V2 |
+|---|---|---|---|
+| ML-KEM NTT | ≈ 1600 | ≈ 820 | ≈ 270 |
+| ML-KEM inverse NTT | ≈ 1940 | ≈ 1330 | ≈ 390 |
+| ML-DSA NTT | ≈ 4000 | ≈ 1710 | ≈ 700 |
+| ML-DSA inverse NTT | ≈ 3900 | ≈ 1670 | ≈ 590 |
 
 ## Security
 
@@ -196,6 +247,6 @@ or an Apple M-series machine running Linux) with
 | SHA3-256 (16 KiB) | pending | pending | pending |
 
 Leads once measured: an 8-block (two interleaved groups) ChaCha20 kernel, a
-stitched AES-GCM loop, NEON Poly1305 (2²⁶ limbs, as in OpenSSL), NEON NTTs,
+stitched AES-GCM loop, NEON Poly1305 (2²⁶ limbs, as in OpenSSL),
 and whether the plain NEON Keccak ×2 beats scalar permutations on cores
 without SHA-3 (it is selected for the ×8 path without measurement).

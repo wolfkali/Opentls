@@ -1,4 +1,4 @@
-//! Keccak-f[1600] on two states at once (one per 64-bit lane of each
+//! `Keccak-f[1600]` on two states at once (one per 64-bit lane of each
 //! register), with the Armv8.2 SHA-3 instructions (`EOR3`, `RAX1`, `XAR`,
 //! `BCAX`, feature `FEAT_SHA3`), and a plain NEON fallback.
 //!
@@ -165,7 +165,7 @@ fn permute(a: &mut [uint64x2_t; 25], sha3: bool) {
     }
 }
 
-/// Keccak-f[1600] on one state (lane 0). `sha3`: use the SHA-3 instructions
+/// `Keccak-f[1600]` on one state (lane 0). `sha3`: use the SHA-3 instructions
 /// if the CPU has them (plain NEON otherwise).
 #[target_feature(enable = "neon")]
 pub(crate) fn f1600(st: &mut [u64; 25], sha3: bool) {
@@ -176,7 +176,7 @@ pub(crate) fn f1600(st: &mut [u64; 25], sha3: bool) {
     }
 }
 
-/// Eight Keccak-f[1600] permutations (`st[j][i]` = word `j` of state `i`),
+/// Eight `Keccak-f[1600]` permutations (`st[j][i]` = word `j` of state `i`),
 /// four passes of two states.
 #[target_feature(enable = "neon")]
 pub(crate) fn f1600_x8(st: &mut [[u64; 8]; 25], sha3: bool) {

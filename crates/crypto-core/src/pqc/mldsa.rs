@@ -310,7 +310,8 @@ fn ntt(w: &mut Poly) {
     }
 }
 
-/// Portable NTT (reference for the AVX-512 path, `arch::x86_64::mldsa_ntt`).
+/// Portable NTT (reference for the vector paths, `arch::x86_64::mldsa_ntt`,
+/// `arch::aarch64::mldsa_ntt`).
 fn ntt_portable(w: &mut Poly) {
     let mut m = 0;
     let mut len = 128;
@@ -343,7 +344,7 @@ fn inv_ntt(w: &mut Poly) {
     }
 }
 
-/// Portable inverse NTT (reference for the AVX-512 path).
+/// Portable inverse NTT (reference for the vector paths).
 fn inv_ntt_portable(w: &mut Poly) {
     /// `256⁻¹ mod q`.
     const F: u32 = 8_347_681;
@@ -1998,6 +1999,55 @@ mod tests {
             inv_ntt(&mut a);
             inv_ntt_portable(&mut b);
             assert_eq!(a, b, "inverse NTT");
+        }
+    }
+
+    /// Hardware NTT, inverse NTT and products identical to the portable ones
+    /// on the extremes of their domains (constant, alternating with every
+    /// period of the NTT levels, single non-zero coefficients), and round
+    /// trip. On aarch64, the NEON kernels must be the ones that run.
+    #[test]
+    fn ntt_hw_extremes() {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            assert!(crate::arch::mldsa_ntt_hw(&mut [0; N], false));
+            assert!(crate::arch::mldsa_products_hw(&[[0; N]], &[[0; N]]).is_some());
+        }
+        let extremes = |b: u32| -> Vec<Poly> {
+            let mut v: Vec<Poly> = vec![[0; N], [b; N]];
+            for l in 0..8 {
+                v.push(core::array::from_fn(|i| ((i >> l) & 1) as u32 * b));
+                v.push(core::array::from_fn(|i| (!(i >> l) & 1) as u32 * b));
+            }
+            for i in 0..N {
+                for x in [1, b] {
+                    v.push(core::array::from_fn(|j| if i == j { x } else { 0 }));
+                }
+            }
+            v
+        };
+        let ext = extremes(Q - 1);
+        for c in &ext {
+            let (mut a, mut b) = (*c, *c);
+            ntt(&mut a);
+            ntt_portable(&mut b);
+            assert_eq!(a, b, "NTT");
+            inv_ntt(&mut a);
+            assert_eq!(a, *c, "round trip");
+        }
+        for c in extremes(2 * Q - 1) {
+            let (mut a, mut b) = (c, c);
+            inv_ntt(&mut a);
+            inv_ntt_portable(&mut b);
+            assert_eq!(a, b, "inverse NTT");
+        }
+        for n in 0..=8usize {
+            for a in ext.iter().take(18) {
+                for b in ext.iter().take(18) {
+                    let (f, g) = (vec![*a; n], vec![*b; n]);
+                    assert_eq!(inner(&f, &g), inner_portable(&f, &g), "n = {n}");
+                }
+            }
         }
     }
 

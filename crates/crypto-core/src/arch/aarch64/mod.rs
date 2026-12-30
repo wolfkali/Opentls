@@ -28,6 +28,10 @@ pub(crate) mod fe25519_a64;
 #[allow(unsafe_code)]
 pub(crate) mod keccak_sha3;
 #[allow(unsafe_code)]
+pub(crate) mod mldsa_ntt;
+#[allow(unsafe_code)]
+pub(crate) mod mlkem_ntt;
+#[allow(unsafe_code)]
 pub(crate) mod p256_a64;
 #[allow(unsafe_code)]
 pub(crate) mod p384_a64;

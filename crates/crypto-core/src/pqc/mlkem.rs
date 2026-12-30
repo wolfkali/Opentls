@@ -248,7 +248,8 @@ fn ntt(f: &mut Poly) {
     }
 }
 
-/// Portable NTT (reference for the AVX-512 path, `arch::x86_64::mlkem_ntt`).
+/// Portable NTT (reference for the AVX-512 and NEON paths,
+/// `arch::x86_64::mlkem_ntt`, `arch::aarch64::mlkem_ntt`).
 fn ntt_portable(f: &mut Poly) {
     let mut i = 1;
     let mut len = 128;
@@ -277,7 +278,7 @@ fn inv_ntt(f: &mut Poly) {
     }
 }
 
-/// Portable inverse NTT (reference for the AVX-512 path).
+/// Portable inverse NTT (reference for the AVX-512 and NEON paths).
 fn inv_ntt_portable(f: &mut Poly) {
     /// `2³²/128 mod q`: `128⁻¹` factor and Montgomery conversion.
     const F: i16 = 1441;
@@ -322,6 +323,14 @@ fn basemul_acc(acc: &mut Poly, f: &Poly, g: &Poly) {
 
 /// `Σⱼ f[j] ∘ g[j]` (k terms), reduced; `2⁻¹⁶` factor.
 fn inner_product(f: &[Poly], g: &[Poly]) -> Poly {
+    if let Some(r) = crate::arch::mlkem_inner_hw(f, g) {
+        return r;
+    }
+    inner_product_portable(f, g)
+}
+
+/// Portable inner product (reference for the NEON path).
+fn inner_product_portable(f: &[Poly], g: &[Poly]) -> Poly {
     let mut acc = [0i16; N];
     for (fj, gj) in f.iter().zip(g) {
         basemul_acc(&mut acc, fj, gj);
@@ -1116,6 +1125,84 @@ mod tests {
             inv_ntt(&mut a);
             inv_ntt_portable(&mut b);
             assert_eq!(a, b, "inverse NTT");
+        }
+    }
+
+    /// Extremes of the input domain `[−b, b]`: constant, alternating (with
+    /// every period of the NTT levels) and single non-zero coefficients.
+    fn extremes(b: i16) -> Vec<Poly> {
+        let mut v: Vec<Poly> = vec![[b; N], [-b; N]];
+        for l in 0..8 {
+            v.push(core::array::from_fn(
+                |i| {
+                    if (i >> l) & 1 == 0 { b } else { -b }
+                },
+            ));
+            v.push(core::array::from_fn(
+                |i| {
+                    if (i >> l) & 1 == 0 { -b } else { b }
+                },
+            ));
+        }
+        for i in 0..N {
+            for x in [1, b, -b] {
+                v.push(core::array::from_fn(|j| if i == j { x } else { 0 }));
+            }
+        }
+        v
+    }
+
+    /// Hardware NTT and inverse NTT identical to the portable ones on the
+    /// extremes of their domains, and round trip. On aarch64, the NEON kernels
+    /// must be the ones that run.
+    #[test]
+    fn ntt_hw_extremes() {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        assert!(crate::arch::mlkem_ntt_hw(&mut [0; N], false));
+        for c in extremes(QI) {
+            let (mut a, mut b) = (c, c);
+            ntt(&mut a);
+            ntt_portable(&mut b);
+            assert_eq!(a, b, "NTT");
+            inv_ntt(&mut a);
+            for (x, y) in c.iter().zip(&a) {
+                assert_eq!(barrett(fqmul(*y, 1)), barrett(*x), "round trip");
+            }
+        }
+        for c in extremes((QI - 1) / 2) {
+            let (mut a, mut b) = (c, c);
+            inv_ntt(&mut a);
+            inv_ntt_portable(&mut b);
+            assert_eq!(a, b, "inverse NTT");
+        }
+    }
+
+    /// Hardware inner product identical to the portable one: 0 to 4 terms,
+    /// random operands `|x| < q` and extremes.
+    #[test]
+    fn inner_hw_matches_portable() {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        assert!(crate::arch::mlkem_inner_hw(&[[0; N]], &[[0; N]]).is_some());
+        let mut x = 0x0bad_cafe_1234_5678u64;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % (2 * u64::from(Q) - 1)) as i16 - (QI - 1)
+        };
+        let ext = extremes(QI - 1);
+        for k in 0..=4usize {
+            for _ in 0..200 {
+                let f: Vec<Poly> = (0..k).map(|_| core::array::from_fn(|_| rnd())).collect();
+                let g: Vec<Poly> = (0..k).map(|_| core::array::from_fn(|_| rnd())).collect();
+                assert_eq!(inner_product(&f, &g), inner_product_portable(&f, &g));
+            }
+            for a in ext.iter().take(18) {
+                for b in &ext {
+                    let (f, g) = (vec![*a; k], vec![*b; k]);
+                    assert_eq!(inner_product(&f, &g), inner_product_portable(&f, &g));
+                }
+            }
         }
     }
 
