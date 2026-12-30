@@ -29,6 +29,8 @@
 //!   ranges (§7.5).
 //! - [`issue`]: CA side: issuance log, checkpoints with CA cosignatures,
 //!   standalone and landmark-relative certificates.
+//! - [`convert`]: landmark-relative certificate derived from a standalone
+//!   one by any party, from the log's landmarks document and tiles (§6.4.4).
 //! - [`note`]: signed notes and checkpoints (C2SP `signed-note`,
 //!   `tlog-checkpoint`), MTC cosignatures as note signatures.
 //! - [`tlog`]: serving the log as a tiled transparency log (C2SP
@@ -51,7 +53,9 @@
 //! - The draft's code points (`id-alg-mtcProof` = `1.3.6.1.5.5.7.6.67`,
 //!   `id-pe-mtcCertificationAuthority-SHA256` = `1.3.6.1.5.5.7.1.38`,
 //!   `id-rdna-trustAnchorID` = `1.3.6.1.5.5.7.25.3`) are those printed in the
-//!   cited revisions; they may change until RFC publication.
+//!   cited revisions and registered by IANA (SMI Numbers registry, checked
+//!   2026-12-30, with the drafts as reference); the drafts themselves may
+//!   still change until RFC publication.
 //!
 //! ## Anti-DoS bounds
 //!
@@ -65,6 +69,7 @@
 //! `tests/mtc_draft09.rs` (the draft's Appendix C accumulated and large
 //! vectors).
 
+pub mod convert;
 pub mod entry;
 pub mod issue;
 pub mod landmark;

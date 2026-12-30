@@ -182,7 +182,7 @@ pub struct MtcTrustAnchor {
 
 /// Unsigned value of a serial INTEGER (content octets), `None` if negative
 /// or above 2^64 - 1 (§7.2 step 3).
-fn serial_u64(content: &[u8]) -> Option<u64> {
+pub(super) fn serial_u64(content: &[u8]) -> Option<u64> {
     let first = *content.first()?;
     if first & 0x80 != 0 {
         return None;
