@@ -269,9 +269,10 @@ a refusal per feature), unit tests of each module.
   draft-ietf-tls-composite-mldsa), experimental**:
   `enable_experimental_composite_signatures()` on the client builder
   (offered in `signature_algorithms`) and on the server builder (requested
-  from authenticating clients). Private-use code points `0xFE01`–`0xFE10`
-  that only OpenTLS understands and that will change once IANA assigns
-  values. An identity with a composite key, built through any `Identity`
+  from authenticating clients). Code points `0x0A04`–`0x0A13` as
+  requested by draft-ietf-tls-composite-mldsa-01 (private-use `0xFE07` for
+  ML-DSA-65 with Ed25519, `tls-proto.md` §1.4); IANA has not assigned
+  them yet (2026-12-30), so they may still change. An identity with a composite key, built through any `Identity`
   constructor (PEM, encrypted PEM, PKCS#8 DER, encrypted PKCS#8 DER,
   `from_key_pair`, PKCS#12), signs with it when the peer offered the
   scheme, as a server or as an authenticating client;
@@ -485,6 +486,11 @@ the hidden `KeyExchangeGroup::HqcKem*` variants; Classic McEliece cannot
 have one) and no standard key container, so this
 block names its algorithm where the bytes need one; requests by intent
 still go through the profile. **Implemented** (`src/kem.rs`).
+
+**Warning, Classic McEliece**: the German BSI advises against it in new
+developments since 1 October 2026, after key-recovery estimates below the
+claimed security levels; no practical attack is known. Sources and open
+decision in `crypto-core.md` §1.5. No profile selects it; prefer ML-KEM.
 
 | Item | Contract | Core mapping |
 | :--- | :--- | :--- |

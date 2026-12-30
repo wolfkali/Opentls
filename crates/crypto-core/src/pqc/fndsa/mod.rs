@@ -4,7 +4,7 @@
 //! # Specification implemented
 //!
 //! FIPS 206 (FN-DSA) is **not published** at the time of writing
-//! (2026-12-24): no final text and no initial public draft could be
+//! (checked 2026-12-30): no final text and no initial public draft could be
 //! obtained. This module therefore implements **Falcon specification
 //! v1.2 (round 3 of the NIST PQC process, 2020-10-01)**, the algorithm FIPS
 //! 206 is announced to standardise, bit for bit as its reference
@@ -22,9 +22,11 @@
 //! - the public key hashed into `HashToPoint` (BUFF transform), the salt
 //!   drawn once outside the restart loop, hedged (not purely random)
 //!   signing;
-//! - signing arithmetic: NIST announced (pqc-forum, 2026-09-28) fixed-point
-//!   arithmetic (32.32 in key generation, 64.64 in signing) instead of
-//!   binary64; signatures would then differ from these, while verification
+//! - signing arithmetic: NIST plans (pqc-forum, "New plan for FN-DSA",
+//!   2026-09-28) to specify only fixed-point arithmetic (32.32 in key
+//!   generation, 64.64 in signing) instead of binary64, with one approved
+//!   signing procedure checked by exact KATs, further ones possibly in later
+//!   Special Publications, and extra checks in key generation; signatures would then differ from these, while verification
 //!   (integer only) would not be affected by that change;
 //! - encodings: header bytes, salt length (40 bytes here), padded or
 //!   unpadded signatures, private key format (the IETF draft
