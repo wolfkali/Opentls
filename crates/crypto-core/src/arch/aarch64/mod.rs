@@ -24,6 +24,10 @@ pub(crate) mod chacha20_neon;
 #[allow(unsafe_code)]
 pub(crate) mod keccak_sha3;
 #[allow(unsafe_code)]
+pub(crate) mod mldsa_ntt;
+#[allow(unsafe_code)]
+pub(crate) mod mlkem_ntt;
+#[allow(unsafe_code)]
 pub(crate) mod polyval_pmull;
 #[allow(unsafe_code)]
 pub(crate) mod sha256_ce;

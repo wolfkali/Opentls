@@ -1064,8 +1064,8 @@ pub(crate) fn poly1305_multi_steps(
     }
 }
 
-/// ML-KEM NTT (`inverse` false) or inverse NTT in AVX-512BW, same result as
-/// `pqc::mlkem`; returns `false` doing nothing without AVX-512F and BW.
+/// ML-KEM NTT (`inverse` false) or inverse NTT in AVX-512BW or NEON, same
+/// result as `pqc::mlkem`; returns `false` doing nothing with neither.
 #[allow(unsafe_code)]
 pub(crate) fn mlkem_ntt_hw(f: &mut [i16; 256], inverse: bool) -> bool {
     #[cfg(target_arch = "x86_64")]
@@ -1082,12 +1082,36 @@ pub(crate) fn mlkem_ntt_hw(f: &mut [i16; 256], inverse: bool) -> bool {
             return true;
         }
     }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if aarch64::has_neon() {
+        if inverse {
+            // SAFETY: NEON detected above.
+            unsafe { aarch64::mlkem_ntt::inv_ntt(f) };
+        } else {
+            // SAFETY: NEON detected above.
+            unsafe { aarch64::mlkem_ntt::ntt(f) };
+        }
+        return true;
+    }
     let _ = (f, inverse);
     false
 }
 
-/// ML-DSA NTT (`inverse` false) or inverse NTT in AVX-512, else AVX2, same
-/// result as `pqc::mldsa`; returns `false` doing nothing with neither.
+/// ML-KEM `Σⱼ f[j] ∘ g[j]` (NTT domain, at most 4 terms) in NEON, centred
+/// representative like `pqc::mlkem`; `None` elsewhere (portable code).
+#[allow(unsafe_code)]
+pub(crate) fn mlkem_inner_hw(f: &[[i16; 256]], g: &[[i16; 256]]) -> Option<[i16; 256]> {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if aarch64::has_neon() {
+        // SAFETY: NEON detected above.
+        return unsafe { aarch64::mlkem_ntt::inner(f, g) };
+    }
+    let _ = (f, g);
+    None
+}
+
+/// ML-DSA NTT (`inverse` false) or inverse NTT in AVX-512, else AVX2, or in
+/// NEON, same result as `pqc::mldsa`; returns `false` doing nothing with none.
 #[allow(unsafe_code)]
 pub(crate) fn mldsa_ntt_hw(w: &mut [u32; 256], inverse: bool) -> bool {
     #[cfg(target_arch = "x86_64")]
@@ -1103,6 +1127,17 @@ pub(crate) fn mldsa_ntt_hw(w: &mut [u32; 256], inverse: bool) -> bool {
             }
             return true;
         }
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if aarch64::has_neon() {
+        if inverse {
+            // SAFETY: NEON detected above.
+            unsafe { aarch64::mldsa_ntt::inv_ntt(w) };
+        } else {
+            // SAFETY: NEON detected above.
+            unsafe { aarch64::mldsa_ntt::ntt(w) };
+        }
+        return true;
     }
     mldsa_ntt_avx2(w, inverse)
 }
@@ -1146,7 +1181,8 @@ pub(crate) fn mldsa_ntt_avx2(w: &mut [u32; 256], inverse: bool) -> bool {
 }
 
 /// ML-DSA `Σⱼ a[j] ∘ b[j] mod q` (NTT domain, at most 8 terms) in AVX-512,
-/// else AVX2, canonical remainder like `pqc::mldsa`; `None` with neither.
+/// else AVX2, or in NEON, canonical remainder like `pqc::mldsa`; `None` with
+/// none.
 #[allow(unsafe_code)]
 pub(crate) fn mldsa_products_hw(a: &[[u32; 256]], b: &[[u32; 256]]) -> Option<[u32; 256]> {
     #[cfg(target_arch = "x86_64")]
@@ -1156,6 +1192,11 @@ pub(crate) fn mldsa_products_hw(a: &[[u32; 256]], b: &[[u32; 256]]) -> Option<[u
             // SAFETY: AVX-512F detected above.
             return unsafe { x86_64::mldsa_ntt::products(a, b) };
         }
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if aarch64::has_neon() {
+        // SAFETY: NEON detected above.
+        return unsafe { aarch64::mldsa_ntt::products(a, b) };
     }
     mldsa_products_avx2(a, b)
 }
