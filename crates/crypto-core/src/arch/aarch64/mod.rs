@@ -1,6 +1,7 @@
 //! aarch64 accelerated implementations (decisions.md §1.38): Armv8
 //! Cryptography Extensions (AES, PMULL, SHA-256), Armv8.2 SHA-512 and SHA-3
-//! extensions, NEON (baseline on aarch64).
+//! extensions, NEON (baseline on aarch64), and the field arithmetic of the
+//! curves in base A64 instructions (`ec_a64`, `fe25519_a64`: no detection).
 //!
 //! Each feature is detected at run time (`is_aarch64_feature_detected!`),
 //! once, by the dispatcher in `arch`; a kernel is only reached after its
@@ -21,8 +22,15 @@ use core::arch::aarch64::{
 pub(crate) mod aes_ce;
 #[allow(unsafe_code)]
 pub(crate) mod chacha20_neon;
+pub(crate) mod ec_a64;
+#[allow(unsafe_code)]
+pub(crate) mod fe25519_a64;
 #[allow(unsafe_code)]
 pub(crate) mod keccak_sha3;
+#[allow(unsafe_code)]
+pub(crate) mod p256_a64;
+#[allow(unsafe_code)]
+pub(crate) mod p384_a64;
 #[allow(unsafe_code)]
 pub(crate) mod polyval_pmull;
 #[allow(unsafe_code)]

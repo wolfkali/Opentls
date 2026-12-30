@@ -16,6 +16,8 @@
 //!   4 × 64 bits (`arch::x86_64::fe25519_adx`, monomorphized `Arith` trait,
 //!   chosen once per public call), fixed table converted once and read with
 //!   AVX2; decoding (square root) in 5 × 51 bits;
+//! - on aarch64: the same 4 × 64-bit ladder and formulas over A64 assembly
+//!   (`arch::aarch64::fe25519_a64`), without detection;
 //! - with AVX-512 IFMA: `k·B` and Straus via **4-lane Edwards formulas**
 //!   (`arch::x86_64::ed25519_ifma`, Hisil et al. §3.1/§3.3, curve25519-dalek
 //!   approach): `(X, Y, Z, T)` in the 4 lanes, 2 vector products per
@@ -70,12 +72,18 @@ use crate::secret::{SecretArray, Wiped, WipedCell};
 macro_rules! with_arith {
     ($c:expr, |$a:ident, $t:ident| $body:expr) => {{
         let c: &Consts = $c;
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        ))]
         let done = c.adx.as_ref().map(|(a, t)| {
             let ($a, $t) = (*a, t);
             $body
         });
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        )))]
         let done = None;
         match done {
             Some(v) => v,
@@ -369,12 +377,19 @@ impl Arith for Port {
     }
 }
 
-/// 4 × 64-bit field, MULX/ADX (token created after detection).
-#[cfg(target_arch = "x86_64")]
+/// 4 × 64-bit field: MULX/ADX (token created after detection), or A64
+/// assembly on aarch64.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
 #[derive(Clone, Copy)]
 struct Adx64(crate::arch::Fe25519Adx);
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
 impl Arith for Adx64 {
     type E = [u64; 4];
     #[inline(always)]
@@ -497,8 +512,12 @@ struct Tables<E> {
 struct Consts {
     /// Table and `2d` in portable representation.
     port: Tables<Fe>,
-    /// MULX/ADX token, table and `2d` in 4 × 64 bits (if BMI2 and ADX).
-    #[cfg(target_arch = "x86_64")]
+    /// Token, table and `2d` in 4 × 64 bits (x86_64 with BMI2 and ADX, or
+    /// aarch64).
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    ))]
     adx: Option<(Adx64, Tables<[u64; 4]>)>,
     /// Tables for the 4-lane Edwards formulas (if AVX-512 IFMA).
     #[cfg(target_arch = "x86_64")]
@@ -540,7 +559,10 @@ fn consts() -> &'static Consts {
                 vtab: Vec::new(),
                 d2: d.add(&d),
             },
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(
+                target_arch = "x86_64",
+                all(target_arch = "aarch64", target_endian = "little")
+            ))]
             adx: None,
             #[cfg(target_arch = "x86_64")]
             ifma: None,
@@ -562,7 +584,10 @@ fn consts() -> &'static Consts {
         {
             c.ifma = crate::arch::ed25519_ifma_available().then(|| IfmaTables::new(&c.port));
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        ))]
         {
             c.adx = crate::arch::fe25519_adx().map(|t| {
                 let a = Adx64(t);
@@ -1086,7 +1111,13 @@ impl<E: Copy + Default> Ge<E> {
 
     /// `k·P` in **variable time** (width-5 NAF): `k` and `P` public. Test
     /// reference for [`Self::straus_vartime`].
-    #[cfg(all(test, target_arch = "x86_64"))]
+    #[cfg(all(
+        test,
+        any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        )
+    ))]
     fn mul_vartime<A: Arith<E = E>>(&self, k: &[u64], f: A, d2: &E) -> Self {
         let mut odd = [*self; 8];
         let p2 = self.double(f);
@@ -1512,7 +1543,10 @@ mod tests {
     /// portable formulas: `ENC(k·B)` (AVX2 table lookup included),
     /// `ENC([k](−A) + [S]B)` and the X25519 `u`, for random and extreme scalars
     /// (0, 1, `2²⁵⁵ − 1`, `L − 1`).
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    ))]
     #[test]
     fn edwards64_matches_portable() {
         use super::{Arith, Ge, L, Port, consts, lift_ge, mul_base};
