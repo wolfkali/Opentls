@@ -6,7 +6,8 @@
 //! product (Koç–Acar–Kaliski 1996), with a constant-modulus kernel
 //! for each recognised curve prime (dispatch through an `enum`,
 //! §1.5). Every mask derived from a secret value goes through an
-//! optimisation barrier (`black_box`); no branch or memory access
+//! optimisation barrier (`black_box` or the register-only
+//! `arch::opaque_u64`); no branch or memory access
 //! depends on the values, except the exponent of public exponentiations.
 //!
 //! On x86_64 with BMI2 and ADX, selected once in [`Field::new`]:
@@ -249,8 +250,9 @@ fn p384_hw<const L: usize>(
 /// Selection by opaque mask (`mask ? b : a`), branch-free.
 #[inline(always)]
 fn select<const L: usize>(a: &[u64; L], b: &[u64; L], mask: u64) -> [u64; L] {
-    // Mask opaque to the optimiser (no conversion into a branch).
-    let mask = core::hint::black_box(mask);
+    // Mask opaque to the optimiser (no conversion into a branch), kept in a
+    // register.
+    let mask = crate::arch::opaque_u64(mask);
     let mut out = *a;
     for (o, &y) in out.iter_mut().zip(b) {
         *o ^= (*o ^ y) & mask;

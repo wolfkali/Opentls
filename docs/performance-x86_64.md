@@ -2083,6 +2083,86 @@ conditions.
 - ECDH stays behind `ecp_nistz256` (complete formulas, §1.7, see wave 3):
   the inversion is about 3 % of an ECDH.
 
+## Wave 5 — P-256 scalar multiplications (2026-12-31)
+
+**Method.** As in waves 3 and 4: user-mode cycles and instructions retired
+(`perf_event_open`, `exclude_kernel`), previous `main` (`812afdbe`) and this
+branch built side by side and run alternately, minimum over 300 batches of 8
+operations, three alternations, load ≈ 1. OpenSSL 4.0.4 through `EVP_PKEY_*`
+in C with the same counters in the same series. "ADX" is this branch with the
+vector path disabled, i.e. what a CPU with BMI2 / ADX but no AVX-512 IFMA runs.
+
+| Operation | before (cycles) | after, ADX | after, IFMA | before (instr.) | after, ADX | after, IFMA | OpenSSL (cycles) | ratio before → ADX / IFMA |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| ECDH | 207 100 | 179 000 (−13.6 %) | **112 300 (−45.8 %)** | 623 685 | 529 797 | 294 679 | 174 400 | 0.84 → 0.97 / **1.55** |
+| ECDSA signature | 64 100 | 52 600 (−18 %) | same code | 193 633 | 152 426 | same code | 73 800 | 1.15 → 1.40 |
+| ECDSA verification | 188 300 – 189 200 | 184 900 – 190 500 | same code | ≈ 575 000 | ≈ 560 000 | same code | 228 000 | 1.21 → 1.21 |
+
+Wall clock, same machine, load ≈ 1.5 (`bench_vs_openssl.py p256`, accelerated
+OpenSSL): signature 72 071 op/s (1.31), verification 20 585 (1.16), ECDH 33 600
+(1.47); SecP256r1MLKEM768 encapsulation 19 270 (1.76), decapsulation 21 325
+(1.97).
+
+P-384 shares the point code: ECDH 927 000 → 816 000 cycles (−12 %),
+signature 289 000 → 238 000 (−18 %), verification unchanged (single run).
+
+### What was implemented
+
+- **Jacobian additions with a proof, not a probability** (`ec::point`, module
+  documentation, "Exceptional cases"). The complete formulas stay where an
+  exceptional case can occur; elsewhere the incomplete additions (11M + 3S,
+  8M + 3S for an affine operand) replace conversion + complete addition.
+  - *Variable point*: with `k' = k + n` or `k + 2n` (fixed length) and 5-bit
+    Booth windows, the accumulator before window `i ≥ 1` is `a·P` with
+    `32 ≤ a < 2²⁵² + 16`, the digit at most 16: `a ± d` is never `0 mod n`.
+    Zero digits: masked selection. In window 0 `a` exceeds `n` and exceptional
+    scalars exist (`k = n − 4`: the last addition is a doubling; `k = 0`:
+    infinity): that addition is the complete one.
+  - *Generator*: regular recoding of `k` or `n − k` (the odd one) into odd
+    6-bit digits: no zero digit, no infinity, no selection; the partial sum is
+    odd and smaller than the next term. The last window (exceptional for
+    `k = 30·2²⁵² − n`) is complete. Table rows hold odd multiples, same size.
+- **4-lane AVX-512 IFMA for `k·P`** (`arch/x86_64/p256_ifma.rs`): same
+  windows, up to four products of a doubling or an addition per vector product.
+  With `W = −3Z⁴` carried along (modified Jacobian coordinates) a doubling is
+  three dependent vector products instead of four, an addition five. 52-bit
+  limbs, `R = 2²⁶⁰`, Montgomery rounds using `p ≡ −1 mod 2⁵²`. The last window
+  and the conversion to affine stay in scalar code.
+- **P-256 product and square**: one `MOV` less per reduction round
+  (−4 instructions each); `Field::select` masks go through the register-only
+  barrier.
+- Tests: `jacobian_multiplications_match_complete` (both paths and the
+  generator against the complete formulas alone, P-256 and P-384: 1 500 / 100
+  random scalars and points, every edge scalar — `±0 … 69`, neighbours of the
+  window boundaries, runs of 0 and 1 bits — on `G, −G, 2G, 3G, −2G, 4G`),
+  `last_window_exceptional_cases`, `field_operations_match_reference` (vector
+  field against `ec::field`, limbs of ±(2⁶² − 1)).
+- Constant time: new probe `ec::point::ct_probes` (`k = 1` and `k = n − 4`
+  against random, scalar path, vector path, generator): |t| = 1.01 – 2.31;
+  `ct_audit ec`: P-256 rows 0.56 – 2.24, P-384 rows 0.89 – 1.94.
+  **The probe found a real leak in the first version of the vector path**
+  (|t| = 59, 54, 9 for `k = 1`): the selection for a zero digit used an
+  AVX-512 mask register, which LLVM folded into a masked *store*; its
+  forwarding to the next load depends on the mask. Secret-dependent selections
+  are now bitwise operations on opaque vector masks.
+
+### Measured and rejected
+
+- **Vector product accumulated by rows** (as in `x25519_ifma`): ECDH 140 700
+  cycles. Replaced by separate chains for low halves, high halves and
+  reduction terms, computed column by column, so that the round factors do not
+  wait for the high columns; together with the inlining of the doubling into
+  its loop and shifts instead of a compiler-generated 64-bit multiplication by
+  small constants: 113 000 cycles (the three changes were measured together).
+
+### Still open
+
+- Without IFMA, ECDH is at 0.97 of `ecp_nistz256`, with about the same number
+  of instructions (529 797 against 534 059).
+- The vector formulas would also serve verification (public data: the
+  doublings are most of its cost) and the generator additions of a signature;
+  both are already ahead of OpenSSL, not done.
+
 ## Per-thread pool of locked memory — nginx end to end (2026-12-23, quiet machine)
 
 After decisions.md §1.33 (commit c4c3e5a7; the table header shows the previous HEAD because the run started from the uncommitted tree). `BENCH_SECTIONS="handshake groups resume" scripts/bench-e2e.sh`, 3 repetitions, server CPUs 0,1. The kernel share of OpenTLS handshakes fell from 58 – 62 % to 16 – 22 % (OpenSSL 13 – 17 %); every handshake measure is now ahead of OpenSSL per server CPU second (1.30 – 1.78; wave 2: 0.64 – 0.89).

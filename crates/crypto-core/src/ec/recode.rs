@@ -35,15 +35,8 @@ pub(crate) fn bits_at(words: &[u64], pos: usize, width: usize) -> u64 {
 /// Branch-free arithmetic (OpenSSL's `_booth_recode_w5`).
 #[inline(always)]
 pub(crate) fn booth_recode(v: u64) -> (u64, u64) {
-    booth_recode_w::<W>(v)
-}
-
-/// [`booth_recode`] for an arbitrary window width `WW` (fixed
-/// generator table of the Weierstrass curves: `WW = 6`).
-#[inline(always)]
-pub(crate) fn booth_recode_w<const WW: usize>(v: u64) -> (u64, u64) {
-    let s = ((v >> WW) & 1).wrapping_neg();
-    let mut d = (1u64 << (WW + 1)) - v - 1;
+    let s = ((v >> W) & 1).wrapping_neg();
+    let mut d = (1u64 << (W + 1)) - v - 1;
     d = (d & s) | (v & !s);
     // Barrier: the compiler must not know that `s` is 0 or −1
     // (otherwise it could replace the selection with a branch).

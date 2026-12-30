@@ -23,7 +23,7 @@ Legend: ✅ done · 🟡 partial · ❌ not done · ⛔ refused by design
 | Item | Status | Detail |
 |---|---|---|
 | Per-thread pool of locked memory for secrets | ✅ | decisions.md §1.33 |
-| Dedicated P-256 | 🟡 | cycles (hardware counters, OpenSSL 4.0.4 same counters): sign ≈ 1.15, verify ≈ 1.21, ECDH ≈ 0.85; wall clock `bench_vs_openssl.py p256` on a loaded machine 1.06 / 1.11 / 0.85. Wave 3: `a = −3` complete formulas, MULX/ADX product and square, halving in assembly. Wave 4: inversion by packed divsteps (row value and coefficients in one word, `CMOV` assembly, last batch trimmed), −20 % cycles per inversion, sign −4.3 %, verify −1.0 % (variable-time inversion of the public `s`), ECDH −1.2 %; Fermat measured 2.1 / 4 times slower. Left: ECDH behind `ecp_nistz256` (complete formulas kept, §1.7). `docs/performance-x86_64.md` waves 3 and 4 |
+| Dedicated P-256 | ✅ | cycles (hardware counters, OpenSSL 4.0.4 same counters): sign ≈ 1.40, verify ≈ 1.21, ECDH ≈ 1.55 with AVX-512 IFMA, ≈ 0.97 with MULX/ADX only (accepted). Waves 3 and 4: `a = −3` complete formulas, MULX/ADX product and square, halving in assembly, inversion by packed divsteps. Wave 5: Jacobian additions proven free of exceptional cases for every scalar (complete formula kept for the last window), odd-digit recoding for `k·G`, 4-lane IFMA `k·P`. `docs/performance-x86_64.md` waves 3 to 5 |
 | PBKDF2 | ✅ | 1.56 |
 | SLH-DSA-SHA2 | ✅ | single thread, SHA2-128f: sign 2.23 – 2.54, verify 2.05 – 2.20 (SHAKE-128f: 5.61 – 5.96 / 5.16 – 6.00); multi-buffer SHA-256 ×16 / SHA-512 ×8 (AVX-512) and Keccak ×8, `docs/performance-x86_64.md` |
 | Certificate and key cached per `SSL_CTX` | ✅ | wave 2 |

@@ -1394,6 +1394,27 @@ pub(crate) fn x25519_ladder_hw(k: &[u8; 32], u: &[u8; 32]) -> Option<[u8; 32]> {
     Some(aarch64::fe25519_a64::x25519_ladder(k, u))
 }
 
+/// Result of [`p256_mul_windows_ifma`]: accumulator `[X, Y, Z]` and last table
+/// entry `[X, Y, Z, Z³]` (Jacobian, Montgomery form of `ec::field`, `< p`).
+pub(crate) type P256Windows = ([[u64; 4]; 3], [[u64; 4]; 4]);
+
+/// P-256 variable-point multiplication in 4-lane AVX-512 IFMA, all windows but
+/// the last (`x86_64::p256_ifma::mul_windows`: contract of `base` and
+/// `digits`, meaning of the result); `None` without AVX-512F/VL/IFMA.
+#[allow(unsafe_code)]
+pub(crate) fn p256_mul_windows_ifma(
+    base: &[[u64; 4]; 3],
+    digits: &[(u64, u64)],
+) -> Option<P256Windows> {
+    #[cfg(target_arch = "x86_64")]
+    if ed25519_ifma_available() {
+        // SAFETY: AVX2 (implied by AVX-512F), AVX-512F, VL and IFMA detected.
+        return Some(unsafe { x86_64::p256_ifma::mul_windows(base, digits) });
+    }
+    let _ = (base, digits);
+    None
+}
+
 /// 20 packed divsteps of the 256-bit constant-time inversion
 /// (`ec::modinv`), `CMOV` selections (base x86_64 instructions).
 #[cfg(target_arch = "x86_64")]
