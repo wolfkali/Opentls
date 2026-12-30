@@ -22,7 +22,10 @@ pub(crate) mod aes_ce;
 #[allow(unsafe_code)]
 pub(crate) mod chacha20_neon;
 #[allow(unsafe_code)]
+pub(crate) mod gcm_stitched;
+#[allow(unsafe_code)]
 pub(crate) mod keccak_sha3;
+pub(crate) mod poly1305_neon;
 #[allow(unsafe_code)]
 pub(crate) mod polyval_pmull;
 #[allow(unsafe_code)]

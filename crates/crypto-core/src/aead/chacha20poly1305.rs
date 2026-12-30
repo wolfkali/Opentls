@@ -8,7 +8,8 @@
 //! Validation: `tests/chacha_poly.rs`
 //! (`chacha20poly1305_matches_cryptography`,
 //! `xchacha20poly1305_is_hchacha_then_chacha`, `hchacha20_vector` from the
-//! XChaCha draft).
+//! XChaCha draft); `tests::long_message_known_answers`,
+//! `tests::tampered_messages_write_nothing`.
 
 use crate::Error;
 use crate::cipher::chacha20::{ChaCha20, block, hchacha20, initial_state};
@@ -327,6 +328,57 @@ mod tests {
     /// Lowercase hex.
     fn hex(b: &[u8]) -> String {
         b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// Tags of long messages (long enough for the vector Poly1305) computed by
+    /// OpenSSL 4.0.4 through Python `cryptography`: key `00 01 02…`, nonce
+    /// `40 41 … 4b`, byte `i` of the message `7i + ⌊i / 256⌋ mod 256`.
+    #[test]
+    fn long_message_known_answers() {
+        let key: [u8; 32] = core::array::from_fn(|i| i as u8);
+        let nonce: [u8; 12] = core::array::from_fn(|i| 0x40 + i as u8);
+        for (len, want) in [
+            (1000usize, 0x4565a7aeff256e8b92731d9c9ac62ebe_u128),
+            (16384, 0xcb4d065a829bcf2eef08fef0d8d7f50b),
+            (16401, 0x5644913edad492d68fcfa7578ceeb107),
+        ] {
+            let mut m: Vec<u8> = (0..len).map(|i| (i * 7 + (i >> 8)) as u8).collect();
+            let tag = ChaCha20Poly1305::new(&key)
+                .seal_in_place(&nonce, b"opentls long message", &mut m)
+                .unwrap();
+            assert_eq!(u128::from_be_bytes(tag), want, "{len}");
+        }
+    }
+
+    /// One flipped bit in the tag, the ciphertext or the AAD: opening fails
+    /// and the buffer still holds the ciphertext, byte for byte.
+    #[test]
+    fn tampered_messages_write_nothing() {
+        let aead = ChaCha20Poly1305::new(&[0x3c; 32]);
+        for len in [0usize, 1, 511, 512, 513, 1024, 4099] {
+            let mut ct: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            let aad = [7u8; 20];
+            let tag = aead.seal_in_place(&[9; 12], &aad, &mut ct).unwrap();
+            let refused = |aad: &[u8], sent: &[u8], tag: &[u8; 16]| {
+                let mut buf = sent.to_vec();
+                let r = aead.open_in_place(&[9; 12], aad, &mut buf, tag);
+                assert_eq!(r, Err(Error::VerificationFailed), "{len}");
+                assert_eq!(buf, sent, "{len}");
+            };
+            for bit in 0..128 {
+                let mut t = tag;
+                t[bit / 8] ^= 1 << (bit % 8);
+                refused(&aad, &ct, &t);
+            }
+            for at in [0, len / 2, len.saturating_sub(1)] {
+                let mut c = ct.clone();
+                if let Some(b) = c.get_mut(at) {
+                    *b ^= 0x80;
+                    refused(&aad, &c, &tag);
+                }
+            }
+            refused(&aad[1..], &ct, &tag);
+        }
     }
 
     /// HChaCha20: vector §2.2.1 of draft-irtf-cfrg-xchacha.

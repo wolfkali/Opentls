@@ -214,7 +214,7 @@ pub(crate) fn decrypt(dk: &RoundKeys, rounds: usize, blocks: &mut [[u8; 16]]) {
 
 /// Advances the 32-bit big-endian counter (last 4 bytes) by `n` blocks.
 #[inline]
-fn ctr32_advance(ctr: &mut [u8; 16], n: usize) {
+pub(super) fn ctr32_advance(ctr: &mut [u8; 16], n: usize) {
     let mut c = [0u8; 4];
     crate::util::copy_at(&mut c, 0, ctr.get(12..).unwrap_or(&[]));
     let next = u32::from_be_bytes(c).wrapping_add(n as u32);

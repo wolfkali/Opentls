@@ -9,12 +9,16 @@
 //!
 //! **Vector path** (chosen once, `arch::poly1305_impl`): AVX-512 IFMA,
 //! 8 Horner lanes in `r⁸` (`arch::x86_64::poly1305_ifma`), for messages of
-//! at least [`HW_MIN_BLOCKS`] blocks; tag identical to the portable version,
-//! which remains the reference and the fallback.
+//! at least [`HW_MIN_BLOCKS`] blocks; on aarch64, NEON in 26-bit limbs, 8
+//! blocks per reduction (`arch::aarch64::poly1305_neon`), same threshold. The
+//! tag is identical to the portable version, which remains the reference and
+//! the fallback.
 //!
 //! Tests: through the AEAD, `tests/chacha_poly.rs`
 //! (`chacha20poly1305_matches_cryptography`);
-//! `tests::ifma_matches_portable_bit_for_bit`; constant time:
+//! `tests::ifma_matches_portable_bit_for_bit`,
+//! `tests::vector_kernel_every_block_count`,
+//! `tests::vector_final_carry_edge_cases`; constant time:
 //! `examples/ct_audit` (section `poly1305`).
 
 use crate::arch::{self, Poly1305Impl};
@@ -356,12 +360,9 @@ impl core::fmt::Debug for Poly1305 {
 mod tests {
     use super::*;
 
-    /// AVX-512 IFMA (if present on this CPU): tag identical to the portable
-    /// version, for lengths around the thresholds and splits across several
-    /// calls.
-    #[test]
-    fn ifma_matches_portable_bit_for_bit() {
-        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+    /// Vector implementations usable on this CPU.
+    fn vector_impls() -> Vec<Poly1305Impl> {
+        #[allow(unused_mut)]
         let mut imps = Vec::new();
         #[cfg(target_arch = "x86_64")]
         {
@@ -371,6 +372,107 @@ mod tests {
                 imps.push(Poly1305Impl::Ifma);
             }
         }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            imps.push(Poly1305Impl::Neon);
+        }
+        imps
+    }
+
+    /// The vector kernel called directly (no length threshold) for every
+    /// block count from 0 to 41, on extreme keys, blocks and starting
+    /// accumulators (every limb full, `h` just below and above `p`), gives the
+    /// portable tag.
+    #[test]
+    fn vector_kernel_every_block_count() {
+        // r: all clamped bits set, zero, one, single high bits, alternating.
+        let mut keys = vec![[0xffu8; 32], [0; 32], [0x55; 32], [0xaa; 32]];
+        for i in [0usize, 7, 8, 15] {
+            let mut k = [0u8; 32];
+            k[i] = 0x0c;
+            keys.push(k);
+        }
+        let mut one = [0u8; 32];
+        one[0] = 1;
+        keys.push(one);
+        // Starting accumulators within the bounds left by `carry`.
+        let starts = [
+            [0, 0, 0],
+            [M44, M44 + (1 << 14) - 1, M42],
+            [M44 - 5, M44, M42], // p − 1
+            [M44 - 4, M44, M42], // p
+            [M44 - 3, M44, M42], // p + 1
+            [0, 1 << 44, 0],
+        ];
+        let mix: Vec<[u8; 16]> = (0..41u8)
+            .map(|i| core::array::from_fn(|j| (i ^ j as u8).wrapping_mul(0x9d).wrapping_add(i)))
+            .collect();
+        let patterns = [
+            vec![[0xffu8; 16]; 41],
+            vec![[0u8; 16]; 41],
+            (0..41).map(|i| [[0xff, 0][i % 2]; 16]).collect(),
+            (0..41).map(|i| [[0, 0xff][i % 2]; 16]).collect(),
+            mix,
+        ];
+        for imp in vector_impls() {
+            for key in &keys {
+                for h in starts {
+                    for data in &patterns {
+                        for n in 0..=data.len() {
+                            let blocks = &data[..n];
+                            let mut want = Poly1305::with_impl(key, Poly1305Impl::Portable);
+                            want.h = h;
+                            want.blocks(blocks, 1 << 40);
+                            let mut got = Poly1305::with_impl(key, Poly1305Impl::Portable);
+                            let pow = got.powers8();
+                            let (x, done) = arch::poly1305_hw(imp, h, &pow, blocks);
+                            assert_eq!(done, n - n % 8);
+                            got.h = if done == 0 {
+                                x
+                            } else {
+                                carry(x.map(u128::from))
+                            };
+                            got.blocks(&blocks[done..], 1 << 40);
+                            assert_eq!(got.finalize(), want.finalize(), "{imp:?} {n} {key:x?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Final sums sweeping across `p = 2¹³⁰ − 5` and `2¹³⁰`, with the expected
+    /// tag computed by hand: with `r = 1` and `s = 0` the tag is the sum of the
+    /// blocks (bit 128 included) mod `p`, mod `2¹²⁸`. 63 all-ones blocks sum to
+    /// `63·(2¹²⁹ − 1) ≡ 2¹²⁹ + 92`; the last block `2¹²⁸ − 1 − k` brings the
+    /// total to `2¹³⁰ + 91 − k`.
+    #[test]
+    fn vector_final_carry_edge_cases() {
+        let mut key = [0u8; 32];
+        key[0] = 1;
+        let mut imps = vector_impls();
+        imps.push(Poly1305Impl::Portable);
+        for imp in imps {
+            for k in 0..=200u128 {
+                let mut data = vec![0xffu8; 1024];
+                data[1008..].copy_from_slice(&(u128::MAX - k).to_le_bytes());
+                // Total − p = 96 − k if that is not negative.
+                let want = 96u128
+                    .checked_sub(k)
+                    .unwrap_or_else(|| 91u128.wrapping_sub(k));
+                let mut p = Poly1305::with_impl(&key, imp);
+                p.update(&data);
+                assert_eq!(u128::from_le_bytes(p.finalize()), want, "{imp:?} k={k}");
+            }
+        }
+    }
+
+    /// AVX-512 IFMA or NEON (if present on this CPU): tag identical to the
+    /// portable version, for lengths around the thresholds and splits across
+    /// several calls.
+    #[test]
+    fn ifma_matches_portable_bit_for_bit() {
+        let imps = vector_impls();
         let mut st = 0x0bad_5eed_1234_9876u64;
         let mut rnd = || {
             st ^= st << 13;
