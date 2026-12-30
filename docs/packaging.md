@@ -110,7 +110,7 @@ consumer needs setuid support or system-wide linking.
 
 ## 5. Reproducible release build
 
-`scripts/build-release.sh` builds the three artefacts into
+`scripts/build-release.sh` builds the four artefacts of §1 into
 `target/reproducible/opentls/` and prints their SHA-256:
 
 - rustc: `--remap-path-prefix` for the source tree, `CARGO_HOME` and
@@ -127,7 +127,8 @@ consumer needs setuid support or system-wide linking.
 Bit-identical output requires the same toolchain (rustc, gcc, binutils).
 Checked on 2026-12-15 (rustc 1.96.1, Fedora gcc) by building from two
 different source paths: identical SHA-256 for `opentls`, `libcrypto.so.4`
-and `libssl.so.4`, and no absolute build path left in the binaries. Without
+and `libssl.so.4` (`libopentls.so.0` was added on 2026-12-23 and has not
+been checked this way), and no absolute build path left in the binaries. Without
 the remapping, the absolute source path ends up in `opentls` and
 `libcrypto.so.4` (`DW_AT_comp_dir`).
 
@@ -150,7 +151,8 @@ the remapping, the absolute source path ends up in `opentls` and
   them in `-devel` / `-dev` packages, and the development package must pull
   the OpenSSL headers (below), which a user of `opentls-run` or of the CLI
   does not need. The main package stays the single artefact to install.
-- **Headers.** The repository ships no C header: OpenTLS implements the
+- **Headers.** The repository ships no OpenSSL header (`opentls.h` is the header of the
+  native C ABI only): OpenTLS implements the
   OpenSSL 4.0 ABI, so programs are compiled with the OpenSSL 4.0 headers of
   the system. `opentls-devel` requires `openssl-devel >= 1:4.0`;
   `opentls-dev` only recommends `libssl-dev` (see the Debian note below).
@@ -213,7 +215,7 @@ fixes the file mtimes (staging, `dpkg-deb` clamp, rpm
 (`use_source_date_epoch_as_buildtime`, `source_date_epoch_from_changelog`
 off) and the Debian changelog date; the rpm build host is set to
 `reproducible`. Checked on 2026-12-21: three successive runs give identical
-SHA-256 for the four packages.
+SHA-256 for the four packages (before `libopentls.so.0` joined them).
 
 ## 8. Testing the packages
 
@@ -248,7 +250,9 @@ headers) are installed from the distribution mirrors before a snapshot of
    installation; the system OpenSSL is intact.
 
 Results on 2026-12-21: Fedora 45 PASS (all checks; `opentls-run curl
---version` does not run yet, missing symbols), Debian trixie and sid PASS
+--version` did not run at that date, missing symbols; curl has loaded and
+passed its cases since 2026-12-22, `docs/compat-openssl-abi.md`, "System
+programs"), Debian trixie and sid PASS
 (option A not applicable: OpenSSL 3 sonames). No `rpmlint` / `lintian` was available
 on the build machine.
 

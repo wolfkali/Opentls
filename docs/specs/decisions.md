@@ -176,7 +176,7 @@ Decision of 2026-12-02, at the user's request. Hybrid signatures were deferred "
 - **Variants refused** (`Error::Prohibited`, `policy.rs`): `id-MLDSA65-ECDSA-brainpoolP256r1-SHA512` (`.47`), `id-MLDSA87-ECDSA-brainpoolP384r1-SHA512` (`.50`), `id-MLDSA87-ECDSA-P521-SHA512` (`.54`), because Brainpool and P-521 are removed (§1.12).
 - **Encoding** (RFC 10073 §4): public key `pkML ‖ pkTrad`, private key `ML-DSA seed (32 bytes) ‖ skTrad`, signature `sigML ‖ sigTrad`. Classical components in strict DER (`RSAPublicKey`, `RSAPrivateKey` version 0, `ECPrivateKey` without public key, `Ecdsa-Sig-Value`) or raw (EdDSA). Since `crypto-core` does not depend on `formats-store`, a minimal DER reader/writer limited to these four structures is internal to the module.
 - **Validation**: vectors from the RFC's appendix E (`tests/data/composite_mldsa_rfc10073.txt`, repository `lamps-wg/draft-composite-sigs`, commit `f0627ab`). OpenSSL 4.0 does not know these algorithms: no differential test.
-- **Outside this decision**: OIDs in `pki-x509` (certificates, CSRs), PKCS#8 in `formats-store`, `compat-openssl` ABI and CLI. Each will be a separate batch.
+- **Outside this decision**: OIDs in `pki-x509` (certificates, CSRs), PKCS#8 in `formats-store`, `compat-openssl` ABI and CLI. Each will be a separate batch. *(Done since: sections 1.35 and 1.36.)*
 
 ## 1.16 AEAD decryption through the C ABI: a single `Update`, tag set first (2026-12-02)
 Decision of 2026-12-02, chosen by the user for the `EVP_CIPHER` batch of `compat-openssl`.
@@ -316,7 +316,7 @@ Decision of 2026-12-18, taken by the user ("short batch"). It completes the CLI 
 
 ## 1.28 v1 target programs, C ABI extension, post-handshake auth, `BN_*`, packaging (2026-12-21)
 
-Decision of 2026-12-21, taken by the user. It answers the open points of section 1.38 (v1 exit criteria), of `compat-openssl.md` ("Target binaries") and of `docs/packaging.md`.
+Decision of 2026-12-21, taken by the user. It answers the open points of the v1 exit criteria (roadmap section since deleted, see section 1.38), of `compat-openssl.md` ("Target binaries") and of `docs/packaging.md`.
 
 - **v1 target programs** (Fedora builds, `BIND_NOW`: every OpenSSL symbol imported by the program **and by its libraries** must be exported):
   - servers: **nginx**, **lighttpd** (`mod_openssl`), **Apache httpd** (`mod_ssl`);
@@ -395,7 +395,7 @@ Decision of 2026-12-23, taken by the user. It extends the first scope of the `op
 - **Validation**: unit and doc tests for every entry point; a frozen list of public items checked by `scripts/check.sh`; envelope vectors and a fuzz target for envelope parsing; C tests and Python tests of the FFI; fuzz targets for the FFI entry points that parse input.
 
 ## 1.35 Promotion of the remaining standards, except certificate compression (2026-12-24)
-Decision of 2026-12-24, taken by the user. It promotes from DEFERRED to ACTIVE (CLAUDE.md §0.4) every standard still listed as missing in `docs/status.md` §3, except certificate compression (RFC 8879), which stays out. Each item lives in the core crates, is exposed first in `opentls` and `opentls-ffi` (§1.34), and reaches `compat-openssl` only through an existing OpenSSL 4.0 function with OpenSSL's semantics (§1.31).
+Decision of 2026-12-24, taken by the user. It promotes from DEFERRED to ACTIVE (CLAUDE.md §0.4) every standard still listed as missing in `docs/status.md` §3, except certificate compression (RFC 8879), which stays out. Each item lives in the core crates, is exposed first in `opentls` and `opentls-ffi` (§1.34), and reaches `compat-openssl` only through an existing OpenSSL 4.0 function with OpenSSL's semantics (§1.38).
 
 - **TLS 1.3 revision (RFC 9846)**: the differences from RFC 8446 are listed one by one in `docs/specs/tls-proto.md` and applied to `tls-proto`.
 - **Composite ML-DSA (RFC 10073) beyond `crypto-core`**: X.509 certificates and CSRs, PKCS#8 private keys, the CLI (`genpkey`, `pkey`, `req`, `x509`), then TLS 1.3 signature schemes. The TLS code points come from the IETF draft current at implementation time, cited by name and revision, and are marked experimental (off by default) until an RFC assigns them. This supersedes the "deferred" part of section 1.15.
@@ -414,7 +414,7 @@ Decision of 2026-12-26, taken by the user: every limit still noted for the §1.3
 - **FN-DSA in X.509 / PKCS#8 / TLS / CLI**: no OID nor TLS code point is assigned yet (`draft-ietf-lamps-fn-dsa-certificates-00` leaves them TBD). They are wired behind an explicit experimental opt-in (off by default, `#[doc(hidden)]` or `experimental` items, no semver promise), with **private, provisional values**: OIDs under a private-use arc documented in one place, TLS signature schemes in the private-use range `0xFE00`–`0xFEFF` next to the composites. Not interoperable until assigned; replaced by the official values as soon as they exist.
 - **HQC TLS groups**: experimental hybrid and pure HQC groups with private-use code points (range `0xFE00`–`0xFEFF` of `NamedGroup`), off by default. **Classic McEliece stays without TLS group**: its smallest public key (261 120 bytes) exceeds the 65 535-byte `key_share` limit of TLS 1.3 (RFC 8446 §4.2.8), so no TLS 1.3 group can carry it.
 - **Merkle Tree Certificates, log side**: the log / landmark serving formats, the cosigner request formats and state persistence are implemented as encoders, decoders and state machines **without network I/O** (CLAUDE.md §0.1: the application does the transport). Also lifted: `trust_anchors` in post-handshake and Exported Authenticator requests, the retry of §5.6 (as a helper the application calls), strict path handling (§5.5), timestamped landmark groups (MTC §8.2.2).
-- **Other limits lifted**: Exported Authenticators in hardened TLS 1.2, DTLS and the façade's QUIC endpoints; raw public keys in hardened TLS 1.2; `max_fragment_length` in DTLS; composite key generation in `opentls` (outside the security profiles, §1.34); `compat-openssl` entry points for the new algorithms only through existing OpenSSL 4.0 functions with OpenSSL's semantics (generic `EVP_PKEY` by name, §1.31) — protocols OpenSSL has no API for (Exported Authenticators, Delegated Credentials, PSK Importer, Connection ID) stay without C ABI in `compat-openssl`.
+- **Other limits lifted**: Exported Authenticators in hardened TLS 1.2, DTLS and the façade's QUIC endpoints; raw public keys in hardened TLS 1.2; `max_fragment_length` in DTLS; composite key generation in `opentls` (outside the security profiles, §1.34); `compat-openssl` entry points for the new algorithms only through existing OpenSSL 4.0 functions with OpenSSL's semantics (generic `EVP_PKEY` by name, §1.38) — protocols OpenSSL has no API for (Exported Authenticators, Delegated Credentials, PSK Importer, Connection ID) stay without C ABI in `compat-openssl`.
 - **Rules unchanged**: §1.35's rules (blacklist, constant time, official vectors where they exist, differential tests, fuzzing of every new parser) and CLAUDE.md §0.
 
 ## 1.37 Parallelism inside one handshake (2026-12-26)

@@ -89,9 +89,12 @@ and its output is compared with a `.expected` file.
 | libssl mTLS | `libssl_mtls.c` | 38 | identical |
 | libssl | `scripts/libssl-interop.sh` (against `s_server` / `s_client`, TLS 1.3 and 1.2; sessions, key log, mTLS) | every case | identical |
 
-Sanitizers (ASan/UBSan) and valgrind are not installed on the development
-machine: run them on the same programs once they are
-(`dnf install libasan libubsan valgrind`).
+The table lists the programs of the first lots (2026-12-18); the later
+sections name theirs. On 2026-12-30 the directory holds 101 programs: 66
+differential and 35 `policy_*.c`.
+
+No run of these programs under sanitizers (ASan / UBSan) or valgrind is
+recorded yet.
 
 ## Lot 1 — libcrypto base (146 symbols)
 
@@ -661,8 +664,9 @@ OpenSSL: it only serves to find a certificate in a received response, whose
 identifier the responder chose (decisions.md §1.11, case 3).
 `OCSP_cert_to_id(EVP_sha1(), …)` gives the same `CertID` (decisions.md
 §1.29; it was refused before, `libcrypto_v1w7_sha1.c`).
-Not provided: building requests and responses (`OCSP_REQUEST_*`,
-`OCSP_request_add0_id`, `OCSP_basic_sign`…), `OCSP_sendreq_*` (network).
+Not provided: signing responses (`OCSP_basic_sign`…), `OCSP_sendreq_*`
+(network). Building requests came later ("v1 targets: X.509 extensions,
+store lookups and OCSP requests").
 
 ### 9c — PKCS#12 (9 symbols)
 
@@ -1074,9 +1078,7 @@ Decision: decisions.md §1.21 (option "A", 2026-12-06).
   `RecordPadding`, `*CAPath` outside verification and CA names
   (`RequestCAFile`, `ClientCAFile`, file checked) have no effect;
   `ChainCAFile` adds the certificates to the sent chain; `VerifyCAFile` /
-  `VerifyCAPath` load the context store (context only); the scheme list does
-  not yet restrict those a server requests in its `CertificateRequest`
-  (`tls-proto` has no server-side scheme setting).
+  `VerifyCAPath` load the context store (context only).
 
 ## libssl, lot 6k — DTLS over UDP sockets (222 symbols; 14 more in libcrypto, 885 total)
 
@@ -1146,10 +1148,20 @@ Real system programs run against `target/opentls` (`LD_LIBRARY_PATH`,
 `s_client`, curl and a Python HTTPS server; rsync, sqlcipher. `--lib system`
 runs the same cases with the system OpenSSL (baseline, all `ok`).
 
+**Current state: every v1 target program of decisions.md §1.28 loads and
+passes its cases.** Last recorded full run, 2026-12-22: 103 cases ok,
+0 failures (nginx, lighttpd, Apache httpd, curl, Python `ssl` / `hashlib`,
+wget, git, rsync, `sha256sum`, ldapsearch; sqlcipher loads and its CBC
+encryption is refused, as intended). The missing symbols were added by the
+"v1 targets" sections below. Only the `openssl` CLI does not load: it is not
+a target.
+
 Fedora links its programs with `BIND_NOW`: a program loads only if every
 OpenSSL symbol imported by it **and by its libraries** is exported. A program
 that does not load is reported `GAP` with the missing symbols (`--strict`
-makes it a failure). State on 2026-12-18:
+makes it a failure).
+
+**Historical**, state on 2026-12-18, before the "v1 targets" work:
 
 | Program | Loads | Missing exports (program / its libraries) |
 |---|---|---|
@@ -1165,7 +1177,8 @@ Added for this integration: `EVP_MD_do_all_provided` (lists the 8 provided
 digests of the active set), `EVP_default_properties_is_fips_enabled` (0: no
 FIPS provider) and `EVP_PBE_scrypt` (exported but refused, below).
 
-Behaviour observed with the programs that load:
+Behaviour observed on 2026-12-18 with the programs that loaded then (SHA-1
+has since become usable as a plain digest, see "SHA-1 plain digest"):
 - Python `hashlib` / `hmac` / `pbkdf2_hmac`: SHA-2, SHA-3, SHAKE, HMAC and
   PBKDF2-HMAC-SHA-256 values identical to the system OpenSSL. `_hashlib`
   refuses MD5, SHA-1, SHA-224, SHA3-224 and BLAKE2 (policy); Python then uses
@@ -1228,20 +1241,21 @@ SHA-256 without failing.
 | Must-staple (RFC 7633): server certificate with the TLS Feature extension `status_request`, client that called `SSL_set_tlsext_status_type(TLSEXT_STATUSTYPE_ocsp)`, no stapled response | handshake completes (OpenSSL 4.0.4 does not enforce the TLS Feature extension; the status callback, if any, is called with no response) | handshake fails before the status callback: alert `bad_certificate_status_response`, `SSL_R_INVALID_STATUS_RESPONSE` (`invalid status response`), whatever the verify mode (`SSL_VERIFY_NONE` included) and with or without a status callback. A stapled response still goes to the application's callback, which decides as in OpenSSL; a client that did not request stapling is unaffected (RFC 7633 §4.3.3); `status_request_v2` (never offered) binds nothing (`policy_libssl_must_staple.c`) |
 | Session resumption after the trust store changed (`X509_STORE_add_cert`, `X509_STORE_load_file` / `_path` / `_locations` on the context's store) | resumed | not resumed (full handshake): each store carries a trust generation, renewed on every change and recorded in the session; a session verified under another generation is not resumed, on the client side and on the server side with client authentication (decisions.md §1.22, `policy_libssl_trustgen.c`) |
 
-## Outside the scope of this lot (later lots)
+## Still not exported (checked in the source on 2026-12-30)
 
-- `EVP_Cipher` (raw interface), `EVP_CIPHER_do_all*`, ASN.1 parameters
+- Ciphers: `EVP_CIPHER_do_all*`, ASN.1 parameters
   (`EVP_CIPHER_param_to_asn1`…), pipelines.
-- `EVP_PKEY_CTX_get_rsa_pss_saltlen`; `OBJ_create` and `OBJ_NAME_*`.
-- X.509: `X509_get_ext_d2i` and `X509V3_EXT_i2d` (typed extension structures),
-  `X509_get0_extensions`, `X509_PUBKEY`, CRL and OCSP building and signing,
-  `X509_LOOKUP`, `X509_STORE_set_default_paths`.
-- BIO: filters (`BIO_f_base64`, `BIO_f_buffer`, `BIO_f_md`…), chains
-  (`BIO_push`), `BIO_s_connect` / `BIO_s_accept`, `BIO_meth_*`, `BUF_MEM_*`;
-  PEM / DER: `FILE *` variants (`PEM_read_PrivateKey`…), parameters
-  (`PEM_*_Parameters`), per-type functions (`PEM_read_bio_RSAPrivateKey`…),
-  `PKCS8_*`.
-- `libssl`: see the "libssl" sections (lot 6a done, the rest listed).
+- `EVP_PKEY_CTX_get_rsa_pss_saltlen`; `OBJ_NAME_*`.
+- X.509: `X509V3_EXT_i2d`, `X509_STORE_set_default_paths`, CRL building and
+  signing, OCSP response signing.
+- BIO: `BIO_f_buffer`, `BIO_f_md`, `BIO_s_connect` / `BIO_s_accept`,
+  `BUF_MEM_*`; PEM / DER: `PEM_read_PrivateKey`,
+  `PEM_write_bio_Parameters`, `PEM_read_bio_RSAPrivateKey`, `PKCS8_*`.
+
+Functions first left out and added by the "v1 targets" sections below:
+`EVP_Cipher`, `OBJ_create` (refused for a new object), `X509_get_ext_d2i`,
+`X509_get0_extensions`, `X509_get_X509_PUBKEY`, `X509_LOOKUP_*`, `BIO_f_base64`,
+`BIO_push`, `BIO_meth_*`, `PEM_read_bio_Parameters`.
 
 ## v1 targets: TLS 1.3 post-handshake authentication (2026-12-21)
 

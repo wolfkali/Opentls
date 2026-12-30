@@ -15,7 +15,7 @@ use std::io::{Read, Write};
 
 fn main() -> opentls::Result<()> {
     let config = opentls::ClientConfig::builder()
-        .trust_anchors(opentls::TrustAnchors::from_pem_file("ca.pem")?)
+        .trust_anchors(opentls::TrustStore::from_pem_file("ca.pem")?)
         .alpn_protocols(["http/1.1"])
         .build()?;
     let tcp = std::net::TcpStream::connect("example.org:443")?;

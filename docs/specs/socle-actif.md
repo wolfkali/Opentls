@@ -41,9 +41,10 @@ This document lists the OpenTLS algorithms, primitives and formats **to keep**: 
 - `RSA-PSS`, `RSA-OAEP` and `MGF1` (RFC 8017), keys **≥ 2048 bits**.
 - `RSASSA-PKCS1-v1_5` signatures (RFC 8017 §8.2) with SHA-256/384/512 or SHA3-256/384/512, keys **≥ 2048 bits**: X.509, CLI and C ABI, and as a component of the RFC 10073 composites in `crypto-core`; refused in TLS handshakes; added on 2026-12-18 (`decisions.md` §1.25). RSAES-PKCS1-v1_5 encryption stays forbidden.
 - `ML-KEM-512/768/1024` (FIPS 203), `ML-DSA-44/65/87` (FIPS 204), `SLH-DSA` (FIPS 205, all 12 SHA2/SHAKE parameter sets).
-- `FN-DSA-512/1024` (`decisions.md` §1.35): Falcon round 3 (specification v1.2) until FIPS 206 is published; `crypto-core` only (no OIDs yet).
-- `HQC-1/3/5` KEM (`decisions.md` §1.35): HQC specification v5.1 (2026-11-09) until FIPS 207 is published, byte-exact with the reference v5.1.1 KATs; `crypto-core` only, no TLS group.
-- Classic McEliece KEM (`decisions.md` §1.35): `mceliece348864`, `460896`, `6688128`, `6960119`, `8192128` and their `f` variants, per the round-4 specification (2022-10-23; not a NIST standard); `crypto-core` only, no TLS group.
+- `FN-DSA-512/1024` (`decisions.md` §1.35): Falcon round 3 (specification v1.2) until FIPS 206 is published. No OID or TLS code point is assigned yet: X.509, PKCS#8, TLS 1.3 and CLI use is an experimental opt-in with provisional private identifiers (§1.36).
+- `HQC-1/3/5` KEM (`decisions.md` §1.35): HQC specification v5.1 (2026-11-09) until FIPS 207 is published, byte-exact with the reference v5.1.1 KATs; also in `opentls` / `opentls-ffi` and in the C ABI by name; nine experimental TLS 1.3 groups with private-use code points, only when configured (§1.36, `tls-proto.md` §1.3).
+- Classic McEliece KEM (`decisions.md` §1.35): `mceliece348864`, `460896`, `6688128`, `6960119`, `8192128` and their `f` variants, per the round-4 specification (2022-10-23; not a NIST standard); also in `opentls` / `opentls-ffi` and in the C ABI by name; no TLS group is possible (public key larger than a `key_share`, §1.36).
+- `LMS` / `HSS` and `XMSS` / `XMSS^MT`, **verification only** (`decisions.md` §1.35): SP 800-208 parameter sets, public keys and certificates of RFC 9802; no signing.
 - Classical + ML-KEM hybrids (TLS 1.3 groups, RFC 10024):
   - `X25519MLKEM768` (X25519 + ML-KEM-768), preferred hybrid;
   - `SecP256r1MLKEM768` (P-256 + ML-KEM-768);
@@ -52,7 +53,7 @@ This document lists the OpenTLS algorithms, primitives and formats **to keep**: 
 
   The last three add no primitive: they concatenate two base components. The hybrid secret stays secure as long as either component does.
 - Pure ML-KEM TLS 1.3 groups (draft-ietf-tls-mlkem, IANA `0x0200`–`0x0202`): `MLKEM512`, `MLKEM768`, `MLKEM1024`. No new primitive (FIPS 203 ML-KEM alone); negotiated only when configured, never in the default list (hybrids stay preferred), refused in TLS 1.2 like the hybrids.
-- ML-DSA + classical composite signatures (RFC 10073, decisions.md §1.15), 15 variants: ML-DSA-44 with RSA-2048 (PSS or PKCS#1 v1.5), Ed25519 or ECDSA P-256; ML-DSA-65 with RSA-3072/4096 (PSS or PKCS#1 v1.5), ECDSA P-256/P-384 or Ed25519; ML-DSA-87 with ECDSA P-384, Ed448 or RSA-3072/4096 PSS. No new primitive: the signature is valid only if both components are. **Available in `crypto-core` only** (`pqc::composite`): no OIDs in `formats-store` / `pki-x509`, so not usable in X.509 certificates, CSRs or PKCS#8 yet, and no exposure in the C ABI, the CLI or TLS (§1.15).
+- ML-DSA + classical composite signatures (RFC 10073, decisions.md §1.15), 15 variants: ML-DSA-44 with RSA-2048 (PSS or PKCS#1 v1.5), Ed25519 or ECDSA P-256; ML-DSA-65 with RSA-3072/4096 (PSS or PKCS#1 v1.5), ECDSA P-256/P-384 or Ed25519; ML-DSA-87 with ECDSA P-384, Ed448 or RSA-3072/4096 PSS. No new primitive: the signature is valid only if both components are. Implemented in `pqc::composite`; usable in PKCS#8 / SPKI, X.509 certificates and CSRs, the CLI, `opentls` / `opentls-ffi`, the C ABI by name, and TLS 1.3 as an experimental opt-in with private-use code points (§1.35, §1.36).
 
 ## 6. CSPRNG
 - SP 800-90A DRBGs: `CTR_DRBG`, `HMAC_DRBG`, `Hash_DRBG` (with SHA-256 or stronger).

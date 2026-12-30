@@ -4,7 +4,8 @@ The `opentls` crate (`crates/opentls`) is the second product built on the
 OpenTLS core, next to the C ABI of `compat-openssl` (`decisions.md` §1.38). It
 is an idiomatic Rust façade with strong types, one error type and a semver
 stability promise. It is distributed as a Cargo crate; the `.rpm` / `.deb`
-packages keep carrying the C libraries only.
+packages carry the C libraries (its own C ABI `libopentls.so.0` included, §7),
+not the crate.
 
 ## 1. Rules
 
@@ -466,7 +467,7 @@ Each item is also exposed through `opentls-ffi` (§7).
 | # | Item | Contract | Core mapping |
 | :- | :--- | :--- | :--- |
 | 9 | trait `Signer` (`KeyPair`, `Identity`) | `sign(data) -> Result<Signature>`. **Implemented**; also the twelve SLH-DSA sets (FIPS 205, hedged, envelope codes `0x0109`–`0x0114`, `envelope.md` §3) for imported keys: no security profile generates SLH-DSA keys | `formats_store::key::PrivateKey::sign_rfc6979` (ECDSA deterministic RFC 6979, EdDSA, ML-DSA and SLH-DSA hedged, RSA-PSS SHA-256) |
-| 10 | trait `Verifier` (`PublicKey`, `Certificate`) | `verify(data, &Signature) -> Result<()>`; the algorithm comes from the key, a signature envelope naming another one is refused (`InvalidInput`, also between two SLH-DSA sets); a wrong signature is `BadSignature`. **Implemented** | `formats_store::key::PublicKey::verify` |
+| 10 | trait `Verifier` (`PublicKey`, `Certificate`) | `verify(data, &Signature) -> Result<()>`; the algorithm comes from the key, a signature envelope naming another one is refused without verification (`BadSignature`, also between two SLH-DSA sets); a wrong signature is `BadSignature` too. **Implemented** | `formats_store::key::PublicKey::verify` |
 | 11 | `Signature` | envelope (kind "signature"): `from_bytes`, `to_bytes`; `TryFrom<Envelope>`, `Into<Envelope>`. **Implemented** | `docs/specs/envelope.md` |
 | 12 | `SealingKey::generate()` | 256-bit key, `SealingKey::id() -> [u8; 8]` (public identifier, `envelope.md` §5). **Implemented** | `crypto_core::aead::AesGcmSiv`, `crypto_core::mac::Hmac` |
 | 13 | `SealingKey::seal(plaintext, aad) -> Result<Envelope>` | random nonce, key id in the envelope, plaintext ≤ 1 GiB. **Implemented** | idem |
