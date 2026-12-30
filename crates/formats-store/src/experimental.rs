@@ -8,9 +8,10 @@
 //!
 //! ## FN-DSA (FIPS 206, not published)
 //!
-//! `draft-ietf-lamps-fn-dsa-certificates-00` (latest revision, checked
-//! 2026-12-26) leaves the OIDs as `TBD` (under NIST's `sigAlgs` arc, still
-//! unassigned in the NIST CSOR registry), and `draft-song-tls-fndsa-00`
+//! `draft-ietf-lamps-fn-dsa-certificates-00` (latest revision, expired
+//! 21 November 2026, checked 2026-12-30) leaves the OIDs as `TBD`
+//! (under NIST's `sigAlgs` arc, still unassigned in the NIST CSOR
+//! registry), and `draft-song-tls-fndsa-00`
 //! leaves the TLS `SignatureScheme` values as `TBD`. OpenTLS therefore uses
 //! **private** values:
 //!
@@ -31,8 +32,8 @@
 //! holds signature algorithms.
 //!
 //! **TLS code points**: the private-use range `0xFE00`–`0xFFFF` of
-//! `SignatureScheme` (RFC 8446 §4.2.3), after the experimental composite
-//! ML-DSA schemes (`0xFE01`–`0xFE10`, `tls-proto` `sigs.rs`).
+//! `SignatureScheme` (RFC 8446 §4.2.3), apart from the one composite ML-DSA
+//! scheme that also uses it (`0xFE07`, `tls-proto` `sigs.rs`).
 //!
 //! Encodings follow the draft where it is specific:
 //!
@@ -148,8 +149,8 @@ mod tests {
             assert_eq!(fn_dsa_from_oid(read), Some(p));
             let v = fn_dsa_tls_scheme(p);
             assert!((0xFE00..=0xFFFF).contains(&v));
-            // Not in the experimental composite range (0xFE01..=0xFE10).
-            assert!(!(0xFE01..=0xFE10).contains(&v));
+            // Not the private-use composite scheme.
+            assert_ne!(v, 0xFE07);
             assert_eq!(fn_dsa_from_tls_scheme(v), Some(p));
         }
         assert_eq!(

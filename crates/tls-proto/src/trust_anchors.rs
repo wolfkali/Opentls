@@ -11,7 +11,8 @@
 //! `trust_anchors` = **51764** (`0xCA34`), the value printed in
 //! `draft-ietf-tls-trust-anchor-ids-08` §5.1 and §12.1 (TLS 1.3, in
 //! `ClientHello`, `EncryptedExtensions`, `CertificateRequest` and
-//! `Certificate`). It may change until RFC publication.
+//! `Certificate`) and registered by IANA as temporary (18 November 2026,
+//! expiring 18 November 2027). It may change until RFC publication.
 //!
 //! ## Server (authenticating party)
 //!

@@ -857,7 +857,7 @@ fn signing_parts_with(
 
 /// Refuses the RSASSA-PKCS1-v1_5 composite ML-DSA variants (RFC 10073
 /// `.38`, `.42`, `.44`) as TLS identity keys: draft-ietf-tls-composite-mldsa
-/// §5 gives them no `CertificateVerify` scheme (their certificates and
+/// §3 gives them no `CertificateVerify` scheme (their certificates and
 /// signatures outside TLS stay usable).
 fn refuse_pkcs1_v15_composite(key: &PrivateKey) -> Result<()> {
     use crypto_core::pqc::CompositeMlDsaParams as P;

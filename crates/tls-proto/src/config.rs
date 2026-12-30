@@ -195,7 +195,7 @@ pub(crate) fn requested_max_fragment_length(
 
 /// Refuses a configured `signature_algorithms` list holding a scheme that
 /// may not sign a `CertificateVerify` (the RSASSA-PKCS1-v1_5 composites,
-/// draft-ietf-tls-composite-mldsa-00 §5).
+/// draft-ietf-tls-composite-mldsa-01 §3).
 fn check_handshake_schemes(schemes: &[SignatureScheme]) -> Result<(), Error> {
     if schemes.iter().all(|s| s.allowed_in_certificate_verify()) {
         Ok(())
