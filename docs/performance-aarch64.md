@@ -62,8 +62,11 @@ ntt_hw_extremes, products_hw_match_portable}` (random inputs; constant and
 alternating extremes of the input domain; every single non-zero coefficient;
 round trips); `arch::aarch64::mlkem_ntt::tests::products_on_whole_domain` (the
 65 536 values of a coefficient), `arch::aarch64::mldsa_ntt::tests::{
-barrett_product_bound, reduce64_is_canonical}`; then the ML-KEM and ML-DSA
-vector suites through the dispatcher.
+barrett_product_bound, reduce64_is_canonical}`; then, through the
+dispatcher, the Wycheproof vectors in the repository (ML-KEM-768 decapsulation,
+ML-DSA-44 verification, ML-DSA-65 signing) and the comparisons with the
+`openssl` tool and the Go standard library (`tests/pqc_mlkem.rs`,
+`tests/pqc_mldsa.rs`, `tests/go_oracles.rs`).
 
 **Static estimates, not measurements**: cycles per transform predicted by
 `llvm-mca` 23.1.8 from the compiled loops (sum over the loops of cycles per
