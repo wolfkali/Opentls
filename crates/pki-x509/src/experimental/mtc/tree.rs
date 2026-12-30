@@ -83,7 +83,7 @@ pub const fn is_valid_subtree(start: u64, end: u64) -> bool {
 }
 
 /// Largest power of two strictly smaller than `n` (`n >= 2`).
-const fn split_point(n: u64) -> u64 {
+pub(super) const fn split_point(n: u64) -> u64 {
     // n >= 2, so n - 1 >= 1 and the shift is at most 63.
     1 << (63 - (n - 1).leading_zeros())
 }

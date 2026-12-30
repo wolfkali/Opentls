@@ -1,5 +1,5 @@
 //! Experimental composite ML-DSA (RFC 10073) signature schemes in TLS 1.3
-//! (draft-ietf-tls-composite-mldsa-00, private-use code points,
+//! (draft-ietf-tls-composite-mldsa-01, code points not assigned yet,
 //! decisions.md §1.35): in-memory handshakes with server and client
 //! authentication for several variants, refusal when the schemes are not
 //! configured, refusal in TLS 1.2, PKCS#1 v1.5 composites refused in
@@ -57,23 +57,24 @@ fn configs(ca: &Ca, p: P) -> (ClientConfig, ServerConfig) {
 }
 
 #[test]
-fn code_points_are_private_use_and_round_trip() {
+fn code_points_are_the_drafts_and_round_trip() {
     let expected = [
-        (P::MlDsa44EcdsaP256, 0xFE01),
-        (P::MlDsa65EcdsaP256, 0xFE02),
-        (P::MlDsa65EcdsaP384, 0xFE03),
-        (P::MlDsa87EcdsaP384, 0xFE04),
-        (P::MlDsa44Ed25519, 0xFE06),
+        (P::MlDsa44EcdsaP256, 0x0A04),
+        (P::MlDsa65EcdsaP256, 0x0A05),
+        (P::MlDsa65EcdsaP384, 0x0A06),
+        (P::MlDsa87EcdsaP384, 0x0A07),
+        (P::MlDsa44Ed25519, 0x0A09),
+        // The draft's 0x0A0A is a GREASE value (RFC 8701).
         (P::MlDsa65Ed25519, 0xFE07),
-        (P::MlDsa87Ed448, 0xFE08),
-        (P::MlDsa44Rsa2048Pkcs15, 0xFE09),
-        (P::MlDsa65Rsa3072Pkcs15, 0xFE0A),
-        (P::MlDsa65Rsa4096Pkcs15, 0xFE0B),
-        (P::MlDsa44Rsa2048Pss, 0xFE0C),
-        (P::MlDsa65Rsa3072Pss, 0xFE0D),
-        (P::MlDsa87Rsa3072Pss, 0xFE0E),
-        (P::MlDsa65Rsa4096Pss, 0xFE0F),
-        (P::MlDsa87Rsa4096Pss, 0xFE10),
+        (P::MlDsa87Ed448, 0x0A0B),
+        (P::MlDsa44Rsa2048Pkcs15, 0x0A0C),
+        (P::MlDsa65Rsa3072Pkcs15, 0x0A0D),
+        (P::MlDsa65Rsa4096Pkcs15, 0x0A0E),
+        (P::MlDsa44Rsa2048Pss, 0x0A0F),
+        (P::MlDsa65Rsa3072Pss, 0x0A10),
+        (P::MlDsa87Rsa3072Pss, 0x0A11),
+        (P::MlDsa65Rsa4096Pss, 0x0A12),
+        (P::MlDsa87Rsa4096Pss, 0x0A13),
     ];
     for (p, v) in expected {
         let s = SignatureScheme::CompositeMlDsa(p);
@@ -82,9 +83,15 @@ fn code_points_are_private_use_and_round_trip() {
         assert!(!s.allowed_in_tls12());
         assert_eq!(s.digest(), None);
     }
-    // TBD5 (P-521) and unused private values: unknown.
-    for v in [0xFE00, 0xFE05, 0xFE11, 0xFEFF] {
+    // 0x0A08 (P-521), neighbours, and the private-use values used before
+    // the draft had any: unknown.
+    for v in [0x0A03, 0x0A08, 0x0A14, 0xFE01, 0xFE10] {
         assert_eq!(SignatureScheme::from_u16(v), None);
+    }
+    // No GREASE signature algorithm value is a scheme (RFC 8701 §3.2),
+    // 0x0A0A of the draft included.
+    for i in 0..16u16 {
+        assert_eq!(SignatureScheme::from_u16(0x0A0A + 0x1010 * i), None);
     }
     // Never in the default list.
     assert!(SignatureScheme::DEFAULT.iter().all(|s| !s.is_composite()));

@@ -10,20 +10,27 @@
 //! P-521, DSA (CLAUDE.md §0.2, decisions.md §1.12).
 //!
 //! **Composite ML-DSA (RFC 10073) — experimental** (decisions.md §1.35):
-//! the schemes of draft-ietf-tls-composite-mldsa-00 (20 October 2026),
-//! whose code points are still `TBD1` to `TBD16`. Until IANA assigns them,
-//! OpenTLS uses the TLS **private-use** range (RFC 8446 §4.2.3,
-//! `0xFE00..=0xFFFF`): `0xFE00 + n` for `TBDn` ([`composite_code_point`]).
+//! the schemes of draft-ietf-tls-composite-mldsa-01 (21 December 2026), with
+//! the code points printed in its §2 and §7, `0x0A04` to `0x0A13`
+//! ([`composite_code_point`]), but one. The draft *requests* them: the IANA
+//! registry still lists `0x0A04`-`0x0AFF` as unassigned (checked
+//! 2026-12-30), so they may change until IANA assigns them. The exception is
+//! `mldsa65_ed25519_sha512`: the draft's `0x0A0A` is a GREASE signature
+//! algorithm value (RFC 8701 §2), which clients send at random and servers
+//! MUST NOT negotiate (§3.2), so OpenTLS keeps the private-use value
+//! `0xFE07` ([`COMPOSITE_MLDSA65_ED25519`]) until the draft changes it.
+//! (Revision -00 had no values; the other private-use values OpenTLS used
+//! for it, `0xFE01` to `0xFE10`, are no longer recognised.)
 //! They are in no default list ([`SignatureScheme::DEFAULT`]) and are
 //! negotiated only when configured explicitly
 //! (`ClientConfig::with_signature_schemes`,
 //! `ServerConfig::with_client_signature_schemes`); a server whose
 //! certificate carries a composite key signs with it only when the client
-//! offered the scheme. TLS 1.3 only (the draft's §5 forbids TLS 1.2), empty
-//! composite context (§4: the RFC 8446 §4.4.3 context string already
+//! offered the scheme. TLS 1.3 only (the draft's §2 forbids TLS 1.2), empty
+//! composite context (§2: the RFC 8446 §4.4.3 context string already
 //! separates the domains). The three RSASSA-PKCS1-v1_5 composites are for
 //! `signature_algorithms_cert` only: never offered, chosen nor accepted in a
-//! `CertificateVerify` (`illegal_parameter`). `TBD5`
+//! `CertificateVerify` (`illegal_parameter`, §3). `0x0A08`
 //! (`mldsa87_ecdsa_secp521r1_sha512`) is not implemented (P-521 removed,
 //! decisions.md §1.12).
 //!
@@ -79,8 +86,8 @@ pub enum SignatureScheme {
     /// `slhdsa_*` (`0x0911` to `0x091c`, SLH-DSA parameter set).
     SlhDsa(SlhDsaParams),
     /// Composite ML-DSA (RFC 10073) scheme of
-    /// draft-ietf-tls-composite-mldsa-00, **experimental** private-use code
-    /// point ([`composite_code_point`]); never in a default list.
+    /// draft-ietf-tls-composite-mldsa-01, **experimental** code point
+    /// ([`composite_code_point`]); never in a default list.
     CompositeMlDsa(CompositeMlDsaParams),
     /// FN-DSA, **experimental** provisional private-use code point
     /// (`0xFE20` / `0xFE21`, [`formats_store::experimental`],
@@ -95,11 +102,6 @@ pub const FN_DSA_SCHEMES: [SignatureScheme; 2] = [
     SignatureScheme::FnDsa(FnDsaParams::FnDsa512),
     SignatureScheme::FnDsa(FnDsaParams::FnDsa1024),
 ];
-
-/// First code point of the TLS private-use range (RFC 8446 §4.2.3) used for
-/// the experimental composite schemes: `TBDn` of
-/// draft-ietf-tls-composite-mldsa-00 is sent as `COMPOSITE_BASE + n`.
-pub const COMPOSITE_BASE: u16 = 0xFE00;
 
 /// Experimental composite ML-DSA schemes usable in a `CertificateVerify`
 /// (the twelve non-PKCS#1 v1.5 composites), in a suggested preference
@@ -120,39 +122,37 @@ pub const COMPOSITE_SCHEMES: [SignatureScheme; 12] = [
     SignatureScheme::CompositeMlDsa(CompositeMlDsaParams::MlDsa87Rsa4096Pss),
 ];
 
-/// `TBDn` index of `p` in draft-ietf-tls-composite-mldsa-00 §6 (`None` for a
-/// variant the draft does not list).
-const fn composite_tbd(p: CompositeMlDsaParams) -> Option<u16> {
-    Some(match p {
-        CompositeMlDsaParams::MlDsa44EcdsaP256 => 1,
-        CompositeMlDsaParams::MlDsa65EcdsaP256 => 2,
-        CompositeMlDsaParams::MlDsa65EcdsaP384 => 3,
-        CompositeMlDsaParams::MlDsa87EcdsaP384 => 4,
-        // TBD5: mldsa87_ecdsa_secp521r1_sha512, P-521 removed (§1.12).
-        CompositeMlDsaParams::MlDsa44Ed25519 => 6,
-        CompositeMlDsaParams::MlDsa65Ed25519 => 7,
-        CompositeMlDsaParams::MlDsa87Ed448 => 8,
-        CompositeMlDsaParams::MlDsa44Rsa2048Pkcs15 => 9,
-        CompositeMlDsaParams::MlDsa65Rsa3072Pkcs15 => 10,
-        CompositeMlDsaParams::MlDsa65Rsa4096Pkcs15 => 11,
-        CompositeMlDsaParams::MlDsa44Rsa2048Pss => 12,
-        CompositeMlDsaParams::MlDsa65Rsa3072Pss => 13,
-        CompositeMlDsaParams::MlDsa87Rsa3072Pss => 14,
-        CompositeMlDsaParams::MlDsa65Rsa4096Pss => 15,
-        CompositeMlDsaParams::MlDsa87Rsa4096Pss => 16,
-        _ => return None,
-    })
-}
+/// Private-use code point (RFC 8446 §4.2.3) of `mldsa65_ed25519_sha512`:
+/// draft-ietf-tls-composite-mldsa-01 prints `0x0A0A`, a GREASE value (RFC
+/// 8701 §2) that no implementation may negotiate. Interoperates only with
+/// OpenTLS.
+pub const COMPOSITE_MLDSA65_ED25519: u16 = 0xFE07;
 
-/// Experimental private-use code point of the composite variant `p`
-/// (`COMPOSITE_BASE + n` for `TBDn` of draft-ietf-tls-composite-mldsa-00);
-/// `None` for a variant without a TLS scheme.
+/// Experimental code point of the composite variant `p`, as printed in
+/// draft-ietf-tls-composite-mldsa-01 §2 and §7 (not assigned by IANA yet)
+/// except [`COMPOSITE_MLDSA65_ED25519`]; `None` for a variant without a TLS
+/// scheme.
 #[must_use]
 pub const fn composite_code_point(p: CompositeMlDsaParams) -> Option<u16> {
-    match composite_tbd(p) {
-        Some(n) => Some(COMPOSITE_BASE + n),
-        None => None,
-    }
+    Some(match p {
+        CompositeMlDsaParams::MlDsa44EcdsaP256 => 0x0A04,
+        CompositeMlDsaParams::MlDsa65EcdsaP256 => 0x0A05,
+        CompositeMlDsaParams::MlDsa65EcdsaP384 => 0x0A06,
+        CompositeMlDsaParams::MlDsa87EcdsaP384 => 0x0A07,
+        // 0x0A08: mldsa87_ecdsa_secp521r1_sha512, P-521 removed (§1.12).
+        CompositeMlDsaParams::MlDsa44Ed25519 => 0x0A09,
+        CompositeMlDsaParams::MlDsa65Ed25519 => COMPOSITE_MLDSA65_ED25519,
+        CompositeMlDsaParams::MlDsa87Ed448 => 0x0A0B,
+        CompositeMlDsaParams::MlDsa44Rsa2048Pkcs15 => 0x0A0C,
+        CompositeMlDsaParams::MlDsa65Rsa3072Pkcs15 => 0x0A0D,
+        CompositeMlDsaParams::MlDsa65Rsa4096Pkcs15 => 0x0A0E,
+        CompositeMlDsaParams::MlDsa44Rsa2048Pss => 0x0A0F,
+        CompositeMlDsaParams::MlDsa65Rsa3072Pss => 0x0A10,
+        CompositeMlDsaParams::MlDsa87Rsa3072Pss => 0x0A11,
+        CompositeMlDsaParams::MlDsa65Rsa4096Pss => 0x0A12,
+        CompositeMlDsaParams::MlDsa87Rsa4096Pss => 0x0A13,
+        _ => return None,
+    })
 }
 
 /// Composite variant whose experimental code point is `v`.
@@ -164,8 +164,8 @@ fn composite_from_u16(v: u16) -> Option<CompositeMlDsaParams> {
 }
 
 /// Is `p` a composite whose classical component is RSASSA-PKCS1-v1_5?
-/// (`signature_algorithms_cert` only, draft-ietf-tls-composite-mldsa-00
-/// §5.)
+/// (`signature_algorithms_cert` only, draft-ietf-tls-composite-mldsa-01
+/// §3.)
 const fn composite_is_pkcs15(p: CompositeMlDsaParams) -> bool {
     matches!(
         p,
@@ -218,9 +218,6 @@ impl SignatureScheme {
         if let Some(p) = formats_store::experimental::fn_dsa_from_tls_scheme(v) {
             return Some(Self::FnDsa(p));
         }
-        if v & 0xFF00 == COMPOSITE_BASE {
-            return composite_from_u16(v).map(Self::CompositeMlDsa);
-        }
         Some(match v {
             0x0403 => Self::EcdsaP256Sha256,
             0x0503 => Self::EcdsaP384Sha384,
@@ -247,7 +244,7 @@ impl SignatureScheme {
             0x091a => Self::SlhDsa(SlhDsaParams::Shake192f),
             0x091b => Self::SlhDsa(SlhDsaParams::Shake256s),
             0x091c => Self::SlhDsa(SlhDsaParams::Shake256f),
-            _ => return None,
+            _ => return composite_from_u16(v).map(Self::CompositeMlDsa),
         })
     }
 
@@ -303,7 +300,7 @@ impl SignatureScheme {
 
     /// Usable in the hardened TLS 1.2 handshake? (ML-DSA, SLH-DSA and the
     /// composites are excluded there, decisions.md §1.18,
-    /// draft-ietf-tls-composite-mldsa-00 §5.)
+    /// draft-ietf-tls-composite-mldsa-01 §2.)
     #[must_use]
     pub const fn allowed_in_tls12(self) -> bool {
         !matches!(
@@ -331,7 +328,7 @@ impl SignatureScheme {
 
     /// May the scheme sign a TLS 1.3 `CertificateVerify`? Every scheme but
     /// the RSASSA-PKCS1-v1_5 composites, which the draft reserves for
-    /// `signature_algorithms_cert` (draft-ietf-tls-composite-mldsa-00 §5).
+    /// `signature_algorithms_cert` (draft-ietf-tls-composite-mldsa-01 §3).
     #[must_use]
     pub const fn allowed_in_certificate_verify(self) -> bool {
         match self {
@@ -388,7 +385,7 @@ impl SignatureScheme {
             Self::MlDsa65 => SignatureAlgorithm::MlDsa(MlDsaParams::MlDsa65),
             Self::MlDsa87 => SignatureAlgorithm::MlDsa(MlDsaParams::MlDsa87),
             Self::SlhDsa(p) => SignatureAlgorithm::SlhDsa(p),
-            // Empty context (draft-ietf-tls-composite-mldsa-00 §4), as the
+            // Empty context (draft-ietf-tls-composite-mldsa-01 §2), as the
             // X.509 form of `SignatureAlgorithm::CompositeMlDsa`.
             Self::CompositeMlDsa(p) => SignatureAlgorithm::CompositeMlDsa(p),
             // Pure FN-DSA over the signed content (draft-song-tls-fndsa-00).

@@ -13,6 +13,7 @@ use formats_store::der::Time;
 use formats_store::key::{KeySpec, PrivateKey};
 use formats_store::signature::SignatureAlgorithm;
 
+use super::convert::{LandmarkConversion, log_id_of};
 use super::issue::{MtcCa, TbsTemplate};
 use super::landmark::LandmarkSequence;
 use super::note::{
@@ -534,6 +535,159 @@ fn serve_log() {
     assert_eq!(
         d.active_subtrees(NOW).unwrap(),
         vec![(l, ca.landmarks().subtrees(l).unwrap())]
+    );
+}
+
+// ----------------------------------------------- landmark conversion
+
+/// Tile contents as the log serves them.
+fn served(ca: &MtcCa, p: &TilePath) -> Result<Vec<u8>, MtcError> {
+    serve(ca, &format!("{}/{}", ca.log_number(), p.to_path()), NOW)
+        .map(|r| r.body)
+        .map_err(|_| MtcError::InvalidSubtree)
+}
+
+#[test]
+fn landmark_conversion_matches_the_ca() {
+    // Three landmarks, the last two active, over more than one level-0
+    // tile; every entry converted from tiles gives the CA's certificate.
+    let mut ca = ca_with(key(), SignatureAlgorithm::Ed25519);
+    let mut pending = Vec::new();
+    for (count, expiry) in [(5u32, NOW - 1), (298, NOW + 10), (230, NOW + 20)] {
+        for i in 0..count {
+            pending.push(ca.add(&template(&format!("c{i}.example"))).unwrap());
+        }
+        ca.checkpoint(NOW).unwrap();
+        ca.allocate_landmark(expiry).unwrap().unwrap();
+    }
+    ca.add_null_entry().unwrap();
+    ca.checkpoint(NOW).unwrap();
+    let late = ca.add(&template("late.example")).unwrap();
+    ca.checkpoint(NOW).unwrap();
+    let size = ca.latest_checkpoint().unwrap().tree_size;
+    assert_eq!(size, 535);
+    let doc = serve(&ca, "1/landmarks", NOW).unwrap();
+    let doc = LandmarksDocument::parse(&doc.body, NOW).unwrap();
+
+    for (i, p) in pending.iter().enumerate() {
+        let standalone = ca.standalone_certificate(p).unwrap();
+        let der = standalone.der();
+        assert_eq!(log_id_of(der).unwrap(), (ca.log_id().clone(), i as u64));
+        let c = LandmarkConversion::new(der, &doc);
+        if i < 5 {
+            // Only the expired landmark covers it.
+            assert_eq!(kind(c.unwrap_err()), MtcError::InvalidLandmark);
+            continue;
+        }
+        let c = c.unwrap();
+        assert_eq!(c.log_id(), ca.log_id());
+        let paths = c.tiles(size).unwrap();
+        let mut asked = Vec::new();
+        let (cert, st) = c
+            .certificate(size, |t| {
+                asked.push(*t);
+                served(&ca, t)
+            })
+            .unwrap();
+        assert_eq!(asked, paths);
+        assert_eq!(cert.der(), ca.landmark_certificate(p).unwrap().der());
+        assert_eq!((c.landmark(), st), ca.landmark_subtree(i as u64).unwrap());
+    }
+
+    // No landmark covers the last entry yet.
+    let der = ca.standalone_certificate(&late).unwrap();
+    assert_eq!(
+        kind(LandmarkConversion::new(der.der(), &doc).unwrap_err()),
+        MtcError::InvalidLandmark
+    );
+}
+
+#[test]
+fn landmark_conversion_refuses_bad_tiles() {
+    let mut ca = ca_with(key(), SignatureAlgorithm::Ed25519);
+    let p = ca.add(&template("a.example")).unwrap();
+    for i in 0..9 {
+        ca.add(&template(&format!("b{i}.example"))).unwrap();
+    }
+    ca.checkpoint(NOW).unwrap();
+    ca.allocate_landmark(NOW + 10).unwrap();
+    let doc = LandmarksDocument::from_sequence(ca.landmarks(), NOW);
+    let der = ca.standalone_certificate(&p).unwrap();
+    let c = LandmarkConversion::new(der.der(), &doc).unwrap();
+    assert_eq!(c.tiles(10).unwrap()[0].to_path(), "tile/0/000.p/10");
+    assert_eq!(c.tiles(7).unwrap_err(), MtcError::InvalidSubtree);
+    assert_eq!(c.tiles(u64::MAX).unwrap_err(), MtcError::InvalidSubtree);
+
+    // The full tile replaces a partial one that is gone.
+    let good = ca.landmark_certificate(&p).unwrap();
+    let full = |t: &TilePath| {
+        let mut b = served(&ca, t)?;
+        b.resize(256 * 32, 0xAA);
+        Ok(b)
+    };
+    assert_eq!(c.certificate(10, full).unwrap().0.der(), good.der());
+
+    // Entry hash missing from the tile; wrong tile size; source error.
+    let flip = |at: usize| {
+        let ca = &ca;
+        move |t: &TilePath| {
+            let mut b = served(ca, t)?;
+            b[at] ^= 1;
+            Ok(b)
+        }
+    };
+    assert_eq!(
+        kind(c.certificate(10, flip(0)).unwrap_err()),
+        MtcError::InvalidProof
+    );
+    assert_eq!(
+        kind(c.certificate(10, |_| Ok(vec![0; 32])).unwrap_err()),
+        MtcError::Malformed
+    );
+    assert_eq!(
+        kind(c.certificate(10, |_| Err(MtcError::Integrity)).unwrap_err()),
+        MtcError::Integrity
+    );
+    // A wrong sibling gives another subtree hash: the caller's check.
+    let (_, st) = c.certificate(10, flip(32)).unwrap();
+    assert_ne!(st, ca.landmark_subtree(0).unwrap().1);
+
+    // Not a Merkle Tree certificate.
+    let junk = LandmarkConversion::new(&[0x30, 0x00], &doc);
+    assert!(junk.is_err());
+}
+
+#[test]
+fn landmark_conversion_over_large_trees() {
+    // 70 000 entries: level-1 tiles are used, few tiles are read and the
+    // proof equals the CA side one.
+    let mut tree = MerkleTree::new();
+    let mut ca = ca_with(key(), SignatureAlgorithm::Ed25519);
+    let p = ca.add(&template("first.example")).unwrap();
+    ca.checkpoint(NOW).unwrap();
+    let entry = ca.entries()[0].clone();
+    tree.push(&entry).unwrap();
+    for i in 1u32..70_000 {
+        tree.push(&i.to_be_bytes()).unwrap();
+    }
+    let doc = format!("1\n69999 {}\n0 0\n", NOW + 10);
+    let doc = LandmarksDocument::parse(doc.as_bytes(), NOW).unwrap();
+    let der = ca.standalone_certificate(&p).unwrap();
+    let c = LandmarkConversion::new(der.der(), &doc).unwrap();
+    let paths: Vec<String> = c
+        .tiles(70_000)
+        .unwrap()
+        .iter()
+        .map(TilePath::to_path)
+        .collect();
+    assert_eq!(paths, ["tile/0/000", "tile/1/000"]);
+    let (cert, st) = c.certificate(70_000, |t| tile(&tree, 70_000, t)).unwrap();
+    assert_eq!(st, tree.subtree(st.start, st.end).unwrap());
+    let raw = super::super::raw::RawCert::parse(cert.der()).unwrap();
+    let proof = super::proof::MtcProof::parse(raw.cert.signature).unwrap();
+    assert_eq!(
+        proof.inclusion_proof,
+        tree.inclusion_proof(0, st.start, st.end).unwrap()
     );
 }
 

@@ -1,6 +1,31 @@
 //! Classic McEliece KEM (decisions.md §1.35): key generation,
 //! encapsulation and decapsulation for the ten non-`pc` parameter sets.
 //!
+//! # Warning: security estimates lowered in 2026
+//!
+//! - The German BSI has advised since **1 October 2026** against using
+//!   Classic McEliece in new developments, and names FrodoKEM and ML-KEM as
+//!   preferable (HQC once standardised); it recommends Classic McEliece only
+//!   in hybrid use with a classical key agreement, and will revise its entry
+//!   in TR-02102-1 in early 2027
+//!   (<https://www.bsi.bund.de/DE/Service-Navi/Presse/Alle-Meldungen-News/Meldungen/2026/Classic-McEliece_261001.html>).
+//! - Structural key-recovery attacks are now estimated below the cost of
+//!   generic decoding on which the parameter sets were chosen: Ghoshal,
+//!   Ishai, Jain and Sun (<https://eprint.iacr.org/2026/1630>); Saarinen,
+//!   `2^126.77` (`348864`) to `2^145.22` (`460896`) bit operations
+//!   (<https://eprint.iacr.org/2026/1786>); Weis, `2^89` to `2^98` bit
+//!   operations per run, `2^107` to `2^117` with memory access charged, one
+//!   run being enough for one of the two attacks
+//!   (<https://eprint.iacr.org/2026/1984>, revision of 6 October 2026).
+//! - These are preprints whose costs rest on heuristic assumptions, tested
+//!   on small keys only. No practical attack on a parameter set of this
+//!   module is known (BSI, same notice).
+//!
+//! Prefer ML-KEM. Where this KEM is used, combine its shared secret with
+//! that of a classical key agreement. Checked 2026-12-30; the primitive and
+//! its sets are unchanged, what to do with them is an open project decision
+//! (`docs/specs/crypto-core.md` §1.5).
+//!
 //! # Specification implemented
 //!
 //! **Classic McEliece is not a NIST standard**: NIST did not select it at
@@ -15,9 +40,12 @@
 //! Part 1978: Classic McEliece" (`iso-mceliece-20230419.pdf`, SHA-256
 //! `81b06779c1c6898c21dda44f3e2635c13da0f33927bd408e6f9d013720d9a487`)
 //! specifies the same functions for the `6688128`, `6960119` and
-//! `8192128` families (the draft lists only those; according to the
-//! team's ISO page, ISO later added `460896`); the ISO standard itself
-//! was not available and was not checked. Where the ISO draft leaves a
+//! `8192128` families (the draft lists only those). The standard,
+//! **ISO/IEC 18033-2:2006/Amd 2:2026** (June 2026, clause 13), covers the
+//! `460896`, `6688128`, `6960119` and `8192128` families with their `f`,
+//! `pc` and `pcf` variants, not `348864`, according to the team's ISO page
+//! (<https://classic.mceliece.org/iso.html>); its full text (paid) was not
+//! available and was not checked. Where the ISO draft leaves a
 //! choice, this module is **Narrowly Decoded** (ISO 9.2.1): public keys
 //! and ciphertexts with non-zero padding bits are refused (only
 //! `6960119*` has padding bits).

@@ -26,9 +26,10 @@
 //! fails the handshake (`handshake_failure`), and a client sends no
 //! certificate. The RSASSA-PKCS1-v1_5 composites have no TLS scheme: such
 //! identities are refused (`InvalidInput`). **Experimental:** the
-//! TLS code points are not assigned yet; OpenTLS uses private-use values
-//! (`0xFE01`–`0xFE10`, `docs/specs/tls-proto.md` §1.4) that interoperate
-//! only with OpenTLS, and may change.
+//! TLS code points are those requested by draft-ietf-tls-composite-mldsa-01
+//! (`0x0A04`–`0x0A13`; `0xFE07`, private use, for ML-DSA-65 with Ed25519,
+//! whose requested value is a GREASE one: `docs/specs/tls-proto.md` §1.4).
+//! IANA has not assigned them yet, so they may change.
 //!
 //! **Experimental FN-DSA** (decisions.md §1.36, provisional code points):
 //! with `experimental_fn_dsa()` on the receiving configuration, FN-DSA

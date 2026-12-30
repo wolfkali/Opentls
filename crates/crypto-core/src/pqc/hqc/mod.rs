@@ -4,7 +4,7 @@
 //!
 //! NIST selected HQC for standardisation in March 2025 (NIST IR 8545); the
 //! standard (announced as FIPS 207, "HQC-KEM") had no public draft the
-//! project could obtain at the time of writing (2026-12-25). This module
+//! project could obtain (checked 2026-12-30). This module
 //! implements **"Hamming Quasi-Cyclic (HQC)", specification version 5.1
 //! (2026-11-09)**, the post-selection specification of the HQC team that
 //! NIST is standardising (`https://pqc-hqc.org/doc/hqc_specifications_v5.1.pdf`,

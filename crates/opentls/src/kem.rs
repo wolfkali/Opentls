@@ -10,7 +10,12 @@
 //! - [`EncapsulationKey`]: the public key, imported and exported as its raw
 //!   encoding (HQC and Classic McEliece have no standard key format).
 //!
-//! No TLS group uses HQC or Classic McEliece (§1.35). The primitives are
+//! **Classic McEliece: not for new applications.** The German BSI has
+//! advised against it for new developments since 1 October 2026, after new
+//! key-recovery estimates below the claimed security levels (no practical
+//! attack is known): see [`KemAlgorithm`]. Prefer ML-KEM.
+//!
+//! No standard TLS group uses HQC or Classic McEliece (§1.35). The primitives are
 //! `crypto-core`'s (`pqc::mlkem`, `pqc::hqc`, `pqc::mceliece`); keys live in
 //! protected memory and are wiped on release; shared secrets are returned
 //! as [`Secret`].
@@ -37,6 +42,19 @@ use std::sync::Arc;
 /// KEM based on another hard problem than ML-KEM's lattices; no
 /// [`SecurityProfile`] selects them. Their keys and ciphertexts have no
 /// standard container, so importing raw bytes needs the algorithm.
+///
+/// # Classic McEliece: security warning
+///
+/// Since 1 October 2026 the German BSI advises against Classic McEliece in
+/// new developments and prefers FrodoKEM and ML-KEM
+/// (<https://www.bsi.bund.de/DE/Service-Navi/Presse/Alle-Meldungen-News/Meldungen/2026/Classic-McEliece_261001.html>).
+/// Preprints of 2026 estimate key recovery below the claimed level of every
+/// set (<https://eprint.iacr.org/2026/1786>,
+/// <https://eprint.iacr.org/2026/1984>); the estimates rest on heuristic
+/// assumptions and no practical attack is known. Prefer
+/// [`KemAlgorithm::MlKem768`] or [`KemAlgorithm::MlKem1024`]; if a protocol
+/// requires Classic McEliece, combine its secret with that of a classical
+/// key agreement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum KemAlgorithm {
