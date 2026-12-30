@@ -1,4 +1,4 @@
-# Implementation status (2026-12-26)
+# Implementation status (2026-12-30)
 
 What is implemented and what is not, against a review of possible next
 steps (performance, standards, targets, API, assurance, secret storage).
@@ -62,7 +62,7 @@ Legend: ✅ done · 🟡 partial · ❌ not done · ⛔ refused by design
 | Scope | Status |
 |---|---|
 | nginx, Apache httpd, lighttpd, curl, Python, wget, git, rsync | ✅ system integration: 103 passed, 0 failed |
-| PostgreSQL, HAProxy, Redis / Valkey | ❌ v2 |
+| PostgreSQL, HAProxy, Redis / Valkey | ❌ (no version gate any more, decisions.md §1.38) |
 | OpenSSH, modern profile | ❌ |
 | Node.js, OpenVPN, `openssl` CLI, old rpm | ⛔ would need CMS, CBC, SHA-1, … |
 
@@ -81,7 +81,7 @@ Legend: ✅ done · 🟡 partial · ❌ not done · ⛔ refused by design
 | Key encapsulation outside TLS (`DecapsulationKey`, `EncapsulationKey`, `KemAlgorithm`: ML-KEM by profile, HQC, Classic McEliece), FN-DSA, composite ML-DSA and hash-based (verification only) signatures (§1.35) | ✅ (`docs/specs/opentls-api.md` §6.2.1, §6.2.2) |
 | TLS extensions of §1.35 (wave D): Exported Authenticators, PSK importer, Delegated Credentials, DTLS connection IDs, experimental composite ML-DSA schemes | ✅ (`docs/specs/opentls-api.md` §3.7, `tests/tls_extensions.rs`) |
 | Composite ML-DSA key generation outside the profiles (`KeyPair::generate_composite`, `CompositeAlgorithm`, §1.36) | ✅ |
-| C ABI `libopentls.so.0` (284 `otls_*` functions, `opentls.h`) and Python `ctypes` binding | ✅ |
+| C ABI `libopentls.so.0` (300 `otls_*` functions, `opentls.h`) and Python `ctypes` binding | ✅ |
 | Frozen list of public items: `opentls` API and `libopentls.so.0` ABI snapshots checked by `scripts/check.sh` (`scripts/check-api-surface.py`, `scripts/check-abi-surface.py`) | ✅ |
 
 ## 6. Assurance
@@ -97,7 +97,7 @@ Legend: ✅ done · 🟡 partial · ❌ not done · ⛔ refused by design
 | Kani | ❌ |
 | GitHub Actions CI and badges | ❌ |
 | Package signing (Sigstore / Cosign) | ❌ |
-| Reproducible builds | 🟡 required by the packaging spec, not checked |
+| Reproducible builds | 🟡 checked by hand, not automated: identical SHA-256 for `opentls`, `libcrypto.so.4` and `libssl.so.4` built from two source paths (2026-12-15) and for the four packages over three runs (2026-12-21), docs/packaging.md §5 and §7; not repeated since `libopentls.so.0` joined the build (2026-12-23) |
 | OSS-Fuzz, funded audits (NLnet, OSTIF, Sovereign Tech Fund), academic review, IETF interop | ❌ external steps |
 
 ## 7. Secrets and vault

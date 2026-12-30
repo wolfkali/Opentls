@@ -22,6 +22,11 @@ meaningful.
 
 ## Current results (2026-12-22, OpenSSL 4.0.4)
 
+Later measurements replace some rows: P-256, Ed448, X448, PBKDF2 and
+ML-DSA-65 in "Wave 1 — official figures" and "Wave 2 — official figures"
+(2026-12-23), then P-256 in waves 3 and 4 (2026-12-26). The SLH-DSA rows
+below are already the ones of 2026-12-26.
+
 Range over two quiet runs (1-minute load 1.0 – 1.2, the benchmark itself
 using one core). An earlier run, started while another build was running, gave
 OpenTLS figures 15 – 50 % lower on some lines and is not used. Ratio =
@@ -128,8 +133,10 @@ Reading the table:
   section "SLH-DSA multi-buffer hashing" at the end): single-threaded
   signing is 2.23 – 2.54 (SHA2-128f, against OpenSSL's SHA-NI) and
   5.61 – 5.96 (SHAKE-128f); before, 0.86 – 0.91 and 1.39 – 1.41.
-- OpenTLS is behind on P-256 (OpenSSL's `ecp_nistz256` assembly), Ed448,
-  ML-DSA key generation (pairwise test, intended) and PBKDF2.
+- At that date OpenTLS was behind on P-256 (OpenSSL's `ecp_nistz256`
+  assembly), Ed448, ML-DSA key generation (pairwise test, intended) and
+  PBKDF2. Since then PBKDF2 (1.56) and P-256 signature and verification are
+  ahead; P-256 ECDH, Ed448 and ML-DSA key generation stay behind.
 - Rows without an OpenSSL figure have no `openssl speed` equivalent.
 
 ## Reproducing
