@@ -26,8 +26,8 @@ use crate::util::copy_at;
 /// Key schedule round constants (FIPS 197 §5.2).
 const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
 
-/// AES with a 128-, 192- or 256-bit key.
-pub struct Aes {
+/// Key schedules of an [`Aes`] context, wiped on `Drop`.
+struct Keys {
     /// Fixsliced encryption round keys (`SR⁻ⁱ(Kᵢ)`), replicated across the
     /// 4 blocks.
     enc: [[u64; 8]; 15],
@@ -35,31 +35,50 @@ pub struct Aes {
     /// computed on first decryption only: encryption-only uses (CTR, GCM, CMAC,
     /// DRBG...) do not pay for them.
     dec: std::sync::OnceLock<[[u64; 8]; 15]>,
-    /// Number of rounds (10, 12 or 14).
-    rounds: usize,
-    /// Selected implementation.
-    imp: AesImpl,
-    /// Round keys in AES-instruction format (hardware implementation only;
-    /// secret, wiped on `Drop`).
+    /// Round keys in AES-instruction format (hardware implementation only).
     hw_enc: AesRoundKeys,
     /// Hardware decryption keys (equivalent form), computed on first
     /// decryption.
     hw_dec: std::sync::OnceLock<AesRoundKeys>,
 }
 
+impl Keys {
+    /// All zero, on the heap.
+    fn zeroed() -> Box<Self> {
+        Box::new(Self {
+            enc: [[0; 8]; 15],
+            dec: std::sync::OnceLock::new(),
+            hw_enc: [[0; 16]; 15],
+            hw_dec: std::sync::OnceLock::new(),
+        })
+    }
+}
+
+/// AES with a 128-, 192- or 256-bit key.
+pub struct Aes {
+    /// Key schedules, written in place on the heap: moving the context copies
+    /// a pointer, never the keys.
+    keys: Box<Keys>,
+    /// Number of rounds (10, 12 or 14).
+    rounds: usize,
+    /// Selected implementation.
+    imp: AesImpl,
+}
+
 impl Aes {
     /// Explicit copy of the keyed context (round keys included), wiped on
     /// `Drop` like the original. No implicit `Clone` on key-dependent
-    /// states (decisions.md §1.1).
+    /// states (decisions.md §1.1). The decryption keys are derived again if
+    /// needed.
     #[must_use]
     pub fn duplicate(&self) -> Self {
+        let mut keys = Keys::zeroed();
+        keys.enc = self.keys.enc;
+        keys.hw_enc = self.keys.hw_enc;
         Self {
-            enc: self.enc,
-            dec: self.dec.clone(),
+            keys,
             rounds: self.rounds,
             imp: self.imp,
-            hw_enc: self.hw_enc,
-            hw_dec: self.hw_dec.clone(),
         }
     }
 
@@ -92,16 +111,9 @@ impl Aes {
         };
         // Hardware path: key schedule via `AESKEYGENASSIST` (128, 192 and
         // 256 bits).
-        let mut hw_enc = [[0u8; 16]; 15];
-        if arch::aes_expand_key_hw(imp, key, &mut hw_enc) {
-            return Ok(Self {
-                enc: [[0u64; 8]; 15],
-                dec: std::sync::OnceLock::new(),
-                rounds,
-                imp,
-                hw_enc,
-                hw_dec: std::sync::OnceLock::new(),
-            });
+        let mut keys = Keys::zeroed();
+        if arch::aes_expand_key_hw(imp, key, &mut keys.hw_enc) {
+            return Ok(Self { keys, rounds, imp });
         }
         // Key schedule (FIPS 197 §5.2), 4-byte words.
         let mut w = [[0u8; 4]; 60];
@@ -128,26 +140,18 @@ impl Aes {
         }
         // Round keys in instruction format (hardware paths).
         if imp != AesImpl::Portable {
-            for (r, k) in hw_enc.iter_mut().take(rounds + 1).enumerate() {
+            for (r, k) in keys.hw_enc.iter_mut().take(rounds + 1).enumerate() {
                 for c in 0..4 {
                     let word = w.get(4 * r + c).copied().unwrap_or_default();
                     copy_at(k, 4 * c, &word);
                 }
             }
             zeroize(w.as_flattened_mut());
-            return Ok(Self {
-                enc: [[0u64; 8]; 15],
-                dec: std::sync::OnceLock::new(),
-                rounds,
-                imp,
-                hw_enc,
-                hw_dec: std::sync::OnceLock::new(),
-            });
+            return Ok(Self { keys, rounds, imp });
         }
         // Conversion to fixsliced planes: each round key replicated across the 4
         // blocks, then pre-permuted for encryption and decryption.
-        let mut enc = [[0u64; 8]; 15];
-        for (r, e) in enc.iter_mut().take(rounds + 1).enumerate() {
+        for (r, e) in keys.enc.iter_mut().take(rounds + 1).enumerate() {
             let mut bytes = Wiped::new([0u8; 16]);
             for c in 0..4 {
                 let word = w.get(4 * r + c).copied().unwrap_or_default();
@@ -157,30 +161,29 @@ impl Aes {
             shift_rows_k(e, (4 - r as u32 % 4) % 4);
         }
         zeroize(w.as_flattened_mut());
-        Ok(Self {
-            enc,
-            dec: std::sync::OnceLock::new(),
-            rounds,
-            imp,
-            hw_enc,
-            hw_dec: std::sync::OnceLock::new(),
-        })
+        Ok(Self { keys, rounds, imp })
     }
 
     /// Encryption round keys (fixsliced form).
     fn enc_keys(&self) -> &[[u64; 8]] {
-        self.enc.get(..=self.rounds).unwrap_or(&[])
+        self.keys.enc.get(..=self.rounds).unwrap_or(&[])
     }
 
     /// Decryption round keys (computed at construction).
     fn dec_keys(&self) -> &[[u64; 8]] {
-        let dec = self.dec.get_or_init(|| {
-            let mut d = self.enc;
-            for k in d.iter_mut().take(self.rounds + 1) {
-                shift_rows_k(k, self.rounds as u32 % 4);
-            }
-            d
-        });
+        let init = || {
+            self.keys.dec.get_or_init(|| {
+                let mut d = self.keys.enc;
+                for k in d.iter_mut().take(self.rounds + 1) {
+                    shift_rows_k(k, self.rounds as u32 % 4);
+                }
+                d
+            })
+        };
+        let dec = match self.keys.dec.get() {
+            Some(dec) => dec,
+            None => crate::secret::scrubbed::<{ crate::secret::SCRUB_SMALL }, _>(init),
+        };
         dec.get(..=self.rounds).unwrap_or(&[])
     }
 
@@ -219,7 +222,7 @@ impl Aes {
         if self.imp == AesImpl::Portable {
             Self::process(self.enc_keys(), blocks, encrypt4_fs);
         } else {
-            arch::aes_hw(self.imp, &self.hw_enc, self.rounds, blocks, false);
+            arch::aes_hw(self.imp, &self.keys.hw_enc, self.rounds, blocks, false);
         }
     }
 
@@ -236,18 +239,15 @@ impl Aes {
     /// Hardware decryption keys, derived on first use. The derivation returns
     /// them by value: the stack it used is wiped, once per context.
     fn hw_dec_keys(&self) -> &AesRoundKeys {
-        /// Out of line, so that its frame lies in the area wiped on return.
-        #[inline(never)]
-        fn init(aes: &Aes) -> &AesRoundKeys {
-            aes.hw_dec.get_or_init(|| {
-                arch::aes_dec_keys(aes.imp, &aes.hw_enc, aes.rounds).unwrap_or_default()
+        let init = || {
+            self.keys.hw_dec.get_or_init(|| {
+                arch::aes_dec_keys(self.imp, &self.keys.hw_enc, self.rounds).unwrap_or_default()
             })
+        };
+        match self.keys.hw_dec.get() {
+            Some(dk) => dk,
+            None => crate::secret::scrubbed::<{ crate::secret::SCRUB_SMALL }, _>(init),
         }
-        if let Some(dk) = self.hw_dec.get() {
-            return dk;
-        }
-        let _scrub = crate::secret::StackScrub::<{ crate::secret::SCRUB_SMALL }>;
-        init(self)
     }
 
     /// Encrypts one block in place (internal).
@@ -275,7 +275,7 @@ impl Aes {
         let keys = if dec {
             self.hw_dec_keys()
         } else {
-            &self.hw_enc
+            &self.keys.hw_enc
         };
         arch::aes_kw_hw(self.imp, keys, self.rounds, dec, unwrap, a, r)
     }
@@ -285,7 +285,7 @@ impl Aes {
     /// Hardware round keys (instruction layout) and round count, for the
     /// multi-key batch kernel (`crate::batch`); `None` on the portable core.
     pub(crate) fn hw_round_keys(&self) -> Option<(&AesRoundKeys, usize)> {
-        (self.imp != AesImpl::Portable).then_some((&self.hw_enc, self.rounds))
+        (self.imp != AesImpl::Portable).then_some((&self.keys.hw_enc, self.rounds))
     }
 }
 
@@ -300,7 +300,7 @@ impl BlockCipher<16> for Aes {
         Aes::duplicate(self)
     }
     fn ctr32_xor(&self, _: crate::cipher::RawBlocks, ctr: &mut [u8; 16], buf: &mut [u8]) -> bool {
-        arch::aes_ctr32_hw(self.imp, &self.hw_enc, self.rounds, ctr, buf)
+        arch::aes_ctr32_hw(self.imp, &self.keys.hw_enc, self.rounds, ctr, buf)
     }
     fn cbc_mac(
         &self,
@@ -308,7 +308,7 @@ impl BlockCipher<16> for Aes {
         state: &mut [u8; 16],
         blocks: &[[u8; 16]],
     ) -> bool {
-        arch::aes_cbc_mac_hw(self.imp, &self.hw_enc, self.rounds, state, blocks)
+        arch::aes_cbc_mac_hw(self.imp, &self.keys.hw_enc, self.rounds, state, blocks)
     }
     fn gcm_seal_stitched(
         &self,
@@ -318,7 +318,7 @@ impl BlockCipher<16> for Aes {
         s: &mut (u64, u64),
         buf: &mut [u8],
     ) -> usize {
-        arch::aes_gcm_seal_hw(self.imp, &self.hw_enc, self.rounds, ctr, pow, s, buf)
+        arch::aes_gcm_seal_hw(self.imp, &self.keys.hw_enc, self.rounds, ctr, pow, s, buf)
     }
     fn cbc_encrypt(
         &self,
@@ -326,7 +326,7 @@ impl BlockCipher<16> for Aes {
         iv: &mut [u8; 16],
         blocks: &mut [[u8; 16]],
     ) -> bool {
-        arch::aes_cbc_encrypt_hw(self.imp, &self.hw_enc, self.rounds, iv, blocks)
+        arch::aes_cbc_encrypt_hw(self.imp, &self.keys.hw_enc, self.rounds, iv, blocks)
     }
     fn cbc_decrypt(
         &self,
@@ -342,7 +342,7 @@ impl BlockCipher<16> for Aes {
     }
 }
 
-impl Drop for Aes {
+impl Drop for Keys {
     fn drop(&mut self) {
         zeroize(self.enc.as_flattened_mut());
         if let Some(d) = self.dec.get_mut() {
@@ -365,48 +365,98 @@ impl core::fmt::Debug for Aes {
 mod batch_tests {
     use super::Aes;
 
-    /// After CTR (as in GCM), CBC and block calls, the stack holds none of
-    /// the round keys: one of them is enough to recover an AES-128 key.
-    /// aarch64 only: the x86_64 kernels gather the keys in an array that the
-    /// compiler places on the stack (known limit, `docs/status.md` §2).
-    /// Without debug assertions only: with them, the load intrinsics copy each
-    /// key through the stack (`scripts/check.sh --aarch64` runs this test in
-    /// the release profile).
-    #[cfg(all(target_arch = "aarch64", not(debug_assertions)))]
+    /// Every hardware kernel of this CPU, one operation at a time, and the
+    /// creation of a context: the stack holds none of the round keys
+    /// afterwards (one of them is enough to recover an AES-128 key).
+    /// Without debug assertions only (release and release-test profiles; on
+    /// aarch64 through `scripts/check.sh --aarch64`): with them, the load
+    /// intrinsics copy the keys through the stack.
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        not(debug_assertions)
+    ))]
     #[test]
-    fn processing_leaves_no_round_key_on_the_stack() {
-        use crate::cipher::{BlockCipher, RAW};
-        for klen in [16usize, 24, 32] {
-            let key: Vec<u8> = (0..klen).map(|i| (i * 37 + 11) as u8).collect();
-            let gcm = crate::aead::Gcm::new(Aes::new(&key).unwrap());
-            let aes = Aes::new(&key).unwrap();
-            let left = crate::sys::stack_probe::residue(|| {
-                for len in [16usize, 100, 1000] {
-                    let mut buf = vec![0u8; len];
-                    let _ = aes.ctr32_xor(RAW, &mut [9; 16], &mut buf);
-                    assert!(gcm.seal_in_place(&[1; 12], b"aad", &mut buf).is_ok());
-                }
-                let mut blocks = [[3u8; 16]; 17];
-                aes.raw_encrypt(&mut blocks);
-                aes.raw_decrypt(&mut blocks);
-            });
-            let Some((rk, rounds)) = aes.hw_round_keys() else {
-                return; // portable: wiped bitsliced keys, other layout
-            };
-            let words = |rk: &[[u8; 16]]| {
-                rk.iter()
-                    .flat_map(|k| k.as_chunks::<8>().0)
-                    .filter(|w| left.contains(&u64::from_le_bytes(**w)))
-                    .count()
-            };
-            let dec = aes.hw_dec_keys();
-            assert_eq!(
-                (words(&rk[..=rounds]), words(&dec[..=rounds])),
-                (0, 0),
-                "AES-{}: round-key words left on the stack",
-                8 * klen
-            );
+    fn kernels_leave_no_round_key_on_the_stack() {
+        use crate::arch::{self, AesImpl};
+        let mut imps = vec![arch::aes_impl()];
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::is_x86_feature_detected!("aes") {
+                imps.push(AesImpl::Ni);
+            }
+            if std::is_x86_feature_detected!("vaes") && arch::avx2_available() {
+                imps.push(AesImpl::Vaes256);
+            }
         }
+        imps.retain(|&i| i != AesImpl::Portable);
+        let mut bad = Vec::new();
+        for (klen, rounds) in [(16usize, 10usize), (24, 12), (32, 14)] {
+            let key: Vec<u8> = (0..klen).map(|i| (i * 37 + 11) as u8).collect();
+            for &imp in &imps {
+                let mut rk = [[0u8; 16]; 15];
+                assert!(arch::aes_expand_key_hw(imp, &key, &mut rk));
+                let dk = arch::aes_dec_keys(imp, &rk, rounds).unwrap();
+                let gcm = crate::aead::Gcm::new(Aes::with_impl(&key, imp).unwrap());
+                let mut check = |name: &str, f: &(dyn Fn() + Sync)| {
+                    let left = crate::sys::stack_probe::residue(f);
+                    let n = (rk.iter().chain(&dk))
+                        .flat_map(|k| k.as_chunks::<8>().0)
+                        .map(|w| u64::from_le_bytes(*w))
+                        .filter(|w| *w != 0 && left.contains(w))
+                        .count();
+                    if n != 0 {
+                        bad.push(format!("AES-{} {imp:?} {name}: {n}", 8 * klen));
+                    }
+                };
+                check("context", &|| {
+                    let aes = Aes::with_impl(&key, imp).unwrap();
+                    let _ = aes.hw_dec_keys();
+                });
+                // One block, then vector groups with a tail.
+                for n in [1usize, 45] {
+                    let blocks = || vec![[3u8; 16]; n];
+                    check("encrypt", &|| {
+                        arch::aes_hw(imp, &rk, rounds, &mut blocks(), false);
+                    });
+                    check("decrypt", &|| {
+                        arch::aes_hw(imp, &dk, rounds, &mut blocks(), true);
+                    });
+                    check("CTR32", &|| {
+                        let mut b = blocks();
+                        arch::aes_ctr32_hw(imp, &rk, rounds, &mut [9; 16], b.as_flattened_mut());
+                    });
+                    check("CBC encryption", &|| {
+                        arch::aes_cbc_encrypt_hw(imp, &rk, rounds, &mut [9; 16], &mut blocks());
+                    });
+                    check("CBC decryption", &|| {
+                        arch::aes_cbc_decrypt_hw(imp, &dk, rounds, &mut [9; 16], &mut blocks());
+                    });
+                    check("CBC-MAC", &|| {
+                        arch::aes_cbc_mac_hw(imp, &rk, rounds, &mut [9; 16], &blocks());
+                    });
+                    check("GCM", &|| {
+                        let mut b = blocks();
+                        assert!(
+                            gcm.seal_in_place(&[1; 12], b"aad", b.as_flattened_mut())
+                                .is_ok()
+                        );
+                    });
+                    check("multi-key", &|| {
+                        arch::aes_encrypt_multi_key(imp, &vec![&rk; n], rounds, &mut blocks());
+                    });
+                    for (k, dec) in [(&rk, false), (&dk, true)] {
+                        check("KW", &|| {
+                            let (mut a, mut r) = ([5u8; 8], vec![[6u8; 8]; n]);
+                            arch::aes_kw_hw(imp, k, rounds, dec, dec, &mut a, &mut r);
+                        });
+                    }
+                }
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "round-key words left on the stack: {bad:#?}"
+        );
     }
 
     /// Batches of 1 to 9 blocks (packs of 4 + remainder) give the same result

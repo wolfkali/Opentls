@@ -10,9 +10,13 @@
 //! - **256-bit VAES** (`VAESENC ymm`, CPUs without AVX-512): 8 registers,
 //!   16 blocks per iteration.
 //! - GCM **CTR32** keystream with counters incremented in registers; **CBC**:
-//!   encryption with keys kept in registers (sequential), parallel decryption
+//!   encryption sequential, parallel decryption
 //!   in registers (ciphertexts loaded before any store, each lane's previous
 //!   ciphertext rebuilt by `VALIGNQ` or `VPERM2I128`).
+//!
+//! Round keys are loaded from the context at each round, never copied to the
+//! stack (test
+//! `cipher::aes::batch_tests::kernels_leave_no_round_key_on_the_stack`).
 //!
 //! Round keys are those of FIPS 197 §5.2 (computed by `cipher::aes`, in
 //! constant time); decryption keys use the "equivalent inverse cipher" form
@@ -37,9 +41,10 @@
 use core::arch::x86_64::{
     __m128i, __m512i, _mm_aesdec_si128, _mm_aesdeclast_si128, _mm_aesenc_si128,
     _mm_aesenclast_si128, _mm_aesimc_si128, _mm_cvtsi128_si64, _mm_loadu_si128, _mm_set_epi64x,
-    _mm_storeu_si128, _mm_unpackhi_epi64, _mm_unpacklo_epi64, _mm_xor_si128, _mm512_aesdec_epi128,
-    _mm512_aesdeclast_epi128, _mm512_aesenc_epi128, _mm512_aesenclast_epi128,
-    _mm512_broadcast_i32x4, _mm512_loadu_si512, _mm512_storeu_si512, _mm512_xor_si512,
+    _mm_setzero_si128, _mm_storeu_si128, _mm_unpackhi_epi64, _mm_unpacklo_epi64, _mm_xor_si128,
+    _mm512_aesdec_epi128, _mm512_aesdeclast_epi128, _mm512_aesenc_epi128, _mm512_aesenclast_epi128,
+    _mm512_broadcast_i32x4, _mm512_loadu_si512, _mm512_setzero_si512, _mm512_storeu_si512,
+    _mm512_xor_si512,
 };
 
 /// Round keys in instruction layout (at most 15).
@@ -136,67 +141,63 @@ pub(crate) fn expand_key(key: &[u8], rk: &mut RoundKeys) -> bool {
         expand192(k, rk);
         return true;
     }
-    let mut out = [load(&[0; 16]); 15];
     match key.as_chunks::<16>() {
         ([k], []) => {
             let mut k = load(k);
-            out[0] = k;
+            store(&mut rk[0], k);
             k = next128!(k, 0x01);
-            out[1] = k;
+            store(&mut rk[1], k);
             k = next128!(k, 0x02);
-            out[2] = k;
+            store(&mut rk[2], k);
             k = next128!(k, 0x04);
-            out[3] = k;
+            store(&mut rk[3], k);
             k = next128!(k, 0x08);
-            out[4] = k;
+            store(&mut rk[4], k);
             k = next128!(k, 0x10);
-            out[5] = k;
+            store(&mut rk[5], k);
             k = next128!(k, 0x20);
-            out[6] = k;
+            store(&mut rk[6], k);
             k = next128!(k, 0x40);
-            out[7] = k;
+            store(&mut rk[7], k);
             k = next128!(k, 0x80);
-            out[8] = k;
+            store(&mut rk[8], k);
             k = next128!(k, 0x1B);
-            out[9] = k;
+            store(&mut rk[9], k);
             k = next128!(k, 0x36);
-            out[10] = k;
+            store(&mut rk[10], k);
         }
         ([a, b], []) => {
             let (mut a, mut b) = (load(a), load(b));
-            out[0] = a;
-            out[1] = b;
+            store(&mut rk[0], a);
+            store(&mut rk[1], b);
             a = next256a!(a, b, 0x01);
-            out[2] = a;
+            store(&mut rk[2], a);
             b = next256b!(a, b);
-            out[3] = b;
+            store(&mut rk[3], b);
             a = next256a!(a, b, 0x02);
-            out[4] = a;
+            store(&mut rk[4], a);
             b = next256b!(a, b);
-            out[5] = b;
+            store(&mut rk[5], b);
             a = next256a!(a, b, 0x04);
-            out[6] = a;
+            store(&mut rk[6], a);
             b = next256b!(a, b);
-            out[7] = b;
+            store(&mut rk[7], b);
             a = next256a!(a, b, 0x08);
-            out[8] = a;
+            store(&mut rk[8], a);
             b = next256b!(a, b);
-            out[9] = b;
+            store(&mut rk[9], b);
             a = next256a!(a, b, 0x10);
-            out[10] = a;
+            store(&mut rk[10], a);
             b = next256b!(a, b);
-            out[11] = b;
+            store(&mut rk[11], b);
             a = next256a!(a, b, 0x20);
-            out[12] = a;
+            store(&mut rk[12], a);
             b = next256b!(a, b);
-            out[13] = b;
+            store(&mut rk[13], b);
             a = next256a!(a, b, 0x40);
-            out[14] = a;
+            store(&mut rk[14], a);
         }
         _ => return false,
-    }
-    for (r, v) in rk.iter_mut().zip(out) {
-        store(r, v);
     }
     true
 }
@@ -237,11 +238,31 @@ fn store4(b: &mut [u8; 64], v: __m512i) {
     unsafe { _mm512_storeu_si512(b.as_mut_ptr().cast(), v) }
 }
 
-/// Round keys in registers (first `rounds + 1` used).
+/// Round key `i` (`i` ≤ 14), loaded from the caller's context.
+///
+/// The keys are never gathered in an array of vectors: indexed by the round
+/// count, it would live on the stack, a copy that nothing wipes.
 #[inline]
 #[target_feature(enable = "sse2")]
-fn keys128(rk: &RoundKeys) -> [__m128i; 15] {
-    core::array::from_fn(|i| rk.get(i).map_or_else(|| load(&[0; 16]), |b| load(b)))
+fn key(k: &RoundKeys, i: usize) -> __m128i {
+    load(k.get(i).unwrap_or(&k[14]))
+}
+
+/// The same round keys through a pointer the compiler knows nothing about.
+///
+/// Taken at each iteration over the data, it keeps the loads of the round
+/// keys inside that iteration: hoisted out of the loop, more keys than there
+/// are free registers would be saved on the stack.
+#[inline(always)]
+fn fresh(k: &RoundKeys) -> &RoundKeys {
+    core::hint::black_box(k)
+}
+
+/// Round key `i` broadcast to the 4 lanes of a `zmm` (see [`key`]).
+#[inline]
+#[target_feature(enable = "avx512f")]
+fn key4(k: &RoundKeys, i: usize) -> __m512i {
+    _mm512_broadcast_i32x4(key(k, i))
 }
 
 /// Decryption keys (equivalent inverse form) from the encryption keys:
@@ -250,57 +271,55 @@ fn keys128(rk: &RoundKeys) -> [__m128i; 15] {
 pub(crate) fn dec_keys(ek: &RoundKeys, rounds: usize) -> RoundKeys {
     let mut dk = [[0u8; 16]; 15];
     for (i, d) in dk.iter_mut().enumerate().take(rounds + 1) {
-        let src = ek.get(rounds - i).copied().unwrap_or_default();
+        let src = ek.get(rounds - i).unwrap_or(&ek[0]);
         if i == 0 || i == rounds {
-            *d = src;
+            *d = *src;
         } else {
-            store(d, _mm_aesimc_si128(load(&src)));
+            store(d, _mm_aesimc_si128(load(src)));
         }
     }
     dk
 }
 
-/// Last round key (`rounds` ≤ 14).
-#[inline(always)]
-fn last_key(k: &[__m128i; 15], rounds: usize) -> __m128i {
-    *k.get(rounds).unwrap_or(&k[14])
-}
-
 /// Encrypts one block (AES-NI).
 #[inline]
 #[target_feature(enable = "aes,sse2")]
-fn enc1(k: &[__m128i; 15], rounds: usize, b: &mut [u8; 16]) {
-    let mut x = _mm_xor_si128(load(b), k[0]);
+fn enc1(k: &RoundKeys, rounds: usize, b: &mut [u8; 16]) {
+    let mut x = _mm_xor_si128(load(b), key(k, 0));
     for kr in k.iter().take(rounds).skip(1) {
-        x = _mm_aesenc_si128(x, *kr);
+        let kr = load(kr);
+        x = _mm_aesenc_si128(x, kr);
     }
-    store(b, _mm_aesenclast_si128(x, last_key(k, rounds)));
+    store(b, _mm_aesenclast_si128(x, key(k, rounds)));
 }
 
 /// Decrypts one block (AES-NI, decryption keys).
 #[inline]
 #[target_feature(enable = "aes,sse2")]
-fn dec1(k: &[__m128i; 15], rounds: usize, b: &mut [u8; 16]) {
-    let mut x = _mm_xor_si128(load(b), k[0]);
+fn dec1(k: &RoundKeys, rounds: usize, b: &mut [u8; 16]) {
+    let mut x = _mm_xor_si128(load(b), key(k, 0));
     for kr in k.iter().take(rounds).skip(1) {
-        x = _mm_aesdec_si128(x, *kr);
+        let kr = load(kr);
+        x = _mm_aesdec_si128(x, kr);
     }
-    store(b, _mm_aesdeclast_si128(x, last_key(k, rounds)));
+    store(b, _mm_aesdeclast_si128(x, key(k, rounds)));
 }
 
-/// CBC-MAC: `state ← E(state ⊕ bᵢ)` for each block, round keys loaded once
-/// into registers (CMAC, AES-SIV S2V). The chain is inherently sequential:
+/// CBC-MAC: `state ← E(state ⊕ bᵢ)` for each block, (CMAC,
+/// AES-SIV S2V). The chain is inherently sequential:
 /// one block at a time.
 #[target_feature(enable = "aes,sse2")]
 pub(crate) fn cbc_mac(rk: &RoundKeys, rounds: usize, state: &mut [u8; 16], blocks: &[[u8; 16]]) {
-    let k = keys128(rk);
-    let kl = last_key(&k, rounds);
+    let k = rk;
     let mut x = load(state);
     for b in blocks {
-        x = _mm_xor_si128(_mm_xor_si128(x, load(b)), k[0]);
+        let k = fresh(k);
+        x = _mm_xor_si128(_mm_xor_si128(x, load(b)), key(k, 0));
         for kr in k.iter().take(rounds).skip(1) {
-            x = _mm_aesenc_si128(x, *kr);
+            let kr = load(kr);
+            x = _mm_aesenc_si128(x, kr);
         }
+        let kl = key(k, rounds);
         x = _mm_aesenclast_si128(x, kl);
     }
     store(state, x);
@@ -310,18 +329,21 @@ pub(crate) fn cbc_mac(rk: &RoundKeys, rounds: usize, state: &mut [u8; 16], block
 /// with the [`dec_keys`] keys if `dec`), in a register.
 #[inline]
 #[target_feature(enable = "aes,sse2")]
-fn kw_block(k: &[__m128i; 15], rounds: usize, dec: bool, b: __m128i) -> __m128i {
-    let mut x = _mm_xor_si128(b, k[0]);
-    let kl = last_key(k, rounds);
+fn kw_block(k: &RoundKeys, rounds: usize, dec: bool, b: __m128i) -> __m128i {
+    let mut x = _mm_xor_si128(b, key(k, 0));
     if dec {
         for kr in k.iter().take(rounds).skip(1) {
-            x = _mm_aesdec_si128(x, *kr);
+            let kr = load(kr);
+            x = _mm_aesdec_si128(x, kr);
         }
+        let kl = key(k, rounds);
         _mm_aesdeclast_si128(x, kl)
     } else {
         for kr in k.iter().take(rounds).skip(1) {
-            x = _mm_aesenc_si128(x, *kr);
+            let kr = load(kr);
+            x = _mm_aesenc_si128(x, kr);
         }
+        let kl = key(k, rounds);
         _mm_aesenclast_si128(x, kl)
     }
 }
@@ -348,7 +370,7 @@ fn t_reg(t: u64) -> __m128i {
 }
 
 /// SP 800-38F algorithm W (AES-KW / KWP, RFC 3394 / 5649) over `a` and the
-/// semiblocks `r`, keys and `A` in registers; `dec`: decryption block
+/// semiblocks `r`, `A` in a register; `dec`: decryption block
 /// function (inverse variants, [`dec_keys`] keys).
 #[target_feature(enable = "aes,sse2")]
 pub(crate) fn kw_wrap(
@@ -358,12 +380,13 @@ pub(crate) fn kw_wrap(
     a: &mut [u8; 8],
     r: &mut [[u8; 8]],
 ) {
-    let k = keys128(rk);
+    let k = rk;
     let n = r.len() as u64;
     let mut av = load8(a);
     for j in 0..6u64 {
         for (i, ri) in r.iter_mut().enumerate() {
-            let b = kw_block(&k, rounds, dec, _mm_unpacklo_epi64(av, load8(ri)));
+            let k = fresh(k);
+            let b = kw_block(k, rounds, dec, _mm_unpacklo_epi64(av, load8(ri)));
             *ri = store8(_mm_unpackhi_epi64(b, b));
             av = _mm_xor_si128(b, t_reg(n * j + i as u64 + 1));
         }
@@ -380,13 +403,14 @@ pub(crate) fn kw_unwrap(
     a: &mut [u8; 8],
     r: &mut [[u8; 8]],
 ) {
-    let k = keys128(rk);
+    let k = rk;
     let n = r.len() as u64;
     let mut av = load8(a);
     for j in (0..6u64).rev() {
         for (i, ri) in r.iter_mut().enumerate().rev() {
+            let k = fresh(k);
             av = _mm_xor_si128(av, t_reg(n * j + i as u64 + 1));
-            let b = kw_block(&k, rounds, dec, _mm_unpacklo_epi64(av, load8(ri)));
+            let b = kw_block(k, rounds, dec, _mm_unpacklo_epi64(av, load8(ri)));
             *ri = store8(_mm_unpackhi_epi64(b, b));
             av = b;
         }
@@ -399,22 +423,25 @@ macro_rules! eight_way {
     ($k:ident, $rounds:ident, $blocks:ident, $round:ident, $last:ident, $one:ident) => {{
         let (groups, rest) = $blocks.as_chunks_mut::<8>();
         for g in groups {
-            let mut x: [__m128i; 8] = [$k[0]; 8];
+            let k = fresh($k);
+            let mut x: [__m128i; 8] = [_mm_setzero_si128(); 8];
             for (v, b) in x.iter_mut().zip(g.iter()) {
-                *v = _mm_xor_si128(load(b), $k[0]);
+                *v = _mm_xor_si128(load(b), key(k, 0));
             }
-            for kr in $k.iter().take($rounds).skip(1) {
+            for kr in k.iter().take($rounds).skip(1) {
+                let kr = load(kr);
                 for v in &mut x {
-                    *v = $round(*v, *kr);
+                    *v = $round(*v, kr);
                 }
             }
-            let kl = last_key(&$k, $rounds);
+            let kl = key(k, $rounds);
             for (b, v) in g.iter_mut().zip(x) {
                 store(b, $last(v, kl));
             }
         }
         for b in rest {
-            $one(&$k, $rounds, b);
+            let k = fresh($k);
+            $one(k, $rounds, b);
         }
     }};
 }
@@ -422,7 +449,7 @@ macro_rules! eight_way {
 /// Encrypts a batch of blocks in place (AES-NI, 8 lanes).
 #[target_feature(enable = "aes,sse2")]
 pub(crate) fn encrypt(rk: &RoundKeys, rounds: usize, blocks: &mut [[u8; 16]]) {
-    let k = keys128(rk);
+    let k = rk;
     eight_way!(
         k,
         rounds,
@@ -437,7 +464,7 @@ pub(crate) fn encrypt(rk: &RoundKeys, rounds: usize, blocks: &mut [[u8; 16]]) {
 /// keys).
 #[target_feature(enable = "aes,sse2")]
 pub(crate) fn decrypt(dk: &RoundKeys, rounds: usize, blocks: &mut [[u8; 16]]) {
-    let k = keys128(dk);
+    let k = dk;
     eight_way!(
         k,
         rounds,
@@ -451,22 +478,22 @@ pub(crate) fn decrypt(dk: &RoundKeys, rounds: usize, blocks: &mut [[u8; 16]]) {
 /// Processes 16 blocks per iteration (4 512-bit registers), then AES-NI.
 macro_rules! sixteen_way {
     ($rk:ident, $rounds:ident, $blocks:ident, $round:ident, $last:ident, $tail:ident) => {{
-        let k: [__m512i; 15] = core::array::from_fn(|i| {
-            _mm512_broadcast_i32x4($rk.get(i).map_or_else(|| load(&[0; 16]), |b| load(b)))
-        });
+        let k = $rk;
         let (groups, rest) = $blocks.as_chunks_mut::<16>();
         for g in groups {
+            let k = fresh(k);
             let (quads, _) = g.as_flattened_mut().as_chunks_mut::<64>();
-            let mut x: [__m512i; 4] = [k[0]; 4];
+            let mut x: [__m512i; 4] = [_mm512_setzero_si512(); 4];
             for (v, q) in x.iter_mut().zip(quads.iter()) {
-                *v = _mm512_xor_si512(load4(q), k[0]);
+                *v = _mm512_xor_si512(load4(q), key4(k, 0));
             }
             for kr in k.iter().take($rounds).skip(1) {
+                let kr = _mm512_broadcast_i32x4(load(kr));
                 for v in &mut x {
-                    *v = $round(*v, *kr);
+                    *v = $round(*v, kr);
                 }
             }
-            let kl = *k.get($rounds).unwrap_or(&k[14]);
+            let kl = key4(k, $rounds);
             for (q, v) in quads.iter_mut().zip(x) {
                 store4(q, $last(v, kl));
             }
@@ -513,10 +540,10 @@ fn ctr_swap128() -> __m128i {
 /// Tail of the CTR32 keystream block by block (AES-NI): `ctr` is the next
 /// counter block; the remaining bytes of `buf` (< one group) are XORed.
 #[target_feature(enable = "aes,sse2")]
-fn ctr32_tail(k: &[__m128i; 15], rounds: usize, ctr: &mut [u8; 16], buf: &mut [u8]) {
+fn ctr32_tail(k: &RoundKeys, rounds: usize, ctr: &mut [u8; 16], buf: &mut [u8]) {
     for chunk in buf.chunks_mut(16) {
         let mut ks = *ctr;
-        enc1(k, rounds, &mut ks);
+        enc1(fresh(k), rounds, &mut ks);
         for (b, s) in chunk.iter_mut().zip(ks) {
             *b ^= s;
         }
@@ -542,24 +569,26 @@ pub(crate) fn ctr32_advance(ctr: &mut [u8; 16], n: usize) {
 #[target_feature(enable = "aes,sse2,ssse3")]
 pub(crate) fn ctr32_xor(rk: &RoundKeys, rounds: usize, ctr: &mut [u8; 16], buf: &mut [u8]) {
     use core::arch::x86_64::{_mm_add_epi32, _mm_set_epi32, _mm_shuffle_epi8};
-    let k = keys128(rk);
+    let k = rk;
     let swap = ctr_swap128();
     let base = _mm_shuffle_epi8(load(ctr), swap);
     let (groups, _) = buf.as_chunks_mut::<128>();
     let ngroups = groups.len();
     for (gi, g) in groups.iter_mut().enumerate() {
+        let k = fresh(k);
         let off = (8 * gi) as i32;
-        let mut x: [__m128i; 8] = [k[0]; 8];
+        let mut x: [__m128i; 8] = [_mm_setzero_si128(); 8];
         for (j, v) in x.iter_mut().enumerate() {
             let c = _mm_add_epi32(base, _mm_set_epi32(off + j as i32, 0, 0, 0));
-            *v = _mm_xor_si128(_mm_shuffle_epi8(c, swap), k[0]);
+            *v = _mm_xor_si128(_mm_shuffle_epi8(c, swap), key(k, 0));
         }
         for kr in k.iter().take(rounds).skip(1) {
+            let kr = load(kr);
             for v in &mut x {
-                *v = _mm_aesenc_si128(*v, *kr);
+                *v = _mm_aesenc_si128(*v, kr);
             }
         }
-        let kl = last_key(&k, rounds);
+        let kl = key(k, rounds);
         let (blocks, _) = g.as_chunks_mut::<16>();
         for (b, v) in blocks.iter_mut().zip(x) {
             store(b, _mm_xor_si128(load(b), _mm_aesenclast_si128(v, kl)));
@@ -567,7 +596,7 @@ pub(crate) fn ctr32_xor(rk: &RoundKeys, rounds: usize, ctr: &mut [u8; 16], buf: 
     }
     ctr32_advance(ctr, 8 * ngroups);
     let rest = buf.get_mut(128 * ngroups..).unwrap_or_default();
-    ctr32_tail(&k, rounds, ctr, rest);
+    ctr32_tail(k, rounds, ctr, rest);
 }
 
 /// CTR32 keystream XORed into `buf`, AVX-512 VAES (16 blocks per iteration,
@@ -575,9 +604,7 @@ pub(crate) fn ctr32_xor(rk: &RoundKeys, rounds: usize, ctr: &mut [u8; 16], buf: 
 #[target_feature(enable = "aes,sse2,ssse3,avx512f,avx512bw,vaes")]
 pub(crate) fn ctr32_xor_vaes(rk: &RoundKeys, rounds: usize, ctr: &mut [u8; 16], buf: &mut [u8]) {
     use core::arch::x86_64::{_mm512_add_epi32, _mm512_set_epi32, _mm512_shuffle_epi8};
-    let k: [__m512i; 15] = core::array::from_fn(|i| {
-        _mm512_broadcast_i32x4(rk.get(i).map_or_else(|| load(&[0; 16]), |b| load(b)))
-    });
+    let k = rk;
     let swap = _mm512_broadcast_i32x4(ctr_swap128());
     // Counters of the 4 lanes: base + 0, 1, 2, 3 (most significant word of each
     // lane, after reversing the last 4 bytes).
@@ -589,17 +616,19 @@ pub(crate) fn ctr32_xor_vaes(rk: &RoundKeys, rounds: usize, ctr: &mut [u8; 16], 
     let (groups, _) = buf.as_chunks_mut::<256>();
     let ngroups = groups.len();
     for g in groups.iter_mut() {
-        let mut x: [__m512i; 4] = [k[0]; 4];
+        let k = fresh(k);
+        let mut x: [__m512i; 4] = [_mm512_setzero_si512(); 4];
         for v in &mut x {
-            *v = _mm512_xor_si512(_mm512_shuffle_epi8(c, swap), k[0]);
+            *v = _mm512_xor_si512(_mm512_shuffle_epi8(c, swap), key4(k, 0));
             c = _mm512_add_epi32(c, four);
         }
         for kr in k.iter().take(rounds).skip(1) {
+            let kr = _mm512_broadcast_i32x4(load(kr));
             for v in &mut x {
-                *v = _mm512_aesenc_epi128(*v, *kr);
+                *v = _mm512_aesenc_epi128(*v, kr);
             }
         }
-        let kl = *k.get(rounds).unwrap_or(&k[14]);
+        let kl = key4(k, rounds);
         let (quads, _) = g.as_chunks_mut::<64>();
         for (q, v) in quads.iter_mut().zip(x) {
             store4(
@@ -613,8 +642,7 @@ pub(crate) fn ctr32_xor_vaes(rk: &RoundKeys, rounds: usize, ctr: &mut [u8; 16], 
     ctr32_xor(rk, rounds, ctr, rest);
 }
 
-/// CBC encryption (inherently sequential) with round keys kept in registers
-/// from block to block; `iv` is updated.
+/// CBC encryption (inherently sequential); `iv` is updated.
 #[target_feature(enable = "aes,sse2")]
 pub(crate) fn cbc_encrypt(
     rk: &RoundKeys,
@@ -622,14 +650,16 @@ pub(crate) fn cbc_encrypt(
     iv: &mut [u8; 16],
     blocks: &mut [[u8; 16]],
 ) {
-    let k = keys128(rk);
-    let kl = last_key(&k, rounds);
+    let k = rk;
     let mut c = load(iv);
     for b in blocks.iter_mut() {
-        let mut x = _mm_xor_si128(_mm_xor_si128(load(b), c), k[0]);
+        let k = fresh(k);
+        let mut x = _mm_xor_si128(_mm_xor_si128(load(b), c), key(k, 0));
         for kr in k.iter().take(rounds).skip(1) {
-            x = _mm_aesenc_si128(x, *kr);
+            let kr = load(kr);
+            x = _mm_aesenc_si128(x, kr);
         }
+        let kl = key(k, rounds);
         c = _mm_aesenclast_si128(x, kl);
         store(b, c);
     }
@@ -646,35 +676,40 @@ pub(crate) fn cbc_decrypt(
     iv: &mut [u8; 16],
     blocks: &mut [[u8; 16]],
 ) {
-    let k = keys128(dk);
-    let kl = last_key(&k, rounds);
+    let k = dk;
     let mut prev = load(iv);
     let (groups, rest) = blocks.as_chunks_mut::<8>();
     for g in groups {
+        let k = fresh(k);
         let mut c: [__m128i; 8] = [prev; 8];
         for (v, b) in c.iter_mut().zip(g.iter()) {
             *v = load(b);
         }
         let mut x = c;
         for v in &mut x {
-            *v = _mm_xor_si128(*v, k[0]);
+            *v = _mm_xor_si128(*v, key(k, 0));
         }
         for kr in k.iter().take(rounds).skip(1) {
+            let kr = load(kr);
             for v in &mut x {
-                *v = _mm_aesdec_si128(*v, *kr);
+                *v = _mm_aesdec_si128(*v, kr);
             }
         }
+        let kl = key(k, rounds);
         for ((b, v), ci) in g.iter_mut().zip(x).zip(c) {
             store(b, _mm_xor_si128(_mm_aesdeclast_si128(v, kl), prev));
             prev = ci;
         }
     }
     for b in rest {
+        let k = fresh(k);
         let ci = load(b);
-        let mut x = _mm_xor_si128(ci, k[0]);
+        let mut x = _mm_xor_si128(ci, key(k, 0));
         for kr in k.iter().take(rounds).skip(1) {
-            x = _mm_aesdec_si128(x, *kr);
+            let kr = load(kr);
+            x = _mm_aesdec_si128(x, kr);
         }
+        let kl = key(k, rounds);
         store(b, _mm_xor_si128(_mm_aesdeclast_si128(x, kl), prev));
         prev = ci;
     }
@@ -692,15 +727,13 @@ pub(crate) fn cbc_decrypt_vaes(
     blocks: &mut [[u8; 16]],
 ) {
     use core::arch::x86_64::_mm512_alignr_epi64;
-    let k: [__m512i; 15] = core::array::from_fn(|i| {
-        _mm512_broadcast_i32x4(dk.get(i).map_or_else(|| load(&[0; 16]), |b| load(b)))
-    });
-    let kl = *k.get(rounds).unwrap_or(&k[14]);
+    let k = dk;
     // High lane = last ciphertext processed (or IV).
     let mut last = _mm512_broadcast_i32x4(load(iv));
     let (groups, _) = blocks.as_chunks_mut::<16>();
     let ngroups = groups.len();
     for g in groups {
+        let k = fresh(k);
         let (quads, _) = g.as_flattened_mut().as_chunks_mut::<64>();
         let mut c = [last; 4];
         for (v, q) in c.iter_mut().zip(quads.iter()) {
@@ -714,13 +747,15 @@ pub(crate) fn cbc_decrypt_vaes(
         }
         let mut x = c;
         for v in &mut x {
-            *v = _mm512_xor_si512(*v, k[0]);
+            *v = _mm512_xor_si512(*v, key4(k, 0));
         }
         for kr in k.iter().take(rounds).skip(1) {
+            let kr = _mm512_broadcast_i32x4(load(kr));
             for v in &mut x {
-                *v = _mm512_aesdec_epi128(*v, *kr);
+                *v = _mm512_aesdec_epi128(*v, kr);
             }
         }
+        let kl = key4(k, rounds);
         for ((q, v), pv) in quads.iter_mut().zip(x).zip(p) {
             store4(q, _mm512_xor_si512(_mm512_aesdeclast_epi128(v, kl), pv));
         }
@@ -743,8 +778,8 @@ pub(crate) fn cbc_decrypt_vaes(
 
 use core::arch::x86_64::{
     __m256i, _mm256_aesdec_epi128, _mm256_aesdeclast_epi128, _mm256_aesenc_epi128,
-    _mm256_aesenclast_epi128, _mm256_broadcastsi128_si256, _mm256_loadu_si256, _mm256_storeu_si256,
-    _mm256_xor_si256,
+    _mm256_aesenclast_epi128, _mm256_broadcastsi128_si256, _mm256_loadu_si256,
+    _mm256_setzero_si256, _mm256_storeu_si256, _mm256_xor_si256,
 };
 
 /// Loads 32 bytes (2 blocks).
@@ -765,32 +800,32 @@ fn store2(b: &mut [u8; 32], v: __m256i) {
     unsafe { _mm256_storeu_si256(b.as_mut_ptr().cast(), v) }
 }
 
-/// Round keys broadcast to the 2 lanes of a `ymm`.
+/// Round key `i` broadcast to the 2 lanes of a `ymm` (see [`key`]).
 #[inline]
 #[target_feature(enable = "avx2")]
-fn keys256(rk: &RoundKeys) -> [__m256i; 15] {
-    core::array::from_fn(|i| {
-        _mm256_broadcastsi128_si256(rk.get(i).map_or_else(|| load(&[0; 16]), |b| load(b)))
-    })
+fn key2(k: &RoundKeys, i: usize) -> __m256i {
+    _mm256_broadcastsi128_si256(key(k, i))
 }
 
 /// 16 blocks per iteration (8 256-bit registers), then AES-NI.
 macro_rules! sixteen_way_256 {
     ($rk:ident, $rounds:ident, $blocks:ident, $round:ident, $last:ident, $tail:ident) => {{
-        let k = keys256($rk);
-        let kl = *k.get($rounds).unwrap_or(&k[14]);
+        let k = $rk;
         let (groups, rest) = $blocks.as_chunks_mut::<16>();
         for g in groups {
+            let k = fresh(k);
             let (pairs, _) = g.as_flattened_mut().as_chunks_mut::<32>();
-            let mut x: [__m256i; 8] = [k[0]; 8];
+            let mut x: [__m256i; 8] = [_mm256_setzero_si256(); 8];
             for (v, p) in x.iter_mut().zip(pairs.iter()) {
-                *v = _mm256_xor_si256(load2(p), k[0]);
+                *v = _mm256_xor_si256(load2(p), key2(k, 0));
             }
             for kr in k.iter().take($rounds).skip(1) {
+                let kr = _mm256_broadcastsi128_si256(load(kr));
                 for v in &mut x {
-                    *v = $round(*v, *kr);
+                    *v = $round(*v, kr);
                 }
             }
+            let kl = key2(k, $rounds);
             for (p, v) in pairs.iter_mut().zip(x) {
                 store2(p, $last(v, kl));
             }
@@ -831,8 +866,7 @@ pub(crate) fn decrypt_vaes256(dk: &RoundKeys, rounds: usize, blocks: &mut [[u8; 
 #[target_feature(enable = "aes,sse2,ssse3,avx,avx2,vaes")]
 pub(crate) fn ctr32_xor_vaes256(rk: &RoundKeys, rounds: usize, ctr: &mut [u8; 16], buf: &mut [u8]) {
     use core::arch::x86_64::{_mm256_add_epi32, _mm256_set_epi32, _mm256_shuffle_epi8};
-    let k = keys256(rk);
-    let kl = *k.get(rounds).unwrap_or(&k[14]);
+    let k = rk;
     let swap = _mm256_broadcastsi128_si256(ctr_swap128());
     let mut c = _mm256_add_epi32(
         _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(load(ctr)), swap),
@@ -842,17 +876,20 @@ pub(crate) fn ctr32_xor_vaes256(rk: &RoundKeys, rounds: usize, ctr: &mut [u8; 16
     let (groups, _) = buf.as_chunks_mut::<256>();
     let ngroups = groups.len();
     for g in groups.iter_mut() {
-        let mut x: [__m256i; 8] = [k[0]; 8];
+        let k = fresh(k);
+        let mut x: [__m256i; 8] = [_mm256_setzero_si256(); 8];
         for v in &mut x {
-            *v = _mm256_xor_si256(_mm256_shuffle_epi8(c, swap), k[0]);
+            *v = _mm256_xor_si256(_mm256_shuffle_epi8(c, swap), key2(k, 0));
             c = _mm256_add_epi32(c, two);
         }
         for kr in k.iter().take(rounds).skip(1) {
+            let kr = _mm256_broadcastsi128_si256(load(kr));
             for v in &mut x {
-                *v = _mm256_aesenc_epi128(*v, *kr);
+                *v = _mm256_aesenc_epi128(*v, kr);
             }
         }
         let (pairs, _) = g.as_chunks_mut::<32>();
+        let kl = key2(k, rounds);
         for (p, v) in pairs.iter_mut().zip(x) {
             store2(
                 p,
@@ -875,13 +912,13 @@ pub(crate) fn cbc_decrypt_vaes256(
     blocks: &mut [[u8; 16]],
 ) {
     use core::arch::x86_64::{_mm256_extracti128_si256, _mm256_permute2x128_si256};
-    let k = keys256(dk);
-    let kl = *k.get(rounds).unwrap_or(&k[14]);
+    let k = dk;
     // High lane = last ciphertext processed (or IV).
     let mut last = _mm256_broadcastsi128_si256(load(iv));
     let (groups, _) = blocks.as_chunks_mut::<16>();
     let ngroups = groups.len();
     for g in groups {
+        let k = fresh(k);
         let (pairs, _) = g.as_flattened_mut().as_chunks_mut::<32>();
         let mut c = [last; 8];
         for (v, p) in c.iter_mut().zip(pairs.iter()) {
@@ -897,13 +934,15 @@ pub(crate) fn cbc_decrypt_vaes256(
         }
         let mut x = c;
         for v in &mut x {
-            *v = _mm256_xor_si256(*v, k[0]);
+            *v = _mm256_xor_si256(*v, key2(k, 0));
         }
         for kr in k.iter().take(rounds).skip(1) {
+            let kr = _mm256_broadcastsi128_si256(load(kr));
             for v in &mut x {
-                *v = _mm256_aesdec_epi128(*v, *kr);
+                *v = _mm256_aesdec_epi128(*v, kr);
             }
         }
+        let kl = key2(k, rounds);
         for ((q, v), pv) in pairs.iter_mut().zip(x).zip(p) {
             store2(q, _mm256_xor_si256(_mm256_aesdeclast_epi128(v, kl), pv));
         }

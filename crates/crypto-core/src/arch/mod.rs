@@ -629,7 +629,7 @@ pub(crate) fn aes_gcm_seal_hw(
     }
 }
 
-/// Hardware CBC-MAC (`state ← E(state ⊕ bᵢ)`, keys held in registers);
+/// Hardware CBC-MAC (`state ← E(state ⊕ bᵢ)`);
 /// returns `false` doing nothing for [`AesImpl::Portable`].
 #[allow(unsafe_code)]
 pub(crate) fn aes_cbc_mac_hw(

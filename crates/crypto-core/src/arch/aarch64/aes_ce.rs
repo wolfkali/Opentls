@@ -14,7 +14,7 @@
 //!   incremented in registers; CBC encryption, CBC-MAC and AES-KW sequential;
 //!   parallel CBC decryption. Round keys are loaded from the context at each
 //!   round, never copied to the stack (test
-//!   `cipher::aes::batch_tests::processing_leaves_no_round_key_on_the_stack`).
+//!   `cipher::aes::batch_tests::kernels_leave_no_round_key_on_the_stack`).
 //! - **Key schedule**: FIPS 197 §5.2 word by word, `SubWord` by `AESE` with a
 //!   zero key on the word broadcast to the four columns (all columns equal:
 //!   `ShiftRows` is the identity, only `SubBytes` acts). Table-free: constant

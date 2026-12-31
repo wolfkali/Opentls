@@ -51,7 +51,7 @@ fn collect() -> Vec<u64> {
 
 /// Words left on the stack by `f`, run in a thread of its own. `f` must drop
 /// what it computes.
-pub(crate) fn residue(f: impl Fn() + Send + Sync) -> std::collections::HashSet<u64> {
+pub(crate) fn residue(f: impl Fn() + Sync + Send) -> std::collections::HashSet<u64> {
     std::thread::scope(|s| {
         std::thread::Builder::new()
             .stack_size(4 << 20)

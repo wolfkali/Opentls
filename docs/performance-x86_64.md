@@ -2301,3 +2301,26 @@ torsion components and non-canonical encodings, random batches, RFC 8032
 and Wycheproof vectors through the batch, fuzz target `batch-verify`
 differential, 60 s clean). `cargo bench -p crypto-core --bench primitives
 -- batch64` gives the per-batch figure of 64 items, one key.
+
+## AES round keys no longer left on the stack (2026-12-31)
+
+The AES-NI and VAES kernels gathered the round keys in an array of vectors,
+which the compiler placed on the stack and nothing wiped; one round key gives
+back an AES-128 key. Now:
+
+- each kernel loads the round keys from the context at each round, through a
+  pointer made opaque at each iteration over the data (`aes_ni::fresh`):
+  otherwise the compiler moves the loads out of the loop and saves the keys on
+  the stack for lack of registers;
+- the key schedule writes in place, and `Aes` keeps its keys on the heap:
+  moving a context copies a pointer.
+
+Validation: `cipher::aes::batch_tests::kernels_leave_no_round_key_on_the_stack`
+(context, blocks, CTR32, CBC, CBC-MAC, GCM, KW, multi-key; AES-NI, 256-bit and
+512-bit VAES; optimised builds).
+
+Speed, old and new binaries alternated five times on one core (median
+of the five ratios, new / old time): median over the 74 cases ×0.995. Every bulk
+case lies between ×0.86 and ×1.05; AES-GCM sealing ×0.88 to ×0.91 at 64 bytes
+and 1 KiB, ×0.95 to ×0.98 at 16 KiB. Creating and dropping a context costs
+about 30 ns more (×1.3: heap allocation).

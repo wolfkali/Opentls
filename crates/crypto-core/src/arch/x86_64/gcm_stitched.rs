@@ -88,10 +88,7 @@ pub(crate) fn seal(
     let (w, _) = ctr.as_chunks::<4>();
     let w: [u32; 4] = core::array::from_fn(|i| w.get(i).map_or(0, |b| u32::from_le_bytes(*b)));
     let mut c = Ctx {
-        keys: core::array::from_fn(|i| {
-            let k = rk.get(i).copied().unwrap_or([0; 16]);
-            core::array::from_fn(|j| k.get(j % 16).copied().unwrap_or(0))
-        }),
+        keys: [[0; 32]; 15],
         _pad: [0; 32],
         pow: *pow,
         kpow: core::array::from_fn(|i| {
@@ -111,6 +108,12 @@ pub(crate) fn seal(
         poly: [1, 0xC200_0000_0000_0000],
         s: [s.0, s.1],
     };
+    // Filled in place: built by value, the keys would leave copies behind.
+    for (d, k) in c.keys.iter_mut().zip(rk) {
+        for half in d.as_chunks_mut::<16>().0 {
+            half.copy_from_slice(k);
+        }
+    }
     let n = n_all - 1;
     let p = work.as_mut_ptr().wrapping_add(256);
     let cp = core::ptr::addr_of_mut!(c);
