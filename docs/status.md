@@ -61,8 +61,10 @@ Legend: ✅ done · 🟡 partial · ❌ not done · ⛔ refused by design
 
 | Scope | Status |
 |---|---|
-| nginx, Apache httpd, lighttpd, curl, Python, wget, git, rsync | ✅ system integration: 103 passed, 0 failed |
-| PostgreSQL, HAProxy, Redis / Valkey | ❌ (no version gate any more, decisions.md §1.38) |
+| nginx, Apache httpd, lighttpd, curl, Python, wget, git, rsync | ✅ system integration, all programs of this table: 249 passed, 0 failed (2026-12-31) |
+| HAProxy 3.4 | ✅ over TCP (69 cases); ❌ QUIC (its header protection needs raw AES-CTR, its default curves P-521) |
+| Valkey 9.1 | ✅ server, client and replication in TLS 1.3; a configuration limited to TLS 1.2 is refused (no explicit minimum version, decisions.md §1.18) |
+| PostgreSQL 18 | ✅ clients (`psql`, libpq); ❌ server with `ssl = on`: it always loads finite-field DH parameters, refused by decisions.md §1.28 |
 | OpenSSH, modern profile | ❌ |
 | Node.js, OpenVPN, `openssl` CLI, old rpm | ⛔ would need CMS, CBC, SHA-1, … |
 

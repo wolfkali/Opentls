@@ -448,3 +448,32 @@ Decision of 2026-12-31: the user asked to complete the "Secrets and vault" table
 - **`memfd_secret`** (`crypto_core::sys::isolated`, internal): pages outside the kernel's direct map, unreadable through `ptrace` or `/proc/<pid>/mem`. It holds the seed of the encrypted vault only, because the kernel **refuses to hibernate** while such an area exists; hence not the storage of the general pool. The mapping is necessarily shared, so it is excluded from forked children (`MADV_DONTFORK`), and a `MADV_WIPEONFORK` page detects a child, which gets `Error::Unsupported` and neither wipes nor unmaps the parent's area. If the system refuses (old kernel, seccomp, `RLIMIT_MEMLOCK`, other system), fallback to locked memory.
 - **TPM 2.0** (`formats_store::tpm`, `formats-store.md` §1.6): persistent storage of a secret encrypted with AES-256-GCM under a key sealed by the TPM, with an optional authorization value and SHA-256 PCR binding. **Requiring a TPM is a choice of the caller, per call**, never a global obligation (machines without a TPM stay supported); without a TPM, a typed error and nothing written, never a silent fallback to a passphrase. Client written from the TCG specification, without a TSS library (section 1.3). Sessions use the XOR parameter obfuscation with HMAC-SHA-256: AES-CFB is not implemented, and the primary key template names it only for the TPM's internal protection of its child objects. The device path is always given by the caller; tests use a software TPM (`swtpm`) only, never the machine's own.
 - **Not exposed yet** in `opentls`, `opentls-ffi`, the CLI or the C ABI; not validated on a hardware TPM, nor `memfd_secret` on aarch64 (refused under emulation, only the fallback runs there).
+
+## 1.40 PostgreSQL, HAProxy, Valkey: settings changed in callbacks, limits (2026-12-31)
+
+- **Settings changed by a server callback apply to the handshake in
+  progress.** `SSL_set_verify`, the version bounds, options, suites, groups,
+  the early data limit and `SSL_set_SSL_CTX` were silently dropped when called
+  from a callback: a client certificate required there was never requested
+  (authentication bypass, fixed). Every server callback works on a copy of the
+  settings; `tls-proto` asks for the resulting configuration at three points
+  (`ClientHelloHook::reconfigure`: after the `ClientHello` callback, after the
+  certificate choice, after the ALPN / OCSP / early data callbacks). A setting
+  that cannot be applied aborts the handshake.
+- **Stricter than OpenSSL**: if a client certificate becomes mandatory after a
+  session without one has been resumed (ALPN callback), the handshake is
+  refused; OpenSSL continues without the certificate.
+- **During a handshake nothing is read past the current record** (unless
+  read-ahead is requested): the bytes left in the socket wake the event loop
+  of the program.
+- `SSL_CTX_add_custom_ext` carries `signed_certificate_timestamp` only, on the
+  server side. NPN, asynchronous jobs and configuration files (`NCONF_*`, empty
+  object only) are not provided.
+- **Consequences of existing decisions, unchanged**: the PostgreSQL server does
+  not start with `ssl = on` (finite-field DH, §1.12, §1.28); HAProxy QUIC does
+  not work (raw AES-CTR, P-521, §1.12); Valkey limited to TLS 1.2 without a
+  minimum version accepts no connection (§1.18).
+
+Details: `docs/compat-openssl-abi.md`; validation:
+`scripts/system-integration.sh`, `tests/diff/libssl_haproxy.c`,
+`crates/tls-proto/tests/hooks.rs`.
