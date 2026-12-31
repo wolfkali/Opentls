@@ -66,6 +66,48 @@ Signed or encrypted tokens per `paseto-standard/paseto-spec` (version 5 merged o
 
 **CLI**: `opentls paseto` subcommand (`cli.md` §5, decision 1.26); keys from ML-DSA keys read as PKCS#8 / SPKI: `SecretKey::from_ml_dsa`, `PublicKey::from_ml_dsa` (version chosen by the parameters, `Version::for_params`).
 
+### 1.6 TPM-sealed secrets (`tpm`)
+
+Storage of a secret bound to a TPM 2.0: a random 32-byte key encrypts the secret (AES-256-GCM) and the TPM seals that key. The client is written from the TCG *TPM 2.0 Library* specification, Parts 1 to 3, without a TSS library.
+
+**API**
+- `seal(transport, secret, pcrs, access)` / `open(transport, blob, access)`; `seal_to_file` / `open_file` (atomic write, mode `0600`); `seal_from_vault` / `open_into_vault` for symmetric keys of a `SecretVault` (`Export::Never` keys are refused, a blob being a lasting copy). Secrets of 1 byte to 1 MiB, returned as `SecretBytes`.
+- `Access`: optional authorization value of the blob, authorization value of the owner hierarchy, expected primary key name, application context (authenticated, not stored).
+- `PcrSelection`: optional binding to the current values of PCRs 0 to 23, SHA-256 bank.
+- `save_pkcs8` / `load_pkcs8` with `Protection::Tpm` or `Protection::Passphrase` (encrypted PKCS#8, §1.3): the caller chooses, and neither replaces the other. A missing TPM is `TpmError::DeviceMissing`; nothing is written.
+- `Transport`: `DeviceTransport::open(path)` (Linux character device, path always given by the caller; `/dev/tpmrm0` preferred for its resource manager) and `StreamTransport` (bare commands over a byte stream, `swtpm socket`).
+
+**Commands**: `StartAuthSession`, `CreatePrimary`, `PCR_Read`, `Create`, `Load`, `PolicyPCR`, `PolicyAuthValue`, `Unseal`, `FlushContext`. Every handle is flushed on every path; no persistent object is created.
+- Primary key: ECC P-256 storage key under the owner hierarchy, standard storage-root template (SHA-256, `noDA`, AES-128-CFB for the TPM's own protection of child objects, zero `unique`), derived again at each use.
+- Sessions: SHA-256, salted by an ephemeral ECDH P-256 to the primary key (`KDFe`, `KDFa`), XOR parameter obfuscation of the sealed key and its authorization value on `Create`, and of the result of `Unseal`. AES-CFB parameter encryption is not used (unauthenticated mode, decision 1.12). Response HMACs are checked in constant time before the response is used. The owner hierarchy is authorized by an unsalted HMAC session (no key to salt to yet).
+- Authorization value sent to the TPM: HMAC-SHA-256, key `OpenTLS TPM seal authorization v1`, of the caller's value, trailing zero bytes removed.
+
+**Blob, version 1** (integers big-endian)
+
+| Field | Size | Value |
+| :--- | :--- | :--- |
+| magic | 4 | `OTPM` |
+| version | 1 | `0x01` |
+| primary template | 1 | `0x01`: the primary key above |
+| AEAD | 1 | `0x01`: AES-256-GCM, 12-byte random nonce, 16-byte tag |
+| flags | 1 | bit 0: authorization value; bit 1: PCR policy; others zero |
+| primary name | 34 | `0x000B`, SHA-256 of the primary public area |
+| PCRs | 3 | bitmap, non-zero if and only if bit 1 of the flags is set |
+| public | 2 + n | `TPMT_PUBLIC` of the sealed key, which must be exactly the form implied by the flags |
+| private | 2 + n | private area of the sealed key, 1 to 1024 bytes |
+| nonce | 12 | |
+| ciphertext | 4 + n | ciphertext and tag, 17 to 2²⁰ + 16 bytes |
+
+The associated data is everything before the ciphertext, followed by the application context. A reader refuses any other value, an inconsistent length and trailing bytes, before using the TPM. The primary name is compared before anything is sent to the primary key.
+
+**Not protected**
+- At sealing, an active interposer on the TPM bus can answer with its own primary key and learn the sealed key, unless the expected name (`primary_name`, recorded at a trusted time) is given in `Access`.
+- Without an authorization value, any program allowed to use the same TPM can open the blob: this protects a copied disk, not a compromised machine.
+- A weak owner authorization value can be searched offline from a recorded exchange (as with any unsalted HMAC session).
+- The blob proves neither its origin nor its freshness. Clearing the TPM makes every blob unreadable.
+
+**Validation**: byte-exact and truncation tests of every structure; `KDFa` / `KDFe` values computed independently with Python `cryptography` and `hmac` (the TCG publishes none); end-to-end tests against `swtpm` (`tpm/swtpm_tests.rs`: restart, other TPM, every byte of the blob, PCR change, lockout, handle leaks, recorded transcript, altered responses, object unsealed by `tpm2-tools`), skipped when `swtpm` is missing; fuzz target `fs-tpm`. The device transport is not tested against a hardware TPM.
+
 ## 2. Password management & secret hygiene
 
 - **Password sources**: controlled support for input from file, environment variable, file descriptor, callback/string or interactive entry without terminal echo (`TTY`), with size caps and clean rejection of missing passwords when required.

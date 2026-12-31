@@ -140,6 +140,8 @@ pub enum Error {
     /// Password unavailable: environment variable missing or
     /// empty source.
     PasswordUnavailable,
+    /// TPM operation or TPM-sealed blob ([`crate::tpm`]).
+    Tpm(crate::tpm::TpmError),
     /// Error from a `crypto-core` primitive.
     Crypto(crypto_core::Error),
 }
@@ -227,6 +229,7 @@ impl fmt::Display for Error {
                 f.write_str("invalid password argument (expected pass:, env:, file:, fd: or stdin)")
             }
             Self::PasswordUnavailable => f.write_str("error reading password"),
+            Self::Tpm(e) => write!(f, "{e}"),
             Self::Crypto(e) => write!(f, "{e}"),
         }
     }

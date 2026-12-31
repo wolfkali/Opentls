@@ -112,6 +112,7 @@ fn main() {
     composites(root);
     fndsa(root);
     hqc(root);
+    tpm(root);
     println!("corpus written to {}", root.display());
 }
 
@@ -497,4 +498,93 @@ fn composites(root: &Path) {
     let subject = vec![0x30, 0x00];
     let csr = RequestBuilder { subject }.sign(&k, None).unwrap();
     write(root, "x509-csr", "composite-csr", csr.der());
+}
+
+/// fs-tpm: a well-formed blob of each kind (arbitrary contents) and the
+/// parameters of each TPM response, alone and as answers to `open`.
+fn tpm(root: &Path) {
+    use crypto_core::digest::{DigestAlgorithm, hash};
+    use crypto_core::ec::{EcCurve, EcPrivateKey};
+    let sized = |v: &mut Vec<u8>, d: &[u8]| {
+        v.extend_from_slice(&(d.len() as u16).to_be_bytes());
+        v.extend_from_slice(d);
+    };
+    let key = EcPrivateKey::generate(EcCurve::P256).unwrap();
+    let point = key.public_key().to_sec1(false);
+    // Public area of the primary key, then its name.
+    let mut public = vec![
+        0, 0x23, 0, 0x0B, 0, 3, 4, 0x72, 0, 0, 0, 6, 0, 0x80, 0, 0x43, 0, 0x10, 0, 3, 0, 0x10,
+    ];
+    sized(&mut public, &point[1..33]);
+    sized(&mut public, &point[33..]);
+    let mut name = vec![0, 0x0B];
+    let mut digest = [0; 32];
+    hash(DigestAlgorithm::Sha256, &public, &mut digest).unwrap();
+    name.extend_from_slice(&digest);
+    let mut creation = Vec::new();
+    sized(&mut creation, &[1; 40]);
+    sized(&mut creation, &[2; 32]);
+    creation.extend_from_slice(&[0x80, 0x21, 0x40, 0, 0, 1]);
+    sized(&mut creation, &[3; 32]);
+
+    let mut primary = Vec::new();
+    sized(&mut primary, &public);
+    primary.extend_from_slice(&creation);
+    sized(&mut primary, &name);
+    let mut created = Vec::new();
+    sized(&mut created, &[4; 190]);
+    sized(&mut created, &[5; 46]);
+    created.extend_from_slice(&creation);
+    let mut pcrs = vec![0, 0, 0, 20, 0, 0, 0, 1, 0, 0x0B, 3, 0x81, 0, 0, 0, 0, 0, 2];
+    sized(&mut pcrs, &[6; 32]);
+    sized(&mut pcrs, &[7; 32]);
+    let session = |handle: &[u8], params: &[u8]| {
+        let mut v = handle.to_vec();
+        v.extend_from_slice(&(params.len() as u32).to_be_bytes());
+        v.extend_from_slice(params);
+        sized(&mut v, &[8; 32]);
+        v.push(1);
+        sized(&mut v, &[9; 32]);
+        v
+    };
+    for (n, d) in [("primary", &primary), ("created", &created), ("pcrs", &pcrs)] {
+        write(root, "fs-tpm", n, d);
+        write(root, "fs-tpm", &format!("{n}-session"), &session(&[], d));
+    }
+
+    // Answers: TPM2_StartAuthSession, TPM2_CreatePrimary, TPM2_FlushContext.
+    let mut started = vec![2, 0, 0, 0];
+    sized(&mut started, &[10; 32]);
+    let mut answers = Vec::new();
+    for body in [started, session(&[0x80, 0, 0, 0], &primary), vec![]] {
+        answers.push(0);
+        sized(&mut answers, &body);
+    }
+    for (flags, attributes, policy, pcrs) in [
+        (0u8, [4u8, 0x52], 0, [0u8; 3]),
+        (1, [0, 0x52], 0, [0; 3]),
+        (2, [4, 0x92], 32, [0x81, 0, 0]),
+        (3, [0, 0x92], 32, [0x81, 0, 0]),
+    ] {
+        let mut object = vec![0, 8, 0, 0x0B, 0, 0];
+        object.extend_from_slice(&attributes);
+        sized(&mut object, &vec![11; policy]);
+        object.extend_from_slice(&[0, 0x10]);
+        sized(&mut object, &[12; 32]);
+        let mut blob = b"OTPM\x01\x01\x01".to_vec();
+        blob.push(flags);
+        blob.extend_from_slice(&name);
+        blob.extend_from_slice(&pcrs);
+        sized(&mut blob, &object);
+        sized(&mut blob, &[13; 190]);
+        blob.extend_from_slice(&[14; 12]);
+        blob.extend_from_slice(&48u32.to_be_bytes());
+        blob.extend_from_slice(&[15; 48]);
+        formats_store::tpm::SealedBlob::parse(&blob).unwrap();
+        write(root, "fs-tpm", &format!("blob-{flags}"), &blob);
+        let mut open = Vec::new();
+        sized(&mut open, &blob);
+        open.extend_from_slice(&answers);
+        write(root, "fs-tpm", &format!("open-{flags}"), &open);
+    }
 }

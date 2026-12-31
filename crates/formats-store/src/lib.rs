@@ -33,6 +33,8 @@
 //!   `OSSL_STORE`).
 //! - [`store`]: atomic file writing, secrets in `0600` from
 //!   creation.
+//! - [`tpm`]: secrets at rest sealed by a TPM 2.0 (own client, no TSS
+//!   library).
 //! - [`password`]: OpenSSL password sources (`pass:`, `env:`,
 //!   `file:`, `fd:`, `stdin`).
 //! - [`key`]: public and private keys of every `crypto-core` family,
@@ -87,5 +89,6 @@ pub mod sec1;
 pub mod signature;
 pub mod spki;
 pub mod store;
+pub mod tpm;
 
 pub use error::{Asn1Error, Error};
