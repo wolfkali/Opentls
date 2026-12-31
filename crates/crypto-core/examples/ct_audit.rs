@@ -38,9 +38,9 @@
 //! leak: LLVM compiled the masked shift of `ct_extract` into branches on
 //! the 0x01 separator position, i.e. on the plaintext length; fixed with
 //! `black_box` barriers on the masks.
-//! Composite ML-DSA (2026-12-24, busy shared machine): private key
-//! encoding and decoding behind PKCS#8 (`MLDSA44-Ed25519`, fixed / random
-//! key), |t| = 2.4 and 3.5.
+//! Composite ML-DSA: private key encoding behind PKCS#8 (`MLDSA44-Ed25519`,
+//! fixed / random key) and decoding (fixed ML-DSA seed, fixed / random
+//! Ed25519 half: the seed changes the duration legitimately, see the section).
 //! ML-KEM, ML-DSA and RSA-OAEP internal steps are audited by the `ct_probes` modules
 //! (ignored tests); everything runs via `scripts/ct-audit.sh`, which also
 //! runs the harness controls (deliberate leak detected, A/A control).
@@ -1235,11 +1235,25 @@ fn main() {
                 }
             },
         );
+        // Decoding: only the Ed25519 half varies. The ML-DSA seed is fixed,
+        // because key generation from it has a duration that legitimately
+        // depends on the seed: the sampling of s₁, s₂ (FIPS 204 algorithm 31)
+        // stops after a number of candidates set by the rejected nibbles,
+        // which are independent of the accepted coefficients. Checked on
+        // 2026-12-31 (3 fixed seeds, 3 runs): a random seed gives |t| up to 13;
+        // without the early stop of that sampling alone, |t| ≤ 2.2. The step
+        // itself is audited by `pqc::mldsa::ct_probes`.
         audit(
-            "composite MLDSA44-Ed25519 from_bytes (fixed / random key)",
+            "composite MLDSA44-Ed25519 from_bytes (fixed / random Ed25519 half)",
             4_000,
             1,
-            prep,
+            |c, r| {
+                let mut sk = [0x42u8; 64];
+                if c == 1 {
+                    r.fill(sk.get_mut(32..).unwrap_or(&mut []));
+                }
+                sk
+            },
             |sk| {
                 black_box(CompositeMlDsaPrivateKey::from_bytes(p, sk).is_ok());
             },
