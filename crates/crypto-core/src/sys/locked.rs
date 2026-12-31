@@ -35,6 +35,13 @@ use core::marker::PhantomData;
 
 use super::zeroize;
 
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(super) use imp::page_size;
+
 /// Buffer of `len` elements `T` in a protected area (or on the heap as a
 /// fallback), wiped on release.
 pub(crate) struct LockedBuf<T: Copy + Default> {
@@ -234,7 +241,7 @@ mod imp {
     }
 
     /// System page size (`sysconf`).
-    fn page_size() -> usize {
+    pub(in crate::sys) fn page_size() -> usize {
         // SAFETY: `sysconf` is safe to call with a valid constant;
         // it neither reads nor writes caller-provided memory.
         let p = unsafe { sysconf(SC_PAGESIZE) };

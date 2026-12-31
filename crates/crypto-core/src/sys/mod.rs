@@ -2,11 +2,19 @@
 //! (decisions.md §1.4); every block is justified by a `SAFETY` comment.
 //!
 //! Validation: test `zeroize_clears_all_words`; see also `entropy`,
-//! `ktls` and `locked`.
+//! `isolated`, `ktls` and `locked`.
 
 #![allow(unsafe_code)]
 
 pub(crate) mod entropy;
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "opt-in storage without a user yet; remove once `vault` uses it"
+    )
+)]
+pub(crate) mod isolated;
 #[cfg(all(
     target_os = "linux",
     target_pointer_width = "64",
