@@ -17,8 +17,68 @@
 //! - **explicit export**: refused unless the secret was stored as exportable;
 //! - **bounded size**: at most [`MAX_ENTRIES`] secrets (anti-DoS).
 //!
-//! Tests: module tests (revocation, generation, foreign vault, kinds,
-//! operations).
+//! # Encrypted mode
+//!
+//! [`SecretVault::encrypted`] (opt-in; [`SecretVault::new`] is unchanged)
+//! keeps every stored secret encrypted in memory and decrypts it only for the
+//! duration of one operation.
+//!
+//! - **Master seed**: 32 bytes from the DRBG, one per vault, in its own
+//!   buffer (`IsolatedBuf`), never exported nor persisted, wiped on drop.
+//! - **Entry key**: HKDF-SHA-256 (RFC 5869) of the seed; `info` binds a
+//!   domain label, the vault id, slot index, generation, kind, export policy
+//!   and signature algorithm. Derived again for each operation, then wiped.
+//! - **Encryption**: ChaCha20-Poly1305 (RFC 8439), with the same context and
+//!   the clear public key as associated data. Preferred to AES-256-GCM: its
+//!   only secret state is the 32-byte key (no expanded round keys nor GHASH
+//!   table to build and wipe for one short message).
+//! - **Nonce**: a (slot, generation) pair is used by at most one entry in the
+//!   life of a vault (`remove` bumps the generation; a slot whose generation
+//!   wraps is retired), so each key encrypts one plaintext and any nonce would
+//!   do. The nonce is nevertheless random (96 bits, stored with the entry):
+//!   after `fork()`, parent and child hold the same seed and could fill the
+//!   same slot and generation with different secrets; the DRBG, reseeded
+//!   after `fork()`, keeps their nonces distinct.
+//! - **Signing keys** are stored as their compact encoding (seed or scalar;
+//!   expanded key for an imported ML-DSA key, whose seed is unknown) and
+//!   rebuilt per operation by the ordinary import functions, hence with the
+//!   same validation. The pairwise test of a generated key runs once, at
+//!   generation. The rebuilt public key must equal the stored one.
+//!   `public_key` reads the clear copy and decrypts nothing.
+//! - **Corruption** of an entry (bad tag, mismatched key pair) gives
+//!   [`Error::FaultDetected`], distinct from the [`Error::VerificationFailed`]
+//!   of a wrong MAC or ciphertext given by the caller, and nothing is
+//!   released. `public_key` alone is not covered: it checks no tag.
+//! - **Removal** wipes the ciphertext too: the seed could still decrypt it.
+//!
+//! What it protects against: a *partial* disclosure of the process memory
+//! that misses the seed (out-of-bounds read, reused heap block, swapped page,
+//! core dump, from which protected memory is excluded), and it reduces what
+//! cold-boot remanence must recover intact to one 32-byte area, plus whatever
+//! an operation in progress holds.
+//!
+//! What it does **not** protect against:
+//!
+//! - an attacker who reads the whole process memory (debugger, code execution
+//!   in the process, full RAM image) gets the seed and the ciphertexts, hence
+//!   the secrets;
+//! - during an operation, the entry key, the plaintext and the rebuilt key
+//!   object exist in memory, as in the ordinary mode; the closure of
+//!   [`SecretVault::with_secret`] and the copies returned by
+//!   [`SecretVault::export`] and [`SecretVault::open`] are the caller's;
+//! - the seed is only as protected as its buffer: without effective memory
+//!   locking it can be swapped or dumped like any other page;
+//! - lengths, kinds, export policies, algorithms and public keys stay in
+//!   clear (the length of a stored password is visible).
+//!
+//! `fork()`: when the seed buffer is not readable in a child process,
+//! operations on secrets return its error there; only `remove`, `public_key`,
+//! `len` and `is_empty` work. Create a new vault in the child.
+//!
+//! Tests: module tests, run in both modes (revocation, generation, foreign
+//! vault, kinds, operations); encrypted mode: equality with the ordinary
+//! mode, tampering with each stored field, slot reuse and retirement, no
+//! plaintext in the entry nor left on the stack.
 
 use crate::Error;
 use crate::aead::{AesGcm, ChaCha20Poly1305};
@@ -28,9 +88,43 @@ use crate::curve25519::{Ed25519PrivateKey, Ed25519Variant};
 use crate::digest::DigestAlgorithm;
 use crate::ec::{EcCurve, EcPrivateKey, EcdsaNonce};
 use crate::pqc::{MlDsaParams, MlDsaPrivateKey, SlhDsaParams, SlhDsaPrivateKey};
-use crate::secret::SecretBytes;
+use crate::secret::{SCRUB_MEDIUM, SecretArray, SecretBytes, scrubbed};
 use core::fmt;
 use core::marker::PhantomData;
+
+// Buffer of the master seed. STAND-IN: to be replaced by
+// `use crate::sys::isolated::IsolatedBuf;` (then delete `isolated_standin`).
+use isolated_standin::IsolatedBuf;
+
+/// Temporary stand-in for `crate::sys::isolated::IsolatedBuf`, same interface
+/// over [`SecretBytes`]: no isolation from the kernel, no `fork()` detection.
+mod isolated_standin {
+    use crate::Error;
+    use crate::secret::SecretBytes;
+
+    /// Fixed-size secret buffer reached through closures only.
+    pub(super) struct IsolatedBuf(SecretBytes);
+
+    impl IsolatedBuf {
+        /// `len` zero bytes.
+        #[allow(clippy::unnecessary_wraps)]
+        pub(super) fn new(len: usize) -> Result<Self, Error> {
+            Ok(Self(SecretBytes::zeroed(len)))
+        }
+
+        /// Runs `f` on the bytes.
+        #[allow(clippy::unnecessary_wraps)]
+        pub(super) fn with<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Result<R, Error> {
+            Ok(f(self.0.expose_secret()))
+        }
+
+        /// Runs `f` on the bytes, writable.
+        #[allow(clippy::unnecessary_wraps)]
+        pub(super) fn with_mut<R>(&mut self, f: impl FnOnce(&mut [u8]) -> R) -> Result<R, Error> {
+            Ok(f(self.0.expose_secret_mut()))
+        }
+    }
+}
 
 /// Maximum number of secrets per vault.
 pub const MAX_ENTRIES: usize = 1 << 16;
@@ -161,7 +255,66 @@ fn aead_key_len(alg: AeadAlgorithm, key: &[u8]) -> Result<(), Error> {
     }
 }
 
-/// Stored signing private key.
+/// Seals a copy of `plaintext` under `key` ([`SecretVault::seal`]).
+fn aead_seal(
+    alg: AeadAlgorithm,
+    key: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, Error> {
+    aead_key_len(alg, key)?;
+    let mut buf = plaintext.to_vec();
+    let sealed = match alg {
+        AeadAlgorithm::AesGcm => {
+            Aes::new(key).and_then(|a| AesGcm::new(a).seal_in_place(nonce, aad, &mut buf))
+        }
+        AeadAlgorithm::ChaCha20Poly1305 => <&[u8; 32]>::try_from(key)
+            .ok()
+            .zip(<&[u8; 12]>::try_from(nonce).ok())
+            .ok_or(Error::InvalidLength)
+            .and_then(|(k, n)| ChaCha20Poly1305::new(k).seal_in_place(n, aad, &mut buf)),
+    };
+    match sealed {
+        Ok(tag) => {
+            buf.extend_from_slice(&tag);
+            Ok(buf)
+        }
+        Err(e) => {
+            // The buffer may hold the plaintext (or part of it).
+            crate::sys::zeroize(&mut buf);
+            Err(e)
+        }
+    }
+}
+
+/// Opens `ciphertext ‖ tag` under `key` ([`SecretVault::open`]).
+fn aead_open(
+    alg: AeadAlgorithm,
+    key: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+    sealed: &[u8],
+) -> Result<SecretBytes, Error> {
+    aead_key_len(alg, key)?;
+    let split = sealed.len().checked_sub(16).ok_or(Error::InvalidLength)?;
+    let (ct, tag) = sealed.split_at(split);
+    let mut buf = SecretBytes::from_slice(ct);
+    match alg {
+        AeadAlgorithm::AesGcm => {
+            AesGcm::new(Aes::new(key)?).open_in_place(nonce, aad, buf.expose_secret_mut(), tag)?;
+        }
+        AeadAlgorithm::ChaCha20Poly1305 => {
+            let k: &[u8; 32] = key.try_into().map_err(|_| Error::InvalidLength)?;
+            let n: &[u8; 12] = nonce.try_into().map_err(|_| Error::InvalidLength)?;
+            let t: &[u8; 16] = tag.try_into().map_err(|_| Error::InvalidLength)?;
+            ChaCha20Poly1305::new(k).open_in_place(n, aad, buf.expose_secret_mut(), t)?;
+        }
+    }
+    Ok(buf)
+}
+
+/// Signing private key.
 enum SigningKey {
     /// Ed25519.
     Ed25519(Box<Ed25519PrivateKey>),
@@ -175,12 +328,313 @@ enum SigningKey {
     SlhDsa(Box<SlhDsaPrivateKey>),
 }
 
+impl SigningKey {
+    /// Generates a key (with its pairwise test, where the primitive has one).
+    fn generate(alg: SigningAlgorithm) -> Result<Self, Error> {
+        Ok(match alg {
+            SigningAlgorithm::Ed25519 => Self::Ed25519(Box::new(Ed25519PrivateKey::generate()?)),
+            SigningAlgorithm::Ed448 => Self::Ed448(Box::new(Ed448PrivateKey::generate()?)),
+            SigningAlgorithm::EcdsaP256Sha256 => {
+                Self::Ec(Box::new(EcPrivateKey::generate(EcCurve::P256)?))
+            }
+            SigningAlgorithm::EcdsaP384Sha384 => {
+                Self::Ec(Box::new(EcPrivateKey::generate(EcCurve::P384)?))
+            }
+            SigningAlgorithm::MlDsa(p) => Self::MlDsa(Box::new(MlDsaPrivateKey::generate(p)?)),
+            SigningAlgorithm::SlhDsa(p) => Self::SlhDsa(Box::new(SlhDsaPrivateKey::generate(p)?)),
+        })
+    }
+
+    /// Validates and imports the serialized form ([`Self::to_bytes`]).
+    fn import(alg: SigningAlgorithm, private: &[u8]) -> Result<Self, Error> {
+        Ok(match alg {
+            SigningAlgorithm::Ed25519 => {
+                let s: &[u8; 32] = private.try_into().map_err(|_| Error::InvalidLength)?;
+                Self::Ed25519(Box::new(Ed25519PrivateKey::from_seed(s)))
+            }
+            SigningAlgorithm::Ed448 => {
+                let s: &[u8; 57] = private.try_into().map_err(|_| Error::InvalidLength)?;
+                Self::Ed448(Box::new(Ed448PrivateKey::from_seed(s)))
+            }
+            SigningAlgorithm::EcdsaP256Sha256 => {
+                Self::Ec(Box::new(EcPrivateKey::from_bytes(EcCurve::P256, private)?))
+            }
+            SigningAlgorithm::EcdsaP384Sha384 => {
+                Self::Ec(Box::new(EcPrivateKey::from_bytes(EcCurve::P384, private)?))
+            }
+            SigningAlgorithm::MlDsa(p) => {
+                Self::MlDsa(Box::new(MlDsaPrivateKey::from_bytes(p, private)?))
+            }
+            SigningAlgorithm::SlhDsa(p) => {
+                Self::SlhDsa(Box::new(SlhDsaPrivateKey::from_bytes(p, private)?))
+            }
+        })
+    }
+
+    /// Serialized private key, as exported.
+    fn to_bytes(&self) -> SecretBytes {
+        match self {
+            Self::Ed25519(k) => SecretBytes::from_slice(k.seed().expose_secret()),
+            Self::Ed448(k) => SecretBytes::from_slice(k.seed().expose_secret()),
+            Self::Ec(k) => k.d(),
+            Self::MlDsa(k) => k.to_bytes(),
+            Self::SlhDsa(k) => k.to_bytes(),
+        }
+    }
+
+    /// Smallest private encoding, read back by [`Self::from_compact`]: the
+    /// serialized form, or the 32-byte seed of an ML-DSA key when known.
+    fn to_compact(&self) -> SecretBytes {
+        if let Self::MlDsa(k) = self
+            && let Some(seed) = k.seed()
+        {
+            return SecretBytes::from_slice(seed.expose_secret());
+        }
+        self.to_bytes()
+    }
+
+    /// Rebuilds a key from [`Self::to_compact`]. The two ML-DSA forms differ
+    /// by their (authenticated) length.
+    fn from_compact(alg: SigningAlgorithm, private: &[u8]) -> Result<Self, Error> {
+        if let SigningAlgorithm::MlDsa(p) = alg
+            && let Ok(seed) = <&[u8; 32]>::try_from(private)
+        {
+            return Ok(Self::MlDsa(Box::new(MlDsaPrivateKey::from_seed(p, seed))));
+        }
+        Self::import(alg, private)
+    }
+
+    /// Public key, `crypto-core` raw encoding.
+    fn public_key(&self) -> Vec<u8> {
+        match self {
+            Self::Ed25519(k) => k.public_key().to_bytes().to_vec(),
+            Self::Ed448(k) => k.public_key().to_bytes().to_vec(),
+            Self::Ec(k) => k.public_key().to_sec1(false),
+            Self::MlDsa(k) => k.public_key().as_bytes().to_vec(),
+            Self::SlhDsa(k) => k.public_key().as_bytes().to_vec(),
+        }
+    }
+
+    /// Signs `msg`.
+    fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, Error> {
+        match self {
+            Self::Ed25519(k) => Ok(k.sign(msg, Ed25519Variant::Pure)?.to_vec()),
+            Self::Ed448(k) => Ok(k.sign(msg, Ed448Variant::Pure(&[]))?.to_vec()),
+            Self::Ec(k) => {
+                let curve = k.public_key().curve();
+                let alg = if curve == EcCurve::P384 {
+                    DigestAlgorithm::Sha384
+                } else {
+                    DigestAlgorithm::Sha256
+                };
+                let mut d = [0u8; 64];
+                let n = crate::digest::hash(alg, msg, &mut d)?;
+                let (r, s) = k.sign(d.get(..n).ok_or(Error::InvalidLength)?, EcdsaNonce::Random)?;
+                let w = curve.scalar_len();
+                let mut out = vec![0u8; 2 * w];
+                fixed(&r, out.get_mut(..w).ok_or(Error::InvalidLength)?)?;
+                fixed(&s, out.get_mut(w..).ok_or(Error::InvalidLength)?)?;
+                Ok(out)
+            }
+            Self::MlDsa(k) => k.sign(msg, &[], false),
+            Self::SlhDsa(k) => k.sign(msg, &[], false),
+        }
+    }
+}
+
+/// Secret handed to [`SecretVault::put`].
+enum Secret {
+    /// Bytes (symmetric key, password).
+    Bytes(SecretBytes),
+    /// Signing key and its algorithm.
+    Signing(SigningAlgorithm, SigningKey),
+}
+
 /// Slot content.
 enum Entry {
     /// Bytes (symmetric key, password).
     Bytes(SecretBytes),
     /// Signing key.
     Signing(SigningKey),
+    /// Encrypted secret (encrypted mode).
+    Sealed(SealedEntry),
+}
+
+/// Clear part of a signing entry in encrypted mode.
+struct SigningInfo {
+    /// Algorithm.
+    alg: SigningAlgorithm,
+    /// Public key, `crypto-core` raw encoding.
+    public: Vec<u8>,
+}
+
+/// Secret encrypted under a key derived from the master seed.
+struct SealedEntry {
+    /// Signing key data; `None` for bytes.
+    signing: Option<SigningInfo>,
+    /// Random nonce.
+    nonce: [u8; 12],
+    /// Ciphertext.
+    ct: Box<[u8]>,
+    /// Authentication tag.
+    tag: [u8; 16],
+}
+
+impl Drop for SealedEntry {
+    fn drop(&mut self) {
+        // The live master seed could still decrypt a leftover copy.
+        self.wipe();
+    }
+}
+
+impl SealedEntry {
+    /// Wipes the ciphertext.
+    fn wipe(&mut self) {
+        crate::sys::zeroize_bytes(&mut self.ct);
+    }
+}
+
+/// Domain label of the entry keys.
+const LABEL: &[u8; 24] = b"OpenTLS vault entry v1\0\0";
+/// Length of [`Context::encode`].
+const CONTEXT_LEN: usize = LABEL.len() + 8 + 4 + 4 + 4;
+
+/// What an entry key and tag are bound to.
+#[derive(Clone, Copy)]
+struct Context {
+    /// Vault id.
+    vault: u64,
+    /// Slot.
+    index: u32,
+    /// Slot generation.
+    generation: u32,
+    /// Kind.
+    kind: Tag,
+    /// Export policy.
+    export: Export,
+}
+
+impl Context {
+    /// Fixed-length encoding, injective in every field and in the algorithm.
+    fn encode(self, alg: Option<SigningAlgorithm>) -> [u8; CONTEXT_LEN] {
+        let kind = match self.kind {
+            Tag::Symmetric => 1,
+            Tag::Signing => 2,
+            Tag::Password => 3,
+        };
+        let export = match self.export {
+            Export::Never => 0,
+            Export::Allowed => 1,
+        };
+        let (family, params) = match alg {
+            None => (0, 0),
+            Some(SigningAlgorithm::Ed25519) => (1, 0),
+            Some(SigningAlgorithm::Ed448) => (2, 0),
+            Some(SigningAlgorithm::EcdsaP256Sha256) => (3, 0),
+            Some(SigningAlgorithm::EcdsaP384Sha384) => (4, 0),
+            Some(SigningAlgorithm::MlDsa(p)) => (5, p as u8),
+            Some(SigningAlgorithm::SlhDsa(p)) => (6, p as u8),
+        };
+        let mut out = [0u8; CONTEXT_LEN];
+        let fields = LABEL
+            .iter()
+            .copied()
+            .chain(self.vault.to_be_bytes())
+            .chain(self.index.to_be_bytes())
+            .chain(self.generation.to_be_bytes())
+            .chain([kind, export, family, params]);
+        for (o, b) in out.iter_mut().zip(fields) {
+            *o = b;
+        }
+        out
+    }
+}
+
+/// Master seed of an encrypted vault (32 random bytes, never exported).
+struct Master(IsolatedBuf);
+
+impl Master {
+    /// Fresh random seed.
+    fn generate() -> Result<Self, Error> {
+        let mut seed = IsolatedBuf::new(32)?;
+        seed.with_mut(crate::rand::priv_bytes)??;
+        Ok(Self(seed))
+    }
+
+    /// Key of the entry described by `info`.
+    fn entry_key(&self, info: &[u8]) -> Result<SecretArray<32>, Error> {
+        let mut key = SecretArray::zeroed();
+        self.0.with(|seed| {
+            crate::kdf::hkdf(
+                DigestAlgorithm::Sha256,
+                &[],
+                seed,
+                info,
+                key.expose_secret_mut(),
+            )
+        })??;
+        Ok(key)
+    }
+
+    /// Encrypts `secret` for the slot described by `ctx`.
+    fn seal(&self, ctx: Context, secret: Secret) -> Result<SealedEntry, Error> {
+        scrubbed::<SCRUB_MEDIUM, _>(|| {
+            let (mut buf, signing) = match secret {
+                Secret::Bytes(b) => (b, None),
+                Secret::Signing(alg, key) => (
+                    key.to_compact(),
+                    Some(SigningInfo {
+                        alg,
+                        public: key.public_key(),
+                    }),
+                ),
+            };
+            let (info, aad) = bind(ctx, signing.as_ref());
+            let mut nonce = [0u8; 12];
+            crate::rand::bytes(&mut nonce)?;
+            let key = self.entry_key(&info)?;
+            // In place in protected memory: only the ciphertext is copied out.
+            let tag = ChaCha20Poly1305::new(key.expose_secret()).seal_in_place(
+                &nonce,
+                &aad,
+                buf.expose_secret_mut(),
+            )?;
+            Ok(SealedEntry {
+                signing,
+                nonce,
+                ct: buf.expose_secret().into(),
+                tag,
+            })
+        })
+    }
+
+    /// Decrypts `e`, read from the slot described by `ctx`, into protected
+    /// memory; [`Error::FaultDetected`] if the entry was altered.
+    fn open(&self, ctx: Context, e: &SealedEntry) -> Result<SecretBytes, Error> {
+        scrubbed::<SCRUB_MEDIUM, _>(|| {
+            let (info, aad) = bind(ctx, e.signing.as_ref());
+            let key = self.entry_key(&info)?;
+            let mut buf = SecretBytes::from_slice(&e.ct);
+            ChaCha20Poly1305::new(key.expose_secret())
+                .open_in_place(&e.nonce, &aad, buf.expose_secret_mut(), &e.tag)
+                .map_err(|e| match e {
+                    Error::VerificationFailed => Error::FaultDetected,
+                    e => e,
+                })?;
+            Ok(buf)
+        })
+    }
+}
+
+/// HKDF `info` and associated data of an entry: the context, followed in the
+/// associated data by the public key (last field, hence unambiguous).
+fn bind(ctx: Context, signing: Option<&SigningInfo>) -> ([u8; CONTEXT_LEN], Vec<u8>) {
+    let info = ctx.encode(signing.map(|s| s.alg));
+    let mut aad = info.to_vec();
+    if let Some(s) = signing {
+        aad.extend_from_slice(&s.public);
+    }
+    (info, aad)
 }
 
 /// Vault slot.
@@ -199,6 +653,8 @@ pub struct SecretVault {
     slots: Vec<Slot>,
     /// Free slots.
     free: Vec<u32>,
+    /// Master seed (encrypted mode).
+    master: Option<Master>,
 }
 
 impl fmt::Debug for SecretVault {
@@ -216,12 +672,33 @@ impl SecretVault {
     ///
     /// Random generator unavailable.
     pub fn new() -> Result<Self, Error> {
+        Self::with_master(None)
+    }
+
+    /// Empty vault whose secrets stay encrypted in memory outside operations
+    /// (encrypted mode, module documentation: guarantees and limits).
+    ///
+    /// Same operations and results as [`SecretVault::new`]; each one costs a
+    /// key derivation and a decryption more, and signing rebuilds the key
+    /// object. Operations can additionally return [`Error::FaultDetected`] if
+    /// the stored entry was altered.
+    ///
+    /// # Errors
+    ///
+    /// Random generator unavailable; seed buffer unavailable.
+    pub fn encrypted() -> Result<Self, Error> {
+        Self::with_master(Some(Master::generate()?))
+    }
+
+    /// Empty vault, encrypted if `master` is present.
+    fn with_master(master: Option<Master>) -> Result<Self, Error> {
         let mut id = [0u8; 8];
         crate::rand::bytes(&mut id)?;
         Ok(Self {
             id: u64::from_le_bytes(id),
             slots: Vec::new(),
             free: Vec::new(),
+            master,
         })
     }
 
@@ -237,32 +714,49 @@ impl SecretVault {
         self.len() == 0
     }
 
-    /// Stores an entry.
-    fn put<K: Kind>(&mut self, entry: Entry, export: Export) -> Result<SecretId<K>, Error> {
-        let index = if let Some(i) = self.free.pop() {
-            i
+    /// Stores a secret. On error the vault is unchanged.
+    fn put<K: Kind>(&mut self, secret: Secret, export: Export) -> Result<SecretId<K>, Error> {
+        let (index, generation) = if let Some(&i) = self.free.last() {
+            (i, self.slot(i)?.generation)
         } else {
             if self.slots.len() >= MAX_ENTRIES {
                 return Err(Error::InvalidInput);
             }
             let i = u32::try_from(self.slots.len()).map_err(|_| Error::InvalidInput)?;
-            self.slots.push(Slot {
-                generation: 0,
-                entry: None,
-            });
-            i
+            (i, 0)
         };
-        let slot = self
-            .slots
-            .get_mut(usize::try_from(index).map_err(|_| Error::InvalidInput)?)
-            .ok_or(Error::InvalidInput)?;
-        slot.entry = Some((entry, export, K::TAG));
-        Ok(SecretId {
+        let id = SecretId {
             vault: self.id,
             index,
-            generation: slot.generation,
+            generation,
             kind: PhantomData,
-        })
+        };
+        let entry = match (&self.master, secret) {
+            (Some(m), secret) => Entry::Sealed(m.seal(Self::context(id, export), secret)?),
+            (None, Secret::Bytes(b)) => Entry::Bytes(b),
+            (None, Secret::Signing(_, k)) => Entry::Signing(k),
+        };
+        let entry = Some((entry, export, K::TAG));
+        if self.free.pop().is_some() {
+            self.slot_mut(index)?.entry = entry;
+        } else {
+            self.slots.push(Slot { generation, entry });
+        }
+        Ok(id)
+    }
+
+    /// Slot `index`.
+    fn slot(&self, index: u32) -> Result<&Slot, Error> {
+        self.slots
+            .get(usize::try_from(index).map_err(|_| Error::InvalidInput)?)
+            .ok_or(Error::InvalidInput)
+    }
+
+    /// Slot `index`, writable.
+    fn slot_mut(&mut self, index: u32) -> Result<&mut Slot, Error> {
+        self.slots
+            .get_mut(usize::try_from(index).map_err(|_| Error::InvalidInput)?)
+            .ok_or(Error::InvalidInput)
     }
 
     /// Entry of a valid handle (right vault, generation and kind).
@@ -270,21 +764,77 @@ impl SecretVault {
         if id.vault != self.id {
             return Err(Error::InvalidInput);
         }
-        let slot = self
-            .slots
-            .get(usize::try_from(id.index).map_err(|_| Error::InvalidInput)?)
-            .ok_or(Error::InvalidInput)?;
+        let slot = self.slot(id.index)?;
         match &slot.entry {
             Some((e, x, tag)) if slot.generation == id.generation && *tag == K::TAG => Ok((e, *x)),
             _ => Err(Error::InvalidInput),
         }
     }
 
-    /// Bytes of a valid handle.
-    fn bytes<K: Kind>(&self, id: SecretId<K>) -> Result<&SecretBytes, Error> {
+    /// Context of the entry `id`.
+    fn context<K: Kind>(id: SecretId<K>, export: Export) -> Context {
+        Context {
+            vault: id.vault,
+            index: id.index,
+            generation: id.generation,
+            kind: K::TAG,
+            export,
+        }
+    }
+
+    /// Decrypts entry `e` of handle `id`.
+    fn unseal<K: Kind>(
+        &self,
+        id: SecretId<K>,
+        export: Export,
+        e: &SealedEntry,
+    ) -> Result<SecretBytes, Error> {
+        let master = self.master.as_ref().ok_or(Error::InvalidInput)?;
+        master.open(Self::context(id, export), e)
+    }
+
+    /// Runs `f` on the bytes of a valid handle (decrypted for the duration of
+    /// `f` in encrypted mode).
+    fn with_bytes<K: Kind, R>(
+        &self,
+        id: SecretId<K>,
+        f: impl FnOnce(&[u8]) -> Result<R, Error>,
+    ) -> Result<R, Error> {
         match self.get(id)? {
-            (Entry::Bytes(b), _) => Ok(b),
-            (Entry::Signing(_), _) => Err(Error::InvalidInput),
+            (Entry::Bytes(b), _) => f(b.expose_secret()),
+            (Entry::Sealed(e), x) if e.signing.is_none() => {
+                f(self.unseal(id, x, e)?.expose_secret())
+            }
+            _ => Err(Error::InvalidInput),
+        }
+    }
+
+    /// Runs `f` on a signing key (rebuilt for the duration of `f` in
+    /// encrypted mode).
+    fn with_signing<K: Kind, R>(
+        &self,
+        id: SecretId<K>,
+        f: impl FnOnce(&SigningKey) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        match self.get(id)? {
+            (Entry::Signing(k), _) => f(k),
+            (Entry::Sealed(e), x) => {
+                let info = e.signing.as_ref().ok_or(Error::InvalidInput)?;
+                let private = self.unseal(id, x, e)?;
+                // Stack wiped on exit: the key object is built there before
+                // it moves to the heap.
+                let key = scrubbed::<SCRUB_MEDIUM, _>(|| {
+                    SigningKey::from_compact(info.alg, private.expose_secret())
+                })?;
+                drop(private);
+                // Fault countermeasure: signing with a mismatched pair could
+                // reveal the private key (public values, ordinary comparison).
+                if key.public_key() != info.public {
+                    return Err(Error::FaultDetected);
+                }
+                f(&key)
+            }
+            (Entry::Bytes(_), _) => Err(Error::InvalidInput),
         }
     }
 
@@ -301,7 +851,7 @@ impl SecretVault {
         if key.is_empty() || key.len() > 1024 {
             return Err(Error::InvalidLength);
         }
-        self.put(Entry::Bytes(SecretBytes::from_slice(key)), export)
+        self.put(Secret::Bytes(SecretBytes::from_slice(key)), export)
     }
 
     /// Generates a random `len`-byte symmetric key.
@@ -319,7 +869,7 @@ impl SecretVault {
         }
         let mut k = SecretBytes::zeroed(len);
         crate::rand::bytes(k.expose_secret_mut())?;
-        self.put(Entry::Bytes(k), export)
+        self.put(Secret::Bytes(k), export)
     }
 
     /// Stores a password (never exportable).
@@ -332,7 +882,7 @@ impl SecretVault {
             return Err(Error::InvalidLength);
         }
         self.put(
-            Entry::Bytes(SecretBytes::from_slice(password)),
+            Secret::Bytes(SecretBytes::from_slice(password)),
             Export::Never,
         )
     }
@@ -343,25 +893,8 @@ impl SecretVault {
     ///
     /// Randomness unavailable; vault full.
     pub fn generate_signing(&mut self, alg: SigningAlgorithm) -> Result<SecretId<Signing>, Error> {
-        let key = match alg {
-            SigningAlgorithm::Ed25519 => {
-                SigningKey::Ed25519(Box::new(Ed25519PrivateKey::generate()?))
-            }
-            SigningAlgorithm::Ed448 => SigningKey::Ed448(Box::new(Ed448PrivateKey::generate()?)),
-            SigningAlgorithm::EcdsaP256Sha256 => {
-                SigningKey::Ec(Box::new(EcPrivateKey::generate(EcCurve::P256)?))
-            }
-            SigningAlgorithm::EcdsaP384Sha384 => {
-                SigningKey::Ec(Box::new(EcPrivateKey::generate(EcCurve::P384)?))
-            }
-            SigningAlgorithm::MlDsa(p) => {
-                SigningKey::MlDsa(Box::new(MlDsaPrivateKey::generate(p)?))
-            }
-            SigningAlgorithm::SlhDsa(p) => {
-                SigningKey::SlhDsa(Box::new(SlhDsaPrivateKey::generate(p)?))
-            }
-        };
-        self.put(Entry::Signing(key), Export::Never)
+        let key = SigningKey::generate(alg)?;
+        self.put(Secret::Signing(alg, key), Export::Never)
     }
 
     /// Stores a signing key given in serialized form (Ed25519 / Ed448 seed,
@@ -376,29 +909,8 @@ impl SecretVault {
         private: &[u8],
         export: Export,
     ) -> Result<SecretId<Signing>, Error> {
-        let key = match alg {
-            SigningAlgorithm::Ed25519 => {
-                let s: &[u8; 32] = private.try_into().map_err(|_| Error::InvalidLength)?;
-                SigningKey::Ed25519(Box::new(Ed25519PrivateKey::from_seed(s)))
-            }
-            SigningAlgorithm::Ed448 => {
-                let s: &[u8; 57] = private.try_into().map_err(|_| Error::InvalidLength)?;
-                SigningKey::Ed448(Box::new(Ed448PrivateKey::from_seed(s)))
-            }
-            SigningAlgorithm::EcdsaP256Sha256 => {
-                SigningKey::Ec(Box::new(EcPrivateKey::from_bytes(EcCurve::P256, private)?))
-            }
-            SigningAlgorithm::EcdsaP384Sha384 => {
-                SigningKey::Ec(Box::new(EcPrivateKey::from_bytes(EcCurve::P384, private)?))
-            }
-            SigningAlgorithm::MlDsa(p) => {
-                SigningKey::MlDsa(Box::new(MlDsaPrivateKey::from_bytes(p, private)?))
-            }
-            SigningAlgorithm::SlhDsa(p) => {
-                SigningKey::SlhDsa(Box::new(SlhDsaPrivateKey::from_bytes(p, private)?))
-            }
-        };
-        self.put(Entry::Signing(key), export)
+        let key = SigningKey::import(alg, private)?;
+        self.put(Secret::Signing(alg, key), export)
     }
 
     /// Removes (wipes) a secret; its handle becomes invalid.
@@ -408,10 +920,7 @@ impl SecretVault {
     /// Invalid handle (other vault, already removed, other kind).
     pub fn remove<K: Kind>(&mut self, id: SecretId<K>) -> Result<(), Error> {
         self.get(id)?;
-        let slot = self
-            .slots
-            .get_mut(usize::try_from(id.index).map_err(|_| Error::InvalidInput)?)
-            .ok_or(Error::InvalidInput)?;
+        let slot = self.slot_mut(id.index)?;
         // Wiped by the secret types' `Drop`.
         slot.entry = None;
         slot.generation = slot.generation.wrapping_add(1);
@@ -428,31 +937,7 @@ impl SecretVault {
     ///
     /// Invalid handle; primitive failure.
     pub fn sign(&self, id: SecretId<Signing>, msg: &[u8]) -> Result<Vec<u8>, Error> {
-        let (Entry::Signing(k), _) = self.get(id)? else {
-            return Err(Error::InvalidInput);
-        };
-        match k {
-            SigningKey::Ed25519(k) => Ok(k.sign(msg, Ed25519Variant::Pure)?.to_vec()),
-            SigningKey::Ed448(k) => Ok(k.sign(msg, Ed448Variant::Pure(&[]))?.to_vec()),
-            SigningKey::Ec(k) => {
-                let curve = k.public_key().curve();
-                let alg = if curve == EcCurve::P384 {
-                    DigestAlgorithm::Sha384
-                } else {
-                    DigestAlgorithm::Sha256
-                };
-                let mut d = [0u8; 64];
-                let n = crate::digest::hash(alg, msg, &mut d)?;
-                let (r, s) = k.sign(d.get(..n).ok_or(Error::InvalidLength)?, EcdsaNonce::Random)?;
-                let w = curve.scalar_len();
-                let mut out = vec![0u8; 2 * w];
-                fixed(&r, out.get_mut(..w).ok_or(Error::InvalidLength)?)?;
-                fixed(&s, out.get_mut(w..).ok_or(Error::InvalidLength)?)?;
-                Ok(out)
-            }
-            SigningKey::MlDsa(k) => k.sign(msg, &[], false),
-            SigningKey::SlhDsa(k) => k.sign(msg, &[], false),
-        }
+        self.with_signing(id, |k| k.sign(msg))
     }
 
     /// Public key of a signing key, in `crypto-core` raw encoding (32 / 57
@@ -462,16 +947,16 @@ impl SecretVault {
     ///
     /// Invalid handle.
     pub fn public_key(&self, id: SecretId<Signing>) -> Result<Vec<u8>, Error> {
-        let (Entry::Signing(k), _) = self.get(id)? else {
-            return Err(Error::InvalidInput);
-        };
-        Ok(match k {
-            SigningKey::Ed25519(k) => k.public_key().to_bytes().to_vec(),
-            SigningKey::Ed448(k) => k.public_key().to_bytes().to_vec(),
-            SigningKey::Ec(k) => k.public_key().to_sec1(false),
-            SigningKey::MlDsa(k) => k.public_key().as_bytes().to_vec(),
-            SigningKey::SlhDsa(k) => k.public_key().as_bytes().to_vec(),
-        })
+        match self.get(id)? {
+            (Entry::Signing(k), _) => Ok(k.public_key()),
+            (
+                Entry::Sealed(SealedEntry {
+                    signing: Some(s), ..
+                }),
+                _,
+            ) => Ok(s.public.clone()),
+            _ => Err(Error::InvalidInput),
+        }
     }
 
     /// HMAC of `data` under key `id`.
@@ -485,7 +970,7 @@ impl SecretVault {
         alg: DigestAlgorithm,
         data: &[u8],
     ) -> Result<Vec<u8>, Error> {
-        let mut m = crate::mac::HmacAny::new(alg, self.bytes(id)?.expose_secret())?;
+        let mut m = self.with_bytes(id, |key| crate::mac::HmacAny::new(alg, key))?;
         m.update(data);
         let mut out = vec![0u8; m.output_len()];
         let n = m.finalize_into(&mut out)?;
@@ -505,7 +990,7 @@ impl SecretVault {
         data: &[u8],
         tag: &[u8],
     ) -> Result<(), Error> {
-        let mut m = crate::mac::HmacAny::new(alg, self.bytes(id)?.expose_secret())?;
+        let mut m = self.with_bytes(id, |key| crate::mac::HmacAny::new(alg, key))?;
         m.update(data);
         m.verify(tag)
     }
@@ -528,14 +1013,10 @@ impl SecretVault {
             return Err(Error::InvalidLength);
         }
         let mut okm = SecretBytes::zeroed(len);
-        crate::kdf::hkdf(
-            alg,
-            salt,
-            self.bytes(id)?.expose_secret(),
-            info,
-            okm.expose_secret_mut(),
-        )?;
-        self.put(Entry::Bytes(okm), Export::Never)
+        self.with_bytes(id, |key| {
+            crate::kdf::hkdf(alg, salt, key, info, okm.expose_secret_mut())
+        })?;
+        self.put(Secret::Bytes(okm), Export::Never)
     }
 
     /// Seals `plaintext` (AEAD) under a caller-supplied `nonce`; returns
@@ -561,30 +1042,7 @@ impl SecretVault {
         aad: &[u8],
         plaintext: &[u8],
     ) -> Result<Vec<u8>, Error> {
-        let key = self.bytes(id)?.expose_secret();
-        aead_key_len(alg, key)?;
-        let mut buf = plaintext.to_vec();
-        let sealed = match alg {
-            AeadAlgorithm::AesGcm => {
-                Aes::new(key).and_then(|a| AesGcm::new(a).seal_in_place(nonce, aad, &mut buf))
-            }
-            AeadAlgorithm::ChaCha20Poly1305 => <&[u8; 32]>::try_from(key)
-                .ok()
-                .zip(<&[u8; 12]>::try_from(nonce).ok())
-                .ok_or(Error::InvalidLength)
-                .and_then(|(k, n)| ChaCha20Poly1305::new(k).seal_in_place(n, aad, &mut buf)),
-        };
-        match sealed {
-            Ok(tag) => {
-                buf.extend_from_slice(&tag);
-                Ok(buf)
-            }
-            Err(e) => {
-                // The buffer may hold the plaintext (or part of it).
-                crate::sys::zeroize(&mut buf);
-                Err(e)
-            }
-        }
+        self.with_bytes(id, |key| aead_seal(alg, key, nonce, aad, plaintext))
     }
 
     /// Seals `plaintext` (AEAD) under a fresh random 12-byte nonce drawn from
@@ -625,28 +1083,7 @@ impl SecretVault {
         aad: &[u8],
         sealed: &[u8],
     ) -> Result<SecretBytes, Error> {
-        let key = self.bytes(id)?.expose_secret();
-        aead_key_len(alg, key)?;
-        let split = sealed.len().checked_sub(16).ok_or(Error::InvalidLength)?;
-        let (ct, tag) = sealed.split_at(split);
-        let mut buf = SecretBytes::from_slice(ct);
-        match alg {
-            AeadAlgorithm::AesGcm => {
-                AesGcm::new(Aes::new(key)?).open_in_place(
-                    nonce,
-                    aad,
-                    buf.expose_secret_mut(),
-                    tag,
-                )?;
-            }
-            AeadAlgorithm::ChaCha20Poly1305 => {
-                let k: &[u8; 32] = key.try_into().map_err(|_| Error::InvalidLength)?;
-                let n: &[u8; 12] = nonce.try_into().map_err(|_| Error::InvalidLength)?;
-                let t: &[u8; 16] = tag.try_into().map_err(|_| Error::InvalidLength)?;
-                ChaCha20Poly1305::new(k).open_in_place(n, aad, buf.expose_secret_mut(), t)?;
-            }
-        }
-        Ok(buf)
+        self.with_bytes(id, |key| aead_open(alg, key, nonce, aad, sealed))
     }
 
     /// Compares a secret (password, key) with `candidate` in constant time.
@@ -655,7 +1092,7 @@ impl SecretVault {
     ///
     /// Invalid handle.
     pub fn ct_eq<K: Kind>(&self, id: SecretId<K>, candidate: &[u8]) -> Result<bool, Error> {
-        Ok(self.bytes(id)?.ct_eq(candidate))
+        self.with_bytes(id, |b| Ok(crate::ct::eq(b, candidate)))
     }
 
     /// Scoped access to the bytes of a symmetric key or password, for project
@@ -670,7 +1107,7 @@ impl SecretVault {
         id: SecretId<K>,
         f: impl FnOnce(&[u8]) -> R,
     ) -> Result<R, Error> {
-        Ok(f(self.bytes(id)?.expose_secret()))
+        self.with_bytes(id, |b| Ok(f(b)))
     }
 
     /// Exports a copy of a secret stored as exportable (symmetric bytes, or
@@ -680,22 +1117,14 @@ impl SecretVault {
     ///
     /// [`Error::Unsupported`]: secret not exportable; invalid handle.
     pub fn export<K: Kind>(&self, id: SecretId<K>) -> Result<SecretBytes, Error> {
-        let (e, x) = self.get(id)?;
-        if x != Export::Allowed {
+        if self.get(id)?.1 != Export::Allowed {
             return Err(Error::Unsupported);
         }
-        Ok(match e {
-            Entry::Bytes(b) => b.duplicate(),
-            Entry::Signing(SigningKey::Ed25519(k)) => {
-                SecretBytes::from_slice(k.seed().expose_secret())
-            }
-            Entry::Signing(SigningKey::Ed448(k)) => {
-                SecretBytes::from_slice(k.seed().expose_secret())
-            }
-            Entry::Signing(SigningKey::Ec(k)) => k.d(),
-            Entry::Signing(SigningKey::MlDsa(k)) => k.to_bytes(),
-            Entry::Signing(SigningKey::SlhDsa(k)) => k.to_bytes(),
-        })
+        if K::TAG == Tag::Signing {
+            self.with_signing(id, |k| Ok(k.to_bytes()))
+        } else {
+            self.with_bytes(id, |b| Ok(SecretBytes::from_slice(b)))
+        }
     }
 }
 
@@ -715,10 +1144,489 @@ fn fixed(v: &[u8], out: &mut [u8]) -> Result<(), Error> {
 mod tests {
     use super::*;
 
+    /// Vault constructor.
+    type Mode = fn() -> Result<SecretVault, Error>;
+    /// Ordinary and encrypted modes: same tests.
+    const MODES: [Mode; 2] = [SecretVault::new, SecretVault::encrypted];
+
+    /// Every signing algorithm.
+    fn algorithms() -> Vec<SigningAlgorithm> {
+        use SlhDsaParams as S;
+        let mut v = vec![
+            SigningAlgorithm::Ed25519,
+            SigningAlgorithm::Ed448,
+            SigningAlgorithm::EcdsaP256Sha256,
+            SigningAlgorithm::EcdsaP384Sha384,
+        ];
+        v.extend(
+            [
+                MlDsaParams::MlDsa44,
+                MlDsaParams::MlDsa65,
+                MlDsaParams::MlDsa87,
+            ]
+            .map(SigningAlgorithm::MlDsa),
+        );
+        v.extend(
+            [
+                S::Sha2_128s,
+                S::Sha2_128f,
+                S::Sha2_192s,
+                S::Sha2_192f,
+                S::Sha2_256s,
+                S::Sha2_256f,
+                S::Shake128s,
+                S::Shake128f,
+                S::Shake192s,
+                S::Shake192f,
+                S::Shake256s,
+                S::Shake256f,
+            ]
+            .map(SigningAlgorithm::SlhDsa),
+        );
+        v
+    }
+
+    /// Encrypted entry of slot `i`, for tampering.
+    fn sealed(v: &mut SecretVault, i: usize) -> &mut SealedEntry {
+        match v.slots[i].entry.as_mut().unwrap() {
+            (Entry::Sealed(e), _, _) => e,
+            _ => panic!("entry stored in clear"),
+        }
+    }
+
+    /// The deterministic operations give the same results and the same errors
+    /// in both modes.
+    #[test]
+    fn encrypted_mode_matches_ordinary_mode() {
+        let sha = DigestAlgorithm::Sha256;
+        let runs = MODES.map(|new| {
+            let mut out: Vec<Result<Vec<u8>, Error>> = Vec::new();
+            let mut v = new().unwrap();
+            for len in [1usize, 16, 24, 32, 1024] {
+                let key: Vec<u8> = (0..len).map(|i| (i * 7 + 1) as u8).collect();
+                let k = v.insert_symmetric(&key, Export::Allowed).unwrap();
+                let mac = v.hmac(k, DigestAlgorithm::Sha512, b"data");
+                let good = mac.clone().unwrap();
+                for tag in [&good[..], &good[1..], b""] {
+                    let r = v.hmac_verify(k, DigestAlgorithm::Sha512, b"data", tag);
+                    out.push(r.map(|()| Vec::new()));
+                }
+                out.push(mac);
+                out.push(v.hmac(k, DigestAlgorithm::Shake128, b"data"));
+                for alg in [AeadAlgorithm::AesGcm, AeadAlgorithm::ChaCha20Poly1305] {
+                    let c = v.seal(k, alg, &[5; 12], b"aad", b"plaintext");
+                    if let Ok(c) = &c {
+                        let p = v.open(k, alg, &[5; 12], b"aad", c);
+                        out.push(p.map(|p| p.expose_secret().to_vec()));
+                    }
+                    out.push(c);
+                    for short in [&[0u8; 15][..], &[0; 16], &[0; 40]] {
+                        let p = v.open(k, alg, &[5; 12], b"aad", short);
+                        out.push(p.map(|p| p.expose_secret().to_vec()));
+                    }
+                    out.push(v.seal(k, alg, &[5; 11], b"aad", b"plaintext"));
+                }
+                let d = v.hkdf(k, sha, b"salt", b"info", 48).unwrap();
+                out.push(v.with_secret(d, <[u8]>::to_vec));
+                out.push(v.export(d).map(|b| b.expose_secret().to_vec()));
+                out.push(v.export(k).map(|b| b.expose_secret().to_vec()));
+                for bad in [0, 1025] {
+                    out.push(v.hkdf(k, sha, b"", b"", bad).map(|_| Vec::new()));
+                    let g = v.generate_symmetric(bad, Export::Never);
+                    out.push(g.map(|_| Vec::new()));
+                    let i = v.insert_symmetric(&vec![1; bad], Export::Never);
+                    out.push(i.map(|_| Vec::new()));
+                }
+                out.push(v.ct_eq(k, &key).map(|b| vec![u8::from(b)]));
+                out.push(v.ct_eq(k, b"other").map(|b| vec![u8::from(b)]));
+            }
+            for len in [0usize, 9, 4096, 4097] {
+                match v.insert_password(&vec![0x61; len]) {
+                    Ok(p) => out.push(v.with_secret(p, <[u8]>::to_vec)),
+                    Err(e) => out.push(Err(e)),
+                }
+            }
+            for (alg, len) in [
+                (SigningAlgorithm::Ed25519, 32),
+                (SigningAlgorithm::Ed448, 57),
+                (SigningAlgorithm::EcdsaP256Sha256, 32),
+                (SigningAlgorithm::EcdsaP256Sha256, 5),
+                (SigningAlgorithm::EcdsaP384Sha384, 48),
+                // A 32-byte seed is not the serialized form of this key.
+                (SigningAlgorithm::MlDsa(MlDsaParams::MlDsa44), 32),
+            ] {
+                let k = match v.insert_signing(alg, &vec![0x37; len], Export::Allowed) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        out.push(Err(e));
+                        continue;
+                    }
+                };
+                out.push(v.public_key(k));
+                out.push(v.export(k).map(|b| b.expose_secret().to_vec()));
+                // Bytes of a signing key: refused.
+                out.push(v.with_secret(k, <[u8]>::to_vec));
+                out.push(v.ct_eq(k, b"x").map(|b| vec![u8::from(b)]));
+                if matches!(alg, SigningAlgorithm::Ed25519 | SigningAlgorithm::Ed448) {
+                    out.push(v.sign(k, b"message"));
+                }
+            }
+            for bad in [&[0u8; 32][..], &[0xff; 32]] {
+                let r = v.insert_signing(SigningAlgorithm::EcdsaP256Sha256, bad, Export::Never);
+                out.push(r.map(|_| Vec::new()));
+            }
+            out
+        });
+        assert_eq!(runs[0], runs[1]);
+        assert!(runs[0].iter().any(Result::is_ok) && runs[0].iter().any(Result::is_err));
+    }
+
+    /// Generated keys of every algorithm sign verifiably from the compact
+    /// form, twice in a row (SLH-DSA: the fast sets; the others only differ by
+    /// parameters).
+    #[test]
+    fn encrypted_mode_signs_with_every_algorithm() {
+        let mut v = SecretVault::encrypted().unwrap();
+        for alg in algorithms() {
+            if let SigningAlgorithm::SlhDsa(p) = alg
+                && !matches!(p, SlhDsaParams::Sha2_128f | SlhDsaParams::Shake128f)
+            {
+                continue;
+            }
+            let k = v.generate_signing(alg).unwrap();
+            let pk = v.public_key(k).unwrap();
+            for msg in [&b"one"[..], b"two"] {
+                check(alg, &pk, msg, &v.sign(k, msg).unwrap()).unwrap();
+            }
+            if let SigningAlgorithm::MlDsa(_) = alg {
+                assert_eq!(sealed(&mut v, k.index as usize).ct.len(), 32, "seed form");
+            }
+        }
+    }
+
+    /// Any altered field of a stored entry is refused; restoring it works.
+    #[test]
+    fn tampering_is_detected() {
+        let fail = Err(Error::FaultDetected);
+        let mut v = SecretVault::encrypted().unwrap();
+        let k = v.insert_symmetric(&[7; 32], Export::Never).unwrap();
+        let s = v
+            .insert_signing(SigningAlgorithm::Ed25519, &[9; 32], Export::Never)
+            .unwrap();
+        let mac = |v: &SecretVault| v.hmac(k, DigestAlgorithm::Sha256, b"x").map(|_| ());
+        let sign = |v: &SecretVault| v.sign(s, b"x").map(|_| ());
+        for i in 0..32 {
+            sealed(&mut v, 0).ct[i] ^= 1;
+            sealed(&mut v, 1).ct[i] ^= 0x80;
+            assert_eq!((mac(&v), sign(&v)), (fail, fail));
+            sealed(&mut v, 0).ct[i] ^= 1;
+            sealed(&mut v, 1).ct[i] ^= 0x80;
+        }
+        for i in 0..16 {
+            sealed(&mut v, 0).tag[i] ^= 4;
+            assert_eq!(mac(&v), fail);
+            sealed(&mut v, 0).tag[i] ^= 4;
+        }
+        for i in 0..12 {
+            sealed(&mut v, 0).nonce[i] ^= 4;
+            assert_eq!(mac(&v), fail);
+            sealed(&mut v, 0).nonce[i] ^= 4;
+        }
+        // Truncated ciphertext.
+        let full = core::mem::take(&mut sealed(&mut v, 0).ct);
+        sealed(&mut v, 0).ct = full[..31].into();
+        assert_eq!(mac(&v), fail);
+        sealed(&mut v, 0).ct = full;
+        // Every other operation on a corrupted entry fails the same way and
+        // `with_secret` does not run its closure.
+        sealed(&mut v, 0).tag[0] ^= 1;
+        let aes = AeadAlgorithm::AesGcm;
+        assert_eq!(v.seal(k, aes, &[0; 12], b"", b"m").map(|_| ()), fail);
+        assert_eq!(v.open(k, aes, &[0; 12], b"", &[0; 20]).map(|_| ()), fail);
+        assert_eq!(v.ct_eq(k, &[7; 32]).map(|_| ()), fail);
+        assert_eq!(v.with_secret(k, |_| panic!("released")), fail);
+        let before = v.len();
+        let d = v.hkdf(k, DigestAlgorithm::Sha256, b"", b"", 32);
+        assert_eq!((d.map(|_| ()), v.len()), (fail, before));
+        sealed(&mut v, 0).tag[0] ^= 1;
+        // Public key and algorithm.
+        let info = |v: &mut SecretVault, f: fn(&mut SigningInfo)| {
+            f(sealed(v, 1).signing.as_mut().unwrap());
+        };
+        info(&mut v, |i| i.public[0] ^= 1);
+        assert_eq!(sign(&v), fail);
+        info(&mut v, |i| i.public[0] ^= 1);
+        info(&mut v, |i| i.alg = SigningAlgorithm::EcdsaP256Sha256);
+        assert_eq!(sign(&v), fail);
+        info(&mut v, |i| i.alg = SigningAlgorithm::Ed25519);
+        // Export policy: flipping it does not unlock the export.
+        v.slots[0].entry.as_mut().unwrap().1 = Export::Allowed;
+        assert_eq!(v.export(k).map(|_| ()), fail);
+        v.slots[0].entry.as_mut().unwrap().1 = Export::Never;
+        // Kind, with a handle forged to match.
+        v.slots[0].entry.as_mut().unwrap().2 = Tag::Password;
+        let forged = SecretId::<Password> {
+            vault: k.vault,
+            index: 0,
+            generation: 0,
+            kind: PhantomData,
+        };
+        assert_eq!(v.ct_eq(forged, b"").map(|_| ()), fail);
+        v.slots[0].entry.as_mut().unwrap().2 = Tag::Symmetric;
+        // Generation, vault id, slot (entry moved elsewhere).
+        v.slots[0].generation = 1;
+        let next = SecretId { generation: 1, ..k };
+        assert_eq!(v.ct_eq(next, b"").map(|_| ()), fail);
+        v.slots[0].generation = 0;
+        v.id ^= 1;
+        let other = SecretId { vault: v.id, ..k };
+        assert_eq!(v.ct_eq(other, b"").map(|_| ()), fail);
+        v.id ^= 1;
+        v.slots.swap(0, 1);
+        let moved = SecretId { index: 1, ..k };
+        assert_eq!(v.ct_eq(moved, b"").map(|_| ()), fail);
+        v.slots.swap(0, 1);
+        // Master seed.
+        let flip = |v: &mut SecretVault| {
+            let m = v.master.as_mut().unwrap();
+            m.0.with_mut(|b| b[31] ^= 1).unwrap();
+        };
+        flip(&mut v);
+        assert_eq!((mac(&v), sign(&v)), (fail, fail));
+        flip(&mut v);
+        assert_eq!((mac(&v), sign(&v)), (Ok(()), Ok(())));
+    }
+
+    /// An authentic entry whose private key does not match its public key is
+    /// refused after the rebuild.
+    #[test]
+    fn mismatched_key_pair_is_refused() {
+        let mut v = SecretVault::encrypted().unwrap();
+        let alg = SigningAlgorithm::Ed25519;
+        let k = v.insert_signing(alg, &[1; 32], Export::Never).unwrap();
+        // Sealed again by hand with the private key of another pair.
+        let ctx = SecretVault::context(k, Export::Never);
+        let public = v.public_key(k).unwrap();
+        let info = SigningInfo { alg, public };
+        let (hkdf_info, aad) = bind(ctx, Some(&info));
+        let key = v.master.as_ref().unwrap().entry_key(&hkdf_info).unwrap();
+        let mut ct = [2u8; 32];
+        let tag = ChaCha20Poly1305::new(key.expose_secret())
+            .seal_in_place(&[0; 12], &aad, &mut ct)
+            .unwrap();
+        *sealed(&mut v, 0) = SealedEntry {
+            signing: Some(info),
+            nonce: [0; 12],
+            ct: ct.into(),
+            tag,
+        };
+        assert_eq!(v.sign(k, b"x"), Err(Error::FaultDetected));
+    }
+
+    /// Key separation: the context encoding changes with every field, and all
+    /// algorithms are distinct.
+    #[test]
+    fn contexts_are_distinct() {
+        let base = Context {
+            vault: 1,
+            index: 2,
+            generation: 3,
+            kind: Tag::Signing,
+            export: Export::Never,
+        };
+        let mut seen = std::collections::HashSet::new();
+        for ctx in [
+            base,
+            Context { vault: 2, ..base },
+            Context { index: 3, ..base },
+            Context {
+                generation: 2,
+                ..base
+            },
+            Context {
+                kind: Tag::Symmetric,
+                ..base
+            },
+            Context {
+                kind: Tag::Password,
+                ..base
+            },
+            Context {
+                export: Export::Allowed,
+                ..base
+            },
+        ] {
+            assert!(seen.insert(ctx.encode(None)));
+        }
+        for alg in algorithms() {
+            assert!(seen.insert(base.encode(Some(alg))), "{alg:?}");
+        }
+    }
+
+    /// A reused slot gets another key and nonce; an entry of the previous
+    /// generation put back is refused; a slot whose generation wraps is never
+    /// reused.
+    #[test]
+    fn slots_never_reuse_a_key() {
+        for new in MODES {
+            let mut v = new().unwrap();
+            let a = v.insert_symmetric(&[7; 32], Export::Never).unwrap();
+            let encrypted = v.master.is_some();
+            let old = encrypted.then(|| {
+                let e = sealed(&mut v, 0);
+                SealedEntry {
+                    signing: None,
+                    nonce: e.nonce,
+                    ct: e.ct.clone(),
+                    tag: e.tag,
+                }
+            });
+            v.remove(a).unwrap();
+            let b = v.insert_symmetric(&[7; 32], Export::Never).unwrap();
+            assert_eq!((b.index, b.generation), (0, 1));
+            if let Some(old) = old {
+                let e = sealed(&mut v, 0);
+                assert!(e.nonce != old.nonce && e.ct != old.ct);
+                *e = old;
+                assert_eq!(v.ct_eq(b, &[7; 32]), Err(Error::FaultDetected));
+                // Same seed and same context (as after a fork): the nonces
+                // still differ.
+                let ctx = SecretVault::context(b, Export::Never);
+                let m = v.master.as_ref().unwrap();
+                let [x, y] = [0; 2].map(|_| {
+                    let s = Secret::Bytes(SecretBytes::from_slice(&[7; 32]));
+                    m.seal(ctx, s).unwrap()
+                });
+                assert!(x.nonce != y.nonce && x.ct != y.ct);
+            }
+            v.slots[0].generation = u32::MAX;
+            let last = SecretId {
+                generation: u32::MAX,
+                ..b
+            };
+            v.remove(last).unwrap();
+            let c = v.insert_symmetric(&[8; 32], Export::Never).unwrap();
+            assert_eq!((c.index, c.generation), (1, 0));
+            assert!(v.ct_eq(c, &[8; 32]).unwrap());
+        }
+    }
+
+    /// The entry limit is the same in both modes, and a refused insertion
+    /// changes nothing.
+    #[test]
+    fn vault_size_is_bounded() {
+        for new in MODES {
+            let mut v = new().unwrap();
+            v.slots.resize_with(MAX_ENTRIES, || Slot {
+                generation: 0,
+                entry: None,
+            });
+            let r = v.insert_symmetric(&[1; 32], Export::Never);
+            assert_eq!(r.map(|_| ()), Err(Error::InvalidInput));
+            assert_eq!(v.slots.len(), MAX_ENTRIES);
+            v.free.push(5);
+            let k = v.insert_symmetric(&[1; 32], Export::Never).unwrap();
+            assert_eq!(k.index, 5);
+            assert!(v.insert_password(b"x").is_err());
+        }
+    }
+
+    /// In encrypted mode no 4-byte window of the secret is stored; a dropped
+    /// entry is wiped.
+    #[test]
+    fn stored_entries_hold_no_plaintext() {
+        let secret: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(0x4d) ^ 0x91);
+        let mut v = SecretVault::encrypted().unwrap();
+        v.insert_symmetric(&secret, Export::Allowed).unwrap();
+        v.insert_password(&secret).unwrap();
+        for alg in [SigningAlgorithm::Ed25519, SigningAlgorithm::EcdsaP256Sha256] {
+            v.insert_signing(alg, &secret, Export::Allowed).unwrap();
+        }
+        for i in 0..v.len() {
+            let e = sealed(&mut v, i);
+            assert_eq!(e.ct.len(), 32);
+            let public = e.signing.as_ref().map_or(&[][..], |s| &s.public);
+            for part in [&e.ct[..], &e.nonce, &e.tag, public] {
+                assert!(
+                    !part.windows(4).any(|w| secret.windows(4).any(|s| s == w)),
+                    "slot {i}"
+                );
+            }
+            // What `Drop` runs.
+            e.wipe();
+            assert!(e.ct.iter().all(|&b| b == 0));
+        }
+    }
+
+    /// After insertion and use in encrypted mode, the stack holds no word of
+    /// the master seed, of the entry keys nor of the secrets.
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn encrypted_mode_leaves_no_secret_on_the_stack() {
+        let secret: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(0x4d) ^ 0x91);
+        let mut v = SecretVault::encrypted().unwrap();
+        let k = v.insert_symmetric(&secret, Export::Never).unwrap();
+        let ed = SigningAlgorithm::Ed25519;
+        let s = v.insert_signing(ed, &secret, Export::Never).unwrap();
+        let m = v.master.as_ref().unwrap();
+        let ctx = SecretVault::context(k, Export::Never);
+        let ctx_s = SecretVault::context(s, Export::Never);
+        let key = |info: &[u8]| m.entry_key(info).unwrap();
+        let (key_k, key_s) = (key(&ctx.encode(None)), key(&ctx_s.encode(Some(ed))));
+        let az = <crate::digest::Sha512 as crate::digest::Digest>::digest(&secret);
+        // One probe per operation: a later one would hide what the previous
+        // ones left.
+        let seal = || {
+            let e = m.seal(ctx, Secret::Bytes(SecretBytes::from_slice(&secret)));
+            assert!(e.is_ok());
+        };
+        let open = || assert!(v.with_secret(k, <[u8]>::len).is_ok());
+        let rebuild = || assert!(v.with_signing(s, |_| Ok(())).is_ok());
+        let sign = || assert!(v.sign(s, b"message").is_ok());
+        let operations: [(&str, &(dyn Fn() + Sync)); 4] = [
+            ("seal", &seal),
+            ("open", &open),
+            ("rebuild", &rebuild),
+            ("sign", &sign),
+        ];
+        for (name, f) in operations {
+            let left = crate::sys::stack_probe::residue(f);
+            let found = |b: &[u8]| {
+                let w = b.as_chunks::<8>().0;
+                w.iter()
+                    .filter(|w| left.contains(&u64::from_le_bytes(**w)))
+                    .count()
+            };
+            assert_eq!(
+                [
+                    m.0.with(found).unwrap(),
+                    found(key_k.expose_secret()),
+                    found(key_s.expose_secret()),
+                    found(&secret),
+                    found(&az)
+                ],
+                [0; 5],
+                "{name}: words of the seed, entry keys, secret, SHA-512(secret)"
+            );
+        }
+    }
+
+    /// A vault can be moved to and shared with another thread.
+    #[test]
+    fn vault_is_send_and_sync() {
+        fn check<T: Send + Sync>() {}
+        check::<SecretVault>();
+    }
+
     #[test]
     fn identifiers_are_checked() {
-        let mut v = SecretVault::new().unwrap();
-        let mut w = SecretVault::new().unwrap();
+        MODES.into_iter().for_each(identifiers_are_checked_in);
+    }
+
+    /// [`identifiers_are_checked`] in one mode.
+    fn identifiers_are_checked_in(new: Mode) {
+        let mut v = new().unwrap();
+        let mut w = new().unwrap();
         let k = v.insert_symmetric(&[7u8; 32], Export::Never).unwrap();
         // Other vault: rejected.
         assert_eq!(
@@ -752,7 +1660,12 @@ mod tests {
 
     #[test]
     fn kinds_are_separated() {
-        let mut v = SecretVault::new().unwrap();
+        MODES.into_iter().for_each(kinds_are_separated_in);
+    }
+
+    /// [`kinds_are_separated`] in one mode.
+    fn kinds_are_separated_in(new: Mode) {
+        let mut v = new().unwrap();
         let p = v.insert_password(b"correct horse").unwrap();
         assert!(v.ct_eq(p, b"correct horse").unwrap());
         assert!(!v.ct_eq(p, b"wrong").unwrap());
@@ -774,7 +1687,12 @@ mod tests {
 
     #[test]
     fn aead_and_hkdf() {
-        let mut v = SecretVault::new().unwrap();
+        MODES.into_iter().for_each(aead_and_hkdf_in);
+    }
+
+    /// [`aead_and_hkdf`] in one mode.
+    fn aead_and_hkdf_in(new: Mode) {
+        let mut v = new().unwrap();
         let root = v.generate_symmetric(32, Export::Never).unwrap();
         let k = v
             .hkdf(root, DigestAlgorithm::Sha256, b"sel", b"info", 32)
@@ -869,7 +1787,12 @@ mod tests {
 
     #[test]
     fn signatures_verify() {
-        let mut v = SecretVault::new().unwrap();
+        MODES.into_iter().for_each(signatures_verify_in);
+    }
+
+    /// [`signatures_verify`] in one mode.
+    fn signatures_verify_in(new: Mode) {
+        let mut v = new().unwrap();
         for alg in [
             SigningAlgorithm::Ed25519,
             SigningAlgorithm::Ed448,
@@ -888,7 +1811,7 @@ mod tests {
         // Imported, exportable key: export returns the same seed.
         let src = v.generate_signing(SigningAlgorithm::Ed25519).unwrap();
         let pk = v.public_key(src).unwrap();
-        let mut w = SecretVault::new().unwrap();
+        let mut w = new().unwrap();
         let seed = Ed25519PrivateKey::generate().unwrap().seed();
         let a = w
             .insert_signing(
@@ -912,6 +1835,13 @@ mod tests {
     /// the source key, signs verifiably; malformed keys are refused.
     #[test]
     fn insert_and_export_every_signing_algorithm() {
+        MODES
+            .into_iter()
+            .for_each(insert_and_export_every_signing_algorithm_in);
+    }
+
+    /// [`insert_and_export_every_signing_algorithm`] in one mode.
+    fn insert_and_export_every_signing_algorithm_in(new: Mode) {
         let ed448 = Ed448PrivateKey::from_seed(&[7; 57]);
         let p256 = EcPrivateKey::generate(EcCurve::P256).unwrap();
         let p384 = EcPrivateKey::generate(EcCurve::P384).unwrap();
@@ -944,7 +1874,7 @@ mod tests {
                 slhdsa.public_key().as_bytes().to_vec(),
             ),
         ];
-        let mut v = SecretVault::new().unwrap();
+        let mut v = new().unwrap();
         for (alg, sk, pk) in cases {
             let k = v
                 .insert_signing(alg, sk.expose_secret(), Export::Allowed)
