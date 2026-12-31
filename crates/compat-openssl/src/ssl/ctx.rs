@@ -1530,14 +1530,15 @@ pub unsafe extern "C" fn SSL_CTX_use_PrivateKey(c: *mut SslCtx, k: *mut EvpPkey)
     })
 }
 
-/// Opens `file` for reading.
+/// Opens `file` for reading (`BIO_read_filename`: mode `r`, visible in the
+/// error text).
 ///
 /// # Safety
 ///
 /// `file`: valid or null C string.
 pub(crate) unsafe fn open(file: *const c_char) -> *mut Bio {
     // SAFETY: contract forwarded; static mode.
-    unsafe { crate::bio::BIO_new_file(file, c"rb".as_ptr()) }
+    unsafe { crate::bio::BIO_new_file(file, c"r".as_ptr()) }
 }
 
 /// First certificate of `file` (PEM or DER); `None` after a recorded error.
@@ -1558,7 +1559,14 @@ unsafe fn read_cert(bio: *mut Bio, typ: c_int) -> Option<*mut X509> {
         },
         // SAFETY: open BIO.
         FILETYPE_ASN1 => unsafe { crate::x509::d2i_X509_bio(bio, core::ptr::null_mut()) },
-        _ => core::ptr::null_mut(),
+        _ => {
+            raise_ssl(
+                reason::BAD_SSL_FILETYPE,
+                c"SSL_CTX_use_certificate_file",
+                None,
+            );
+            core::ptr::null_mut()
+        }
     };
     (!x.is_null()).then_some(x)
 }
@@ -1716,42 +1724,56 @@ pub unsafe extern "C" fn SSL_CTX_use_PrivateKey_file(
 ///
 /// `file`: valid or null C string.
 pub(crate) unsafe fn load_key_file(s: &mut Settings, file: *const c_char, typ: c_int) -> c_int {
-    {
-        // SAFETY: (a)–(c) the pointer arguments come unchanged from this
-        // function's caller: its `# Safety` contract (pointers null or valid
-        // for their lengths, exclusive access for the call) covers that of
-        // `open`.
-        let bio = unsafe { open(file) };
-        if bio.is_null() {
-            return 0;
-        }
-        let (cb, arg) = s.passwd_cb;
-        let k = match typ {
-            // SAFETY: open BIO; password callback and argument of the
-            // application (`SSL_CTX_set_default_passwd_cb`), or none.
-            FILETYPE_PEM => unsafe {
-                crate::pem::PEM_read_bio_PrivateKey(
-                    bio,
-                    core::ptr::null_mut(),
-                    cb,
-                    arg as *mut c_void,
-                )
-            },
-            // SAFETY: open BIO.
-            FILETYPE_ASN1 => unsafe { crate::pem::d2i_PrivateKey_bio(bio, core::ptr::null_mut()) },
-            _ => core::ptr::null_mut(),
-        };
-        // SAFETY: owned BIO.
-        unsafe { crate::bio::BIO_free(bio) };
-        if k.is_null() {
-            return 0;
-        }
-        // SAFETY: key read.
-        let set = unsafe { super::cert_slots::use_private_key(s, k) };
-        // SAFETY: local reference released.
-        unsafe { EVP_PKEY_free(k) };
-        set
+    // SAFETY: (a)–(c) contract forwarded.
+    let Some(k) = (unsafe { read_key_file(s.passwd_cb, file, typ) }) else {
+        return 0;
+    };
+    // SAFETY: key read.
+    let set = unsafe { super::cert_slots::use_private_key(s, k) };
+    // SAFETY: local reference released.
+    unsafe { EVP_PKEY_free(k) };
+    set
+}
+
+/// Private key from `file` (PEM or DER), one reference; `passwd`: password
+/// callback and its argument. `None` after a recorded error.
+///
+/// # Safety
+///
+/// `file`: valid or null C string.
+pub(crate) unsafe fn read_key_file(
+    passwd: (crate::pem::PemPasswordCb, usize),
+    file: *const c_char,
+    typ: c_int,
+) -> Option<*mut EvpPkey> {
+    // SAFETY: (a)–(c) the pointer arguments come unchanged from this
+    // function's caller: its `# Safety` contract (pointers null or valid for
+    // their lengths, exclusive access for the call) covers that of `open`.
+    let bio = unsafe { open(file) };
+    if bio.is_null() {
+        return None;
     }
+    let (cb, arg) = passwd;
+    let k = match typ {
+        // SAFETY: open BIO; password callback and argument of the
+        // application (`SSL_CTX_set_default_passwd_cb`), or none.
+        FILETYPE_PEM => unsafe {
+            crate::pem::PEM_read_bio_PrivateKey(bio, core::ptr::null_mut(), cb, arg as *mut c_void)
+        },
+        // SAFETY: open BIO.
+        FILETYPE_ASN1 => unsafe { crate::pem::d2i_PrivateKey_bio(bio, core::ptr::null_mut()) },
+        _ => {
+            raise_ssl(
+                reason::BAD_SSL_FILETYPE,
+                c"SSL_CTX_use_PrivateKey_file",
+                None,
+            );
+            core::ptr::null_mut()
+        }
+    };
+    // SAFETY: owned BIO.
+    unsafe { crate::bio::BIO_free(bio) };
+    (!k.is_null()).then_some(k)
 }
 
 /// Shared check of `SSL_CTX_check_private_key` / `SSL_check_private_key`.

@@ -17,7 +17,8 @@
 #   ok    the case passed (policy refusals are asserted as refusals);
 #   FAIL  the case failed: the script exits non-zero;
 #   GAP   the program does not load with OpenTLS (missing exported symbols,
-#         listed); its cases are skipped. Known coverage gaps do not fail
+#         listed), or needs something the security policy refuses (the
+#         message says what); its cases are skipped. Known gaps do not fail
 #         the run unless --strict is given;
 #   skip  the program is not installed (or the case needs --online).
 #
@@ -30,7 +31,8 @@
 #   --strict              GAP counts as a failure;
 #   --keep                keep the working directory (certificates, logs).
 # Environment: INTEG_DIR (working directory, default: mktemp -d), INTEG_ONLY
-# (groups to run: curl python server nginx lighttpd httpd other online),
+# (groups to run: curl python server nginx lighttpd httpd postgres valkey
+# other online), POSTGRES_BINDIR, VALKEY_BIN,
 # NGINX_BIN, LIGHTTPD_BIN, LIGHTTPD_MODDIR, HTTPD_BIN, MOD_SSL,
 # CARGO_TARGET_DIR (as scripts/build-libssl.sh).
 # Prerequisite: target/opentls built (scripts/build-libssl.sh). No root, no
@@ -1098,6 +1100,534 @@ wget_cases() {
     stop "$HPID"
 }
 
+# --- PostgreSQL -------------------------------------------------------------------
+# POSTGRES_BINDIR: directory of postgres, initdb and psql (default: that of
+# `postgres` in PATH). The private libpq of the package is looked up in
+# ../lib64 next to it. Everything lives in $work/pg: a data directory made by
+# initdb, no Unix socket, no user file read (empty environment, HOME there).
+#
+# Directions: server under test with a system client, and system server with
+# psql (libpq) under test.
+postgres_cases() {
+    local bin=${POSTGRES_BINDIR:-} p
+    if [[ -z $bin ]]; then
+        p=$(command -v postgres) && bin=$(dirname "$(readlink -f "$p")")
+    fi
+    for p in postgres initdb psql; do
+        [[ -n $bin && -x $bin/$p ]] || { skip "postgres" "not installed (POSTGRES_BINDIR)"; return; }
+    done
+    pgbin=$(realpath "$bin") pgd=$work/pg
+    pglib=$(realpath -m "$pgbin/../lib64")
+    # pgx RUNNER COMMAND...: runs a PostgreSQL program (RUNNER ut or sys).
+    pgenv() { # sets PGE
+        local l=
+        compgen -G "$pglib/libpq.so*" > /dev/null && l=$pglib
+        [[ $1 == ut && $under == opentls ]] && l=$lib${l:+:$l}
+        PGE=(-i PATH="$PATH" HOME="$pgd/home" LC_ALL=C LD_BIND_NOW=1 ${l:+LD_LIBRARY_PATH="$l"})
+    }
+    pgx() { pgenv "$1"; shift; env "${PGE[@]}" "$@"; }
+    mkdir -p "$pgd/home"
+    local f missing_syms=""
+    pgenv ut
+    for f in postgres psql; do
+        if grep -qE 'symbol lookup error|undefined symbol|cannot open shared object' \
+            <<< "$(pgx ut "$pgbin/$f" --version 2>&1)"; then
+            missing_syms+="$f: $(LD_LIBRARY_PATH=$pglib missing "$pgbin/$f") "
+        fi
+    done
+    if [[ -n $missing_syms ]]; then
+        gap "load postgres" "$missing_syms"
+        return
+    fi
+    ok "load postgres and psql"
+    postgres_pki
+    postgres_plain_cases
+    # Server under test, system client.
+    if postgres_start ut server-ut; then
+        ok "postgres (server under test) starts with ssl=on"
+        postgres_tls_cases ut sys
+        postgres_stop
+    elif grep -q 'could not load DH parameters' "$pgd/server-ut.log" && [[ $under == opentls ]]; then
+        # PostgreSQL refuses ssl=on when its built-in finite-field DH
+        # parameters cannot be loaded, whatever ssl_dh_params_file says;
+        # finite-field DH is prohibited (CLAUDE.md §0.2, decisions.md §1.28).
+        gap "postgres server with ssl=on" \
+            "needs finite-field DH parameters, refused by policy: $(grep FATAL "$pgd/server-ut.log" | tail -1)"
+        skip "postgres server TLS cases" "the server under test does not start with ssl=on"
+    else
+        fail "postgres (server under test) starts with ssl=on" "$(tail -2 "$pgd/server-ut.log")"
+    fi
+    # System server, client under test.
+    if postgres_start sys server-sys; then
+        postgres_tls_cases sys ut
+        postgres_libpq5_case
+        postgres_stop
+    else
+        fail "postgres (system server) starts" "$(tail -2 "$pgd/server-sys.log")"
+    fi
+}
+
+# Certificates of the PostgreSQL cases, in $pgd: `client` and `revoked` (on
+# the CRL) signed by the CA, encrypted keys.
+postgres_pki() {
+    leaf revoked "-algorithm EC -pkeyopt ec_paramgen_curve:P-256" "subjectAltName=DNS:localhost"
+    : > "$pgd/index.txt"
+    echo 01 > "$pgd/crlnumber"
+    printf '[ca]\ndefault_ca=d\n[d]\ndatabase=%s\ncrlnumber=%s\ndefault_md=sha256\ndefault_crl_days=2\n' \
+        "$pgd/index.txt" "$pgd/crlnumber" > "$pgd/ca.cnf"
+    o ca -config "$pgd/ca.cnf" -cert "$pki/ca.pem" -keyfile "$pki/ca.key" -revoke "$pki/revoked.pem"
+    o ca -config "$pgd/ca.cnf" -cert "$pki/ca.pem" -keyfile "$pki/ca.key" -gencrl -out "$pgd/ca.crl"
+    o pkcs8 -topk8 -v2 aes-256-cbc -in "$pki/ec.key" -passout pass:srv-pass -out "$pgd/server.key"
+    o pkcs8 -topk8 -v2 aes-256-cbc -in "$pki/client.key" -passout pass:cli-pass -out "$pgd/client-enc.key"
+    cp "$pki/ec.pem" "$pgd/server.pem"
+    chmod 600 "$pgd"/*.key "$pki"/{client,revoked}.key
+    [[ -s $pgd/ca.crl ]] || fail "postgres CRL" "not generated by the system openssl"
+}
+
+# postgres_init RUNNER DATA: initdb and roles; needs a running server for the
+# roles, so they are created in single-user mode.
+postgres_init() {
+    local r=$1 data=$2
+    echo owner-pass > "$pgd/pw"
+    pgx "$r" "$pgbin/initdb" -D "$data" -U postgres -A scram-sha-256 --pwfile="$pgd/pw" \
+        -E UTF8 --locale=C --no-sync > "$data.init.log" 2>&1 || return 1
+    pgx "$r" "$pgbin/postgres" --single -D "$data" postgres >> "$data.init.log" 2>&1 << 'EOF' || return 1
+CREATE ROLE tester LOGIN PASSWORD 'tester-pass'
+CREATE ROLE client LOGIN PASSWORD 'client-pass'
+CREATE ROLE revoked LOGIN
+CREATE TABLE lines (n int, x text)
+GRANT ALL ON lines TO tester
+EOF
+    cat > "$data/pg_hba.conf" << EOF
+hostssl all client  127.0.0.1/32 cert
+hostssl all revoked 127.0.0.1/32 cert
+hostssl template1 tester 127.0.0.1/32 scram-sha-256 clientcert=verify-ca
+hostssl all tester  127.0.0.1/32 scram-sha-256
+host    plain tester 127.0.0.1/32 scram-sha-256
+EOF
+    # ssl_ciphers: PostgreSQL's own default; Fedora's configuration file says
+    # PROFILE=SYSTEM, a keyword of Fedora's OpenSSL patch that upstream
+    # OpenSSL and OpenTLS refuse (decisions.md §1.2).
+    cat >> "$data/postgresql.conf" << EOF
+ssl_ciphers = 'HIGH:MEDIUM:+3DES:!aNULL'
+listen_addresses = '127.0.0.1'
+unix_socket_directories = ''
+logging_collector = off
+fsync = off
+ssl_cert_file = '$pgd/server.pem'
+ssl_key_file = '$pgd/server.key'
+ssl_ca_file = '$pki/ca.pem'
+ssl_crl_file = '$pgd/ca.crl'
+ssl_passphrase_command = 'echo srv-pass'
+ssl_passphrase_command_supports_reload = on
+EOF
+}
+
+# postgres_run RUNNER NAME OPTIONS...: server on data directory NAME; sets
+# PGPID and PGPORT.
+postgres_run() {
+    local r=$1 name=$2 i
+    shift 2
+    PGPORT=$(free_port)
+    pgenv "$r"
+    env "${PGE[@]}" "$pgbin/postgres" -D "$pgd/$name" -p "$PGPORT" "$@" > "$pgd/$name.log" 2>&1 &
+    PGPID=$!
+    pids+=("$PGPID")
+    for i in $(seq 200); do
+        grep -q 'ready to accept connections' "$pgd/$name.log" && return 0
+        kill -0 "$PGPID" 2> /dev/null || break
+        sleep 0.05
+    done
+    postgres_stop
+    return 1
+}
+postgres_stop() {
+    kill -INT "$PGPID" 2> /dev/null # fast shutdown
+    wait "$PGPID" 2> /dev/null
+}
+postgres_start() {
+    [[ -d $pgd/$2 ]] || postgres_init "$1" "$pgd/$2" || { cp "$pgd/$2.init.log" "$pgd/$2.log"; return 1; }
+    postgres_run "$1" "$2" -c ssl=on
+}
+
+# pq RUNNER USER "conninfo" SQL [psql options]: one query on the current
+# server (host name localhost, address 127.0.0.1).
+pq() {
+    local r=$1 user=$2 info=$3 sql=$4
+    shift 4
+    pgx "$r" PGPASSWORD="$user-pass" timeout 30 "$pgbin/psql" -X -At -v ON_ERROR_STOP=1 "$@" -c "$sql" \
+        "host=localhost hostaddr=127.0.0.1 port=$PGPORT dbname=postgres user=$user connect_timeout=10 $info" 2>&1
+}
+
+# Server under test without TLS: libcrypto only (SCRAM, SHA-2, random).
+postgres_plain_cases() {
+    local out
+    if ! postgres_init ut "$pgd/server-ut"; then
+        fail "postgres initdb" "$(tail -2 "$pgd/server-ut.init.log")"
+        return
+    fi
+    ok "postgres initdb and roles (under test)"
+    if ! postgres_run ut server-ut -c ssl=off; then
+        fail "postgres (server under test) starts with ssl=off" "$(tail -2 "$pgd/server-ut.log")"
+        return
+    fi
+    echo "host all tester 127.0.0.1/32 scram-sha-256" >> "$pgd/server-ut/pg_hba.conf"
+    kill -HUP "$PGPID"
+    sleep 0.3
+    out=$(pq sys tester "sslmode=disable require_auth=scram-sha-256" \
+        "SELECT encode(sha256('abc'), 'hex'), length(gen_random_uuid()::text)")
+    [[ $out == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad|36" ]] \
+        && ok "postgres server, ssl=off: SCRAM-SHA-256, sha256(), gen_random_uuid()" \
+        || fail "postgres server, ssl=off: SCRAM-SHA-256, sha256(), gen_random_uuid()" "$out"
+    out=$(pgx sys PGPASSWORD=wrong "$pgbin/psql" -X -Atc 'SELECT 1' \
+        "host=127.0.0.1 port=$PGPORT dbname=postgres user=tester sslmode=disable" 2>&1)
+    grep -q 'password authentication failed' <<< "$out" && ok "postgres server refuses a wrong SCRAM password" \
+        || fail "postgres server refuses a wrong SCRAM password" "$out"
+    if [[ $under == opentls ]]; then
+        out=$(pq sys tester "sslmode=disable" "SELECT md5('abc')")
+        grep -q 'could not compute MD5 hash' <<< "$out" && ok "postgres md5() refused (MD5 prohibited)" \
+            || fail "postgres md5() refused (MD5 prohibited)" "$out"
+    fi
+    postgres_stop
+    sed -i '$d' "$pgd/server-ut/pg_hba.conf"
+}
+
+# TLS cases on the running server: $1 its runner, $2 the client's.
+postgres_tls_cases() {
+    local srv=$1 cli=$2 dir out ref verify tls ccert
+    [[ $srv == ut ]] && dir="system psql -> postgres" || dir="psql -> system postgres"
+    verify="sslmode=verify-full sslrootcert=$pki/ca.pem"
+    ccert="sslcert=$pki/client.pem sslkey=$pki/client.key"
+    tls="SELECT version, bits >= 128, client_dn FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
+    # expect NAME PATTERN OUTPUT
+    expect() {
+        grep -qE -- "$2" <<< "$3" && ok "$dir: $1" || fail "$dir: $1" "$(tail -2 <<< "$3")"
+    }
+    expect "verify-full, TLS 1.3 (encrypted server key, ssl_passphrase_command)" '^TLSv1\.3\|t\|$' \
+        "$(pq "$cli" tester "$verify" "$tls")"
+    expect "TLS 1.2" '^TLSv1\.2\|t\|$' \
+        "$(pq "$cli" tester "$verify ssl_max_protocol_version=TLSv1.2" "$tls")"
+    expect "SCRAM-SHA-256-PLUS (channel_binding=require)" '^TLSv1\.3' \
+        "$(pq "$cli" tester "$verify channel_binding=require require_auth=scram-sha-256" "$tls")"
+    expect "SCRAM-SHA-256 without channel binding" '^TLSv1\.3' \
+        "$(pq "$cli" tester "$verify channel_binding=disable require_auth=scram-sha-256" "$tls")"
+    expect "direct TLS negotiation (ALPN postgresql)" '^TLSv1\.3' \
+        "$(pq "$cli" tester "$verify sslnegotiation=direct" "$tls")"
+    # Large transfers: 7 MB up (COPY), checksum computed by the server, then
+    # down again.
+    base64 -w 100 "$work/body.bin" | awk '{print NR "\t" $0}' > "$pgd/lines.tsv"
+    ref=$(sha256sum < "$pgd/lines.tsv" | cut -d' ' -f1)
+    out=$(pq "$cli" tester "$verify" "TRUNCATE lines" \
+        -c "\\copy lines FROM '$pgd/lines.tsv'" \
+        -c "SELECT encode(sha256(convert_to(string_agg(n || E'\\t' || x || E'\\n', '' ORDER BY n), 'UTF8')), 'hex') FROM lines" \
+        -c "\\copy (SELECT * FROM lines ORDER BY n) TO '$pgd/lines.$srv.out'" 2>&1)
+    expect "COPY upload, 7 MB" "^$ref\$" "$out"
+    [[ $(sha256sum < "$pgd/lines.$srv.out" | cut -d' ' -f1) == "$ref" ]] \
+        && ok "$dir: COPY download, 7 MB" || fail "$dir: COPY download, 7 MB" "content differs"
+    # Client certificates.
+    expect "client certificate (cert, clientcert=verify-full)" '^TLSv1\.3\|t\|/CN=client$' \
+        "$(pq "$cli" client "$verify $ccert" "$tls")"
+    expect "client certificate, TLS 1.2" '^TLSv1\.2\|t\|/CN=client$' \
+        "$(pq "$cli" client "$verify $ccert ssl_max_protocol_version=TLSv1.2" "$tls")"
+    expect "client certificate with an encrypted key (sslpassword)" 'CN=client$' \
+        "$(pq "$cli" client "$verify sslcert=$pki/client.pem sslkey=$pgd/client-enc.key sslpassword=cli-pass" "$tls")"
+    expect "sslcertmode=require (the server asks for a certificate)" 'CN=client$' \
+        "$(pq "$cli" client "$verify $ccert sslcertmode=require" "$tls")"
+    expect "encrypted client key, wrong password refused" 'could not load private key file' \
+        "$(pq "$cli" client "$verify sslcert=$pki/client.pem sslkey=$pgd/client-enc.key sslpassword=bad" "$tls")"
+    expect "SCRAM and clientcert=verify-ca" 'CN=client$' \
+        "$(pq "$cli" tester "$verify $ccert dbname=template1" "$tls")"
+    # Refusals by the server.
+    expect "missing client certificate refused" 'requires a valid client certificate' \
+        "$(pq "$cli" client "$verify" "$tls")"
+    expect "certificate of another user refused" 'certificate authentication failed' \
+        "$(pq "$cli" revoked "$verify $ccert" "$tls")"
+    expect "revoked client certificate refused" 'certificate revoked|revoked certificate' \
+        "$(pq "$cli" revoked "$verify sslcert=$pki/revoked.pem sslkey=$pki/revoked.key" "$tls")"
+    expect "client certificate of an unknown CA refused" 'unknown ca|tlsv1 alert' \
+        "$(chmod 600 "$pki/unknownca.key"; pq "$cli" client "$verify sslcert=$pki/unknownca.pem sslkey=$pki/unknownca.key" "$tls")"
+    expect "connection without TLS refused" 'no pg_hba.conf entry.*no encryption' \
+        "$(pq "$cli" tester "sslmode=disable" "$tls")"
+    # Refusals by the client.
+    expect "unknown server CA refused" 'certificate verify failed' \
+        "$(pq "$cli" tester "sslmode=verify-full sslrootcert=$pki/rogue.pem" "$tls")"
+    expect "wrong host name refused (verify-full)" 'does not match host name' \
+        "$(pq "$cli" tester "$verify host=wrong.example" "$tls")"
+    expect "wrong host name accepted with verify-ca" '^TLSv1\.3' \
+        "$(pq "$cli" tester "sslmode=verify-ca sslrootcert=$pki/ca.pem host=wrong.example" "$tls")"
+    expect "client CRL, server certificate not revoked" '^TLSv1\.3' \
+        "$(pq "$cli" tester "$verify sslcrl=$pgd/ca.crl" "$tls")"
+    out=$(pq "$cli" tester "$verify ssl_min_protocol_version=TLSv1 ssl_max_protocol_version=TLSv1.1" "$tls")
+    grep -q '^TLSv1' <<< "$out" && fail "$dir: TLS 1.1 refused" "$out" || ok "$dir: TLS 1.1 refused"
+    # Raw TLS 1.2 clients of the server: hardened profile only.
+    if [[ $srv == ut && $under == opentls ]]; then
+        local c
+        for c in "-cipher ECDHE-ECDSA-AES128-SHA256" "-cipher DHE-RSA-AES256-GCM-SHA384" "-no_ems"; do
+            # (The accepted hardened profile is the "TLS 1.2" case above.)
+            out=$(sys timeout 10 openssl s_client -starttls postgres -tls1_2 $c -connect "127.0.0.1:$PGPORT" \
+                < /dev/null 2>&1)
+            expect "TLS 1.2 $c refused" 'Cipher is \(NONE\)' "$out"
+        done
+    fi
+    postgres_reload_cases "$cli" "$dir" "$verify" "$tls"
+    if [[ $(pq "$cli" tester "$verify" "SELECT count(*) FROM pg_available_extensions WHERE name = 'sslinfo'") == 1 ]]; then
+        expect "sslinfo" '^t\|TLSv1\.3\|client$' "$(pq "$cli" postgres "$verify" 'CREATE EXTENSION IF NOT EXISTS sslinfo' > /dev/null 2>&1
+            pq "$cli" client "$verify $ccert" "SELECT ssl_is_used(), ssl_version(), ssl_client_dn_field('commonName')")"
+    else
+        skip "$dir: sslinfo" "extension not installed"
+    fi
+}
+
+# Reload (SIGHUP) with another server certificate, revoked by the CRL.
+postgres_reload_cases() {
+    local cli=$1 dir=$2 verify=$3 tls=$4 i out
+    cp "$pgd/server.pem" "$pgd/server.pem.0"
+    cp "$pgd/server.key" "$pgd/server.key.0"
+    cat "$pki/revoked.pem" > "$pgd/server.pem"
+    cat "$pki/revoked.key" > "$pgd/server.key"
+    kill -HUP "$PGPID"
+    for i in $(seq 50); do
+        out=$(pq "$cli" tester "$verify sslcrl=$pgd/ca.crl" "$tls")
+        grep -q '^TLSv1' <<< "$out" || break
+        sleep 0.1
+    done
+    expect "reload, revoked server certificate refused (sslcrl)" 'certificate verify failed' "$out"
+    expect "same certificate without sslcrl" '^TLSv1\.3' "$(pq "$cli" tester "$verify" "$tls")"
+    cat "$pgd/server.pem.0" > "$pgd/server.pem"
+    cat "$pgd/server.key.0" > "$pgd/server.key"
+    kill -HUP "$PGPID"
+}
+
+# psql loads the package's private libpq: the same with the public
+# libpq.so.5 (libpq package), if present, under the private name.
+postgres_libpq5_case() {
+    local dir="psql (libpq.so.5) -> system postgres" pub=$pglib/libpq.so.5
+    if [[ ! -e $pub ]] || ! compgen -G "$pglib/libpq.so.private*" > /dev/null; then
+        skip "$dir" "no separate libpq.so.5"
+        return
+    fi
+    mkdir -p "$pgd/lib5"
+    ln -sf "$pub" "$pgd/lib5/$(basename "$(compgen -G "$pglib/libpq.so.private*-5")")"
+    local saved=$pglib
+    pglib=$pgd/lib5
+    ln -sf "$pub" "$pgd/lib5/libpq.so.5"
+    expect "verify-full, channel binding, client certificate" '^TLSv1\.3.*CN=client$' \
+        "$(pq ut tester "sslmode=verify-full sslrootcert=$pki/ca.pem sslcert=$pki/client.pem sslkey=$pki/client.key channel_binding=require" \
+            "SELECT version, client_dn FROM pg_stat_ssl WHERE pid = pg_backend_pid()")"
+    pglib=$saved
+}
+
+
+# --- Valkey ------------------------------------------------------------------------
+# VALKEY_BIN: valkey-server (default: PATH, else redis-server); valkey-cli is
+# looked up next to it. No persistence, no configuration file, working
+# directory $work/valkey. Directions: server under test with a system
+# valkey-cli, and the reverse; replication between both.
+valkey_cases() {
+    local bin=${VALKEY_BIN:-} f
+    [[ -n $bin ]] || bin=$(command -v valkey-server || command -v redis-server)
+    [[ -n $bin && -x $bin ]] || { skip "valkey" "not installed (VALKEY_BIN)"; return; }
+    vkbin=$(realpath "$bin") vkd=$work/valkey
+    vkcli=$(dirname "$vkbin")/$(basename "$vkbin" | sed 's/-server/-cli/')
+    [[ -x $vkcli ]] || { skip "valkey" "$vkcli not found"; return; }
+    if ! ldd "$vkbin" 2> /dev/null | grep -q libssl; then
+        skip "valkey" "TLS not built in"
+        return
+    fi
+    can_load valkey-server "$vkbin" "$vkbin" --version || return
+    can_load valkey-cli "$vkcli" "$vkcli" --version || return
+    mkdir -p "$vkd"
+    o pkcs8 -topk8 -v2 aes-256-cbc -in "$pki/ec.key" -passout pass:vk-pass -out "$vkd/enc.key"
+    o genpkey -genparam -algorithm DH -pkeyopt group:ffdhe2048 -out "$vkd/dh.pem"
+    valkey_tls_cases ut sys
+    valkey_tls_cases sys ut
+    valkey_config_cases
+    valkey_replica_case ut sys
+    valkey_replica_case sys ut
+}
+
+# valkey_run RUNNER NAME OPTIONS...: TLS server; sets VPID and VPORT.
+valkey_run() {
+    local r=$1 name=$2 i envs=(-u LD_LIBRARY_PATH)
+    shift 2
+    [[ $r == ut ]] && envs=("${utenv[@]}")
+    VPORT=$(free_port)
+    env "${envs[@]}" "$vkbin" --port 0 --tls-port "$VPORT" --bind 127.0.0.1 --save '' --appendonly no \
+        --dir "$vkd" --dbfilename "$name.rdb" --tls-cert-file "$pki/ec.pem" --tls-key-file "$pki/ec.key" \
+        --tls-ca-cert-file "$pki/ca.pem" "$@" > "$vkd/$name.log" 2>&1 &
+    VPID=$!
+    pids+=("$VPID")
+    for i in $(seq 200); do
+        grep -q 'Ready to accept connections tls' "$vkd/$name.log" && return 0
+        kill -0 "$VPID" 2> /dev/null || return 1
+        sleep 0.05
+    done
+    return 1
+}
+
+# vk RUNNER ARGS...: valkey-cli on the current server, CA and client
+# certificate; vkn: without client certificate.
+vkn() {
+    local r=$1
+    shift
+    "$r" timeout 30 "$vkcli" -h 127.0.0.1 -p "$VPORT" --tls --cacert "$pki/ca.pem" "$@"
+}
+vk() {
+    local r=$1
+    shift
+    vkn "$r" --cert "$pki/client.pem" --key "$pki/client.key" "$@"
+}
+
+# expect_in NAME PATTERN OUTPUT
+expect_in() {
+    grep -qE -- "$2" <<< "$3" && ok "$1" || fail "$1" "$(tail -2 <<< "$3")"
+}
+
+valkey_tls_cases() {
+    local srv=$1 cli=$2 dir out serial
+    [[ $srv == ut ]] && dir="system valkey-cli -> valkey" || dir="valkey-cli -> system valkey"
+    # Mutual TLS (tls-auth-clients yes, the default).
+    if ! valkey_run "$srv" "tls-$srv"; then
+        fail "$dir: server starts" "$(tail -2 "$vkd/tls-$srv.log")"
+        return
+    fi
+    expect_in "$dir: mutual TLS, PING" '^PONG$' "$(vk "$cli" ping 2>&1)"
+    out=$(vk "$cli" -x set big < "$work/body.bin" 2>&1)
+    vk "$cli" --raw get big > "$vkd/big.out" 2>&1
+    [[ $out == OK && $(head -c $((5 << 20)) "$vkd/big.out" | sha256sum) == "$(sha256sum < "$work/body.bin")" ]] \
+        && ok "$dir: SET / GET 5 MiB" || fail "$dir: SET / GET 5 MiB" "$out"
+    out=$(seq 20000 | sed 's/.*/SET k& v&/' | vk "$cli" --pipe 2>&1)
+    expect_in "$dir: 20000 pipelined commands" 'errors: 0, replies: 20000' "$out"
+    expect_in "$dir: key count" '^20001$' "$(vk "$cli" dbsize 2>&1)"
+    serial=$(o x509 -in "$pki/ec.pem" -noout -serial | cut -d= -f2)
+    out=$(vk "$cli" info tls 2>&1 | tr -d '\r')
+    if [[ -n $out ]]; then
+        expect_in "$dir: INFO tls (certificate serial)" "serial:(0x)?$serial\$" "$out"
+    fi
+    # Refusals: by the server, by the client.
+    expect_in "$dir: missing client certificate refused" 'rror|closed|reset' "$(vkn "$cli" ping 2>&1)"
+    expect_in "$dir: client certificate of an unknown CA refused" 'rror|closed|reset' \
+        "$(vkn "$cli" --cert "$pki/unknownca.pem" --key "$pki/unknownca.key" ping 2>&1)"
+    expect_in "$dir: unknown server CA refused" 'certificate verify failed' \
+        "$(vk "$cli" --cacert "$pki/rogue.pem" ping 2>&1)"
+    expect_in "$dir: connection without TLS refused" 'rror|closed|reset' \
+        "$("$cli" timeout 10 "$vkcli" -h 127.0.0.1 -p "$VPORT" ping 2>&1)"
+    expect_in "$dir: server still alive" '^PONG$' "$(vk "$cli" ping 2>&1)"
+    stop "$VPID"
+    # Server certificate of another host or expired: valkey-cli checks the
+    # chain and dates, not the host name.
+    if valkey_run "$srv" "exp-$srv" --tls-cert-file "$pki/expired.pem" --tls-key-file "$pki/expired.key"; then
+        expect_in "$dir: expired server certificate refused" 'certificate verify failed' "$(vk "$cli" ping 2>&1)"
+    else
+        fail "$dir: server with an expired certificate" "$(tail -2 "$vkd/exp-$srv.log")"
+    fi
+    stop "$VPID"
+    # Client certificates not asked / optional, suites, TLS 1.2.
+    valkey_run "$srv" "noauth-$srv" --tls-auth-clients no --tls-ciphersuites TLS_CHACHA20_POLY1305_SHA256
+    expect_in "$dir: tls-auth-clients no" '^PONG$' "$(vkn "$cli" ping 2>&1)"
+    out=$(sys timeout 10 openssl s_client -connect "127.0.0.1:$VPORT" -CAfile "$pki/ca.pem" < /dev/null 2>&1)
+    expect_in "$dir: tls-ciphersuites" 'Cipher is TLS_CHACHA20_POLY1305_SHA256' "$out"
+    expect_in "$dir: valkey-cli --tls-ciphersuites without a common suite" 'rror|closed|reset|alert' \
+        "$(vkn "$cli" --tls-ciphersuites TLS_AES_128_GCM_SHA256 ping 2>&1)"
+    stop "$VPID"
+    valkey_run "$srv" "opt-$srv" --tls-auth-clients optional \
+        --tls-key-file "$vkd/enc.key" --tls-key-file-pass vk-pass
+    expect_in "$dir: tls-auth-clients optional, encrypted server key" '^PONG$' "$(vkn "$cli" ping 2>&1)"
+    expect_in "$dir: optional client certificate given" '^PONG$' "$(vk "$cli" ping 2>&1)"
+    expect_in "$dir: optional, unknown CA refused" 'rror|closed|reset|alert' \
+        "$(vkn "$cli" --cert "$pki/unknownca.pem" --key "$pki/unknownca.key" ping 2>&1)"
+    stop "$VPID"
+    # TLS 1.2: Valkey only sets SSL_OP_NO_TLSv1_3, never a minimum version;
+    # OpenTLS wants an explicitly lowered minimum (decisions.md §1.18), so
+    # neither side speaks TLS 1.2: refused, never a silent fallback.
+    valkey_run "$srv" "v12-$srv" --tls-protocols TLSv1.2
+    out=$(vk "$cli" ping 2>&1)
+    if [[ $under == system ]]; then
+        expect_in "$dir: tls-protocols TLSv1.2" '^PONG$' "$out"
+    elif grep -q PONG <<< "$out"; then
+        fail "$dir: tls-protocols TLSv1.2" "accepted without an explicit minimum version"
+    else
+        gap "$dir: tls-protocols TLSv1.2" "refused, Valkey sets no minimum version (decisions.md §1.18)"
+        if [[ $srv == ut ]]; then
+            expect_in "$dir: TLS 1.2 refusal in the log" 'no protocols available' "$(cat "$vkd/v12-$srv.log")"
+        fi
+    fi
+    stop "$VPID"
+}
+
+# Options of the server under test: certificate user, resumption, key and
+# certificate changed at run time, finite-field DH parameters, old protocols.
+valkey_config_cases() {
+    local out r1
+    if valkey_run ut user --tls-auth-clients-user CN --user 'client on nopass ~* +@all'; then
+        expect_in "valkey: tls-auth-clients-user CN" '^client$' "$(vk sys acl whoami 2>&1)"
+        stop "$VPID"
+    else
+        skip "valkey: tls-auth-clients-user" "not supported by this version"
+    fi
+    valkey_run ut conf --tls-auth-clients no
+    r1=(sys timeout 10 openssl s_client -connect "127.0.0.1:$VPORT" -CAfile "$pki/ca.pem")
+    { printf 'PING\r\n'; sleep 0.5; } | "${r1[@]}" -sess_out "$vkd/sess" > "$vkd/s1.log" 2>&1
+    expect_in "valkey: PING through s_client" 'PONG' "$(cat "$vkd/s1.log")"
+    out=$(printf 'PING\r\n' | "${r1[@]}" -sess_in "$vkd/sess" 2>&1)
+    expect_in "valkey: session resumption" '^Reused, TLSv1.3' "$out"
+    out=$(vkn sys config set tls-cert-file "$pki/ed25519.pem" tls-key-file "$pki/ed25519.key" 2>&1)
+    out+=$("${r1[@]}" < /dev/null 2>&1)
+    expect_in "valkey: certificate changed by CONFIG SET" 'subject=CN ?= ?ed25519' "$out"
+    expect_in "valkey: missing key file refused by CONFIG SET" 'ERR' \
+        "$(vkn sys config set tls-key-file "$vkd/none.key" 2>&1)"
+    expect_in "valkey: still served after the refusal" 'subject=CN ?= ?ed25519' "$("${r1[@]}" < /dev/null 2>&1)"
+    stop "$VPID"
+    # Finite-field DH parameters: refused at startup by OpenTLS (decisions.md
+    # §1.28), with a message; the server does not start without them silently.
+    if valkey_run ut dh --tls-dh-params-file "$vkd/dh.pem"; then
+        [[ $under == system ]] && ok "valkey: tls-dh-params-file" \
+            || fail "valkey: tls-dh-params-file refused" "server started"
+        stop "$VPID"
+    elif [[ $under == opentls ]]; then
+        expect_in "valkey: tls-dh-params-file refused (finite-field DH)" 'failed to read DH params' \
+            "$(cat "$vkd/dh.log")"
+    else
+        fail "valkey: tls-dh-params-file" "$(tail -2 "$vkd/dh.log")"
+    fi
+    if valkey_run ut old --tls-protocols TLSv1.1; then
+        expect_in "valkey: tls-protocols TLSv1.1, no connection" 'Cipher is \(NONE\)' \
+            "$(sys timeout 10 openssl s_client -tls1_1 -connect "127.0.0.1:$VPORT" < /dev/null 2>&1)"
+        stop "$VPID"
+    else
+        ok "valkey: tls-protocols TLSv1.1 refused at startup"
+    fi
+}
+
+# Replication over TLS (tls-replication yes): primary $1, replica $2.
+valkey_replica_case() {
+    local dir mport mpid rport i out=
+    [[ $1 == ut ]] && dir="system replica of valkey" || dir="valkey replica of system valkey"
+    valkey_run "$1" "primary-$1" || { fail "$dir" "primary does not start"; return; }
+    mport=$VPORT mpid=$VPID
+    vk sys -x set big < "$work/body.bin" > /dev/null 2>&1
+    if ! valkey_run "$2" "replica-$2" --tls-replication yes --replicaof "127.0.0.1 $mport"; then
+        fail "$dir" "$(tail -2 "$vkd/replica-$2.log")"
+        stop "$mpid"
+        return
+    fi
+    rport=$VPORT
+    for i in $(seq 100); do
+        out=$(vk sys info replication 2>&1 | tr -d '\r')
+        grep -q 'master_link_status:up' <<< "$out" && break
+        sleep 0.1
+    done
+    VPORT=$mport vk sys set after sync > /dev/null 2>&1
+    VPORT=$mport vk sys wait 1 5000 > /dev/null 2>&1
+    vk sys --raw get big > "$vkd/replica.out" 2>&1
+    [[ $(vk sys get after 2>&1) == sync \
+        && $(head -c $((5 << 20)) "$vkd/replica.out" | sha256sum) == "$(sha256sum < "$work/body.bin")" ]] \
+        && ok "$dir over TLS (full synchronisation, 5 MiB, then a write)" \
+        || fail "$dir over TLS" "$(grep -E 'link_status|last_io' <<< "$out" | tr '\n' ' ')"
+    stop "$VPID"
+    stop "$mpid"
+}
+
 online_cases() {
     if ((!online)); then
         skip "public HTTPS GETs" "needs --online"
@@ -1112,7 +1642,7 @@ online_cases() {
 }
 
 # INTEG_ONLY="nginx python…": run only these groups of cases.
-for g in curl python server nginx lighttpd httpd other online; do
+for g in curl python server nginx lighttpd httpd postgres valkey other online; do
     [[ -z ${INTEG_ONLY:-} || " $INTEG_ONLY " == *" $g "* ]] && "${g}_cases"
 done
 

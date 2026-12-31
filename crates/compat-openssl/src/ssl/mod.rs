@@ -101,6 +101,8 @@ pub(crate) mod reason {
     pub(crate) const NO_CIPHERS_AVAILABLE: c_int = 181;
     /// `SSL_R_NO_CIPHER_MATCH`.
     pub(crate) const NO_CIPHER_MATCH: c_int = 185;
+    /// `SSL_R_BAD_SSL_FILETYPE`.
+    pub(crate) const BAD_SSL_FILETYPE: c_int = 124;
     /// `SSL_R_NO_PRIVATE_KEY_ASSIGNED`.
     pub(crate) const NO_PRIVATE_KEY_ASSIGNED: c_int = 190;
     /// `SSL_R_NO_PROTOCOLS_AVAILABLE`.

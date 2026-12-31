@@ -524,24 +524,41 @@ pub trait ResolvesClientCert: Send + Sync {
         authorities: &[&[u8]],
         schemes: &[SignatureScheme],
     ) -> Option<Arc<CertifiedKey>>;
+
+    /// Like [`Self::resolve`], for a resolver that can also abort the
+    /// handshake (`libssl`'s `cert_cb` returning 0).
+    ///
+    /// # Errors
+    ///
+    /// Refusal by the resolver: the handshake fails with its alert.
+    fn resolve_checked(
+        &self,
+        authorities: &[&[u8]],
+        schemes: &[SignatureScheme],
+    ) -> Result<Option<Arc<CertifiedKey>>, Error> {
+        Ok(self.resolve(authorities, schemes))
+    }
 }
 
 /// Candidate client certificates: those of the configuration, otherwise
 /// the resolver's answer.
+///
+/// # Errors
+///
+/// Refusal by the resolver ([`ResolvesClientCert::resolve_checked`]).
 pub(crate) fn client_candidates(
     config: &crate::config::ClientConfig,
     authorities: &[&[u8]],
     schemes: &[SignatureScheme],
-) -> Vec<Arc<CertifiedKey>> {
+) -> Result<Vec<Arc<CertifiedKey>>, Error> {
     if !config.client_auth.is_empty() {
-        return config.client_auth.clone();
+        return Ok(config.client_auth.clone());
     }
-    config
-        .client_cert_resolver
-        .as_ref()
-        .and_then(|r| r.resolve(authorities, schemes))
-        .into_iter()
-        .collect()
+    let resolved = match &config.client_cert_resolver {
+        Some(r) => r.resolve_checked(authorities, schemes)?,
+        None => None,
+    };
+    Ok(resolved.into_iter().collect())
 }
 
 /// Choice of the server certificate.

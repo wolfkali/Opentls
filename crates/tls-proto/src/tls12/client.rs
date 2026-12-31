@@ -628,7 +628,7 @@ impl ClientConnection {
             Some((types, schemes, authorities)) => {
                 self.info.peer_ca_names.clone_from(&authorities);
                 let names: Vec<&[u8]> = authorities.iter().map(Vec::as_slice).collect();
-                let candidates = crate::sign::client_candidates(&self.config, &names, &schemes);
+                let candidates = crate::sign::client_candidates(&self.config, &names, &schemes)?;
                 let rpk = self.info.client_cert_type == crate::rpk::CertificateType::RawPublicKey;
                 let chosen = crate::sign::choose_client_cert(&candidates, &names, |c| {
                     // A key-only identity needs a raw public key (RFC 7250).

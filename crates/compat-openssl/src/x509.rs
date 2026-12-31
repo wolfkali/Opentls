@@ -2355,6 +2355,34 @@ pub unsafe extern "C" fn PEM_read_bio_X509_AUX(
     ffi::guard(core::ptr::null_mut(), || unsafe { pem_read(bp, x, true) })
 }
 
+/// `PEM_read_X509`: as [`PEM_read_bio_X509`], from a stream (left just
+/// after the block read).
+///
+/// # Safety
+///
+/// `fp`: null or an open `FILE *`; `x`: as [`PEM_read_bio_X509`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PEM_read_X509(
+    fp: *mut crate::bio::CFile,
+    x: *mut *mut X509,
+    _cb: *mut c_void,
+    _u: *mut c_void,
+) -> *mut X509 {
+    ffi::guard(core::ptr::null_mut(), || {
+        if fp.is_null() {
+            raise!(lib::PEM, reason::PASSED_NULL_PARAMETER, c"PEM_read_X509");
+            return core::ptr::null_mut();
+        }
+        // SAFETY: open stream (contract), not closed by the BIO.
+        let b = unsafe { crate::bio::BIO_new_fp(fp, 0) };
+        // SAFETY: BIO just created; `x` as in the contract.
+        let r = unsafe { pem_read(b, x, false) };
+        // SAFETY: BIO created above.
+        unsafe { crate::bio::BIO_free(b) };
+        r
+    })
+}
+
 /// `PEM_write_bio_X509`.
 ///
 /// # Safety

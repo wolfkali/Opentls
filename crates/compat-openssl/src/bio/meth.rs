@@ -19,7 +19,7 @@
 //! the raw pointer, then borrows again to update the counters.
 
 use core::ffi::{CStr, c_char, c_int, c_long, c_void};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
 use super::{
     Bio, BioMethod, CTRL_EOF, FLAGS_AUTO_EOF, Kind, R_INVALID_ARGUMENT, R_UNINITIALIZED,
@@ -44,6 +44,10 @@ const CB_CTRL: c_int = 0x06;
 const CB_RETURN: c_int = 0x80;
 /// `BIO_CTRL_PUSH`.
 const CTRL_PUSH: c_int = 6;
+/// `BIO_TYPE_START`.
+const BIO_TYPE_START: c_int = 128;
+/// `BIO_TYPE_MASK`.
+const BIO_TYPE_MASK: c_int = 0xFF;
 /// `ERR_R_INIT_FAIL`.
 const R_INIT_FAIL: c_int = 0x105 | (0x1 << 18) | (0x2 << 18);
 /// Longest chain walked by `BIO_push` / `BIO_free_all` (guards against a
@@ -798,6 +802,23 @@ pub unsafe extern "C" fn BIO_meth_new(type_: c_int, name: *const c_char) -> *mut
             kind: Kind::Custom,
             cbs: Callbacks::new(),
         })
+    })
+}
+
+/// Last index handed out by [`BIO_get_new_index`] (`BIO_TYPE_START`: the
+/// lower values are those of OpenSSL's own methods).
+static LAST_INDEX: AtomicI32 = AtomicI32::new(BIO_TYPE_START);
+
+/// `BIO_get_new_index`: type index not used by any other method of the
+/// process (129 to 255), or -1 once they are all taken.
+#[unsafe(no_mangle)]
+pub extern "C" fn BIO_get_new_index() -> c_int {
+    ffi::guard(-1, || {
+        LAST_INDEX
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |i| {
+                (i < BIO_TYPE_MASK).then_some(i + 1)
+            })
+            .map_or(-1, |i| i + 1)
     })
 }
 

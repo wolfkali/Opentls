@@ -50,6 +50,7 @@
 //! - [`stack`]: generic stacks (`OPENSSL_sk_*`);
 //! - [`pem`]: keys in PEM and DER (`PEM_read_bio_PrivateKey`,
 //!   `i2d_PrivateKey`, …; PBES2 encryption with AES-CBC only);
+//! - [`decoder`]: `OSSL_DECODER_CTX` (keys and parameters from PEM or DER);
 //! - [`params`]: reading `OSSL_PARAM`s;
 //! - [`ssl`]: `libssl` ABI (`SSL_CTX`, `SSL`, `SSL_SESSION`, `SSL_CIPHER`)
 //!   over `tls-proto`, exported under private `opentls_libssl_*` names that
@@ -86,6 +87,7 @@ pub mod bn;
 pub mod cipher;
 pub mod crl;
 pub mod ct;
+pub mod decoder;
 pub mod digest;
 pub mod ec_key;
 pub mod err;

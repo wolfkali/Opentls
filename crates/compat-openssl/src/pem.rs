@@ -129,7 +129,7 @@ const NID_DH: c_int = 28;
 // ---------------------------------------------------------------------------
 
 /// Decoder failure (`No supported data to decode. …`).
-fn decoder_unsupported(data: &str) {
+pub(crate) fn decoder_unsupported(data: &str) {
     raise!(
         lib::DECODER,
         reason::UNSUPPORTED,
@@ -227,7 +227,7 @@ pub(crate) fn bad_decrypt(empty: bool) {
 }
 
 /// Password callback failure (negative code or too long).
-fn passphrase_cancelled(func: &CStr) {
+pub(crate) fn passphrase_cancelled(func: &CStr) {
     raise!(lib::CRYPTO, R_INTERRUPTED_OR_CANCELLED, c"do_ui_passphrase");
     raise!(lib::PROV, PROV_R_UNABLE_TO_GET_PASSPHRASE, func);
 }
@@ -369,7 +369,7 @@ pub(crate) fn policy_error(func: &CStr, what: &str, e: &FsError) -> bool {
 
 /// Failure to obtain a password (callback failure: negative code or
 /// longer than the buffer; or no answer on the terminal).
-struct Cancelled;
+pub(crate) struct Cancelled;
 
 /// Password from a callback, from the string `u`, or typed on the
 /// terminal (`PEM_def_callback`).
@@ -378,7 +378,11 @@ struct Cancelled;
 ///
 /// `cb`: valid C callback; `u`: callback data, or null or a C string if
 /// `cb` is null.
-unsafe fn ask(cb: PemPasswordCb, u: *mut c_void, rwflag: c_int) -> Result<SecretBytes, Cancelled> {
+pub(crate) unsafe fn ask(
+    cb: PemPasswordCb,
+    u: *mut c_void,
+    rwflag: c_int,
+) -> Result<SecretBytes, Cancelled> {
     if let Some(cb) = cb {
         let mut buf = SecretBytes::zeroed(PEM_BUFSIZE);
         let size = c_int::try_from(PEM_BUFSIZE).unwrap_or(0);
@@ -474,12 +478,12 @@ fn wanted(l: Label<'_>, want: Want) -> bool {
 }
 
 /// Private key read → `EVP_PKEY` (restricted RSA-PSS: not provided yet).
-fn private_to_pkey(k: PrivateKey, func: &CStr) -> Block {
+pub(crate) fn private_to_pkey(k: PrivateKey, func: &CStr) -> Block {
     from_store_private(k, func).map_or(Block::Stop, Block::Key)
 }
 
 /// Public key read → `EVP_PKEY`.
-fn public_to_pkey(k: PublicKey, func: &CStr) -> Block {
+pub(crate) fn public_to_pkey(k: PublicKey, func: &CStr) -> Block {
     from_store_public(k, func).map_or(Block::Stop, Block::Key)
 }
 
@@ -542,22 +546,7 @@ pub(crate) unsafe fn decode_private(
                     return Block::Stop;
                 }
             };
-            match PrivateKey::from_encrypted_der(der, pw.expose_secret()) {
-                Err(FsError::DecryptionFailed) => {
-                    bad_decrypt(pw.is_empty());
-                    return Block::Stop;
-                }
-                Err(FsError::KdfLimit) => {
-                    raise!(
-                        lib::EVP,
-                        reason::UNSUPPORTED,
-                        func,
-                        "PBES2 parameters exceed the OpenTLS limits (iteration count, salt size)"
-                    );
-                    return Block::Stop;
-                }
-                r => r,
-            }
+            return decode_encrypted(der, &pw, func);
         }
         _ => return Block::Skip,
     };
@@ -568,8 +557,30 @@ pub(crate) unsafe fn decode_private(
     }
 }
 
+/// Decrypts and decodes an `EncryptedPrivateKeyInfo` with `pw`.
+pub(crate) fn decode_encrypted(der: &[u8], pw: &SecretBytes, func: &CStr) -> Block {
+    match PrivateKey::from_encrypted_der(der, pw.expose_secret()) {
+        Ok(k) => private_to_pkey(k, func),
+        Err(FsError::DecryptionFailed) => {
+            bad_decrypt(pw.is_empty());
+            Block::Stop
+        }
+        Err(FsError::KdfLimit) => {
+            raise!(
+                lib::EVP,
+                reason::UNSUPPORTED,
+                func,
+                "PBES2 parameters exceed the OpenTLS limits (iteration count, salt size)"
+            );
+            Block::Stop
+        }
+        Err(e) if policy_error(func, "", &e) => Block::Stop,
+        Err(_) => Block::Skip,
+    }
+}
+
 /// Decodes a public key block.
-fn decode_public(b: &PemBlock<'_>, func: &CStr) -> Block {
+pub(crate) fn decode_public(b: &PemBlock<'_>, func: &CStr) -> Block {
     let Ok(der) = b.decode_public() else {
         return Block::Skip;
     };
@@ -1342,7 +1353,7 @@ pub unsafe extern "C" fn i2d_PUBKEY_bio(bp: *mut Bio, pkey: *const EvpPkey) -> c
 /// Total length (header included) of the first DER element of `d`, if it
 /// is complete and strictly encoded (`formats-store` DER reader: definite,
 /// minimal length, low tag number).
-fn tlv_len(d: &[u8]) -> Option<usize> {
+pub(crate) fn tlv_len(d: &[u8]) -> Option<usize> {
     formats_store::der::Reader::new(d)
         .read_tlv()
         .ok()
@@ -1351,7 +1362,7 @@ fn tlv_len(d: &[u8]) -> Option<usize> {
 
 /// Type requested from `d2i_PrivateKey`.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Typed {
+pub(crate) enum Typed {
     /// Any of them (`d2i_AutoPrivateKey`).
     Auto,
     /// RSA.
@@ -1364,7 +1375,7 @@ enum Typed {
 
 /// DER private key according to `t`; `Err(true)`: policy refusal
 /// recorded.
-fn decode_private_der(der: &[u8], t: Typed, func: &CStr) -> Result<PrivateKey, bool> {
+pub(crate) fn decode_private_der(der: &[u8], t: Typed, func: &CStr) -> Result<PrivateKey, bool> {
     let pkcs8 = || match PrivateKey::from_der(der) {
         Ok(k) => Ok(k),
         Err(e) => Err(policy_error(func, "", &e)),

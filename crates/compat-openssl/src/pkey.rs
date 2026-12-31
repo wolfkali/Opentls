@@ -6185,6 +6185,12 @@ fn pss_from_der(der: Option<&[u8]>, func: &CStr) -> Option<Pss> {
     }
 }
 
+/// Is `name` a key type with a PKCS#8 / SPKI format (`OSSL_DECODER`)? The
+/// TLS hybrid KEMs, MAC and KDF "types" have none.
+pub(crate) fn has_key_format(name: &str) -> bool {
+    Kind::from_name(name).is_some_and(|k| !matches!(k, Kind::Hybrid(_) | Kind::Hmac | Kind::Hkdf))
+}
+
 /// New parameter-only EC key (one reference): `PEM_read_bio_Parameters`.
 pub(crate) fn ec_params(c: EcCurve) -> *mut EvpPkey {
     new_pkey(Key::EcParams(c))

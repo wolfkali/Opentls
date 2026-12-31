@@ -1586,8 +1586,10 @@ session DER; TLS 1.2 session identifiers).
   negotiation finished successfully".
 - The security level is recorded and returned; the OpenTLS policy,
   stricter than level 2, applies whatever its value.
-  `SSL_CTX_set_default_read_buffer_len` and `SSL_set_read_ahead` are
-  recorded only.
+  `SSL_CTX_set_default_read_buffer_len` is recorded only.
+  `SSL_set_read_ahead` matters during the handshake: without it, no read
+  goes past the current record, as OpenSSL; after the handshake, records
+  are read in chunks of 16 KiB whatever its value.
 - `SSL_get1_builtin_sigalgs` lists the active-core schemes only (no SHA-1,
   PKCS#1 in TLS 1.3, P-521, brainpool, DSA).
 
@@ -1876,3 +1878,49 @@ the kernel are wiped from user space. Validation: `tests/diff/libssl_ktls.c`
 300 000 bytes each way, key updates both ways, `SSL_sendfile`,
 `close_notify`), `policy_libssl_v1w1_refused.c` (`SSL_sendfile` without
 kernel TLS).
+
+## PostgreSQL and Valkey (2026-12-31)
+
+Symbols missing for the unmodified Fedora binaries of PostgreSQL 18 and
+Valkey 9.1. Validation: `tests/diff/libcrypto_apps_decoder.c`,
+`libssl_apps_keyfile.c`, `libssl_apps_readlimit.c` (identical output with
+OpenSSL 4.0.4), `policy_apps_dh.c` (refusals), and the `postgres` and
+`valkey` groups of `scripts/system-integration.sh`.
+
+| Group | Symbols | Behaviour |
+|---|---|---|
+| Decoders (`decoder.rs`) | `OSSL_DECODER_CTX_new`, `_free`, `_new_for_pkey`, `_get_num_decoders`, `_set_selection`, `_set_input_type`, `_set_input_structure`, `_set_passphrase`, `_set_pem_password_cb`, `_set_passphrase_ui`, `OSSL_DECODER_from_bio`, `_from_fp`, `_from_data` | key types of the active core, read by `formats-store`; one call reads one PEM block or one DER element (another block type fails, it is not skipped); selection: private key, else public key, else parameters; a context from `_new_for_pkey` is frozen; no terminal prompt for the passphrase |
+| Files | `PEM_read_X509`, `SSL_use_PrivateKey_file` | as `PEM_read_bio_X509` and `SSL_CTX_use_PrivateKey_file`; `SSL_use_PrivateKey_file` also works inside the certificate callback |
+| BIO | `BIO_get_new_index` | 129 to 255, then -1 |
+| Refused | `DH_check` | 0, `*codes` = 1 (`DH_CHECK_P_NOT_PRIME`), DH policy text |
+
+Changed behaviour of existing functions, now as OpenSSL:
+
+- `SSL_CTX_set_cert_cb` is also called on a client, when the server asks for
+  a certificate and before the configured certificate or
+  `SSL_CTX_set_client_cert_cb`; 0 aborts the handshake;
+  `SSL_get_certificate` answers inside it (libpq `sslcertmode=require`);
+- during a handshake, nothing is read past the current record (unless
+  `SSL_set_read_ahead`): a request sent right after the client's `Finished`
+  stays in the socket and wakes the event loop of the server;
+- a bad file type in the `*_use_*_file` functions raises
+  `SSL_R_BAD_SSL_FILETYPE`.
+
+Deviations:
+
+- `OSSL_DECODER_CTX_get_num_decoders` gives 0 or 1 (OpenSSL counts its
+  provider decoders); the provider side of the API (`OSSL_DECODER_fetch`,
+  `_CTX_add_decoder`, instances, construct callbacks,
+  `_CTX_set_passphrase_cb`) is not exported;
+- prohibited types (DH, DHX, DSA, SM2…): `_new_for_pkey` gives a context
+  without decoder, and reading fails with the policy text, input unread;
+- **PostgreSQL server**: `ssl = on` does not start. The server always loads
+  finite-field DH parameters (built in without `ssl_dh_params_file`) and
+  stops when `PEM_read_bio_DHparams` refuses them (decisions.md §1.28):
+  "DH: could not load DH parameters". `ssl = off` and every client (libpq)
+  work. Fedora's `ssl_ciphers = 'PROFILE=SYSTEM'` is a keyword of Fedora's
+  OpenSSL patch, refused as by upstream OpenSSL;
+- **Valkey**: `tls-dh-params-file` is refused at startup;
+  `tls-protocols "TLSv1.2"` starts but accepts no connection, since Valkey
+  only disables TLS 1.3 and never lowers the minimum version, which
+  decisions.md §1.18 requires.

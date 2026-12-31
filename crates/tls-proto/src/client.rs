@@ -2031,7 +2031,7 @@ impl ClientConnection {
         // Client Certificate (empty if it has nothing suitable).
         self.info.peer_ca_names.clone_from(&authorities);
         let names: Vec<&[u8]> = authorities.iter().map(Vec::as_slice).collect();
-        let candidates = crate::sign::client_candidates(&self.config, &names, &schemes);
+        let candidates = crate::sign::client_candidates(&self.config, &names, &schemes)?;
         let rpk = self.info.client_cert_type == crate::rpk::CertificateType::RawPublicKey;
         // Experimental: a trust anchor candidate matching the request's
         // `trust_anchors` (§5.4) comes first; X.509 only.

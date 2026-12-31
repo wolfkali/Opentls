@@ -142,7 +142,7 @@ impl ClientConnection {
         // the handshake's `CertificateRequest` only).
         self.info.peer_ca_names.clone_from(&authorities);
         let names: Vec<&[u8]> = authorities.iter().map(Vec::as_slice).collect();
-        let candidates = crate::sign::client_candidates(&self.config, &names, &schemes);
+        let candidates = crate::sign::client_candidates(&self.config, &names, &schemes)?;
         // Experimental: a trust anchor candidate matching the request's
         // `trust_anchors` (draft-ietf-tls-trust-anchor-ids-08 §5.4) first.
         let ta_chosen = match (&self.config.client_trust_anchor_candidates, &trust_anchors) {

@@ -296,6 +296,11 @@ impl SharedV1 {
         self.session.get()
     }
 
+    /// Certificate set by the running callback, if any (borrowed).
+    pub(super) fn stashed_cert(&self) -> Option<*mut X509> {
+        self.stash.try_borrow().ok().and_then(|st| st.cert)
+    }
+
     /// Client CA list of the connection, if set.
     pub(super) fn client_ca(&self) -> *mut Stack {
         self.client_ca.get()
@@ -504,7 +509,8 @@ impl Inner {
     }
 }
 
-/// Certificate callback (server), then the certificate set by it.
+/// Certificate callback (server, or client asked for a certificate), then
+/// the certificate set by it.
 ///
 /// # Errors
 ///

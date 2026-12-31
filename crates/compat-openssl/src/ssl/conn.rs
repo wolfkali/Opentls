@@ -331,46 +331,69 @@ impl ClientCertVerifier for Defer {
     }
 }
 
-/// Application client certificate callback (`SSL_CTX_set_client_cert_cb`),
-/// called by `tls-proto` on receipt of the server's `CertificateRequest`,
-/// as OpenSSL does; the names received are readable from the callback
-/// (`SSL_get_client_CA_list`).
+/// `SSL_CTX_set_client_cert_cb` callback.
+type ClientCertCb = unsafe extern "C" fn(*mut Ssl, *mut *mut X509, *mut *mut EvpPkey) -> c_int;
+
+/// Certificate kept alive by one reference (address; 0: none).
+struct HeldCert(usize);
+
+impl HeldCert {
+    /// Takes a reference to `x`.
+    ///
+    /// # Safety
+    ///
+    /// `x`: null or a live certificate.
+    unsafe fn new(x: *mut X509) -> Self {
+        if !x.is_null() {
+            // SAFETY: (a)–(c) live certificate (contract); the reference is
+            // released by `drop`.
+            unsafe { crate::x509::X509_up_ref(x) };
+        }
+        Self(x as usize)
+    }
+}
+
+impl Drop for HeldCert {
+    fn drop(&mut self) {
+        // SAFETY: (a)–(c) null or the reference taken by `new`.
+        unsafe { X509_free(self.0 as *mut X509) };
+    }
+}
+
+/// Application certificate callbacks of a client, called by `tls-proto` on
+/// receipt of the server's `CertificateRequest`, in OpenSSL's order
+/// (`tls_prepare_client_certificate`): `SSL_CTX_set_cert_cb` at every
+/// request, then the certificate it has set or the one of the connection;
+/// without any, `SSL_CTX_set_client_cert_cb`. The names received are
+/// readable from both (`SSL_get_client_CA_list`).
 struct CbClientCert {
     /// `SSL *` (address).
     ssl: usize,
-    /// Callback.
-    cb: unsafe extern "C" fn(*mut Ssl, *mut *mut X509, *mut *mut EvpPkey) -> c_int,
+    /// Certificate callback of the connection and its argument.
+    cert_cb: (super::v1::CertCb, usize),
+    /// Certificate of the connection when it was started.
+    configured: Option<Arc<CertifiedKey>>,
+    /// The same, for `SSL_get_certificate` during the certificate callback
+    /// (libpq tests it to know whether a certificate will be sent).
+    configured_x509: HeldCert,
+    /// Client certificate callback.
+    cb: Option<ClientCertCb>,
     /// `SSL_CTX_set1_sigalgs_list` restriction of the local signatures.
     sigalgs: Option<Vec<SignatureScheme>>,
-    /// Certificate supplied by the callback: OpenSSL installs it in the
-    /// connection, later requests (post-handshake authentication) reuse it
-    /// without calling the callback again.
+    /// Certificate supplied by the client certificate callback: OpenSSL
+    /// installs it in the connection, later requests (post-handshake
+    /// authentication) reuse it without calling that callback again.
     chosen: std::sync::OnceLock<Arc<CertifiedKey>>,
 }
 
-impl tls_proto::sign::ResolvesClientCert for CbClientCert {
-    fn resolve(&self, authorities: &[&[u8]], _: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
-        let ssl = self.ssl as *mut Ssl;
-        if let Some(c) = self.chosen.get() {
-            // SAFETY: (a)–(c) the connection is live while `tls-proto`
-            // processes its messages (it owns the configuration holding this
-            // resolver); shared borrow of its callback-visible state.
-            if let Some(o) = unsafe { outer(ssl) } {
-                set_peer_ca(&o.sh, authorities.iter().copied());
-            }
-            return Some(Arc::clone(c));
-        }
-        // SAFETY: (a)–(c) the connection is live while `tls-proto` processes
-        // its handshake (it owns the configuration holding this resolver);
-        // shared borrow of its callback-visible state.
-        if let Some(o) = unsafe { outer(ssl) } {
-            set_peer_ca(&o.sh, authorities.iter().copied());
-        }
+impl CbClientCert {
+    /// Certificate from the client certificate callback.
+    fn ask(&self, cb: ClientCertCb) -> Option<Arc<CertifiedKey>> {
         let mut x: *mut X509 = core::ptr::null_mut();
         let mut k: *mut EvpPkey = core::ptr::null_mut();
         // SAFETY: application callback (`SSL_CTX_set_client_cert_cb`
         // contract); the two outputs are writable locals.
-        let r = unsafe { (self.cb)(ssl, &raw mut x, &raw mut k) };
+        let r = unsafe { cb(self.ssl as *mut Ssl, &raw mut x, &raw mut k) };
         let chosen = if r == 1 {
             // SAFETY: (a)–(c) `x` and `k` null or handed over by the callback,
             // live until freed below.
@@ -389,6 +412,42 @@ impl tls_proto::sign::ResolvesClientCert for CbClientCert {
             let _ = self.chosen.set(Arc::clone(c));
         }
         chosen
+    }
+}
+
+impl tls_proto::sign::ResolvesClientCert for CbClientCert {
+    fn resolve(
+        &self,
+        authorities: &[&[u8]],
+        schemes: &[SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>> {
+        self.resolve_checked(authorities, schemes).ok().flatten()
+    }
+
+    fn resolve_checked(
+        &self,
+        authorities: &[&[u8]],
+        _: &[SignatureScheme],
+    ) -> Result<Option<Arc<CertifiedKey>>, Error> {
+        let ssl = self.ssl as *mut Ssl;
+        // SAFETY: (a)–(c) the connection is live while `tls-proto` processes
+        // its messages (it owns the configuration holding this resolver);
+        // shared borrow of its callback-visible state.
+        if let Some(o) = unsafe { outer(ssl) } {
+            set_peer_ca(&o.sh, authorities.iter().copied());
+            if self.cert_cb.0.is_some() {
+                let before = o.sh.cb_cert.replace(self.configured_x509.0 as *mut X509);
+                let set = hooks_v1::run_cert_cb(ssl, &o.sh, self.cert_cb, self.sigalgs.as_deref());
+                o.sh.cb_cert.set(before);
+                if let Some(c) = set? {
+                    return Ok(Some(c));
+                }
+            }
+        }
+        if let Some(c) = self.configured.as_ref().or_else(|| self.chosen.get()) {
+            return Ok(Some(Arc::clone(c)));
+        }
+        Ok(self.cb.and_then(|cb| self.ask(cb)))
     }
 }
 
@@ -1344,17 +1403,20 @@ impl Inner {
         .with_alpn(&protos)?
         // No OpenSSL setting: sequential, as OpenSSL (decisions.md §1.37).
         .with_parallelism(tls_proto::kx::Parallelism::Sequential);
-        if certified.is_none()
-            && let Some(cb) = self.s.client_cert_cb
-        {
+        let cert_cb = self.s.v1.cert_cb;
+        if cert_cb.0.is_some() || (certified.is_none() && self.s.client_cert_cb.is_some()) {
             cfg = cfg.with_client_cert_resolver(Arc::new(CbClientCert {
                 ssl: self.owner as usize,
-                cb,
+                cert_cb,
+                configured: certified,
+                // SAFETY: (a)–(c) null or the certificate referenced by the
+                // settings of the connection.
+                configured_x509: unsafe { HeldCert::new(self.s.cert) },
+                cb: self.s.client_cert_cb,
                 sigalgs: self.s.sigalgs.clone(),
                 chosen: std::sync::OnceLock::new(),
             }));
-        }
-        if let Some(c) = certified {
+        } else if let Some(c) = certified {
             cfg = cfg.with_client_auth(c);
         }
         if let Some(p) = psk {
@@ -1567,12 +1629,34 @@ impl Inner {
         Ok(())
     }
 
+    /// Longest transport read allowed now. During the handshake, never past
+    /// the current record, as OpenSSL without read-ahead: application data
+    /// that follows the peer's `Finished` stays in the socket, where an
+    /// event loop waiting for it (Valkey) sees it. Afterwards, whole chunks:
+    /// the data read is given by the same `SSL_read` or counted by
+    /// `SSL_pending`.
+    fn read_limit(&self) -> usize {
+        match &self.conn {
+            Some(c) if !self.s.v1.read_ahead && c.r().is_handshaking() => {
+                match on_conn!(c, |x| x.ktls_record_boundary_gap()) {
+                    0 => tls_proto::record::HEADER_LEN,
+                    gap => gap.min(READ_CHUNK),
+                }
+            }
+            _ => READ_CHUNK,
+        }
+    }
+
     /// Reads the transport.
     fn fill(&mut self) -> Result<(), Stop> {
         if self.rbuf.len() != READ_CHUNK {
             self.rbuf = vec![0u8; READ_CHUNK];
         }
-        match self.rio.read(&mut self.rbuf) {
+        let limit = self.read_limit();
+        match self
+            .rio
+            .read(self.rbuf.get_mut(..limit).unwrap_or_default())
+        {
             IoOutcome::Done(0) => Err(Stop::Eof),
             IoOutcome::Done(n) => {
                 self.inbuf
@@ -3768,6 +3852,45 @@ pub unsafe extern "C" fn SSL_use_PrivateKey(s: *mut Ssl, k: *mut EvpPkey) -> c_i
     })
 }
 
+/// `SSL_use_PrivateKey_file` (`typ`: `SSL_FILETYPE_PEM` or
+/// `SSL_FILETYPE_ASN1`). The password callback is the one the connection
+/// took from its context; no borrow is held while it runs.
+///
+/// # Safety
+///
+/// `s`: null or a valid connection; `file`: null or a C string.
+#[unsafe(export_name = "opentls_libssl_SSL_use_PrivateKey_file")]
+pub unsafe extern "C" fn SSL_use_PrivateKey_file(
+    s: *mut Ssl,
+    file: *const c_char,
+    typ: c_int,
+) -> c_int {
+    crate::ffi::guard(0, || {
+        if s.is_null() {
+            return 0;
+        }
+        // SAFETY: (a)–(c) valid connection (contract), short borrow.
+        let own = unsafe { ssl_settings(s) }.map(|st| st.passwd_cb);
+        // During a callback the settings are borrowed: those of the context.
+        let passwd = own.or_else(|| {
+            // SAFETY: (a)–(c) valid connection (contract).
+            let c = unsafe { SSL_get_SSL_CTX(s) };
+            // SAFETY: (a)–(c) context referenced by the connection.
+            unsafe { ctx_ref(c) }.map(|c| c.s.passwd_cb)
+        });
+        // SAFETY: (a)–(c) `file`: contract forwarded.
+        let key = unsafe { super::ctx::read_key_file(passwd.unwrap_or((None, 0)), file, typ) };
+        let Some(k) = key else {
+            return 0;
+        };
+        // SAFETY: valid connection (contract) and key just read.
+        let set = unsafe { SSL_use_PrivateKey(s, k) };
+        // SAFETY: local reference released (the connection holds its own).
+        unsafe { crate::pkey::EVP_PKEY_free(k) };
+        set
+    })
+}
+
 /// `SSL_check_private_key`.
 ///
 /// # Safety
@@ -3794,13 +3917,19 @@ pub unsafe extern "C" fn SSL_get_certificate(s: *const Ssl) -> *mut X509 {
         // SAFETY: (a) `s`, `s`: null (gives `None`) or a live object handed out
         // by this library (C contract), aligned by its `Box`; (b) valid for the
         // whole object; (c) shared borrow, no write to it during the call.
-        // During the server's OCSP callback: the served certificate.
+        // During the server's OCSP callback: the served certificate; during
+        // the certificate callback of a client: the one it has set, or the
+        // connection's.
         unsafe { ssl_ref(s) }.map_or_else(
-            // SAFETY: (a) `s`: null (gives `None`) or a live object handed out
-            // by this library (C contract), aligned by its `Box`; (b) valid for
-            // the whole object; (c) shared borrow, no write to it during the
-            // call.
-            || unsafe { outer(s) }.map_or(core::ptr::null_mut(), |o| o.sh.cb_cert.get()),
+            || {
+                // SAFETY: (a) `s`: null (gives `None`) or a live object handed
+                // out by this library (C contract), aligned by its `Box`; (b)
+                // valid for the whole object; (c) shared borrow, no write to it
+                // during the call.
+                unsafe { outer(s) }.map_or(core::ptr::null_mut(), |o| {
+                    o.sh.v1.stashed_cert().unwrap_or_else(|| o.sh.cb_cert.get())
+                })
+            },
             |s| s.s.cert,
         )
     })

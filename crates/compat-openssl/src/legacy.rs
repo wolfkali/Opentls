@@ -14,7 +14,7 @@
 //!   outputs zeroed (digest, schedule, output block) or untouched
 //!   (`DES_set_odd_parity`) and raise the error;
 //! - `DH_free` (finite-field DH objects never exist: accepts anything,
-//!   frees nothing);
+//!   frees nothing) and `DH_check` (refused);
 //! - `EVP_default_properties_enable_fips`: 0 succeeds, 1 fails (no FIPS
 //!   provider).
 
@@ -348,6 +348,26 @@ pub unsafe extern "C" fn DES_set_key_unchecked(_key: *const c_void, schedule: *m
 #[unsafe(no_mangle)]
 pub extern "C" fn DES_set_odd_parity(_key: *mut c_void) {
     ffi::guard((), || refuse(c"DES_set_odd_parity", "DES"));
+}
+
+/// `DH_CHECK_P_NOT_PRIME`.
+const DH_CHECK_P_NOT_PRIME: c_int = 0x01;
+
+/// `DH_check`: refused (finite-field DH removed, decisions.md §1.12, §1.28).
+/// `*codes` reports an unusable prime, for callers that read it without
+/// testing the result.
+///
+/// # Safety
+///
+/// `codes`: null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn DH_check(_dh: *const c_void, codes: *mut c_int) -> c_int {
+    ffi::guard(0, || {
+        // SAFETY: (a)–(c) null or a writable `int` of the caller (contract).
+        unsafe { ffi::set(codes, DH_CHECK_P_NOT_PRIME) };
+        refuse(c"DH_check", "DH");
+        0
+    })
 }
 
 /// `DH_free`: no finite-field DH object can exist (decisions.md §1.12,
