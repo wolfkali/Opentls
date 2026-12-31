@@ -43,6 +43,7 @@ use crate::handshake::msgs12::{
     self, CERT_TYPE_ECDSA_SIGN, CERT_TYPE_RSA_SIGN, Certificate12, CertificateRequest12,
     NewSessionTicket12, ServerKeyExchange,
 };
+use crate::hooks::ReconfigureStage;
 use crate::kx::{KeyShare, NamedGroup};
 use crate::record::RecordCipher;
 use crate::rpk::CertificateType;
@@ -319,6 +320,14 @@ impl ServerConnection {
             }
         };
 
+        // Settings changed by a server name callback: the client
+        // certificate request and ALPN follow them.
+        let cfg = if full.is_some() {
+            self.reconfigure(ReconfigureStage::Certificate)?;
+            Arc::clone(&self.config)
+        } else {
+            cfg
+        };
         // ALPN (renegotiated on each handshake).
         let alpn = match e.get(typ::ALPN) {
             Some(d) => crate::config::choose_alpn(&cfg, &ext::alpn(d)?)?,
@@ -338,6 +347,11 @@ impl ServerConnection {
             }
             _ => None,
         };
+        // Every callback that OpenSSL runs before the CertificateRequest has
+        // run.
+        let request_cert = self.final_client_auth(resumed.as_ref(), false)?;
+        let client_type = client_type.filter(|_| request_cert);
+        let cfg = Arc::clone(&self.config);
 
         // ServerHello.
         let mut random = [0u8; 32];
@@ -429,6 +443,7 @@ impl ServerConnection {
         }
         .encode(&mut sh)?;
         self.core.enter_tls12();
+        self.core.cold.server_random = random;
         self.core.send_handshake(&sh)?;
         if let Some(l) = peer_limit {
             self.core.max_fragment = usize::from(l).min(1 << 14);

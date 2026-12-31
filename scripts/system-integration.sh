@@ -31,8 +31,8 @@
 #   --strict              GAP counts as a failure;
 #   --keep                keep the working directory (certificates, logs).
 # Environment: INTEG_DIR (working directory, default: mktemp -d), INTEG_ONLY
-# (groups to run: curl python server nginx lighttpd httpd postgres valkey
-# other online), POSTGRES_BINDIR, VALKEY_BIN,
+# (groups to run: curl python server nginx lighttpd httpd haproxy postgres
+# valkey other online), HAPROXY_BIN, POSTGRES_BINDIR, VALKEY_BIN,
 # NGINX_BIN, LIGHTTPD_BIN, LIGHTTPD_MODDIR, HTTPD_BIN, MOD_SSL,
 # CARGO_TARGET_DIR (as scripts/build-libssl.sh).
 # Prerequisite: target/opentls built (scripts/build-libssl.sh). No root, no
@@ -1628,6 +1628,368 @@ valkey_replica_case() {
     stop "$mpid"
 }
 
+# --- HAProxy under test (TLS termination and re-encryption) ----------------------
+# Binary from $HAPROXY_BIN or the PATH. HAProxy answers itself (`http-request
+# return`) with what it knows of the connection; the peers (curl, s_client,
+# Python HTTPS server, OCSP responder) run with the system OpenSSL.
+# hap_cli COMMAND: runtime socket (`<<` payloads end with an empty line).
+hap_cli() {
+    spy -c 'import socket,sys
+s=socket.socket(socket.AF_UNIX); s.settimeout(20); s.connect(sys.argv[1])
+s.sendall(sys.argv[2].encode()+b"\n"); s.shutdown(socket.SHUT_WR)
+while d:=s.recv(65536): sys.stdout.write(d.decode("latin-1"))' "$work/haproxy/admin.sock" "$1" 2>&1
+}
+# has / hasnt NAME REGEXP TEXT: TEXT holds (or not) a line matching REGEXP.
+has() { grep -qE -- "$2" <<< "$3" && ok "$1" || fail "$1" "$(tail -3 <<< "$3" | tr '\n' ' ')"; }
+hasnt() { grep -qE -- "$2" <<< "$3" && fail "$1" "$(tail -3 <<< "$3" | tr '\n' ' ')" || ok "$1"; }
+haproxy_cases() {
+    local bin=${HAPROXY_BIN:-$(command -v haproxy 2> /dev/null)}
+    [[ -n $bin && -x $bin ]] || { skip "haproxy" "not installed (set HAPROXY_BIN=path)"; return; }
+    can_load haproxy "$bin" "$bin" -v || return
+    local d=$work/haproxy out v p i want hp
+    mkdir -p "$d/crt" "$d/dir"
+    out=$(ut "$bin" -vv 2>&1)
+    want="Running on SSL library version : Open$([[ $under == opentls ]] && echo TLS || echo SSL)"
+    grep -q "$want" <<< "$out" && grep -q 'OpenSSL providers loaded : default' <<< "$out" \
+        && ok "haproxy -vv (library and providers)" \
+        || fail "haproxy -vv (library and providers)" "$(grep -iE 'running on ssl|providers' <<< "$out" | tr '\n' ' ')"
+
+    # --- Test material.
+    local po ec="-algorithm EC -pkeyopt ec_paramgen_curve:P-256"
+    local san="subjectAltName=DNS:localhost,DNS:hap.test,IP:127.0.0.1\n"
+    po=$(free_port)
+    hleaf() { # NAME KEY-OPTIONS EXTENSIONS
+        o genpkey $2 -out "$d/$1.key"
+        o req -new -key "$d/$1.key" -subj "/C=FR/O=integ/CN=$1" -out "$d/$1.csr"
+        printf 'basicConstraints=CA:FALSE\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer:always\n%b' "$3" > "$d/$1.ext"
+        o x509 -req -in "$d/$1.csr" -CA "$pki/ca.pem" -CAkey "$pki/ca.key" -extfile "$d/$1.ext" -days 2 -out "$d/$1.pem"
+    }
+    hleaf fe-ec "$ec" "${san}authorityInfoAccess=OCSP;URI:http://127.0.0.1:$po\n"
+    hleaf fe-rsa "-algorithm RSA -pkeyopt rsa_keygen_bits:2048" "$san"
+    hleaf fe-new "$ec" "$san"
+    hleaf revoked "$ec" "extendedKeyUsage=clientAuth\n"
+    hleaf good "$ec" "extendedKeyUsage=clientAuth\n"
+    # multi.pem.ecdsa + multi.pem.rsa: two keys for the same name (bundle).
+    cat "$d/fe-ec.pem" "$pki/ca.pem" "$d/fe-ec.key" > "$d/crt/multi.pem.ecdsa"
+    cat "$d/fe-rsa.pem" "$pki/ca.pem" "$d/fe-rsa.key" > "$d/crt/multi.pem.rsa"
+    cat "$pki/sni.pem" "$pki/sni.key" | tee "$d/crt/sni.pem" > "$d/dir/sni.pem"
+    cat "$pki/ec.pem" "$pki/ec.key" > "$d/dir/ec.pem"
+    printf '%s\n' "$d/crt/multi.pem localhost hap.test" \
+        "$d/crt/sni.pem [alpn http/1.1] sni.test" \
+        "$d/crt/sni.pem [verify required ca-file $pki/ca.pem] auth.test" \
+        "$d/crt/sni.pem [ssl-min-ver TLSv1.3] v13.test" > "$d/crt.list"
+    cat "$d/good.pem" "$d/good.key" > "$d/client.pem"
+    cat "$pki/ca.pem" "$pki/ca.key" > "$d/ca-sign.pem"
+    # CA database: OCSP answers and CRL.
+    local eserial rserial until
+    until=$(date -u -d '+2 days' +%y%m%d%H%M%SZ)
+    eserial=$(o x509 -in "$d/fe-ec.pem" -noout -serial | cut -d= -f2)
+    rserial=$(o x509 -in "$d/revoked.pem" -noout -serial | cut -d= -f2)
+    printf 'V\t%s\t\t%s\tunknown\t/CN=fe-ec\nR\t%s\t%s\t%s\tunknown\t/CN=revoked\n' \
+        "$until" "$eserial" "$until" "$(date -u +%y%m%d%H%M%SZ)" "$rserial" > "$d/index.txt"
+    echo 1000 > "$d/crlnumber"
+    printf '[ca]\ndefault_ca=d\n[d]\ndatabase=%s\ncrlnumber=%s\ndefault_md=sha256\ndefault_crl_days=2\ncrl_extensions=e\n[e]\nauthorityKeyIdentifier=keyid\n' \
+        "$d/index.txt" "$d/crlnumber" > "$d/ca.cnf"
+    o ca -config "$d/ca.cnf" -gencrl -cert "$pki/ca.pem" -keyfile "$pki/ca.key" -out "$d/crl.pem"
+    o ocsp -issuer "$pki/ca.pem" -cert "$d/fe-ec.pem" -no_nonce -reqout "$d/req.der"
+    o ocsp -index "$d/index.txt" -rsigner "$pki/ca.pem" -rkey "$pki/ca.key" -CA "$pki/ca.pem" \
+        -reqin "$d/req.der" -respout "$d/crt/multi.pem.ecdsa.ocsp" -ndays 1
+    # SCT list with one well-formed SCT of an unknown log.
+    spy -c 'import os,struct,sys
+sct=b"\0"+os.urandom(32)+struct.pack(">Q",1700000000000)+b"\0\0"+b"\4\3"+struct.pack(">H",64)+os.urandom(64)
+e=struct.pack(">H",len(sct))+sct
+open(sys.argv[1],"wb").write(struct.pack(">H",len(e))+e)' "$d/crt/multi.pem.ecdsa.sctl"
+    printf 'enabled_logs =\n' > "$d/ctlogs"
+
+    # --- Back ends (system OpenSSL).
+    local b1 b2 b3 b4 bpids=()
+    b1=$(free_port); httpsd sys "$b1" ec; bpids+=("$HPID")
+    b2=$(free_port); httpsd sys "$b2" unknownca; bpids+=("$HPID")
+    b3=$(free_port); httpsd sys "$b3" wronghost; bpids+=("$HPID")
+    b4=$(free_port); httpsd sys "$b4" rsa3072 verify=required ca="$pki/ca.pem"; bpids+=("$HPID")
+
+    local pt pd pm px pg pb
+    pt=$(free_port) pd=$(free_port) pm=$(free_port) px=$(free_port) pg=$(free_port) pb=$(free_port)
+    local ret='http-request return status 200 content-type text/plain lf-string'
+    local srv="ssl verify required ca-file $pki/ca.pem verifyhost localhost"
+    cat > "$d/haproxy.cfg" << EOF
+global
+    stats socket $d/admin.sock level admin
+    nbthread 4
+    log stderr format raw local0
+    tune.ssl.keylog on
+    tune.ssl.capture-buffer-size 128
+defaults
+    mode http
+    log global
+    option httplog
+    timeout connect 5s
+    timeout client 20s
+    timeout server 20s
+    retries 0
+frontend tickets
+    bind 127.0.0.1:$pt ssl crt-list $d/crt.list alpn h2,http/1.1 ssl-min-ver TLSv1.2
+    $ret "keys=%[ssl_fc_client_random,hex]/%[ssl_fc_server_random,hex]/%[ssl_fc_session_key,hex]/%[ssl_fc_client_traffic_secret_0]/%[ssl_fc_server_traffic_secret_0]/%[ssl_fc_exporter_secret]\n" if { path /keys }
+    $ret "id=%[ssl_fc_session_id,hex] ciphers=%[ssl_fc_cipherlist_bin,hex] names=%[ssl_fc_cipherlist_str] bits=%[ssl_fc_use_keysize]/%[ssl_fc_alg_keysize]\n" if { path /hello }
+    $ret "sha=%[str(abc),digest(sha256),hex] hmac=%[str(abc),hmac(sha256,a2V5),hex]\n" if { path /digest }
+    $ret "proto=%[ssl_fc_protocol] cipher=%[ssl_fc_cipher] alpn=%[ssl_fc_alpn] http=%[req.ver] sni=%[ssl_fc_sni] key=%[ssl_f_key_alg] resumed=%[ssl_fc_is_resumed]\n"
+frontend dir
+    bind 127.0.0.1:$pd ssl crt $d/dir/ no-tls-tickets ssl-min-ver TLSv1.2
+    $ret "proto=%[ssl_fc_protocol] cn=%[ssl_f_s_dn(cn)] resumed=%[ssl_fc_is_resumed]\n"
+frontend mtls
+    bind 127.0.0.1:$pm ssl crt $d/dir/ec.pem ca-file $pki/ca.pem crl-file $d/crl.pem verify required ssl-min-ver TLSv1.2
+    $ret "used=%[ssl_c_used] verify=%[ssl_c_verify] dn=%[ssl_c_s_dn] cn=%[ssl_c_s_dn(cn)] issuer=%[ssl_c_i_dn(cn)] serial=%[ssl_c_serial,hex] sha1=%[ssl_c_sha1,hex] sig=%[ssl_c_sig_alg] key=%[ssl_c_key_alg] version=%[ssl_c_version] from=%[ssl_c_notbefore] to=%[ssl_c_notafter] der=%[ssl_c_der,digest(sha256),hex]\n"
+frontend mtls_optional
+    bind 127.0.0.1:$px ssl crt $d/dir/ec.pem ca-file $pki/ca.pem crl-file $d/crl.pem verify optional crt-ignore-err all ca-ignore-err all
+    $ret "used=%[ssl_c_used] verify=%[ssl_c_verify]\n"
+frontend generated
+    bind 127.0.0.1:$pg ssl crt $d/dir/ec.pem generate-certificates ca-sign-file $d/ca-sign.pem
+    $ret "sni=%[ssl_fc_sni]\n"
+frontend chain
+    bind 127.0.0.1:$pb ssl crt $d/dir/ec.pem alpn h2,http/1.1
+    use_backend %[path,field(2,/)]
+backend good
+    server s 127.0.0.1:$b1 $srv sni str(localhost) alpn http/1.1
+backend tls12
+    server s 127.0.0.1:$b1 $srv ssl-min-ver TLSv1.2 ssl-max-ver TLSv1.2
+backend untrusted
+    server s 127.0.0.1:$b2 $srv
+backend wrongname
+    server s 127.0.0.1:$b3 $srv
+backend mutual
+    server s 127.0.0.1:$b4 $srv crt $d/client.pem
+backend nocert
+    server s 127.0.0.1:$b4 $srv
+EOF
+    check "haproxy -c (configuration with every case)" ut "$bin" -c -f "$d/haproxy.cfg"
+    # Refused configurations: haproxy -c fails with its own error.
+    hap_bad() { # NAME BIND-OPTIONS
+        printf 'defaults\n mode http\n timeout client 5s\n timeout server 5s\n timeout connect 5s\nfrontend f\n bind 127.0.0.1:%s ssl %s\n' \
+            "$pt" "$2" > "$d/bad.cfg"
+        if out=$(ut "$bin" -c -f "$d/bad.cfg" 2>&1); then
+            fail "haproxy -c refuses $1" "accepted"
+        else
+            has "haproxy -c refuses $1" "ALERT.*bad.cfg" "$out"
+        fi
+    }
+    cat "$pki/ec.pem" "$pki/sni.key" > "$d/mismatch.pem"
+    hap_bad "a key that does not match" "crt $d/mismatch.pem"
+    hap_bad "an unknown cipher" "crt $d/dir/ec.pem ciphers NOT-A-CIPHER"
+    if [[ $under == opentls ]]; then
+        hap_bad "a CBC-only cipher list" "crt $d/dir/ec.pem ciphers ECDHE-ECDSA-AES128-SHA"
+        if [[ -s $pki/rsa1024.pem ]]; then
+            cat "$pki/rsa1024.pem" "$pki/rsa1024.key" > "$d/rsa1024.pem"
+            hap_bad "an RSA-1024 certificate" "crt $d/rsa1024.pem"
+        fi
+    fi
+
+    env "${utenv[@]}" "$bin" -W -db -f "$d/haproxy.cfg" > "$d/log" 2>&1 &
+    hp=$!
+    pids+=("$hp")
+    if ! { wait_port "$pt" && wait_port "$pb"; }; then
+        fail "haproxy starts (master-worker, 4 threads)" "$(tail -5 "$d/log" | tr '\n' ' ')"
+        for p in "$hp" "${bpids[@]}"; do stop "$p"; done
+        return
+    fi
+    ok "haproxy starts (master-worker, 4 threads)"
+    local scu=(sys curl -sS --max-time 20 --cacert "$pki/ca.pem")
+
+    # --- Termination.
+    has "haproxy TLS 1.3 h2" 'proto=TLSv1.3 cipher=TLS_[A-Z0-9_]+ alpn=h2 http=2.0 sni=localhost key=id-ecPublicKey' \
+        "$("${scu[@]}" --http2 "https://localhost:$pt/" 2>&1)"
+    has "haproxy TLS 1.3 http/1.1" 'proto=TLSv1.3 .* alpn=http/1.1 http=1.1' \
+        "$("${scu[@]}" --http1.1 "https://localhost:$pt/" 2>&1)"
+    has "haproxy TLS 1.2 h2" 'proto=TLSv1.2 cipher=ECDHE-ECDSA-[A-Z0-9-]+ alpn=h2' \
+        "$("${scu[@]}" --http2 --tls-max 1.2 "https://localhost:$pt/" 2>&1)"
+    has "haproxy crt-list SNI (alpn of the entry)" 'alpn=http/1.1 http=1.1 sni=sni.test' \
+        "$("${scu[@]}" --http2 --resolve "sni.test:$pt:127.0.0.1" "https://sni.test:$pt/" 2>&1)"
+    # Settings of a crt-list entry, applied from the ClientHello callback:
+    # one dropped would be a client certificate not requested.
+    local -a one
+    for v in 1.3 1.2; do
+        one=("${scu[@]}" -k --http1.1 --tls-max "$v" --resolve "auth.test:$pt:127.0.0.1" "https://auth.test:$pt/")
+        out=$("${one[@]}" 2>&1)
+        hasnt "haproxy crt-list verify required, TLS $v: no certificate" 'proto=' "$out"
+        has "haproxy crt-list verify required, TLS $v: certificate" "proto=TLSv$v .*sni=auth.test" \
+            "$("${one[@]}" --cert "$pki/client.pem" --key "$pki/client.key" 2>&1)"
+    done
+    one=("${scu[@]}" -k --http1.1 --resolve "v13.test:$pt:127.0.0.1" "https://v13.test:$pt/")
+    has "haproxy crt-list ssl-min-ver TLSv1.3" 'proto=TLSv1.3 .*sni=v13.test' "$("${one[@]}" 2>&1)"
+    hasnt "haproxy crt-list ssl-min-ver TLSv1.3 refuses TLS 1.2" 'proto=' \
+        "$("${one[@]}" --tls-max 1.2 2>&1)"
+    local rsa=(-tls1_3 -sigalgs rsa_pss_rsae_sha256:rsa_pkcs1_sha256)
+    for v in 1.3 1.2; do
+        out=$(echo | sc "${rsa[@]}" -verify_return_error -CAfile "$pki/ca.pem" -servername localhost -connect "127.0.0.1:$pt" 2>&1)
+        has "haproxy RSA certificate for an RSA-only client, TLS $v" '0 s:.*CN *= *fe-rsa' "$out"
+        rsa=(-tls1_2 -cipher ECDHE-RSA-AES128-GCM-SHA256)
+    done
+    has "haproxy crt directory SNI" 'cn=sni ' \
+        "$("${scu[@]}" --resolve "sni.test:$pd:127.0.0.1" "https://sni.test:$pd/" 2>&1)"
+    out=$(echo | sc -tls1_1 -cipher ALL:@SECLEVEL=0 -connect "127.0.0.1:$pt" 2>&1)
+    hasnt "haproxy refuses TLS 1.1" 'Protocol *: TLSv1.1.*Cipher *: [A-Z]' "$(tr '\n' ' ' <<< "$out")"
+    if [[ $under == opentls ]]; then
+        out=$(echo | sc -tls1_2 -cipher ECDHE-ECDSA-AES128-SHA256:ECDHE-RSA-AES128-SHA256 -servername localhost \
+            -connect "127.0.0.1:$pt" 2>&1)
+        has "haproxy refuses a CBC-only client" 'alert handshake failure' "$out"
+        # HAProxy's own default minimum (TLSv1.2), which it sets explicitly.
+        has "haproxy TLS 1.2 with the default ssl-min-ver" 'sni=localhost' \
+            "$("${scu[@]}" --tls-max 1.2 "https://localhost:$pg/" 2>&1)"
+    fi
+    for v in 1.3 1.2; do
+        resume_check "haproxy (tickets)" "$pt" "$v"
+        resume_check "haproxy (shared cache, no tickets)" "$pd" "$v"
+    done
+    out=$(printf 'GET / HTTP/1.0\r\n\r\n' | sc -quiet -tls1_2 -CAfile "$pki/ca.pem" -sess_in "$work/sess-$pd-1.2.pem" \
+        -connect "localhost:$pd" 2> /dev/null)
+    has "haproxy reports the resumption (ssl_fc_is_resumed)" 'resumed=1' "$out"
+
+    # --- Fetches.
+    has "haproxy digest and hmac converters" \
+        "sha=$(printf abc | sha256sum | cut -d' ' -f1 | tr a-f A-F) hmac=$(printf abc | o dgst -sha256 -hmac key -r | cut -d' ' -f1 | tr a-f A-F)" \
+        "$("${scu[@]}" "https://localhost:$pt/digest" 2>&1)"
+    has "haproxy client hello and session fetches" 'ciphers=C02B(00FF)? names=[^ ]*ECDHE-ECDSA-AES128-GCM-SHA256[^ ]* bits=128/128' \
+        "$(printf 'GET /hello HTTP/1.0\r\n\r\n' | sc -quiet -tls1_2 -cipher ECDHE-ECDSA-AES128-GCM-SHA256 -servername localhost \
+            -connect "127.0.0.1:$pt" 2> /dev/null)"
+    # Secret logs: the fetches give the secrets of the client's own log (only
+    # compared, never displayed).
+    local k
+    for v in 1.3 1.2; do
+        out=$(printf 'GET /keys HTTP/1.0\r\n\r\n' | sc -quiet -tls${v/./_} -keylogfile "$d/keys.$v" -servername localhost \
+            -connect "127.0.0.1:$pt" 2> /dev/null | tr -d '\r' | sed -n 's/^keys=//p')
+        IFS=/ read -r -a k <<< "${out,,}"
+        if [[ ${#k[1]} != 64 ]]; then
+            false
+        elif [[ $v == 1.2 ]]; then
+            grep -qixF "CLIENT_RANDOM ${k[0]} ${k[2]}" "$d/keys.$v"
+        else
+            grep -qixF "CLIENT_TRAFFIC_SECRET_0 ${k[0]} ${k[3]}" "$d/keys.$v" \
+                && grep -qixF "SERVER_TRAFFIC_SECRET_0 ${k[0]} ${k[4]}" "$d/keys.$v" \
+                && grep -qixF "EXPORTER_SECRET ${k[0]} ${k[5]}" "$d/keys.$v"
+        fi && ok "haproxy key log fetches TLS $v (same secrets as the client)" \
+            || fail "haproxy key log fetches TLS $v (same secrets as the client)" "lengths ${#k[0]} ${#k[1]} ${#k[2]} ${#k[3]} ${#k[4]} ${#k[5]}"
+    done
+
+    # --- Mutual TLS.
+    x5() { o x509 -in "$1" -noout "${@:2}" | cut -d= -f2 | tr -d :; }
+    want="used=1 verify=0 dn=/C=FR/O=integ/CN=good cn=good issuer=integ-ca serial=$(x5 "$d/good.pem" -serial)"
+    want+=" sha1=$(x5 "$d/good.pem" -fingerprint -sha1) sig=ecdsa-with-SHA256 key=id-ecPublicKey version=3"
+    want+=" from=[0-9]{12}Z to=[0-9]{12}Z der=$(o x509 -in "$d/good.pem" -outform DER | sha256sum | cut -d' ' -f1 | tr a-f A-F)"
+    for v in 1.3 1.2; do
+        has "haproxy mTLS TLS $v (ssl_c_*)" "$want" \
+            "$("${scu[@]}" --tls-max "$v" --cert "$d/good.pem" --key "$d/good.key" "https://localhost:$pm/" 2>&1)"
+        hasnt "haproxy mTLS TLS $v refuses a revoked certificate (crl-file)" 'used=' \
+            "$("${scu[@]}" --tls-max "$v" --cert "$d/revoked.pem" --key "$d/revoked.key" "https://localhost:$pm/" 2>&1)"
+        hasnt "haproxy mTLS TLS $v refuses a client without certificate" 'used=' \
+            "$("${scu[@]}" --tls-max "$v" "https://localhost:$pm/" 2>&1)"
+    done
+    hasnt "haproxy mTLS refuses an unknown CA" 'used=' \
+        "$("${scu[@]}" --cert "$pki/unknownca.pem" --key "$pki/unknownca.key" "https://localhost:$pm/" 2>&1)"
+    has "haproxy verify optional, no certificate" 'used=0 verify=0' "$("${scu[@]}" "https://localhost:$px/" 2>&1)"
+    has "haproxy verify optional, revoked (crt-ignore-err: ssl_c_verify 23)" 'used=1 verify=23' \
+        "$("${scu[@]}" --cert "$d/revoked.pem" --key "$d/revoked.key" "https://localhost:$px/" 2>&1)"
+
+    # --- Certificate generated for the SNI, signed by the CA.
+    has "haproxy generate-certificates" 'sni=any.example' \
+        "$("${scu[@]}" --resolve "any.example:$pg:127.0.0.1" "https://any.example:$pg/" 2>&1)"
+
+    # --- Re-encryption.
+    has "haproxy -> HTTPS server TLS 1.3 (verify required, verifyhost)" 'path=/good/x version=TLSv1.3 .*alpn=http/1.1' \
+        "$("${scu[@]}" "https://localhost:$pb/good/x" 2>&1)"
+    has "haproxy -> HTTPS server TLS 1.2" 'version=TLSv1.2' "$("${scu[@]}" "https://localhost:$pb/tls12/x" 2>&1)"
+    has "haproxy -> HTTPS server client certificate" 'client=good' "$("${scu[@]}" "https://localhost:$pb/mutual/x" 2>&1)"
+    hasnt "haproxy -> mTLS server without certificate refused" 'path=' "$("${scu[@]}" "https://localhost:$pb/nocert/x" 2>&1)"
+    has "haproxy -> untrusted server refused (503)" '^503$' \
+        "$("${scu[@]}" -o /dev/null -w '%{http_code}\n' "https://localhost:$pb/untrusted/x" 2>&1)"
+    has "haproxy -> wrong server name refused (503)" '^503$' \
+        "$("${scu[@]}" -o /dev/null -w '%{http_code}\n' "https://localhost:$pb/wrongname/x" 2>&1)"
+    want="len=$(stat -c %s "$work/body.bin") sha256=$(sha256sum "$work/body.bin" | cut -d' ' -f1)"
+    for v in --http2 --http1.1; do
+        has "haproxy POST 5 MiB through both sides ($v)" "$want" \
+            "$("${scu[@]}" "$v" --data-binary "@$work/body.bin" "https://localhost:$pb/good/post" 2>&1)"
+    done
+
+    # --- OCSP stapling, SCT list.
+    staple() { echo | sc -status -servername localhost -sigalgs ecdsa_secp256r1_sha256 -CAfile "$pki/ca.pem" -connect "127.0.0.1:$pt" "$@" 2>&1; }
+    has "haproxy OCSP stapling (.ocsp file)" 'Cert Status: good' "$(staple)"
+    has "haproxy OCSP stapling TLS 1.2" 'Cert Status: good' "$(staple -tls1_2)"
+    out=$(hap_cli "show ssl ocsp-response")
+    has "haproxy show ssl ocsp-response (list)" "Serial Number: $eserial" "$out"
+    i=$(sed -n 's/^Certificate ID key : //p' <<< "$out" | head -1)
+    has "haproxy show ssl ocsp-response ID" 'OCSP Response Status: successful' "$(hap_cli "show ssl ocsp-response $i")"
+    for v in 1_3 1_2; do
+        # Dump of the extension received (certificate entry or ServerHello).
+        out=$(echo | sc -tls$v -trace -ct -ctlogfile "$d/ctlogs" -servername localhost -sigalgs ecdsa_secp256r1_sha256 \
+            -connect "127.0.0.1:$pt" 2>&1 | spy -c 'import re,sys
+m=re.search(r"timestamps\(18\), length=[1-9]\d*\n((?: +[0-9a-f]{4} - .*\n)+)", sys.stdin.read())
+print("".join(re.sub("[ -]","",l.split(" - ",1)[1].split("   ")[0]) for l in m[1].splitlines()) if m else "absent")')
+        [[ $out == "$(od -An -v -tx1 "$d/crt/multi.pem.ecdsa.sctl" | tr -d ' \n')" ]] \
+            && ok "haproxy SCT list (.sctl file) TLS ${v/_/.}" || fail "haproxy SCT list (.sctl file) TLS ${v/_/.}" "$out"
+    done
+    # `update ssl ocsp-response`: responder of the system OpenSSL.
+    env -u LD_LIBRARY_PATH openssl ocsp -port "$po" -index "$d/index.txt" -rsigner "$pki/ca.pem" -rkey "$pki/ca.key" \
+        -CA "$pki/ca.pem" -ndays 1 > "$d/responder.log" 2>&1 &
+    pids+=($!)
+    bpids+=($!)
+    local before
+    before=$(staple | sed -n 's/^ *Produced At: //p')
+    sleep 1.1
+    out=$(hap_cli "update ssl ocsp-response $d/crt/multi.pem.ecdsa")
+    for i in $(seq 40); do
+        v=$(staple | sed -n 's/^ *Produced At: //p')
+        [[ -n $v && $v != "$before" ]] && break
+        sleep 0.1
+    done
+    [[ -n $v && $v != "$before" ]] && ok "haproxy update ssl ocsp-response (responder queried)" \
+        || fail "haproxy update ssl ocsp-response (responder queried)" "$out $(tail -2 "$d/log" | tr '\n' ' ')"
+
+    # --- Hot replacement through the runtime socket.
+    served() { echo | sc -servername sni.test -connect "127.0.0.1:$pt" 2> /dev/null | o x509 -noout -serial; }
+    before=$(served)
+    hap_cli "set ssl cert $d/crt/sni.pem <<
+$(cat "$pki/ec.pem" "$pki/sni.key")
+" > /dev/null
+    out=$(hap_cli "commit ssl cert $d/crt/sni.pem")$(hap_cli "abort ssl cert $d/crt/sni.pem")
+    has "haproxy commit ssl cert refuses a key that does not match" "inconsistencies between private key and certificate" "$out"
+    out=$(hap_cli "set ssl cert $d/crt/sni.pem <<
+$(cat "$d/fe-new.pem" "$d/fe-new.key")
+")
+    [[ $(served) == "$before" ]] && ok "haproxy set ssl cert: old certificate until the commit" \
+        || fail "haproxy set ssl cert: old certificate until the commit" "$out"
+    out+=$(hap_cli "commit ssl cert $d/crt/sni.pem")
+    [[ $(served) == "$(o x509 -in "$d/fe-new.pem" -noout -serial)" ]] && ok "haproxy commit ssl cert: new certificate served" \
+        || fail "haproxy commit ssl cert: new certificate served" "$out"
+    want="Serial: $(x5 "$d/fe-new.pem" -serial) .*Subject Alternative Name: DNS:localhost, DNS:hap.test,"
+    want+=" .*Algorithm: EC256 .*SHA1 FingerPrint: $(x5 "$d/fe-new.pem" -fingerprint -sha1)"
+    has "haproxy show ssl cert" "$want" "$(hap_cli "show ssl cert $d/crt/sni.pem" | tr '\n' ' ')"
+    has "haproxy show ssl crl-file" "Serial Number: $rserial" "$(hap_cli "show ssl crl-file $d/crl.pem")"
+    has "haproxy show ssl ca-file" 'Subject: /CN=integ-ca' "$(hap_cli "show ssl ca-file $pki/ca.pem")"
+    # CRL replaced by an empty one: the revoked client is accepted again.
+    printf 'V\t%s\t\t%s\tunknown\t/CN=fe-ec\n' "$until" "$eserial" > "$d/index2.txt"
+    sed -i 's/index.txt/index2.txt/' "$d/ca.cnf"
+    o ca -config "$d/ca.cnf" -gencrl -cert "$pki/ca.pem" -keyfile "$pki/ca.key" -out "$d/crl2.pem"
+    out=$(hap_cli "set ssl crl-file $d/crl.pem <<
+$(cat "$d/crl2.pem")
+")$(hap_cli "commit ssl crl-file $d/crl.pem")
+    has "haproxy commit ssl crl-file (new CRL applied)" 'cn=revoked' \
+        "$out $("${scu[@]}" --cert "$d/revoked.pem" --key "$d/revoked.key" "https://localhost:$pm/" 2>&1)"
+
+    # --- Load: new connections, then h2 streams re-encrypted to a server.
+    hap_load() { # NAME COUNT CURL-ARGUMENTS
+        out=$("${scu[@]}" --max-time 120 -Z -o /dev/null -w '%{http_code}\n' "${@:3}" 2> /dev/null | sort | uniq -c | tr -s ' ')
+        [[ $out == " $2 200" ]] && ok "$1" || fail "$1" "$out"
+    }
+    hap_load "haproxy 3000 connections TLS 1.3, 40 in parallel" 3000 \
+        --parallel-max 40 --http1.1 -H 'Connection: close' "https://localhost:$pt/[1-3000]"
+    hap_load "haproxy 1000 connections TLS 1.2, 40 in parallel" 1000 \
+        --parallel-max 40 --tls-max 1.2 --http1.1 -H 'Connection: close' "https://localhost:$pd/[1-1000]"
+    hap_load "haproxy 2000 requests through both sides (h2, 40 in parallel)" 2000 \
+        --parallel-max 40 --http2 "https://localhost:$pb/good/[1-2000]"
+    kill -0 "$hp" 2> /dev/null && ! grep -qE 'exited with code 1[34][0-9]|signal|BUG|panicked' "$d/log" \
+        && ok "haproxy still running, no crash logged" \
+        || fail "haproxy still running, no crash logged" "$(grep -E 'exited|signal|BUG|panicked' "$d/log" | head -3 | tr '\n' ' ')"
+    for p in "$hp" "${bpids[@]}"; do stop "$p"; done
+}
+
 online_cases() {
     if ((!online)); then
         skip "public HTTPS GETs" "needs --online"
@@ -1642,7 +2004,7 @@ online_cases() {
 }
 
 # INTEG_ONLY="nginx python…": run only these groups of cases.
-for g in curl python server nginx lighttpd httpd postgres valkey other online; do
+for g in curl python server nginx lighttpd httpd haproxy postgres valkey other online; do
     [[ -z ${INTEG_ONLY:-} || " $INTEG_ONLY " == *" $g "* ]] && "${g}_cases"
 done
 

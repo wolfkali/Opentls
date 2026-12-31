@@ -1308,7 +1308,8 @@ fn ext_body(
 
 /// `i2a_ASN1_STRING`: uppercase hex, `\` + newline break every 35 bytes,
 /// `0` for an empty string.
-fn i2a_string(b: &[u8]) -> String {
+#[must_use]
+pub fn i2a_string(b: &[u8]) -> String {
     if b.is_empty() {
         return "0".into();
     }

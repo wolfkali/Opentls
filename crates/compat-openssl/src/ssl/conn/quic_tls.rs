@@ -297,12 +297,14 @@ impl Inner {
     /// Passes a received CRYPTO record to the connection.
     fn quic_feed(&mut self, data: &[u8], func: &CStr) {
         let level = self.quic.as_ref().map_or(Level::Initial, |q| q.read_level);
+        self.lend_settings();
         let r = match &mut self.conn {
             Some(c) => on_conn!(c, |x| x
                 .quic_read_handshake(level, data)
                 .and_then(|()| x.process())),
             None => Err(Error::internal("missing connection")),
         };
+        self.take_settings();
         self.collect_sessions();
         if let Err(e) = r {
             self.quic_fail(Some(&e), func);

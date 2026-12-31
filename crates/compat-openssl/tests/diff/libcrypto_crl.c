@@ -163,6 +163,28 @@ int main(void)
         print_exts("    ", X509_REVOKED_get_ext_count(r), rev_ext, r);
     }
 
+    printf("== decoded extensions (HAProxy)\n");
+    int crit = 9, at = -1;
+    ASN1_INTEGER *num = X509_CRL_get_ext_d2i(crl, NID_crl_number, &crit, NULL);
+    printf("crl number %ld critical %d\n", num ? ASN1_INTEGER_get(num) : -1, crit);
+    ASN1_INTEGER_free(num);
+    AUTHORITY_KEYID *ak = X509_CRL_get_ext_d2i(crl, NID_authority_key_identifier, &crit, &at);
+    printf("akid %d critical %d at %d keyid %d issuer %d serial %d\n", ak != NULL, crit, at,
+           ak && ak->keyid ? ASN1_STRING_length(ak->keyid) : -1, ak && ak->issuer, ak && ak->serial);
+    ASN1_OCTET_STRING *skid = X509_get_ext_d2i(ca, NID_subject_key_identifier, NULL, NULL);
+    printf("same as the CA's %d\n", ak && ak->keyid && skid &&
+           ASN1_STRING_cmp(ak->keyid, skid) == 0);
+    ASN1_OCTET_STRING_free(skid);
+    AUTHORITY_KEYID_free(ak);
+    AUTHORITY_KEYID_free(NULL);
+    void *none = X509_CRL_get_ext_d2i(crl, NID_authority_key_identifier, &crit, &at);
+    printf("next akid %d critical %d at %d\n", none != NULL, crit, at);
+    none = X509_CRL_get_ext_d2i(crl, NID_info_access, &crit, NULL);
+    printf("absent %d critical %d\n", none != NULL, crit);
+    ak = X509_get_ext_d2i(good, NID_authority_key_identifier, NULL, NULL);
+    printf("certificate akid %d\n", ak && ak->keyid ? ASN1_STRING_length(ak->keyid) : -1);
+    AUTHORITY_KEYID_free(ak);
+
     printf("== encoding\n");
     unsigned char *der = NULL;
     int n = i2d_X509_CRL(crl, &der);
@@ -229,6 +251,14 @@ int main(void)
     verify(st, rev, X509_V_FLAG_CRL_CHECK);
     printf("add_crl %d again %d NULL %d\n", X509_STORE_add_crl(st, crl), X509_STORE_add_crl(st, crl),
            X509_STORE_add_crl(st, NULL));
+    STACK_OF(X509_OBJECT) *objs = X509_STORE_get1_objects(st);
+    for (int i = 0; i < sk_X509_OBJECT_num(objs); i++) {
+        const X509_OBJECT *o = sk_X509_OBJECT_value(objs, i);
+        X509_CRL *c = X509_OBJECT_get0_X509_CRL(o);
+        printf("object type %d crl %d\n", X509_OBJECT_get_type(o), c != NULL);
+    }
+    printf("crl of NULL %d\n", X509_OBJECT_get0_X509_CRL(NULL) != NULL);
+    sk_X509_OBJECT_pop_free(objs, X509_OBJECT_free);
     printf("CRL check, revoked\n");
     verify(st, rev, X509_V_FLAG_CRL_CHECK);
     printf("CRL check, good\n");

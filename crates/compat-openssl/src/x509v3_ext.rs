@@ -16,23 +16,25 @@
 //! (`GENERAL_NAMES`), `basicConstraints`, authority / subject information
 //! access, CRL distribution points and `freshestCRL`, `subjectKeyIdentifier`
 //! (`ASN1_OCTET_STRING`), `keyUsage` (`ASN1_BIT_STRING`), `extKeyUsage`
-//! (`STACK_OF(ASN1_OBJECT)`), TLS feature (`STACK_OF(ASN1_INTEGER)`). Any
-//! other extension gives `NULL` (deviation: OpenSSL also decodes
-//! `authorityKeyIdentifier`, policies, name constraints…, whose `*_free`
-//! functions are not exported).
+//! (`STACK_OF(ASN1_OBJECT)`), TLS feature (`STACK_OF(ASN1_INTEGER)`),
+//! `authorityKeyIdentifier` (`AUTHORITY_KEYID`), `cRLNumber`
+//! (`ASN1_INTEGER`; HAProxy, `X509_CRL_get_ext_d2i`). Any other extension
+//! gives `NULL` (deviation: OpenSSL also decodes policies, name
+//! constraints…, whose `*_free` functions are not exported).
 
 use core::ffi::{c_char, c_int, c_ulong, c_void};
 
 use formats_store::der::{Reader, Tag};
 use pki_x509::display::{self, ExtPrint};
 use pki_x509::extension::{
-    AccessDescription, BasicConstraints, DistributionPoint, DistributionPointName,
+    AccessDescription, AuthorityKeyId, BasicConstraints, DistributionPoint, DistributionPointName,
 };
 use pki_x509::general_name::{GeneralName, parse_general_names};
 
 use crate::asn1::{self, AsnString};
 use crate::asn1_type::{ASN1_TYPE_free, AsnType};
 use crate::bio::{Bio, bio_mut};
+use crate::crl::{X509Crl, crl};
 use crate::ffi;
 use crate::obj::{self, AsnObject};
 #[cfg(test)]
@@ -76,6 +78,10 @@ mod nid {
     pub(super) const IAN: c_int = 86;
     /// `NID_basic_constraints`.
     pub(super) const BASIC_CONSTRAINTS: c_int = 87;
+    /// `NID_crl_number`.
+    pub(super) const CRL_NUMBER: c_int = 88;
+    /// `NID_authority_key_identifier`.
+    pub(super) const AKID: c_int = 90;
     /// `NID_crl_distribution_points`.
     pub(super) const CRL_DP: c_int = 103;
     /// `NID_ext_key_usage`.
@@ -293,6 +299,28 @@ impl Drop for DistPointC {
     }
 }
 
+/// `AUTHORITY_KEYID` (public structure, `x509v3.h`).
+#[repr(C)]
+pub struct AuthorityKeyIdC {
+    /// `keyid` (`ASN1_OCTET_STRING`, null if absent).
+    keyid: *mut AsnString,
+    /// `issuer` (`GENERAL_NAMES`, null if absent).
+    issuer: *mut Stack,
+    /// `serial` (`ASN1_INTEGER`, null if absent).
+    serial: *mut AsnString,
+}
+
+impl Drop for AuthorityKeyIdC {
+    fn drop(&mut self) {
+        // SAFETY: owned members (or null), freed once.
+        unsafe { asn1::ASN1_STRING_free(self.keyid) };
+        // SAFETY: owned members (or null), freed once.
+        unsafe { free_general_names(self.issuer) };
+        // SAFETY: owned members (or null), freed once.
+        unsafe { asn1::ASN1_STRING_free(self.serial) };
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Building
 // ---------------------------------------------------------------------------
@@ -429,6 +457,38 @@ fn decode(e: &X509Ext) -> *mut c_void {
                 .cast()
             })
         }
+        nid::AKID => AuthorityKeyId::parse(v).map_or(core::ptr::null_mut(), |a| {
+            let issuer = match &a.issuer {
+                Some(names) => {
+                    let st = general_names(names);
+                    if st.is_null() {
+                        return core::ptr::null_mut();
+                    }
+                    st
+                }
+                None => core::ptr::null_mut(),
+            };
+            ffi::into_raw(AuthorityKeyIdC {
+                keyid: a.key_id.map_or(core::ptr::null_mut(), |k| {
+                    ffi::into_raw(AsnString::new(asn1::V_ASN1_OCTET_STRING, k))
+                }),
+                issuer,
+                serial: a.serial.map_or(core::ptr::null_mut(), |s| {
+                    ffi::into_raw(AsnString::integer(s))
+                }),
+            })
+            .cast()
+        }),
+        nid::CRL_NUMBER => {
+            let mut r = Reader::new(v);
+            match r.read(Tag::INTEGER) {
+                // Strict INTEGER (minimal, non-empty).
+                Ok(t) if r.finish().is_ok() && t.as_integer().is_ok() => {
+                    ffi::into_raw(AsnString::integer(t.value)).cast()
+                }
+                _ => core::ptr::null_mut(),
+            }
+        }
         _ => core::ptr::null_mut(),
     }
 }
@@ -558,6 +618,59 @@ pub unsafe extern "C" fn X509V3_EXT_d2i(ext: *const X509Ext) -> *mut c_void {
     })
 }
 
+/// `X509V3_get_d2i`: `*crit` = criticality, -1 (absent) or -2 (several
+/// without `idx`); `*idx` = position found (-1 if none), search starting
+/// after `*idx`.
+///
+/// # Safety
+///
+/// `crit`, `idx`: null or writable.
+unsafe fn get_d2i(
+    exts: &[Box<X509Ext>],
+    nid: c_int,
+    crit: *mut c_int,
+    idx: *mut c_int,
+) -> *mut c_void {
+    let start = if idx.is_null() {
+        0
+    } else {
+        // SAFETY: `idx` non-null, readable (contract).
+        usize::try_from(unsafe { idx.read_unaligned() }.saturating_add(1)).unwrap_or(0)
+    };
+    let mut found: Option<(usize, &X509Ext)> = None;
+    for (i, e) in exts.iter().enumerate().skip(start) {
+        if e.nid() != nid {
+            continue;
+        }
+        if !idx.is_null() {
+            found = Some((i, e));
+            break;
+        }
+        if found.is_some() {
+            // SAFETY: null or writable (contract).
+            unsafe { ffi::set(crit, -2) };
+            return core::ptr::null_mut();
+        }
+        found = Some((i, e));
+    }
+    match found {
+        Some((i, e)) => {
+            // SAFETY: null or writable (contract).
+            unsafe { ffi::set(idx, c_int::try_from(i).unwrap_or(-1)) };
+            // SAFETY: null or writable (contract).
+            unsafe { ffi::set(crit, c_int::from(e.critical())) };
+            decode(e)
+        }
+        None => {
+            // SAFETY: null or writable (contract).
+            unsafe { ffi::set(idx, -1) };
+            // SAFETY: null or writable (contract).
+            unsafe { ffi::set(crit, -1) };
+            core::ptr::null_mut()
+        }
+    }
+}
+
 /// `X509_get_ext_d2i`: `*crit` = criticality, -1 (absent) or -2 (several
 /// without `idx`); `*idx` = position found (-1 if none), search starting
 /// after `*idx`.
@@ -575,45 +688,40 @@ pub unsafe extern "C" fn X509_get_ext_d2i(
     ffi::guard(core::ptr::null_mut(), || {
         // SAFETY: (a)–(c) `x`: null or a live certificate (C contract).
         let exts: &[Box<X509Ext>] = unsafe { x509(x) }.map_or(&[], |c| &c.exts);
-        let start = if idx.is_null() {
-            0
-        } else {
-            // SAFETY: `idx` non-null, readable (contract).
-            usize::try_from(unsafe { idx.read_unaligned() }.saturating_add(1)).unwrap_or(0)
-        };
-        let mut found: Option<(usize, &X509Ext)> = None;
-        for (i, e) in exts.iter().enumerate().skip(start) {
-            if e.nid() != nid {
-                continue;
-            }
-            if !idx.is_null() {
-                found = Some((i, e));
-                break;
-            }
-            if found.is_some() {
-                // SAFETY: null or writable (contract).
-                unsafe { ffi::set(crit, -2) };
-                return core::ptr::null_mut();
-            }
-            found = Some((i, e));
-        }
-        match found {
-            Some((i, e)) => {
-                // SAFETY: null or writable (contract).
-                unsafe { ffi::set(idx, c_int::try_from(i).unwrap_or(-1)) };
-                // SAFETY: null or writable (contract).
-                unsafe { ffi::set(crit, c_int::from(e.critical())) };
-                decode(e)
-            }
-            None => {
-                // SAFETY: null or writable (contract).
-                unsafe { ffi::set(idx, -1) };
-                // SAFETY: null or writable (contract).
-                unsafe { ffi::set(crit, -1) };
-                core::ptr::null_mut()
-            }
-        }
+        // SAFETY: `crit`, `idx` null or writable (contract).
+        unsafe { get_d2i(exts, nid, crit, idx) }
     })
+}
+
+/// `X509_CRL_get_ext_d2i` (as [`X509_get_ext_d2i`], extensions of the CRL).
+///
+/// # Safety
+///
+/// `x`: null or valid CRL; `crit`, `idx`: null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn X509_CRL_get_ext_d2i(
+    x: *const X509Crl,
+    nid: c_int,
+    crit: *mut c_int,
+    idx: *mut c_int,
+) -> *mut c_void {
+    ffi::guard(core::ptr::null_mut(), || {
+        // SAFETY: (a)–(c) `x`: null or a live CRL (C contract).
+        let exts = unsafe { crl(x) }.map_or(&[][..], X509Crl::exts);
+        // SAFETY: `crit`, `idx` null or writable (contract).
+        unsafe { get_d2i(exts, nid, crit, idx) }
+    })
+}
+
+/// `AUTHORITY_KEYID_free`.
+///
+/// # Safety
+///
+/// `a`: null or owned `AUTHORITY_KEYID` (`X509_get_ext_d2i`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn AUTHORITY_KEYID_free(a: *mut AuthorityKeyIdC) {
+    // SAFETY: allocated by `ffi::into_raw` and handed over (contract).
+    ffi::guard((), || unsafe { ffi::free(a) });
 }
 
 /// `GENERAL_NAME_free`.

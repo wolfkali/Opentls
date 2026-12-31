@@ -1197,6 +1197,39 @@ impl ServerConfig {
         self
     }
 
+    /// Requests no client certificate: cancels [`Self::with_client_auth`],
+    /// [`Self::with_client_ca_names`] and
+    /// [`Self::with_post_handshake_client_auth_only`] (configuration derived
+    /// from another one, see
+    /// [`ClientHelloHook::reconfigure`]).
+    #[must_use]
+    pub fn without_client_auth(mut self) -> Self {
+        self.client_verifier = None;
+        self.client_ca_names = Vec::new();
+        self.client_auth_post_handshake = false;
+        self
+    }
+
+    /// No ALPN: cancels [`Self::with_alpn`] and
+    /// [`Self::with_alpn_selector`].
+    #[must_use]
+    pub fn without_alpn(mut self) -> Self {
+        self.alpn = Vec::new();
+        self.alpn_selector = None;
+        self
+    }
+
+    /// Lowers the early data limit of [`Self::with_early_data`] to `max`
+    /// (never raises it); 0 disables 0-RTT.
+    #[must_use]
+    pub fn with_early_data_at_most(mut self, max: u32) -> Self {
+        self.max_early_data = self.max_early_data.min(max);
+        if self.max_early_data == 0 {
+            self.anti_replay = None;
+        }
+        self
+    }
+
     /// TLS 1.3: the [`Self::with_client_auth`] verifier is not used during
     /// the handshake (no `CertificateRequest`); client certificates are
     /// requested only after it, by

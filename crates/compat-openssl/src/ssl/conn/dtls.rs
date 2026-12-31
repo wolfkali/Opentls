@@ -182,6 +182,9 @@ impl Inner {
             return false;
         }
         let role = self.sh().role.get();
+        if role == Role::Client && super::custom_ext::refuse_client(self.sh().orig_ctx) {
+            return false;
+        }
         let certified = self.certified();
         if role == Role::Server && certified.is_none() && !self.s.psk.server_side() {
             raise_ssl(reason::NO_CERTIFICATE_ASSIGNED, c"tls_choose_sigalg", None);
@@ -232,7 +235,7 @@ impl Inner {
         psk: Option<tls_proto::psk::ExternalPsk>,
     ) -> Result<(), Error> {
         let versions = [tls_version(version)];
-        let suites = self.suites_for(&versions);
+        let suites = super::late::suites_for(&self.s, &versions);
         let cfg = Arc::new(self.client_config(&versions, &suites, certified, psk)?);
         let host = self
             .host
@@ -262,7 +265,7 @@ impl Inner {
             _ => DtlsVersion::Dtls12,
         };
         let versions = [tls_version(version)];
-        let suites = self.suites_for(&versions);
+        let suites = super::late::suites_for(&self.s, &versions);
         let certified = self.certified();
         let cfg = Arc::new(self.server_config(&versions, &suites, certified)?);
         let dtls = self
@@ -419,9 +422,11 @@ impl Inner {
                         start_error(&e);
                         return Err(Stop::Fatal);
                     }
+                    self.lend_settings();
                     if let Some(c) = self.dtls.as_mut().and_then(|d| d.conn.as_mut()) {
                         c.recv(Instant::now(), dg);
                     }
+                    self.take_settings();
                     self.collect_dtls_sessions();
                 }
                 IoOutcome::WouldBlock => {
@@ -622,9 +627,11 @@ impl Inner {
                         self.last_error = ERROR_SSL;
                         return -1;
                     }
+                    self.lend_settings();
                     if let Some(c) = self.dtls_conn_mut() {
                         c.recv(Instant::now(), dg);
                     }
+                    self.take_settings();
                     if let Some(e) = self.dtls_conn().and_then(|c| c.error().copied()) {
                         let s = self.dtls_fatal(&e, func);
                         return self.stop(s, func);

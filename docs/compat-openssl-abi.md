@@ -90,8 +90,8 @@ and its output is compared with a `.expected` file.
 | libssl | `scripts/libssl-interop.sh` (against `s_server` / `s_client`, TLS 1.3 and 1.2; sessions, key log, mTLS) | every case | identical |
 
 The table lists the programs of the first lots (2026-12-18); the later
-sections name theirs. On 2026-12-30 the directory holds 101 programs: 66
-differential and 35 `policy_*.c`.
+sections name theirs. On 2026-12-31 the directory holds 105 programs: 68
+differential and 37 `policy_*.c`.
 
 No run of these programs under sanitizers (ASan / UBSan) or valgrind is
 recorded yet.
@@ -808,7 +808,10 @@ match OpenSSL 4.0, within the supported set.
 - Reentrancy: an `SSL`'s state is split between operations (`RefCell`) and what
   callbacks read or modify (server name, context, application data, role), so a
   callback can call back into the API without concurrent access. During a
-  callback, the operation-state accessors return their default value.
+  callback, the operation-state accessors return their default value; the
+  settings of a server connection stay readable and changeable from its
+  callbacks since 2026-12-31 (section "HAProxy", settings changed in a
+  callback).
 - Deviation: on session resumption (TLS 1.3 via PSK, TLS 1.2 via ticket), the
   server name callback is not called (OpenSSL calls it); the name remains
   available via `SSL_get_servername`.
@@ -1249,13 +1252,13 @@ SHA-256 without failing.
 - X.509: `X509V3_EXT_i2d`, `X509_STORE_set_default_paths`, CRL building and
   signing, OCSP response signing.
 - BIO: `BIO_f_buffer`, `BIO_f_md`, `BIO_s_connect` / `BIO_s_accept`,
-  `BUF_MEM_*`; PEM / DER: `PEM_read_PrivateKey`,
+  `BUF_MEM_*`; PEM / DER:
   `PEM_write_bio_Parameters`, `PEM_read_bio_RSAPrivateKey`, `PKCS8_*`.
 
 Functions first left out and added by the "v1 targets" sections below:
 `EVP_Cipher`, `OBJ_create` (refused for a new object), `X509_get_ext_d2i`,
 `X509_get0_extensions`, `X509_get_X509_PUBKEY`, `X509_LOOKUP_*`, `BIO_f_base64`,
-`BIO_push`, `BIO_meth_*`, `PEM_read_bio_Parameters`.
+`BIO_push`, `BIO_meth_*`, `PEM_read_bio_Parameters`, `PEM_read_PrivateKey`.
 
 ## v1 targets: TLS 1.3 post-handshake authentication (2026-12-21)
 
@@ -1361,7 +1364,7 @@ The build script now also exports the `i2a_` / `a2i_` prefixes
 ### Deviations
 
 - `X509_get_ext_d2i` / `X509V3_EXT_d2i` give NULL (no error) for the
-  extension types without a typed form here: authority key identifier,
+  extension types without a typed form here:
   certificate policies, policy mappings / constraints, name constraints,
   Netscape extensions, CRL / OCSP extensions. None of the target programs
   reads them through these functions.
@@ -1924,3 +1927,72 @@ Deviations:
   `tls-protocols "TLSv1.2"` starts but accepts no connection, since Valkey
   only disables TLS 1.3 and never lowers the minimum version, which
   decisions.md §1.18 requires.
+
+## HAProxy 3.4 (2026-12-31)
+
+HAProxy 3.4.9 (Fedora build, unmodified) loads and terminates, re-encrypts
+and routes TLS on OpenTLS. Validation: `haproxy_cases` of
+`scripts/system-integration.sh` (69 cases; peers on the system OpenSSL),
+`tests/diff/libcrypto_haproxy.c`, `libssl_haproxy.c`, additions to
+`libcrypto_ocsp.c` and `libcrypto_crl.c` (identical output),
+`policy_haproxy.c`, `policy_libssl_haproxy.c` (refusals).
+
+### Settings changed in a server callback
+
+The `ClientHello`, server name, certificate, ALPN and OCSP callbacks may read and
+change the settings of the connection, as with OpenSSL. **Before this date
+the changes were silently dropped**: a client certificate required by
+`SSL_set_verify` in a callback (HAProxy `crt-list` line with `verify
+required`, or the same call in a server name callback) was not requested.
+
+| Call in the callback | Effect |
+|---|---|
+| `SSL_set_verify`, `SSL_set_client_CA_list`, `SSL_set1_client_sigalgs_list` | client certificate request and its verification, from any callback that runs before the request (`ClientHello`, server name, certificate, ALPN, OCSP) |
+| `SSL_set_min_proto_version`, `SSL_set_max_proto_version`, `SSL_set_options(SSL_OP_NO_TLSv1_x)`, suites, groups | negotiation, from the `ClientHello` callback only (already done afterwards, as in OpenSSL); no version left: handshake refused (`protocol_version`) |
+| `SSL_set_max_early_data` | lowers the limit of the context (0: 0-RTT refused); never raises it |
+| `SSL_set_SSL_CTX` | certificate, key and chain, certificate callback, signature algorithms, ALPN callback, trust store, OCSP callback, and the suites unless the connection has its own; not the verification mode or options (OpenSSL does not copy them either) |
+| `SSL_get_ciphers`, `SSL_get_certificate`, `SSL_get_privatekey`, `SSL_get_verify_mode`, `SSL_get_options`, `SSL_get_min_proto_version`… | current values |
+
+A change that cannot be applied aborts the handshake. Limits:
+`SSL_OP_NO_TICKET`, the number of tickets and
+`SSL_OP_CIPHER_SERVER_PREFERENCE` set in a callback have no effect on the
+current handshake. A resumed session does not run the server name callback
+(earlier deviation), so its changes do not apply there; the `ClientHello`
+callback always runs, and a session without a client certificate is not
+resumed when one is mandatory. If the ALPN callback makes it mandatory once
+such a session is resumed, the handshake is refused (OpenSSL lets it through).
+
+### Functions
+
+| Family | Functions | Notes |
+|---|---|---|
+| Handshake data | `SSL_get_client_random`, `SSL_get_server_random`, `SSL_SESSION_get_master_key`, `SSL_client_hello_get0_ciphers`, `SSL_get_state` | sizes and truncation as OpenSSL. Master key: TLS 1.2 master secret, TLS 1.3 resumption secret; copied to the caller, who must wipe it; the library's copies are wiped. `SSL_get_state`: `TLS_ST_BEFORE`, `TLS_ST_OK`, or during the handshake one state per role (`TLS_ST_SR_CLNT_HELLO`, `TLS_ST_CW_CLNT_HELLO`), not each step |
+| Sessions | `SSL_SESSION_set1_id` (at most 32 bytes), `SSL_SESSION_set_time_ex` | |
+| Custom extension | `SSL_CTX_add_custom_ext` | only `signed_certificate_timestamp` (18), delivered by a server (HAProxy `.sctl` files); see below |
+| Async jobs, renegotiation | `SSL_waiting_for_async`, `SSL_get_all_async_fds`, `SSL_get_changed_async_fds`, `SSL_renegotiate_pending` | none exist: 0 job, 0 descriptor |
+| NPN | `SSL_CTX_set_next_protos_advertised_cb`, `SSL_CTX_set_next_proto_select_cb`, `SSL_get0_next_proto_negotiated` | obsolete: the setters return nothing in C, so they queue an error; never negotiated |
+| OCSP | `d2i_OCSP_CERTID`, `i2d_OCSP_CERTID`, `OCSP_SINGLERESP_get0_id`, `OCSP_RESPONSE_print` | strict DER; the `flags` of the printer (display of unknown extensions) have no effect |
+| X.509 | `X509_CRL_get_ext_d2i` (authority key identifier, CRL number), `AUTHORITY_KEYID_free`, `X509_OBJECT_get0_X509_CRL`, `i2a_ASN1_STRING` | `X509_get_ext_d2i` also gives `AUTHORITY_KEYID` now |
+| EC, PEM, RAND | `ECDSA_SIG_get0_r`, `ECDSA_SIG_get0_s`, `EC_POINT_set_affine_coordinates`, `PEM_read_PrivateKey`, `RAND_keep_random_devices_open` | the last one has no effect (no device kept open) |
+| Providers | `OSSL_PROVIDER_do_all`, `OSSL_PROVIDER_get0_name`, `OSSL_PROVIDER_set_default_search_path`, `EVP_set_default_properties` | the path is only shown in the error of a refused module |
+| Configuration | `NCONF_new`, `NCONF_free` | empty object, for `X509V3_EXT_nconf`; a `CONF_METHOD` is refused (`conf` removed, decisions.md §1.12) |
+
+### Deviations and refusals
+
+- `SSL_CTX_add_custom_ext`: another extension type, a context other than
+  `ClientHello`, TLS 1.2 `ServerHello` and TLS 1.3 `Certificate`: 0 with an
+  error. A client connection of a context holding such an extension does not
+  start. The callback is called for the leaf certificate only, never on a
+  resumption; a malformed SCT list fails the handshake.
+- `EVP_set_default_properties`: a query that no OpenTLS algorithm satisfies
+  (`fips=yes`) is refused at once; OpenSSL accepts it, then every fetch
+  fails.
+- Info callback: `SSL_CB_ACCEPT_LOOP` is not reported. HAProxy uses it to
+  shorten the lifetime of a TLS 1.3 session at each resumption; on OpenTLS
+  the lifetime stays the one of the context.
+- QUIC (`bind quic4@`): not usable. HAProxy's default curve list contains
+  P-521 (removed), so the configuration is refused; with `curves
+  X25519:P-256:P-384` HAProxy starts, but its own packet protection needs
+  `EVP_aes_128_ctr` (public unauthenticated mode, removed): no connection is
+  established. TCP is unaffected.
+- Finite-field DH parameters (`ssl-dh-param-file`): removed, refused.

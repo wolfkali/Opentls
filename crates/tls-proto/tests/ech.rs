@@ -100,6 +100,9 @@ fn ech_accepted_hides_server_name() {
     rs.unwrap();
     assert_eq!(c.ech_status(), EchStatus::Accepted);
     assert_eq!(s.ech_status(), EchStatus::Accepted);
+    // Inner ClientHello's random, ServerHello's with its confirmation.
+    assert_eq!(c.client_random(), s.client_random());
+    assert_eq!(c.server_random(), s.server_random());
     assert_eq!(s.server_name(), Some(HOST));
     assert_eq!(c.alpn_protocol(), Some(&b"h2"[..]));
     // Only the public name goes in plaintext.

@@ -26,11 +26,50 @@ pub(crate) const SID_CTX_TOO_LONG: c_int = 273;
 /// `SSL_MAX_SID_CTX_LENGTH`.
 pub(crate) const MAX_SID_CTX: usize = 32;
 
+/// `SSL_R_SSL_SESSION_ID_TOO_LONG`.
+const SID_TOO_LONG: c_int = 408;
+/// `SSL_MAX_SSL_SESSION_ID_LENGTH`.
+const MAX_SID: usize = 32;
+
+/// Session identifier, stored in place: the pointer returned by
+/// `SSL_SESSION_get_id` stays valid when `SSL_SESSION_set1_id` changes it, as
+/// OpenSSL's `session_id` array.
+#[derive(Default)]
+struct SessionId {
+    /// Bytes.
+    buf: [u8; MAX_SID],
+    /// Length.
+    len: usize,
+}
+
+impl SessionId {
+    /// Identifier `id`, truncated to 32 bytes (longer ones are refused when
+    /// they are read).
+    fn new(id: &[u8]) -> Self {
+        let mut s = Self::default();
+        s.set(id);
+        s
+    }
+
+    /// Replaces the identifier.
+    fn set(&mut self, id: &[u8]) {
+        self.len = id.len().min(MAX_SID);
+        for (d, s) in self.buf.iter_mut().zip(id) {
+            *d = *s;
+        }
+    }
+
+    /// Its bytes.
+    fn as_slice(&self) -> &[u8] {
+        self.buf.get(..self.len).unwrap_or_default()
+    }
+}
+
 /// Mutable properties of a session.
 #[derive(Default)]
 struct Parts {
     /// Identifier (`SSL_SESSION_get_id`).
-    id: Vec<u8>,
+    id: SessionId,
     /// Application context (`SSL_SESSION_set1_id_context`).
     sid_ctx: Vec<u8>,
     /// Creation date (s since the epoch).
@@ -43,6 +82,9 @@ struct Parts {
     appdata: Vec<u8>,
     /// Server state (server sessions only).
     server: Option<ServerSession>,
+    /// TLS 1.2 master secret of a connection that got neither ticket nor
+    /// identifier (`SSL_SESSION_get_master_key`); wiped when dropped.
+    master: Option<SecretBytes>,
 }
 
 /// Extension of `SSL_SESSION` (per-session lock: a session may be shared
@@ -60,7 +102,7 @@ impl SessionV1 {
     /// ticket, as OpenSSL does).
     pub(crate) fn new(inner: Option<&StoredSession>) -> Self {
         Self(Mutex::new(Parts {
-            id: inner.map(StoredSession::id).unwrap_or_default(),
+            id: SessionId::new(&inner.map(StoredSession::id).unwrap_or_default()),
             created: now(),
             ..Parts::default()
         }))
@@ -69,6 +111,29 @@ impl SessionV1 {
     /// Lock (poisoned: recovered, the state stays consistent).
     fn lock(&self) -> MutexGuard<'_, Parts> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records the master secret of the connection (session with neither
+    /// ticket nor server state).
+    pub(crate) fn keep_master(&self, master: &SecretBytes) {
+        self.lock().master = Some(master.duplicate());
+    }
+
+    /// Calls `f` with the session secret, if known: that of the server
+    /// state, else of the ticket received (`inner`), else of the connection.
+    fn with_secret<R>(
+        &self,
+        inner: Option<&StoredSession>,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
+        let p = self.lock();
+        let secret = p
+            .server
+            .as_ref()
+            .map(ServerSession::secret)
+            .or_else(|| inner.map(StoredSession::secret))
+            .or(p.master.as_ref())?;
+        Some(f(secret.expose_secret()))
     }
 
     /// Server session?
@@ -83,14 +148,14 @@ impl SessionV1 {
 
     /// Identifier.
     pub(crate) fn id(&self) -> Vec<u8> {
-        self.lock().id.clone()
+        self.lock().id.as_slice().to_vec()
     }
 
     /// DER of a server session (`None`: client session).
     pub(crate) fn server_der(&self) -> Option<Result<SecretBytes, tls_proto::Error>> {
         let p = self.lock();
         let st = p.server.as_ref()?;
-        Some(st.to_der(&p.id, &p.sid_ctx))
+        Some(st.to_der(p.id.as_slice(), &p.sid_ctx))
     }
 
     /// Server state for a resumption, with the date and timeout set by the
@@ -165,7 +230,7 @@ pub(crate) fn new_server_session(
     // SAFETY: (a)–(c) fresh session, not yet shared.
     if let Some(r) = unsafe { session(p) } {
         let mut parts = r.v1.lock();
-        parts.id = id.to_vec();
+        parts.id.set(id);
         parts.sid_ctx = sid_ctx.to_vec();
         parts.server = Some(state);
     }
@@ -197,10 +262,98 @@ pub unsafe extern "C" fn SSL_SESSION_get_id(s: *const SslSession, len: *mut c_ui
         };
         let p = r.v1.lock();
         // SAFETY: (a)–(c) `len`: null tested by `ffi::set`, writable.
-        unsafe { ffi::set(len, c_uint::try_from(p.id.len()).unwrap_or(0)) };
-        // The buffer lives as long as the session and its identifier (as
-        // OpenSSL's `session_id` field).
-        p.id.as_ptr()
+        unsafe { ffi::set(len, c_uint::try_from(p.id.len).unwrap_or(0)) };
+        // The buffer lives as long as the session (as OpenSSL's
+        // `session_id` field).
+        p.id.buf.as_ptr()
+    })
+}
+
+/// `SSL_SESSION_set1_id` (at most 32 bytes; 0 bytes: no identifier).
+///
+/// HAProxy's shared cache empties the identifier before `i2d_SSL_SESSION`
+/// (it is the key of its entry), then restores it.
+///
+/// # Safety
+///
+/// `s`: null or a valid session; `sid` readable for `len` bytes, possibly the
+/// session's own identifier.
+#[unsafe(export_name = "opentls_libssl_SSL_SESSION_set1_id")]
+pub unsafe extern "C" fn SSL_SESSION_set1_id(
+    s: *mut SslSession,
+    sid: *const c_uchar,
+    len: c_uint,
+) -> c_int {
+    ffi::guard(0, || {
+        let n = len as usize;
+        if n > MAX_SID {
+            raise_ssl(SID_TOO_LONG, c"SSL_SESSION_set1_id", None);
+            return 0;
+        }
+        // Copied first: `sid` may point into the session.
+        // SAFETY: (a)–(c) `sid` readable for `n` bytes (C contract), read
+        // only; null refused with a non-zero length.
+        let Some(id) = (unsafe { ffi::bytes(sid, n) }).map(<[u8]>::to_vec) else {
+            return 0;
+        };
+        // SAFETY: (a) `s`: null (gives `None`) or a live object handed out by
+        // this library (C contract), aligned by its `Box`; (b) valid for the
+        // whole object; (c) shared borrow (interior lock).
+        unsafe { session(s) }.map_or(0, |r| {
+            r.v1.lock().id.set(&id);
+            1
+        })
+    })
+}
+
+/// `SSL_SESSION_get_master_key`: resumption PSK (TLS 1.3), master secret
+/// (TLS 1.2) or key of an external PSK session, copied over at most `outlen`
+/// bytes; number of bytes copied, or its length when `outlen` is 0.
+///
+/// TLS 1.3 connection without ticket yet: zeros over the hash length, as
+/// OpenSSL (the key only exists in a ticket).
+///
+/// # Safety
+///
+/// `s`: null or a valid session; `out`: writable over `outlen` bytes.
+#[unsafe(export_name = "opentls_libssl_SSL_SESSION_get_master_key")]
+pub unsafe extern "C" fn SSL_SESSION_get_master_key(
+    s: *const SslSession,
+    out: *mut c_uchar,
+    outlen: usize,
+) -> usize {
+    ffi::guard(0, || {
+        // SAFETY: (a) `s`: null (gives `None`) or a live object handed out by
+        // this library (C contract), aligned by its `Box`; (b) valid for the
+        // whole object; (c) shared borrow (interior lock).
+        let Some(r) = (unsafe { session(s) }) else {
+            return 0;
+        };
+        let copy = |key: &[u8]| {
+            if outlen == 0 {
+                return key.len();
+            }
+            let n = outlen.min(key.len());
+            // SAFETY: `out` writable over `outlen` >= `n` bytes (C contract),
+            // null refused by `ffi::write`; the caller owns the copy.
+            if unsafe { ffi::write(out, key.get(..n).unwrap_or_default()) } {
+                n
+            } else {
+                0
+            }
+        };
+        if let Some(n) = r.v1.with_secret(r.inner.as_ref(), copy) {
+            return n;
+        }
+        if let Some(n) = r.with_psk_key(copy) {
+            return n;
+        }
+        match r.suite {
+            Some(c) if c.version() == tls_proto::suites::ProtocolVersion::Tls13 => {
+                copy([0u8; 64].get(..c.hash().output_len()).unwrap_or_default())
+            }
+            _ => 0,
+        }
     })
 }
 
@@ -258,6 +411,24 @@ pub unsafe extern "C" fn SSL_SESSION_get_time_ex(s: *const SslSession) -> i64 {
 /// `s`: null or a valid session.
 #[unsafe(export_name = "opentls_libssl_SSL_SESSION_set_time")]
 pub unsafe extern "C" fn SSL_SESSION_set_time(s: *mut SslSession, t: c_long) -> c_long {
+    ffi::guard(0, || {
+        // SAFETY: (a) `s`: null (gives `None`) or a live object handed out by
+        // this library (C contract), aligned by its `Box`; (b) valid for the
+        // whole object; (c) shared borrow (interior lock).
+        unsafe { session(s) }.map_or(0, |r| {
+            r.v1.lock().time = Some(t);
+            t
+        })
+    })
+}
+
+/// `SSL_SESSION_set_time_ex`: returns `t` (0 for a null session).
+///
+/// # Safety
+///
+/// `s`: null or a valid session.
+#[unsafe(export_name = "opentls_libssl_SSL_SESSION_set_time_ex")]
+pub unsafe extern "C" fn SSL_SESSION_set_time_ex(s: *mut SslSession, t: i64) -> i64 {
     ffi::guard(0, || {
         // SAFETY: (a) `s`: null (gives `None`) or a live object handed out by
         // this library (C contract), aligned by its `Box`; (b) valid for the

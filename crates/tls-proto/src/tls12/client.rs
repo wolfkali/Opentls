@@ -349,6 +349,7 @@ impl ClientConnection {
             Transcript12::new(suite.hash(), initial, true, self.core.dtls12_seq())?;
         transcript.add(msg)?;
         self.core.enter_tls12();
+        self.core.cold.server_random = sh.random;
         self.info.version = Some(ProtocolVersion::Tls12);
         self.info.suite = Some(suite);
         let mut h = Box::new(Hs12 {

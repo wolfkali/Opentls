@@ -550,6 +550,13 @@ impl ServerSession {
         self.0.suite
     }
 
+    /// Session secret: resumption PSK (TLS 1.3) or master secret (TLS 1.2),
+    /// as [`StoredSession::secret`].
+    #[must_use]
+    pub const fn secret(&self) -> &SecretBytes {
+        &self.0.secret
+    }
+
     /// Creation date (ms since the Unix epoch).
     #[must_use]
     pub const fn issued_ms(&self) -> u64 {
@@ -834,6 +841,15 @@ impl StoredSession {
     #[must_use]
     pub fn peer_raw_public_key(&self) -> Option<&[u8]> {
         self.peer_rpk.as_deref()
+    }
+
+    /// Session secret: resumption PSK (TLS 1.3) or master secret (TLS 1.2).
+    ///
+    /// For `SSL_SESSION_get_master_key` only: whoever holds a TLS 1.2 one
+    /// decrypts the original connection, and either resumes the session.
+    #[must_use]
+    pub const fn secret(&self) -> &SecretBytes {
+        &self.secret
     }
 
     /// Does the session carry a ticket (otherwise a TLS 1.2 session

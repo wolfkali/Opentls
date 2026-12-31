@@ -649,6 +649,34 @@ pub unsafe extern "C" fn PEM_read_DHparams(
     })
 }
 
+/// `PEM_read_PrivateKey`: [`crate::pem::PEM_read_bio_PrivateKey`] on a
+/// `FILE *` (left open).
+///
+/// # Safety
+///
+/// `fp`: null or an open `FILE *`; the rest as
+/// [`crate::pem::PEM_read_bio_PrivateKey`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PEM_read_PrivateKey(
+    fp: *mut CFile,
+    x: *mut *mut crate::pkey::EvpPkey,
+    cb: PemPasswordCb,
+    u: *mut c_void,
+) -> *mut crate::pkey::EvpPkey {
+    ffi::guard(core::ptr::null_mut(), || {
+        if fp.is_null() {
+            return core::ptr::null_mut();
+        }
+        // SAFETY: open stream (contract), not closed by the BIO.
+        let b = unsafe { crate::bio::BIO_new_fp(fp, 0) };
+        // SAFETY: BIO just created (or null, refused); contract forwarded.
+        let r = unsafe { crate::pem::PEM_read_bio_PrivateKey(b, x, cb, u) };
+        // SAFETY: BIO created above.
+        unsafe { crate::bio::BIO_free(b) };
+        r
+    })
+}
+
 /// `PEM_write_bio_X509_AUX`: `TRUSTED CERTIFICATE` block (the
 /// certificate; OpenTLS keeps no trust settings to append).
 ///

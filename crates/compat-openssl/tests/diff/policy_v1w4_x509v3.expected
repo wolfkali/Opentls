@@ -1,7 +1,6 @@
 OBJ_create new: 0
     error:0408010C:object identifier routines::unsupported (object registration is not provided by OpenTLS (static OpenSSL 4.0 object table))
 OBJ_sn2nid after: 0
-akid d2i null=1 crit=0
 policies d2i null=1 crit=0
 EXT_print parse_unknown: 0 pending=0
 EXT_print error_unknown: 1 [<Not Supported>]

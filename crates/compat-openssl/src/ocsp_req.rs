@@ -2,6 +2,7 @@
 //! OCSP checks and stapling of nginx and mod_ssl): `OCSP_REQUEST_new` /
 //! `_free`, `OCSP_request_add0_id`, `OCSP_request_add1_nonce`,
 //! `OCSP_REQUEST_add_ext`, `i2d_OCSP_REQUEST`, `OCSP_CERTID_dup`,
+//! `d2i_OCSP_CERTID` / `i2d_OCSP_CERTID`,
 //! `OCSP_id_get0_info`, `OCSP_check_nonce`, `OCSP_RESPONSE_new`,
 //! `OCSP_response_create`.
 //!
@@ -11,9 +12,10 @@
 //! form responders are required to recognise, decisions.md §1.11 case 3;
 //! `EVP_sha256()` and up on request).
 
-use core::ffi::{c_int, c_uchar};
+use core::ffi::{c_int, c_long, c_uchar};
 
-use pki_x509::ocsp::{OwnedExtension, Request, RequestBuilder, check_nonce};
+use formats_store::der::Reader;
+use pki_x509::ocsp::{CertId, OwnedExtension, Request, RequestBuilder, check_nonce};
 
 use crate::asn1::AsnString;
 use crate::ffi;
@@ -210,6 +212,70 @@ pub unsafe extern "C" fn i2d_OCSP_REQUEST(a: *const OcspReq, pp: *mut *mut c_uch
     ffi::guard(-1, || {
         // SAFETY: (a)–(c) `a`: null or a live request, read only.
         let Some(der) = (unsafe { a.as_ref() }).and_then(OcspReq::encode) else {
+            return -1;
+        };
+        // SAFETY: `pp` follows the `i2d` conventions (C contract).
+        unsafe { crate::pem::emit_der(&der, pp) }
+    })
+}
+
+/// `free` callback of `d2i_output`.
+///
+/// # Safety
+///
+/// `p`: null or an owned identifier, not used afterwards.
+unsafe fn free_certid(p: *mut OcspCertId) {
+    // SAFETY: (a)–(c) `p`: null or allocated by `ffi::into_raw` and handed
+    // over (C contract).
+    unsafe { ffi::free(p) };
+}
+
+/// `d2i_OCSP_CERTID`.
+///
+/// # Safety
+///
+/// `a`: null or writable (`*a` null or identifier handed over); `pp`: buffer
+/// readable over `length` bytes, advanced.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn d2i_OCSP_CERTID(
+    a: *mut *mut OcspCertId,
+    pp: *mut *const c_uchar,
+    length: c_long,
+) -> *mut OcspCertId {
+    ffi::guard(core::ptr::null_mut(), || {
+        // SAFETY: (a)–(c) `pp` readable over `length` bytes (C contract),
+        // checked by `d2i_input`.
+        let Some(data) = (unsafe { crate::x509::d2i_input(pp, length) }) else {
+            return core::ptr::null_mut();
+        };
+        let mut r = Reader::new(data);
+        let Ok(id) = CertId::read(&mut r) else {
+            crate::x509::asn1_error(c"OCSP_CERTID");
+            return core::ptr::null_mut();
+        };
+        let used = data.len().saturating_sub(r.remaining().len());
+        let obj = ffi::into_raw(OcspCertId::new(id));
+        // SAFETY: (a)–(c) `a`, `pp`: contract of this function; `used` is
+        // within the buffer.
+        unsafe { crate::x509::d2i_output(a, pp, obj, used, free_certid) };
+        obj
+    })
+}
+
+/// `i2d_OCSP_CERTID` (`i2d` conventions; -1 on failure).
+///
+/// # Safety
+///
+/// `a`: null or valid identifier; `pp`: null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn i2d_OCSP_CERTID(a: *const OcspCertId, pp: *mut *mut c_uchar) -> c_int {
+    ffi::guard(-1, || {
+        // SAFETY: (a)–(c) `a`: null or a live identifier, read only.
+        let Some(c) = (unsafe { certid(a) }) else {
+            // As OpenSSL's template encoder for a null value.
+            return 0;
+        };
+        let Ok(der) = c.id.to_der() else {
             return -1;
         };
         // SAFETY: `pp` follows the `i2d` conventions (C contract).

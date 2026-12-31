@@ -84,8 +84,8 @@ pub struct OcspResp {
 
 /// `OCSP_SINGLERESP` (owned by its basic response).
 pub struct OcspSingle {
-    /// `certID`.
-    cert_id: CertId,
+    /// `certID` (`OCSP_SINGLERESP_get0_id` returns a pointer to it).
+    cert_id: OcspCertId,
     /// `V_OCSP_CERTSTATUS_*`.
     status: c_int,
     /// `revocationReason` (-1: absent).
@@ -185,7 +185,7 @@ impl OcspBasic {
                     CertStatus::Unknown => (2, -1, None),
                 };
                 Box::new(OcspSingle {
-                    cert_id: s.cert_id.clone(),
+                    cert_id: OcspCertId::new(s.cert_id.clone()),
                     status,
                     reason,
                     revtime,
@@ -207,7 +207,7 @@ impl OcspBasic {
             .iter()
             .enumerate()
             .skip(start)
-            .find(|(_, s)| id.matches(&s.cert_id))
+            .find(|(_, s)| id.matches(&s.cert_id.id))
             .map(|(i, _)| i)
     }
 }
@@ -445,6 +445,49 @@ pub unsafe extern "C" fn OCSP_resp_get0(b: *mut OcspBasic, idx: c_int) -> *mut O
             .map_or(core::ptr::null_mut(), |s| {
                 core::ptr::from_ref::<OcspSingle>(s).cast_mut()
             })
+    })
+}
+
+/// `OCSP_SINGLERESP_get0_id`: identifier of the response (borrowed: valid as
+/// long as the basic response).
+///
+/// # Safety
+///
+/// `x`: null or a response of a live basic response.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn OCSP_SINGLERESP_get0_id(x: *const OcspSingle) -> *const OcspCertId {
+    ffi::guard(core::ptr::null(), || {
+        // SAFETY: (a)–(c) `x`: null or a live response (C contract).
+        unsafe { single(x) }.map_or(core::ptr::null(), |s| core::ptr::from_ref(&s.cert_id))
+    })
+}
+
+/// `OCSP_RESPONSE_print`: text of the response (`openssl ocsp -resp_text`);
+/// 0 on failure. `flags` (`X509V3_EXT_*`, display of unknown extensions) has
+/// no effect: they are printed as with 0.
+///
+/// # Safety
+///
+/// `bp`: live BIO; `o`: null or valid response.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn OCSP_RESPONSE_print(
+    bp: *mut crate::bio::Bio,
+    o: *mut OcspResp,
+    _flags: core::ffi::c_ulong,
+) -> c_int {
+    ffi::guard(0, || {
+        // SAFETY: (a)–(c) `o`: null or a live response (C contract).
+        let Some(r) = (unsafe { resp(o) }) else {
+            return 0;
+        };
+        let text = OcspResponse::from_der(r.der.clone())
+            .and_then(|v| pki_x509::display::ocsp_response_text(&v.response()?));
+        let Ok(text) = text else {
+            return 0;
+        };
+        // SAFETY: (a)–(c) `bp`: null or a live BIO used by this thread only
+        // (C contract).
+        c_int::from(unsafe { crate::bio::bio_mut(bp) }.is_some_and(|b| b.write_all(&text)))
     })
 }
 

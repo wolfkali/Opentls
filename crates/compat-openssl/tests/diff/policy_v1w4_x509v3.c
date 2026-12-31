@@ -4,7 +4,7 @@
  *
  * - OBJ_create of a new object refused (static object table);
  * - X509_get_ext_d2i gives NULL for extension types without a typed form
- *   (authority key identifier, certificate policies);
+ *   (certificate policies);
  * - X509V3_EXT_print with X509V3_EXT_PARSE_UNKNOWN on an unknown
  *   extension prints nothing and returns 0.
  */
@@ -68,8 +68,6 @@ int main(void)
     errs();
     printf("OBJ_sn2nid after: %d\n", OBJ_sn2nid("w4Test"));
     int crit = 0;
-    void *akid = X509_get_ext_d2i(x, NID_authority_key_identifier, &crit, NULL);
-    printf("akid d2i null=%d crit=%d\n", akid == NULL, crit);
     void *pol = X509_get_ext_d2i(x, NID_certificate_policies, &crit, NULL);
     printf("policies d2i null=%d crit=%d\n", pol == NULL, crit);
     errs();

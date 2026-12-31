@@ -295,11 +295,43 @@ int main(void)
     basic_verify("signer not supplied", bs2, NULL, st, 0);
     basic_verify("signer supplied", bs2, certs, st, 0);
 
+    printf("== identifiers and text (HAProxy)\n");
+    for (int i = 0; i < OCSP_resp_count(bs); i++) {
+        const OCSP_CERTID *id = OCSP_SINGLERESP_get0_id(OCSP_resp_get0(bs, i));
+        unsigned char buf[256], *w = buf;
+        int len = i2d_OCSP_CERTID((OCSP_CERTID *)id, NULL);
+        int len2 = i2d_OCSP_CERTID((OCSP_CERTID *)id, &w);
+        printf("single %d: len %d %d advanced %d good %d revoked %d ", i, len, len2, (int)(w - buf),
+               OCSP_id_cmp(id, idg) == 0, OCSP_id_cmp(id, idr) == 0);
+        for (int j = 0; j < len; j++)
+            printf("%02x", buf[j]);
+        const unsigned char *r = buf;
+        OCSP_CERTID *back = d2i_OCSP_CERTID(NULL, &r, len);
+        printf(" back %d consumed %d\n", back != NULL && OCSP_id_cmp(id, back) == 0,
+               (int)(r - buf));
+        OCSP_CERTID_free(back);
+        r = buf;
+        printf("truncated %d", d2i_OCSP_CERTID(NULL, &r, len - 1) != NULL);
+        printf(" unmoved %d\n", r == buf);
+        ERR_clear_error();
+    }
+    unsigned char *alloc = NULL;
+    printf("i2d allocated %d %d\n", i2d_OCSP_CERTID(idg256, &alloc), alloc != NULL);
+    OPENSSL_free(alloc);
+    BIO *text = BIO_new_fp(stdout, BIO_NOCLOSE);
+    fflush(stdout);
+    printf("print %d\n", OCSP_RESPONSE_print(text, r1, 0));
+    printf("print %d\n", OCSP_RESPONSE_print(text, r2, 0));
+    BIO_free(text);
+
     printf("== error response\n");
     static const unsigned char unauthorized[] = {0x30, 0x03, 0x0a, 0x01, 0x06};
     OCSP_RESPONSE *r3 = NULL;
     OCSP_BASICRESP *none = basic_of(unauthorized, sizeof(unauthorized), &r3);
     printf("basic %d\n", none != NULL);
+    BIO *et = BIO_new_fp(stdout, BIO_NOCLOSE);
+    printf("print %d\n", OCSP_RESPONSE_print(et, r3, 0));
+    BIO_free(et);
     errors("no basic response");
     static const unsigned char junk[] = {0x30, 0x03, 0x02, 0x01, 0x01};
     const unsigned char *p = junk;

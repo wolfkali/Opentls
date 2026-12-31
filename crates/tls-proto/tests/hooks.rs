@@ -17,7 +17,7 @@ use tls_proto::alert::AlertDescription;
 use tls_proto::client::ClientConnection;
 use tls_proto::config::{ClientConfig, ServerConfig};
 use tls_proto::handshake::msgs::ClientHello;
-use tls_proto::hooks::{CONTENT_HANDSHAKE, ClientHelloHook, MessageObserver};
+use tls_proto::hooks::{CONTENT_HANDSHAKE, ClientHelloHook, MessageObserver, ReconfigureStage};
 use tls_proto::server::ServerConnection;
 use tls_proto::sign::SingleCert;
 use tls_proto::suites::ProtocolVersion;
@@ -105,6 +105,73 @@ fn client_hello_hook() {
     ));
 }
 
+/// Changes the configuration at one stage only.
+struct Late {
+    stage: ReconfigureStage,
+    change: Box<dyn Fn(ServerConfig) -> Result<ServerConfig, Error> + Send + Sync>,
+}
+
+impl ClientHelloHook for Late {
+    fn client_hello(&self, _: &ClientHello<'_>) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn reconfigure(
+        &self,
+        stage: ReconfigureStage,
+        current: &ServerConfig,
+    ) -> Result<Option<ServerConfig>, Error> {
+        if stage == self.stage {
+            (self.change)(current.clone()).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+#[test]
+fn reconfigured_during_the_handshake() {
+    use ReconfigureStage::{Certificate, ClientHello as Hello, Negotiated};
+    let ca = Ca::new("Test CA");
+    let (cc, sc) = configs(&ca);
+    let versions = [
+        (ProtocolVersion::Tls13, "1.3"),
+        (ProtocolVersion::Tls12, "1.2"),
+    ];
+    let both = [ProtocolVersion::Tls13, ProtocolVersion::Tls12];
+    let run_with = |v, base: &ServerConfig, stage, change| {
+        let cc = Arc::new(cc.clone().with_protocol_versions(&[v]).unwrap());
+        let sc = base.clone().with_protocol_versions(&both).unwrap();
+        let hook = Arc::new(Late { stage, change });
+        run(&cc, &Arc::new(sc.with_client_hello_hook(hook)), None)
+    };
+    let verifier = Arc::new(WebPkiVerifier::new(ca.store()));
+    for (v, name) in versions {
+        for stage in [Hello, Certificate, Negotiated] {
+            // A client certificate becomes mandatory: this client has none.
+            let auth = verifier.clone();
+            let change = Box::new(move |c: ServerConfig| Ok(c.with_client_auth(auth.clone())));
+            let (_, s, _, rs) = run_with(v, &sc, stage, change);
+            assert!(rs.is_err(), "{name} {stage:?}: client without certificate");
+            assert!(s.is_handshaking());
+            // And the reverse: no longer requested.
+            let base = sc.clone().with_client_auth(verifier.clone());
+            let change = Box::new(|c: ServerConfig| Ok(c.without_client_auth()));
+            let (_, _, rc, rs) = run_with(v, &base, stage, change);
+            rc.unwrap();
+            rs.unwrap();
+            // A change that cannot be applied aborts the handshake.
+            let change = Box::new(|_: ServerConfig| Err(Error::InvalidConfig("refused")));
+            let (_, s, _, rs) = run_with(v, &sc, stage, change);
+            assert!(rs.is_err() && s.is_handshaking());
+        }
+    }
+    // Versions: only before the negotiation.
+    let only13 = |c: ServerConfig| c.with_protocol_versions(&[ProtocolVersion::Tls13]);
+    let (_, s, _, rs) = run_with(ProtocolVersion::Tls12, &sc, Hello, Box::new(only13));
+    assert!(rs.is_err() && s.is_handshaking());
+}
+
 #[derive(Default)]
 struct Observer(Mutex<Vec<(bool, u8, u8)>>);
 
@@ -148,6 +215,53 @@ fn message_observer_and_finished() {
     assert!(!c.finished_sent().is_empty());
     assert_eq!(c.finished_sent(), s.finished_received());
     assert_eq!(c.finished_received(), s.finished_sent());
+}
+
+/// Hello randoms: zeros before the handshake, then the same on both sides
+/// (TLS 1.3, TLS 1.2, after a `HelloRetryRequest`), and the client's is the
+/// one of the secret log; secrets for `SSL_SESSION_get_master_key`.
+#[test]
+fn hello_randoms_and_session_secrets() {
+    use tls_proto::kx::NamedGroup;
+    let ca = Ca::new("Test CA");
+    let (cc, sc) = configs(&ca);
+    let v12 = [ProtocolVersion::Tls12];
+    let cases = [
+        (cc.clone(), sc.clone()),
+        (
+            cc.clone()
+                .with_groups(
+                    &[NamedGroup::X25519, NamedGroup::Secp384r1],
+                    &[NamedGroup::X25519],
+                )
+                .unwrap(),
+            sc.clone().with_groups(&[NamedGroup::Secp384r1]).unwrap(),
+        ),
+        (
+            cc.with_protocol_versions(&v12).unwrap(),
+            sc.with_protocol_versions(&v12).unwrap(),
+        ),
+    ];
+    for (i, (cc, sc)) in cases.into_iter().enumerate() {
+        let idle = ServerConnection::new(Arc::new(sc.clone()));
+        assert_eq!(idle.client_random(), &[0; 32]);
+        assert_eq!(idle.server_random(), &[0; 32]);
+        assert!(idle.tls12_master_secret().is_none());
+        let (c, s, rc, rs) = run(&Arc::new(cc), &Arc::new(sc), None);
+        rc.unwrap();
+        rs.unwrap();
+        assert_ne!(c.client_random(), &[0; 32]);
+        assert_ne!(c.server_random(), &[0; 32]);
+        assert_ne!(c.server_random(), c.client_random());
+        assert_eq!(c.client_random(), s.client_random());
+        assert_eq!(c.server_random(), s.server_random());
+        let secret = c.tls12_master_secret().map(|m| m.expose_secret().to_vec());
+        assert_eq!(secret.is_some(), i == 2, "TLS 1.2 only");
+        assert_eq!(
+            secret,
+            s.tls12_master_secret().map(|m| m.expose_secret().to_vec())
+        );
+    }
 }
 
 #[derive(Default)]
@@ -195,6 +309,37 @@ fn stateful_tickets_tls13() {
     drop(c);
 }
 
+/// A client certificate made mandatory after the resumption is accepted (ALPN
+/// callback): a session without one is refused, never let through.
+#[test]
+fn certificate_required_after_resumption() {
+    let ca = Ca::new("Test CA");
+    let (cc, sc) = configs(&ca);
+    for v in [ProtocolVersion::Tls13, ProtocolVersion::Tls12] {
+        let t = StatefulTicketer::new(Arc::new(Store::default()), 300).unwrap();
+        let cc = Arc::new(cc.clone().with_protocol_versions(&[v]).unwrap());
+        let sc = sc.clone().with_protocol_versions(&[v]).unwrap();
+        let sc = sc.with_session_tickets(Arc::new(t), 1).unwrap();
+        let (mut c, _, rc, rs) = run(&cc, &Arc::new(sc.clone()), None);
+        rc.unwrap();
+        rs.unwrap();
+        let session = c.take_sessions().pop();
+        assert!(session.is_some());
+        let verifier = Arc::new(WebPkiVerifier::new(ca.store()));
+        let late = Late {
+            stage: ReconfigureStage::Negotiated,
+            change: Box::new(move |c| Ok(c.with_client_auth(verifier.clone()))),
+        };
+        let sc = Arc::new(sc.with_client_hello_hook(Arc::new(late)));
+        let (_, s, _, rs) = run(&cc, &sc, session);
+        assert!(
+            matches!(&rs, Err(e) if e.to_string().contains("now required")),
+            "{v:?}: {rs:?}"
+        );
+        assert!(s.is_handshaking());
+    }
+}
+
 #[test]
 fn session_id_resumption_tls12() {
     let ca = Ca::new("Test CA");
@@ -214,6 +359,13 @@ fn session_id_resumption_tls12() {
     assert_eq!(sessions.len(), 1);
     assert_eq!(store.0.lock().unwrap().len(), 1);
     let session = sessions.remove(0);
+    // Same master secret on both sides, and in the connection.
+    let state = store.0.lock().unwrap().values().next().unwrap().clone();
+    let master = c.tls12_master_secret().unwrap().expose_secret();
+    assert_eq!(master.len(), 48);
+    assert_eq!(session.secret().expose_secret(), master);
+    let stored = ServerSession::decode(&state).unwrap();
+    assert_eq!(stored.secret().expose_secret(), master);
     let der = session.to_der(0).unwrap();
     let (session, _) = StoredSession::from_der(der.expose_secret()).unwrap();
     let (c, s, rc, rs) = run(&cc, &sc, Some(session));

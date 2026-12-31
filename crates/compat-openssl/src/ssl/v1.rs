@@ -169,6 +169,8 @@ pub(crate) struct CtxV1 {
     pub(crate) ticket_key_cb: Option<TicketKeyCb>,
     /// `ClientHello` callback and its argument (address).
     pub(crate) client_hello_cb: (ClientHelloCb, usize),
+    /// `SSL_CTX_add_custom_ext` (extension 18 only).
+    pub(crate) custom_sct: Option<super::conn::CustomSct>,
     /// `SSL_CTX_set_default_read_buffer_len` (recorded only).
     pub(crate) read_buffer_len: usize,
     /// Verification parameters (`SSL_CTX_get0_param`), owned.
@@ -189,6 +191,7 @@ impl CtxV1 {
             remove_cb: None,
             ticket_key_cb: None,
             client_hello_cb: (None, 0),
+            custom_sct: None,
             read_buffer_len: 0,
             // SAFETY: null source: fresh parameters.
             param: unsafe { crate::x509_vfy::param_dup(core::ptr::null()) },

@@ -67,6 +67,7 @@ use crate::handshake::msgs::{
     EncryptedExtensions, HELLO_RETRY_RANDOM, NewSessionTicket, ServerHello,
 };
 use crate::handshake::{HandshakeType, split_message};
+use crate::hooks::ReconfigureStage;
 use crate::key_schedule::{
     KeySchedule, Secret, TrafficKeys, check_finished, finished_verify_data, resumption_psk,
 };
@@ -890,6 +891,60 @@ impl ServerConnection {
         })
     }
 
+    /// Applies the configuration changed by the application's hook, if any
+    /// ([`ClientHelloHook::reconfigure`](crate::hooks::ClientHelloHook::reconfigure)).
+    pub(crate) fn reconfigure(&mut self, stage: ReconfigureStage) -> Result<(), Error> {
+        let Some(hook) = &self.config.client_hello_hook else {
+            return Ok(());
+        };
+        let Some(cfg) = hook.reconfigure(stage, &self.config)? else {
+            return Ok(());
+        };
+        if self.core.is_quic() && cfg.versions != [ProtocolVersion::Tls13] {
+            return Err(Error::InvalidConfig(
+                "QUIC requires TLS 1.3 only (RFC 9001 §4.2)",
+            ));
+        }
+        self.info.trust_generation = cfg
+            .client_verifier
+            .as_ref()
+            .map_or(0, |v| v.trust_generation());
+        self.config = Arc::new(cfg);
+        Ok(())
+    }
+
+    /// Last [`Self::reconfigure`] ([`ReconfigureStage::Negotiated`]), then:
+    /// is a client certificate requested during this handshake? `session`:
+    /// the one resumed, if any.
+    ///
+    /// # Errors
+    ///
+    /// Configuration impossible to apply; client authentication that the
+    /// resumed session does not satisfy (no certificate can be requested any
+    /// more: refused rather than ignored).
+    pub(crate) fn final_client_auth(
+        &mut self,
+        session: Option<&ServerSessionState>,
+        tls13: bool,
+    ) -> Result<bool, Error> {
+        self.reconfigure(ReconfigureStage::Negotiated)?;
+        let verifier = self
+            .config
+            .client_verifier
+            .as_ref()
+            .filter(|_| !(tls13 && self.config.client_auth_post_handshake));
+        let Some(s) = session else {
+            return Ok(verifier.is_some());
+        };
+        if verifier.is_some_and(|v| v.mandatory()) && s.peer_certs.is_empty() {
+            return Err(Error::protocol(
+                AlertDescription::HandshakeFailure,
+                "resumed session without the client certificate now required",
+            ));
+        }
+        Ok(false)
+    }
+
     /// `ClientHello`: possible ECH, then negotiation and first flight.
     fn client_hello(
         &mut self,
@@ -923,6 +978,7 @@ impl ServerConnection {
         if let Some(hook) = self.config.client_hello_hook.clone() {
             hook.client_hello(&ch)?;
         }
+        self.reconfigure(ReconfigureStage::ClientHello)?;
         let e = &ch.extensions;
         self.core.cold.client_random = ch.random;
         if self.core.is_dtls()
@@ -1106,6 +1162,16 @@ impl ServerConnection {
                 Some((c, scheme))
             }
         };
+        // Settings changed by a server name callback: the client
+        // certificate request follows them.
+        let (request_cert, client_type) = if resumed.is_none() {
+            self.reconfigure(ReconfigureStage::Certificate)?;
+            let r =
+                self.config.client_verifier.is_some() && !self.config.client_auth_post_handshake;
+            (r, client_type.filter(|_| r))
+        } else {
+            (request_cert, client_type)
+        };
         // Delegated credential (RFC 9345 §4.1.1): offered by the client,
         // X.509 certificate, full handshake; its scheme then signs the
         // CertificateVerify.
@@ -1170,6 +1236,15 @@ impl ServerConnection {
             && resumed
                 .as_ref()
                 .is_some_and(|p| self.early_acceptable(p, suite, alpn.as_ref()));
+        // Every callback that OpenSSL runs before the CertificateRequest has
+        // run. An external PSK authenticates the client by itself.
+        let (request_cert, client_type) = if resumed.as_ref().is_some_and(|p| p.external.is_some())
+        {
+            (request_cert, client_type)
+        } else {
+            let r = self.final_client_auth(resumed.as_ref().map(|p| &p.state), true)?;
+            (r, client_type.filter(|_| r))
+        };
 
         transcript.add(msg)?;
         // Early data secret: digest of the ClientHello.
@@ -1229,6 +1304,11 @@ impl ServerConnection {
                 .ok_or(Error::internal("ServerHello"))?
                 .copy_from_slice(&conf);
         }
+        // As sent (after the ECH confirmation).
+        self.core.cold.server_random = *sh
+            .get(6..)
+            .and_then(<[u8]>::first_chunk)
+            .ok_or(Error::internal("ServerHello"))?;
         self.core.send_handshake(&sh)?;
         transcript.add(&sh)?;
         // Compatibility (RFC 8446 §D.4): a single CCS, after the first

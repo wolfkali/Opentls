@@ -319,6 +319,32 @@ impl Settings {
         v
     }
 
+    /// What a connection takes from the context `new` it is switched to
+    /// from `old` (`SSL_set_SSL_CTX`): OpenSSL's `CERT` (certificates, keys,
+    /// chains, certificate callback, signature algorithms), the ALPN
+    /// callback, and the suites when the connection has none of its own.
+    pub(crate) fn adopt(&mut self, old: &Self, new: &Self) {
+        use core::mem::swap;
+        let mut n = new.clone();
+        if self.suites13 == old.suites13 {
+            swap(&mut self.suites13, &mut n.suites13);
+        }
+        if self.suites12 == old.suites12 {
+            swap(&mut self.suites12, &mut n.suites12);
+        }
+        self.alpn_cb = n.alpn_cb;
+        self.v1.cert_cb = n.v1.cert_cb;
+        swap(&mut self.sigalgs, &mut n.sigalgs);
+        swap(&mut self.client_sigalgs, &mut n.client_sigalgs);
+        // References exchanged: those replaced are released with `n`.
+        swap(&mut self.cert, &mut n.cert);
+        swap(&mut self.chain, &mut n.chain);
+        swap(&mut self.chain_store, &mut n.chain_store);
+        swap(&mut self.key, &mut n.key);
+        swap(&mut self.slots, &mut n.slots);
+        swap(&mut self.certified_cache, &mut n.certified_cache);
+    }
+
     /// Replaces the certificate (reference taken).
     ///
     /// # Safety

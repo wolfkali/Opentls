@@ -182,6 +182,11 @@ impl X509Crl {
         &self.issuer
     }
 
+    /// `crlExtensions`.
+    pub(crate) fn exts(&self) -> &[Box<X509Ext>] {
+        &self.exts
+    }
+
     /// The DER read.
     pub(crate) fn der(&self) -> &[u8] {
         &self.der

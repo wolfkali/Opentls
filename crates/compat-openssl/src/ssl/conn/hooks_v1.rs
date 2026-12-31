@@ -256,12 +256,49 @@ pub(super) unsafe fn callback_ctrl(
 /// Extensions of a `ClientHello` (type, content), in wire order.
 pub(super) type HelloExts = Vec<(u16, Vec<u8>)>;
 
+/// What is kept of the last `ClientHello` received (server).
+#[derive(Default)]
+pub(super) struct HelloInfo {
+    /// Received (`SSL_get_state`).
+    pub(super) seen: bool,
+    /// Suites, as on the wire (`SSL_client_hello_get0_ciphers`).
+    pub(super) suites: Vec<u8>,
+    /// TLS 1.3 or DTLS 1.3 offered (`supported_versions`).
+    pub(super) tls13: bool,
+    /// Content of `signed_certificate_timestamp`, if offered.
+    pub(super) sct: Option<Vec<u8>>,
+}
+
+impl HelloInfo {
+    /// From a decoded `ClientHello`.
+    fn new(hello: &ClientHello<'_>) -> Self {
+        let versions = hello
+            .extensions
+            .get(43)
+            .and_then(|d| tls_proto::handshake::ext::supported_versions_client(d).ok())
+            .unwrap_or_default();
+        Self {
+            seen: true,
+            suites: hello
+                .cipher_suites
+                .iter()
+                .flat_map(|s| s.to_be_bytes())
+                .collect(),
+            tls13: versions.contains(&ProtocolVersion::TLS13_WIRE)
+                || versions.contains(&ProtocolVersion::DTLS13_WIRE),
+            sct: hello.extensions.get(18).map(<[u8]>::to_vec),
+        }
+    }
+}
+
 /// Shared state (`Shared`) of the v1 extensions.
 pub(crate) struct SharedV1 {
     /// Session context (`SSL_set_session_id_context`).
     pub(super) sid_ctx: RefCell<Vec<u8>>,
     /// Extensions of the `ClientHello` during the callback.
     pub(super) hello: RefCell<Option<HelloExts>>,
+    /// Last `ClientHello` received.
+    pub(super) hello_info: RefCell<HelloInfo>,
     /// Suites offered by the client (server).
     pub(super) client_suites: RefCell<Vec<u16>>,
     /// `SSL_get_client_ciphers` stack (static elements).
@@ -274,6 +311,8 @@ pub(crate) struct SharedV1 {
     pub(super) stash: RefCell<Stash>,
     /// Per-connection client CA list (`SSL_set_client_CA_list`), owned.
     pub(super) client_ca: Cell<*mut Stack>,
+    /// Settings changed by the callbacks (`late.rs`).
+    pub(super) late: super::late::Late,
 }
 
 impl SharedV1 {
@@ -282,12 +321,14 @@ impl SharedV1 {
         Self {
             sid_ctx: RefCell::new(s.v1.sid_ctx.clone()),
             hello: RefCell::new(None),
+            hello_info: RefCell::new(HelloInfo::default()),
             client_suites: RefCell::new(Vec::new()),
             client_ciphers: Cell::new(core::ptr::null_mut()),
             ciphers: Cell::new(core::ptr::null_mut()),
             session: Cell::new(core::ptr::null_mut()),
             stash: RefCell::new(Stash::default()),
             client_ca: Cell::new(core::ptr::null_mut()),
+            late: super::late::Late::default(),
         }
     }
 
@@ -367,6 +408,7 @@ impl ClientHelloHook for HelloHook {
                 .clone_from(&hello.cipher_suites);
         };
         o.sh.v1.client_suites.borrow_mut().clear();
+        *o.sh.v1.hello_info.borrow_mut() = HelloInfo::new(hello);
         let (Some(cb), arg) = self.cb else {
             record();
             return Ok(());
@@ -393,6 +435,14 @@ impl ClientHelloHook for HelloHook {
             tls_proto::alert::AlertDescription::from_u8(d),
             "client hello callback: refusal",
         ))
+    }
+
+    fn reconfigure(
+        &self,
+        stage: tls_proto::hooks::ReconfigureStage,
+        current: &tls_proto::config::ServerConfig,
+    ) -> Result<Option<tls_proto::config::ServerConfig>, Error> {
+        super::late::reconfigure(self.ssl as *mut Ssl, stage, current)
     }
 }
 
@@ -498,14 +548,12 @@ impl Inner {
             || ctx.is_some_and(|c| c.v1.client_hello_cb.0.is_some() || c.servername_cb.0.is_some())
     }
 
-    /// `SSL_get_ciphers` suites: TLS 1.3 then TLS 1.2 (as OpenSSL's list).
-    fn cipher_list(&self) -> Vec<CipherSuite> {
-        self.s
-            .suites13
-            .iter()
-            .chain(&self.s.suites12)
-            .copied()
-            .collect()
+    /// Server callbacks that can read or change the settings (those of
+    /// [`Self::cert_from_callback`], OCSP callback)?
+    pub(super) fn server_callbacks(&self) -> bool {
+        // SAFETY: (a)–(c) current context held by the connection, read only.
+        let ctx = unsafe { ctx_ref(self.sh().ctx.get()) };
+        self.cert_from_callback() || ctx.is_some_and(|c| c.status_cb.0.is_some())
     }
 }
 
@@ -785,10 +833,18 @@ pub unsafe extern "C" fn SSL_get_peer_finished(
 pub unsafe extern "C" fn SSL_get_ciphers(s: *const Ssl) -> *mut Stack {
     ffi::guard(core::ptr::null_mut(), || {
         // SAFETY: (a)–(c) null or a valid connection, read only.
-        let (Some(o), Some(x)) = (unsafe { outer(s) }, unsafe { ssl_ref(s) }) else {
+        let Some(o) = (unsafe { outer(s) }) else {
             return core::ptr::null_mut();
         };
-        cipher_stack(&o.sh.v1.ciphers, x.cipher_list().into_iter())
+        // TLS 1.3 then TLS 1.2, as OpenSSL's list.
+        let list = |s: &Settings| -> Vec<CipherSuite> {
+            s.suites13.iter().chain(&s.suites12).copied().collect()
+        };
+        // SAFETY: (a)–(c) same.
+        match unsafe { super::late::read_settings(s, list) } {
+            Some(l) => cipher_stack(&o.sh.v1.ciphers, l.into_iter()),
+            None => core::ptr::null_mut(),
+        }
     })
 }
 
@@ -938,6 +994,7 @@ pub unsafe extern "C" fn SSL_set_client_CA_list(s: *mut Ssl, list: *mut Stack) {
         match unsafe { outer(s) } {
             Some(o) => {
                 let old = o.sh.v1.client_ca.replace(list);
+                o.sh.v1.late.touch();
                 // SAFETY: (a)–(c) previous list owned by the connection.
                 unsafe { super::super::ctx::free_name_stack(old) };
             }

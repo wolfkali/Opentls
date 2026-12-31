@@ -466,6 +466,26 @@ pub unsafe extern "C" fn EC_POINT_get_affine_coordinates_GFp(
     })
 }
 
+/// `EC_POINT_set_affine_coordinates`: point `(x, y)`, validated (reduced
+/// coordinates, on the curve).
+///
+/// # Safety
+///
+/// `g`: valid group; `p`: valid point; `x`, `y`: valid `BIGNUM`s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn EC_POINT_set_affine_coordinates(
+    g: *const EcGroup,
+    p: *mut EcPointObj,
+    x: *const Bignum,
+    y: *const Bignum,
+    ctx: *mut c_void,
+) -> c_int {
+    // SAFETY: contract forwarded (same function under its older name).
+    ffi::guard(0, || unsafe {
+        EC_POINT_set_affine_coordinates_GFp(g, p, x, y, ctx)
+    })
+}
+
 /// `EC_POINT_set_affine_coordinates_GFp`: point `(x, y)`, validated
 /// (reduced coordinates, on the curve).
 ///
@@ -823,6 +843,38 @@ pub unsafe extern "C" fn ECDSA_SIG_get0(
         // SAFETY: as above.
         unsafe { ffi::set(ps, get(&s.s)) };
     });
+}
+
+/// `ECDSA_SIG_get0_r` (owned by the signature; null if unset).
+///
+/// # Safety
+///
+/// `sig`: null or valid signature.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ECDSA_SIG_get0_r(sig: *const EcdsaSig) -> *const Bignum {
+    ffi::guard(core::ptr::null(), || {
+        // SAFETY: (a) null (gives `None`) or a live signature (C contract);
+        // (b) valid; (c) shared borrow.
+        unsafe { ffi::handle(sig) }
+            .and_then(|s| s.r.as_ref())
+            .map_or(core::ptr::null(), |b| b.as_ptr().cast_const())
+    })
+}
+
+/// `ECDSA_SIG_get0_s` (owned by the signature; null if unset).
+///
+/// # Safety
+///
+/// `sig`: null or valid signature.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ECDSA_SIG_get0_s(sig: *const EcdsaSig) -> *const Bignum {
+    ffi::guard(core::ptr::null(), || {
+        // SAFETY: (a) null (gives `None`) or a live signature (C contract);
+        // (b) valid; (c) shared borrow.
+        unsafe { ffi::handle(sig) }
+            .and_then(|s| s.s.as_ref())
+            .map_or(core::ptr::null(), |b| b.as_ptr().cast_const())
+    })
 }
 
 /// `ECDSA_SIG_set0`: takes ownership of `r` and `s` (both required).

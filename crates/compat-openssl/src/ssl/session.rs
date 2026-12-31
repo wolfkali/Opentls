@@ -28,7 +28,7 @@ pub struct SslSession {
     /// Resumable session (ticket), if the server sent one.
     pub(crate) inner: Option<StoredSession>,
     /// Negotiated suite.
-    suite: Option<CipherSuite>,
+    pub(super) suite: Option<CipherSuite>,
     /// Application data.
     ex: crate::ex_data::Attached,
     /// Server verification result (`X509_V_*`), returned by
@@ -76,6 +76,11 @@ impl SslSession {
         self.psk
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Calls `f` with the key of an external PSK session, if set.
+    pub(crate) fn with_psk_key<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        self.psk().key.as_ref().map(|k| f(k.expose_secret()))
     }
 
     /// Session suite: negotiated, or set for an external PSK.

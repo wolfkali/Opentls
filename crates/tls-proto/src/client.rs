@@ -1344,6 +1344,7 @@ impl ClientConnection {
         if sh.is_hello_retry() {
             return self.hello_retry(w, suite, &sh, msg);
         }
+        self.core.cold.server_random = sh.random;
         if let Some(st) = w.ech.take() {
             self.ech_decide(&mut w, *st, suite, msg)?;
         }

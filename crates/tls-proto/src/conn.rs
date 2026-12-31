@@ -118,6 +118,9 @@ pub(crate) struct CoreCold {
     pub(crate) key_log: Option<Arc<dyn KeyLog>>,
     /// Client random (secret log key).
     pub(crate) client_random: [u8; 32],
+    /// Random of the final `ServerHello` (zeros before it; never that of a
+    /// `HelloRetryRequest`, a fixed value).
+    pub(crate) server_random: [u8; 32],
     /// Negotiated suite (QUIC mode: handed over with each secret).
     pub(crate) quic_suite: Option<CipherSuite>,
     /// Server: received early data not yet read.
@@ -1488,6 +1491,33 @@ macro_rules! connection_api {
             #[must_use]
             pub fn finished_received(&self) -> &[u8] {
                 &self.core.cold.finished_received
+            }
+
+            /// Random of the `ClientHello` (public value; with an accepted
+            /// ECH, that of the inner one, the key of the secret log);
+            /// zeros before it.
+            #[must_use]
+            pub fn client_random(&self) -> &[u8; 32] {
+                &self.core.cold.client_random
+            }
+
+            /// Random of the `ServerHello` (public value); zeros before it.
+            #[must_use]
+            pub fn server_random(&self) -> &[u8; 32] {
+                &self.core.cold.server_random
+            }
+
+            /// TLS 1.2 master secret, once the handshake is finished
+            /// (`None` in TLS 1.3, and once the secrets are wiped).
+            ///
+            /// For `SSL_SESSION_get_master_key` only: whoever holds it
+            /// decrypts the connection.
+            #[must_use]
+            pub fn tls12_master_secret(&self) -> Option<&crypto_core::secret::SecretBytes> {
+                match &self.info.exporter {
+                    Some(crate::conn::Exporter::Tls12 { master, .. }) => Some(master),
+                    _ => None,
+                }
             }
 
             /// Completes the deferred operation then resumes processing

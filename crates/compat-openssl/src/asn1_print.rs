@@ -1,6 +1,6 @@
 //! ASN.1 printing and generic BIO coding (v1 targets, worker 4):
 //! `ASN1_STRING_print(_ex)`, `ASN1_GENERALIZEDTIME_print`,
-//! `i2a_ASN1_INTEGER`, `i2a_ASN1_OBJECT`, `ASN1_d2i_bio` / `ASN1_i2d_bio`
+//! `i2a_ASN1_INTEGER`, `i2a_ASN1_STRING`, `i2a_ASN1_OBJECT`, `ASN1_d2i_bio` / `ASN1_i2d_bio`
 //! (behind `d2i_OCSP_RESPONSE_bio`, `i2d_OCSP_REQUEST_bio`…),
 //! `d2i_DISPLAYTEXT`, `a2i_IPADDRESS` and `OBJ_create`.
 //!
@@ -112,6 +112,30 @@ pub unsafe extern "C" fn ASN1_GENERALIZEDTIME_print(bp: *mut Bio, a: *const AsnS
                 unsafe { asn1::ASN1_TIME_print(bp, a) }
             }
             _ => 0,
+        }
+    })
+}
+
+/// `i2a_ASN1_STRING`: uppercase hex (`0` for an empty string, `\` + newline
+/// every 35 bytes); number of characters written, 0 for a null string. The
+/// type argument is unused, as in OpenSSL.
+///
+/// # Safety
+///
+/// `bp`: live BIO; `a`: null or valid string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn i2a_ASN1_STRING(bp: *mut Bio, a: *const AsnString, _type: c_int) -> c_int {
+    ffi::guard(-1, || {
+        // SAFETY: (a)–(c) `a`: null or a live string (C contract).
+        let Some(s) = (unsafe { asn1::string(a) }) else {
+            return 0;
+        };
+        let text = display::i2a_string(s.bytes());
+        // SAFETY: `bp` contract forwarded.
+        if unsafe { put(bp, text.as_bytes()) } {
+            c_int::try_from(text.len()).unwrap_or(-1)
+        } else {
+            -1
         }
     })
 }

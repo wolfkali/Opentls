@@ -124,8 +124,8 @@ impl Inner {
             return 0;
         }
         let mode = self.s.verify_mode;
-        let names = self.client_ca_names();
-        let generation = self.trust_generation();
+        let names = super::client_ca_names(self.sh());
+        let generation = super::late::trust_generation(self.sh());
         let unsent = !self.out.is_empty();
         let Some(Conn::Server(s)) = &mut self.conn else {
             raise_ssl(reason::NOT_SERVER, func, None);

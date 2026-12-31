@@ -19,7 +19,7 @@
 //! load the context's store (context only); `SSL_config` / `SSL_CTX_config`
 //! (`conf` module removed) refused.
 
-use super::conn::{Ssl, ssl_settings_pub};
+use super::conn::{Ssl, cb_settings};
 use super::ctx::{
     CTRL_SET_MAX_PROTO_VERSION, CTRL_SET_MIN_PROTO_VERSION, Settings, SslCtx, ctx_settings,
     load_chain_file, load_key_file, open, parse_cipher_list, parse_ciphersuites, read_all_certs,
@@ -651,7 +651,7 @@ impl SslConfCtx {
         if !self.ssl.is_null() {
             // SAFETY: connection set by `SSL_CONF_CTX_set_ssl` (contract: alive
             // while the configuration context is in use).
-            return unsafe { ssl_settings_pub(self.ssl) }.map(|mut s| f(&mut s));
+            return unsafe { cb_settings(self.ssl) }.map(|mut s| f(&mut s));
         }
         // SAFETY: context set by `SSL_CONF_CTX_set_ssl_ctx` (same contract).
         unsafe { ctx_settings(self.ctx) }.map(f)

@@ -377,7 +377,10 @@ impl CertId {
         let alg = AlgorithmIdentifier::read(&mut ar)?;
         let name_hash = s.octet_string()?.to_vec();
         let key_hash = s.octet_string()?.to_vec();
-        let serial = s.read(Tag::INTEGER)?.value.to_vec();
+        let serial = s.read(Tag::INTEGER)?;
+        // DER INTEGER: not empty, minimal.
+        serial.as_integer()?;
+        let serial = serial.value.to_vec();
         s.finish()?;
         Ok(Self {
             hash_algorithm: alg_t.raw.to_vec(),

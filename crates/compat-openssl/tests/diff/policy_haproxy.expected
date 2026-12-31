@@ -1,0 +1,15 @@
+NCONF_new(method) 0
+[conf] error:0708010C:configuration file routines::unsupported (configuration files are not provided by OpenTLS (CONF_METHOD refused))
+fips=yes: 0
+[properties] error:0308010C:digital envelope routines::unsupported (property query "fips=yes" matches no algorithm of OpenTLS (provider=default only, no FIPS provider))
+still usable 1
+provider=legacy: 0
+[properties] error:0308010C:digital envelope routines::unsupported (property query "provider=legacy" matches no algorithm of OpenTLS (provider=default only, no FIPS provider))
+still usable 1
+fips=no,,: 0
+[properties] error:030000D2:digital envelope routines::default query parse error
+still usable 1
+search path 1
+module 0
+[module] error:12800067:DSO support routines::could not load the shared library (filename(/nonexistent/fips.so): /nonexistent/fips.so: cannot open shared object file: No such file or directory) error:12800067:DSO support routines::could not load the shared library error:07880025:common libcrypto routines::reason(37) (name=fips)
+non-minimal serial 0

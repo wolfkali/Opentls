@@ -444,7 +444,7 @@ pub unsafe extern "C" fn SSL_read_early_data(
     })
 }
 
-/// Connection settings (outside callbacks).
+/// Connection settings (also during a server callback).
 ///
 /// # Safety
 ///
@@ -454,7 +454,7 @@ unsafe fn settings<'a>(s: *mut Ssl) -> Option<RefMut<'a, Settings>> {
     // library (C contract), aligned by its `Box`; (b) valid for the whole
     // object; (c) exclusive borrow for the call (the C API forbids concurrent
     // use of one object).
-    unsafe { ssl_mut(s) }.map(|x| RefMut::map(x, |x| &mut x.s))
+    unsafe { super::late::cb_settings(s) }
 }
 
 /// Defines `SSL_set_*` / `SSL_get_*` for a `u32` 0-RTT setting.
@@ -491,7 +491,7 @@ macro_rules! early_ssl_api {
                 // out by this library (C contract), aligned by its `Box`; (b)
                 // valid for the whole object; (c) shared borrow, no write to it
                 // during the call.
-                unsafe { super::ssl_ref(s) }.map_or(0, |x| x.s.$field)
+                unsafe { super::late::read_settings(s, |x| x.$field) }.unwrap_or(0)
             })
         }
     };

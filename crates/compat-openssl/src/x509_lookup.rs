@@ -204,6 +204,22 @@ pub unsafe extern "C" fn X509_OBJECT_get0_X509(a: *const XObject) -> *mut X509 {
     })
 }
 
+/// `X509_OBJECT_get0_X509_CRL` (null for a certificate).
+///
+/// # Safety
+///
+/// `a`: null or valid object.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn X509_OBJECT_get0_X509_CRL(a: *const XObject) -> *mut crate::crl::X509Crl {
+    ffi::guard(core::ptr::null_mut(), || {
+        // SAFETY: (a)–(c) `a`: null or a live object, read only.
+        match unsafe { a.as_ref() } {
+            Some(o) if o.kind == LU_CRL => o.ptr.cast(),
+            _ => core::ptr::null_mut(),
+        }
+    })
+}
+
 /// Name used to order the store's objects (subject or CRL issuer).
 ///
 /// # Safety

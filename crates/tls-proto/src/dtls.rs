@@ -1092,6 +1092,18 @@ impl DtlsConnection {
         tls!(&self.tls, t => t.peer_raw_public_key())
     }
 
+    /// Random of the `ClientHello` (zeros before it).
+    #[must_use]
+    pub fn client_random(&self) -> &[u8; 32] {
+        tls!(&self.tls, t => t.client_random())
+    }
+
+    /// Random of the `ServerHello` (zeros before it).
+    #[must_use]
+    pub fn server_random(&self) -> &[u8; 32] {
+        tls!(&self.tls, t => t.server_random())
+    }
+
     /// Negotiated server certificate type (RFC 7250).
     #[must_use]
     pub fn server_certificate_type(&self) -> crate::rpk::CertificateType {

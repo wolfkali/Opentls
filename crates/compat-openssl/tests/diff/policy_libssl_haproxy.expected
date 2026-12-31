@@ -1,0 +1,19 @@
+other type 0
+[type] error:0A00006E:SSL routines::bad extension (custom extension 1000 refused: OpenTLS only carries signed_certificate_timestamp (18))
+other context 0
+[context] error:0A00006E:SSL routines::bad extension (custom extension context 0x400 refused: ClientHello, TLS 1.2 ServerHello and TLS 1.3 Certificate only)
+malformed list registered 1
+  server failure 1
+  handshake 0 reused -1/-1
+client context 1
+connect -1 bytes sent 0
+[client] error:0A00006E:SSL routines::bad extension (custom extensions are not provided by OpenTLS on the client side)
+[npn advertised] error:0A00006E:SSL routines::bad extension (NPN is not provided by OpenTLS (obsolete, never negotiated): use ALPN)
+[npn select] error:0A00006E:SSL routines::bad extension (NPN is not provided by OpenTLS (obsolete, never negotiated): use ALPN)
+[npn removed]
+no version left
+  server failure 1
+  handshake 0 reused -1/-1
+TLS 1.1 in the callback 0
+[version] error:0A000102:SSL routines::unsupported protocol (TLSv1.1 is prohibited by the OpenTLS security policy: obsolete protocol version; use TLS 1.3 (or TLS 1.2 on explicit request))
+  handshake 1 reused 0/0

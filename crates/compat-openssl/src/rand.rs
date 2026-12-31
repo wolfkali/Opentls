@@ -176,6 +176,13 @@ pub extern "C" fn RAND_poll() -> c_int {
     crate::ffi::guard(0, || 1)
 }
 
+/// `RAND_keep_random_devices_open`: no effect (no device is opened: the DRBG
+/// is fed by `getrandom`, usable after a `chroot`).
+#[unsafe(no_mangle)]
+pub extern "C" fn RAND_keep_random_devices_open(_keep: c_int) {
+    crate::ffi::guard((), || {})
+}
+
 /// `RAND_seed`: no effect (see the module header).
 #[unsafe(no_mangle)]
 pub extern "C" fn RAND_seed(_buf: *const c_void, _num: c_int) {
