@@ -235,6 +235,9 @@ fi
 if ((aarch64)); then
     if command -v qemu-aarch64-static > /dev/null || command -v qemu-aarch64 > /dev/null; then
         step test-aarch64 scripts/test-aarch64.sh --no-clippy
+        # Secrets left on the stack: depends on the optimised code.
+        step stack-aarch64 scripts/test-aarch64.sh --no-clippy --release --cpu max \
+            -- --lib -- on_the_stack
     else
         echo "aarch64: emulated tests skipped (sudo dnf install qemu-user-static-aarch64)"
     fi

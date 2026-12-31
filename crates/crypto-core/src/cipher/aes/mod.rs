@@ -369,7 +369,10 @@ mod batch_tests {
     /// the round keys: one of them is enough to recover an AES-128 key.
     /// aarch64 only: the x86_64 kernels gather the keys in an array that the
     /// compiler places on the stack (known limit, `docs/status.md` §2).
-    #[cfg(target_arch = "aarch64")]
+    /// Without debug assertions only: with them, the load intrinsics copy each
+    /// key through the stack (`scripts/check.sh --aarch64` runs this test in
+    /// the release profile).
+    #[cfg(all(target_arch = "aarch64", not(debug_assertions)))]
     #[test]
     fn processing_leaves_no_round_key_on_the_stack() {
         use crate::cipher::{BlockCipher, RAW};

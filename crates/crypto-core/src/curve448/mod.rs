@@ -158,14 +158,15 @@ impl X448PrivateKey {
     ///
     /// [`Error::InvalidInput`] if the result is zero (small-order point).
     pub fn diffie_hellman(&self, peer: &[u8; 56]) -> Result<SecretArray<56>, Error> {
-        // Stack of the secret calls wiped on exit (all paths).
-        let _scrub = crate::secret::StackScrub::<{ crate::secret::SCRUB_SMALL }>;
-        crate::selftest::gate(crate::selftest::Family::Xdh)?;
-        let out = SecretArray::new(x448_ladder(self.k.expose_secret(), peer));
-        if crate::ct::eq(out.expose_secret(), &[0u8; 56]) {
-            return Err(Error::InvalidInput);
-        }
-        Ok(out)
+        // Stack wiped on exit (all paths), the frame of the closure included.
+        crate::secret::scrubbed::<{ crate::secret::SCRUB_SMALL }, _>(|| {
+            crate::selftest::gate(crate::selftest::Family::Xdh)?;
+            let out = SecretArray::new(x448_ladder(self.k.expose_secret(), peer));
+            if crate::ct::eq(out.expose_secret(), &[0u8; 56]) {
+                return Err(Error::InvalidInput);
+            }
+            Ok(out)
+        })
     }
 }
 
@@ -1517,5 +1518,28 @@ mod parameter_proofs {
             words_hex(&L)
         );
         assert_eq!(python(CURVE_SCRIPT, &line), ["ok"]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// After an X448 exchange, the stack holds no word of the private key nor
+    /// of the shared secret.
+    #[test]
+    fn exchange_leaves_no_secret_on_the_stack() {
+        let sk: [u8; 56] = core::array::from_fn(|i| (i as u8).wrapping_mul(0x4d) ^ 0x91);
+        let x = super::X448PrivateKey::from_bytes(&sk);
+        let peer = super::X448PrivateKey::from_bytes(&[0x42; 56]).public_key();
+        let left = crate::sys::stack_probe::residue(|| {
+            assert!(x.diffie_hellman(&peer).is_ok());
+        });
+        let ss = x.diffie_hellman(&peer).unwrap();
+        let found = |b: &[u8]| {
+            let w = b.as_chunks::<8>().0;
+            w.iter()
+                .filter(|w| left.contains(&u64::from_le_bytes(**w)))
+                .count()
+        };
+        assert_eq!([found(&sk), found(ss.expose_secret())], [0; 2]);
     }
 }

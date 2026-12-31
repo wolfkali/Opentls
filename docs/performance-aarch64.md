@@ -371,13 +371,16 @@ sees a planted residue). They run on both architectures and found:
 
 - aarch64: parts of `c·s₁` and `c·s₂` after an ML-DSA signature;
 - x86_64: the shared secret after ML-KEM decapsulation and after ECDH;
+- aarch64, build with debug assertions: the shared secret after X25519;
 - aarch64, by reading the assembly: AES round keys, gathered in an array of
   vectors (`aes_ce` now loads them from the context at each round).
 
 These operations now run inside `secret::scrubbed`, whose guard sits above the
 frame of the whole computation. Covered, with nothing found any more: ML-DSA
 key generation and signature, ML-KEM decapsulation, ECDH and ECDSA (P-256,
-P-384), RSA signature, X25519, Ed25519; AES on aarch64. A test only sees exact
+P-384), RSA signature, X25519, X448, Ed25519; AES on aarch64
+(optimised build only: with debug assertions, the load intrinsics copy each
+round key through the stack). A test only sees exact
 64-bit words of the listed secrets, in the build under test. Not covered: SLH-DSA,
-FN-DSA, HQC, Classic McEliece, X448 and Ed448; AES on x86_64, where the round
+FN-DSA, HQC, Classic McEliece and Ed448; AES on x86_64, where the round
 keys **are** left on the stack.

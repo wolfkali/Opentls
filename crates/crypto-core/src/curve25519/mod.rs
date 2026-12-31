@@ -264,14 +264,15 @@ impl X25519PrivateKey {
     /// [`Error::InvalidInput`] if the result is zero (small-order peer key),
     /// like `ossl_x25519`.
     pub fn diffie_hellman(&self, peer: &[u8; 32]) -> Result<SecretArray<32>, Error> {
-        // Stack of the secret calls wiped on exit (all paths).
-        let _scrub = crate::secret::StackScrub::<{ crate::secret::SCRUB_SMALL }>;
-        crate::selftest::gate(crate::selftest::Family::Xdh)?;
-        let out = SecretArray::new(x25519_ladder(self.k.expose_secret(), peer));
-        if crate::ct::eq(out.expose_secret(), &[0u8; 32]) {
-            return Err(Error::InvalidInput);
-        }
-        Ok(out)
+        // Stack wiped on exit (all paths), the frame of the closure included.
+        crate::secret::scrubbed::<{ crate::secret::SCRUB_SMALL }, _>(|| {
+            crate::selftest::gate(crate::selftest::Family::Xdh)?;
+            let out = SecretArray::new(x25519_ladder(self.k.expose_secret(), peer));
+            if crate::ct::eq(out.expose_secret(), &[0u8; 32]) {
+                return Err(Error::InvalidInput);
+            }
+            Ok(out)
+        })
     }
 }
 
