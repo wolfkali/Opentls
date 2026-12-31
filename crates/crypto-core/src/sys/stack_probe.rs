@@ -75,7 +75,8 @@ fn leave(marks: &[u64; 128]) {
 }
 
 /// Controls: words left in a dead frame are seen, at both alignments, and
-/// `StackScrub` removes them.
+/// `StackScrub` removes them. (Miri does not model dead frames.)
+#[cfg_attr(miri, ignore)]
 #[test]
 fn probe_sees_residue_and_scrub_removes_it() {
     let marks: [u64; 128] = core::array::from_fn(|i| 0x9e37_79b9_7f4a_7c15 ^ (i as u64) << 20);
