@@ -224,6 +224,9 @@ pub(crate) fn oaep_encode(
 }
 
 /// Constant-time OAEP decoding; a single error on failure.
+///
+/// The only branch on the content is the final one, on the outcome, which the
+/// caller learns anyway; everything before it is [`oaep_decode_masked`].
 pub(crate) fn oaep_decode(
     alg: DigestAlgorithm,
     mgf1: DigestAlgorithm,
@@ -231,6 +234,25 @@ pub(crate) fn oaep_decode(
     em: &[u8],
     out: &mut [u8],
 ) -> Result<usize, Error> {
+    let (good, n) = oaep_decode_masked(alg, mgf1, label, em, out)?;
+    if good == 0xff {
+        Ok(n)
+    } else {
+        Err(Error::VerificationFailed)
+    }
+}
+
+/// OAEP decoding without any branch on the content: `(0xFF, message length)`,
+/// or `(0, meaningless value)` with `out` zeroed when the encoded message is
+/// invalid. `Err` depends on public sizes and algorithms only.
+#[inline(never)]
+pub(crate) fn oaep_decode_masked(
+    alg: DigestAlgorithm,
+    mgf1: DigestAlgorithm,
+    label: &[u8],
+    em: &[u8],
+    out: &mut [u8],
+) -> Result<(u8, usize), Error> {
     let h = reject_xof(alg)?;
     reject_xof(mgf1)?;
     let k = em.len();
@@ -269,14 +291,9 @@ pub(crate) fn oaep_decode(
     // value only when `found == 0` (then `good` is already 0).
     good &= !lt8(out.len(), mlen.min(db.len()));
     // `ct_extract` writes every byte of `out`, masked by `good`: on failure
-    // `out` is already all zero, the same work is done on both paths, and
-    // only the returned value (success / failure, public) differs.
+    // `out` is already all zero, and the same work is done on both paths.
     let n = ct_extract(db, msg_index.min(db.len()), good, out);
-    if good == 0xff {
-        Ok(n)
-    } else {
-        Err(Error::VerificationFailed)
-    }
+    Ok((good, n))
 }
 
 /// PSS salt length (OpenSSL's `rsa_pss_saltlen`).

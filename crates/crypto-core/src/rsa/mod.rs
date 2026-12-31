@@ -1124,6 +1124,10 @@ mod ct_probes {
     }
 
     /// OAEP decoding alone (synthetic EMs, `out` of `out_len` bytes).
+    /// `oaep_decode_masked`, not `oaep_decode`: the latter ends with a branch on
+    /// the outcome, which is public, and whose cost shows between a valid and an
+    /// invalid message depending on where the linker places the code (checked by
+    /// neutralising that single branch in a binary that showed it).
     fn decode(label: &str, a: Em, b: Em, out_len: usize) {
         assert_constant_time(
             label,
@@ -1132,7 +1136,8 @@ mod ct_probes {
             |c, r| craft(if c == 0 { a } else { b }, r),
             |em| {
                 let mut out = [0u8; K];
-                black_box(padding::oaep_decode(ALG, ALG, &[], em, &mut out[..out_len]).is_ok());
+                let out = &mut out[..out_len];
+                let _ = black_box(padding::oaep_decode_masked(ALG, ALG, &[], em, out));
             },
         );
     }

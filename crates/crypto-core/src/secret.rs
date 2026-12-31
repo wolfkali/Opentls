@@ -452,8 +452,10 @@ fn scrub_stack<const W: usize>() {
 /// `R` leaves the scrubbed area: it must have no byte that `f` may leave
 /// uninitialised (padding, unused bytes of an enum variant such as `Err`). The
 /// compiler may build it where a secret was and copies those bytes too, above
-/// the scrubbed area. Return `()`, a plain array or a small error, and write
-/// anything else through a capture.
+/// the scrubbed area. Return `()` or a small error and write anything else
+/// through a capture. Exception: a [`SecretArray`] is returned directly, since
+/// every byte of it is initialised and moving it out of a capture afterwards
+/// would leave a copy in the caller's frame.
 #[inline(always)]
 pub(crate) fn scrubbed<const W: usize, R>(f: impl FnOnce() -> R) -> R {
     /// Keeps the frame of `f` below the one of the guard.
