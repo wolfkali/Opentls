@@ -255,6 +255,32 @@ pub unsafe extern "C" fn OSSL_PARAM_BLD_push_octet_string(
     })
 }
 
+/// `OSSL_PARAM_BLD_push_int`: signed native `int`.
+///
+/// # Safety
+///
+/// `bld`, `key` as [`OSSL_PARAM_BLD_push_BN`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn OSSL_PARAM_BLD_push_int(
+    bld: *mut ParamBld,
+    key: *const c_char,
+    val: c_int,
+) -> c_int {
+    ffi::guard(0, || {
+        let v = val.to_ne_bytes();
+        // SAFETY: contract forwarded.
+        unsafe {
+            push(
+                bld,
+                key,
+                OSSL_PARAM_INTEGER,
+                SecretBytes::from_slice(&v),
+                v.len(),
+            )
+        }
+    })
+}
+
 /// Terminator of a block of `total` bytes allocated by `CRYPTO_zalloc`
 /// (array first): `OSSL_PARAM_free` wipes the whole block. Also used by
 /// `EVP_PKEY_todata`.

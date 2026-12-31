@@ -1,7 +1,8 @@
 //! `BIGNUM`: integer container for exchanges with `EVP_PKEY_get_bn_param`,
 //! `OSSL_PARAM` and callers (binary, hexadecimal, decimal conversion),
 //! and the arithmetic used by libssh / libfido2 (`BN_sub`, `BN_div`,
-//! `BN_cmp`, `BN_is_bit_set`, `BN_CTX_*`; decisions.md §1.28).
+//! `BN_cmp`, `BN_is_bit_set`, `BN_CTX_*`; decisions.md §1.28) and OpenSSH
+//! ([`arith`]).
 //!
 //! The arithmetic and the comparisons are those of
 //! `crypto_core::bignum`, in constant time with respect to the values
@@ -19,6 +20,8 @@
 use core::ffi::{c_char, c_int, c_uchar, c_ulong, c_void};
 
 use crate::ffi;
+
+pub mod arith;
 
 /// Integer (`BIGNUM`): minimal big-endian absolute value (empty for 0) and
 /// sign.

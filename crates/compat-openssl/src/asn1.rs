@@ -19,6 +19,8 @@ use crate::bio::{Bio, bio_mut};
 use crate::err::{lib, raise};
 use crate::ffi;
 
+pub mod octets;
+
 /// `V_ASN1_INTEGER`.
 pub(crate) const V_ASN1_INTEGER: c_int = 2;
 /// `V_ASN1_NEG_INTEGER`.

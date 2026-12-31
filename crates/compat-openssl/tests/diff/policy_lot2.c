@@ -241,7 +241,7 @@ static void section_misc(void)
     EVP_EncryptInit_ex2(x, EVP_aes_128_gcm(), KEY, IV, NULL);
     printf("gcm TLS1_AAD=%d ", EVP_CIPHER_CTX_ctrl(x, EVP_CTRL_AEAD_TLS1_AAD, 13, buf));
     errs("tls");
-    printf("gcm SET_IV_FIXED=%d ", EVP_CIPHER_CTX_ctrl(x, EVP_CTRL_AEAD_SET_IV_FIXED, 4, buf));
+    printf("gcm SET_IV_INV=%d ", EVP_CIPHER_CTX_ctrl(x, EVP_CTRL_GCM_SET_IV_INV, 8, buf));
     errs("tls");
     EVP_EncryptInit_ex2(x, EVP_CIPHER_fetch(NULL, "AES-128-GCM-SIV", NULL), NULL, NULL, NULL);
     printf("siv setivlen(16)=%d ", EVP_CIPHER_CTX_ctrl(x, EVP_CTRL_AEAD_SET_IVLEN, 16, NULL));

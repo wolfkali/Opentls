@@ -27,9 +27,22 @@
 //! mapping fails, storage falls back to the ordinary heap (still
 //! wiped on `Drop`).
 //!
+//! ## System call filters (seccomp)
+//!
+//! The unprivileged process of a server may run under a filter that
+//! *kills* on `mlock` / `munlock` (OpenSSH's `sshd-auth`), and nothing
+//! can ask the filter first (`prctl` is killed too). Hence:
+//!
+//! - a region is never unlocked explicitly: `munmap` does it;
+//! - before `mlock`, one page is mapped with `MAP_LOCKED`: such filters
+//!   answer `mmap` with an error for the flags they do not list. If the
+//!   probe fails (filter, or `RLIMIT_MEMLOCK` reached), the area is used
+//!   without being locked, as described above.
+//!
 //! Validation: tests `locked_buffers_work_and_are_zeroed`,
 //! `wipe_covers_every_exposed_byte`, `pool_reuses_slots_zeroed`,
-//! `pool_release_from_another_thread`, `pool_releases_empty_slabs`.
+//! `pool_release_from_another_thread`, `pool_releases_empty_slabs`,
+//! `works_under_a_filter_that_kills_mlock`.
 
 use core::marker::PhantomData;
 
@@ -201,6 +214,9 @@ mod imp {
     const MAP_PRIVATE: c_int = 0x02;
     /// `MAP_ANONYMOUS` (Linux ABI, `<sys/mman.h>` / `<unistd.h>`).
     const MAP_ANONYMOUS: c_int = 0x20;
+    /// `MAP_LOCKED` (Linux ABI, `<sys/mman.h>`): same value on x86-64 and
+    /// aarch64.
+    const MAP_LOCKED: c_int = 0x2000;
     /// `MADV_DONTDUMP` (Linux ABI, `<sys/mman.h>` / `<unistd.h>`).
     const MADV_DONTDUMP: c_int = 16;
     /// `_SC_PAGESIZE` (Linux ABI, `<sys/mman.h>` / `<unistd.h>`).
@@ -218,7 +234,6 @@ mod imp {
         fn munmap(addr: *mut c_void, len: usize) -> c_int;
         fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
         fn mlock(addr: *const c_void, len: usize) -> c_int;
-        fn munlock(addr: *const c_void, len: usize) -> c_int;
         fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
         fn sysconf(name: c_int) -> c_long;
     }
@@ -249,6 +264,30 @@ mod imp {
             .ok()
             .filter(|&p| p.is_power_of_two())
             .unwrap_or(4096)
+    }
+
+    /// True if a locked mapping is possible: probe of one page, which also
+    /// tells a system call filter that would kill `mlock` (module
+    /// documentation).
+    fn may_lock(page: usize) -> bool {
+        // SAFETY: private anonymous mapping with no fixed address and no
+        // descriptor, never accessed; the result is checked below.
+        let p = unsafe {
+            mmap(
+                core::ptr::null_mut(),
+                page,
+                PROT_NONE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_LOCKED,
+                -1,
+                0,
+            )
+        };
+        if p as usize == MAP_FAILED {
+            return false;
+        }
+        // SAFETY: releases exactly the page just mapped, unused.
+        let _ = unsafe { munmap(p, page) };
+        true
     }
 
     impl Region {
@@ -294,7 +333,7 @@ mod imp {
             let _ = unsafe { madvise(mid, usable, MADV_DONTDUMP) };
             // SAFETY: same valid range; a failure (RLIMIT_MEMLOCK)
             // simply leaves the area unlocked.
-            region.locked = unsafe { mlock(mid, usable) } == 0;
+            region.locked = may_lock(page) && unsafe { mlock(mid, usable) } == 0;
             let locked = region.locked;
             Some((region, locked))
         }
@@ -516,13 +555,9 @@ mod imp {
 
     impl Drop for Region {
         fn drop(&mut self) {
-            let mid = self.mid().cast::<c_void>();
-            if self.locked {
-                // SAFETY: range locked by `mlock` in `new`.
-                let _ = unsafe { munlock(mid, self.usable) };
-            }
-            // SAFETY: releases exactly the mapping obtained from `mmap`;
-            // no reference points to it any more (end of `self`'s lifetime).
+            // SAFETY: releases exactly the mapping obtained from `mmap`
+            // (and its lock); no reference points to it any more (end of
+            // `self`'s lifetime).
             let _ = unsafe { munmap(self.map.as_ptr().cast(), self.map_len) };
         }
     }
@@ -634,6 +669,70 @@ mod tests {
             let b = LockedBuf::<u64>::zeroed(4);
             assert!(b.as_slice().iter().all(|&x| x == 0));
         }
+    }
+
+    /// Same answers as the filter of OpenSSH's `sshd-auth`: `mlock` and
+    /// `munlock` kill, `mmap` with an unlisted flag fails with `EINVAL`.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn kill_on_mlock() -> bool {
+        use core::ffi::{c_int, c_ulong, c_void};
+        #[repr(C)]
+        struct Insn(u16, u8, u8, u32);
+        #[repr(C)]
+        struct Prog(u16, *const Insn);
+        unsafe extern "C" {
+            fn prctl(op: c_int, a: c_ulong, b: *const c_void, c: c_ulong, d: c_ulong) -> c_int;
+        }
+        const LD: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
+        const JEQ: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
+        const JSET: u16 = 0x45; // BPF_JMP | BPF_JSET | BPF_K
+        const RET: u16 = 0x06; // BPF_RET | BPF_K
+        let prog = [
+            Insn(LD, 0, 0, 0),            // system call number
+            Insn(JEQ, 6, 0, 149),         // mlock
+            Insn(JEQ, 5, 0, 150),         // munlock
+            Insn(JEQ, 4, 0, 325),         // mlock2
+            Insn(JEQ, 0, 4, 9),           // mmap
+            Insn(LD, 0, 0, 16 + 3 * 8),   // flags
+            Insn(JSET, 0, 2, 0x2000),     // MAP_LOCKED
+            Insn(RET, 0, 0, 0x0005_0016), // EINVAL
+            Insn(RET, 0, 0, 0x8000_0000), // kill the process
+            Insn(RET, 0, 0, 0x7fff_0000), // allow
+        ];
+        let p = Prog(prog.len() as u16, prog.as_ptr());
+        // SAFETY: PR_SET_NO_NEW_PRIVS takes integers only.
+        let privs = unsafe { prctl(38, 1, core::ptr::null(), 0, 0) };
+        // SAFETY: PR_SET_SECCOMP / SECCOMP_MODE_FILTER reads `p` and the
+        // program it points to, both alive.
+        privs == 0 && unsafe { prctl(22, 2, (&raw const p).cast(), 0, 0) } == 0
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg_attr(miri, ignore = "Miri does not emulate seccomp")]
+    fn works_under_a_filter_that_kills_mlock() {
+        const CHILD: &str = "OPENTLS_TEST_KILL_ON_MLOCK";
+        if std::env::var_os(CHILD).is_some() {
+            // The filter applies to this thread only.
+            let before = LockedBuf::<u8>::zeroed(super::imp::MAX_CLASS + 1);
+            assert!(kill_on_mlock());
+            drop(before);
+            for len in [48, super::imp::MAX_CLASS + 1] {
+                let mut b = LockedBuf::<u8>::zeroed(len);
+                assert!(!b.is_locked());
+                assert!(!matches!(b.storage, super::Storage::Heap(_)));
+                b.as_mut_slice().fill(1);
+            }
+            return;
+        }
+        // Child process: a kill would take the test runner with it.
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["works_under_a_filter_that_kills_mlock", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
     }
 
     #[test]

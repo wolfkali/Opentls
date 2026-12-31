@@ -1343,6 +1343,17 @@ fn main() {
             },
         );
         audit(
+            "bignum shl / shr / set_bit 512 bits (1 / random)",
+            20_000,
+            8,
+            input,
+            |a: &Vec<u8>| {
+                black_box(bignum::shl(operand(a), 13).is_ok());
+                black_box(bignum::shr(operand(a), 13).is_ok());
+                black_box(bignum::set_bit(operand(a), 200).is_ok());
+            },
+        );
+        audit(
             "bignum cmp 512 bits (1 / random)",
             20_000,
             16,

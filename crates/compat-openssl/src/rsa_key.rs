@@ -1,6 +1,7 @@
 //! Low-level `RSA` object (libfido2, libcurl; decisions.md §1.28): a
 //! reference-counted container of `BIGNUM` components (`RSA_new`,
-//! `RSA_set0_key`, `RSA_get0_key`, `RSA_bits`, `RSA_flags`, `RSA_free`).
+//! `RSA_set0_key`, `RSA_get0_key`, `RSA_bits`, `RSA_flags`, `RSA_free`;
+//! OpenSSH's accessors: [`factors`]).
 //!
 //! No arithmetic here: an `RSA` becomes usable only through an `EVP_PKEY`
 //! (`EVP_PKEY_assign`), where `crypto-core` checks it; keys below 2048
@@ -12,6 +13,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::bn::{Bignum, OwnedBn};
 use crate::ffi;
+
+pub mod factors;
 
 /// `RSA_FLAG_FIPS_METHOD`: flags of the default method, as reported by
 /// OpenSSL 4.0's `RSA_flags`.
@@ -27,9 +30,10 @@ pub struct Rsa {
     e: Option<OwnedBn>,
     /// Private exponent.
     d: Option<OwnedBn>,
-    /// CRT components `p`, `q`, `dP`, `dQ`, `qInv` (keys read from an
+    /// CRT components `p`, `q`, `dP`, `dQ`, `qInv` (each optional: set by
+    /// `RSA_set0_factors` / `RSA_set0_crt_params`, or all read from an
     /// `EVP_PKEY`).
-    crt: Option<[OwnedBn; 5]>,
+    crt: [Option<OwnedBn>; 5],
 }
 
 /// Components (big-endian) of an `RSA` object.
@@ -40,8 +44,8 @@ pub(crate) struct RsaParts {
     pub(crate) e: Vec<u8>,
     /// Private exponent, if any.
     pub(crate) d: Option<crypto_core::secret::SecretBytes>,
-    /// CRT components, if any.
-    pub(crate) crt: Option<[crypto_core::secret::SecretBytes; 5]>,
+    /// CRT components `p`, `q`, `dP`, `dQ`, `qInv`, each if set.
+    pub(crate) crt: [Option<crypto_core::secret::SecretBytes>; 5],
 }
 
 /// Secret copy of a component.
@@ -65,7 +69,10 @@ impl Rsa {
             n: Some(OwnedBn::from_be(n)),
             e: Some(OwnedBn::from_be(e)),
             d: d.map(OwnedBn::from_be),
-            crt: crt.map(|c| c.map(OwnedBn::from_be)),
+            crt: match crt {
+                Some(c) => c.map(|v| Some(OwnedBn::from_be(v))),
+                None => Default::default(),
+            },
         }
     }
 
@@ -75,7 +82,7 @@ impl Rsa {
             n: self.n.as_ref()?.value().0,
             e: self.e.as_ref()?.value().0,
             d: self.d.as_ref().map(secret),
-            crt: self.crt.as_ref().map(|c| c.each_ref().map(secret)),
+            crt: self.crt.each_ref().map(|c| c.as_ref().map(secret)),
         })
     }
 }
@@ -113,7 +120,7 @@ pub extern "C" fn RSA_new() -> *mut Rsa {
             n: None,
             e: None,
             d: None,
-            crt: None,
+            crt: Default::default(),
         })
     })
 }

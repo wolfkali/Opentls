@@ -1,6 +1,6 @@
 //! Signed integers for the C ABI's `BIGNUM` (`BN_sub`, `BN_div`,
-//! `BN_cmp`, `BN_is_bit_set`…), **constant time** with respect to the
-//! values (decisions.md §1.28).
+//! `BN_cmp`, `BN_is_bit_set`, shifts…), **constant time** with respect to
+//! the values (decisions.md §1.28), except [`is_probable_prime`].
 //!
 //! Operands are big-endian magnitudes with a sign; their **lengths are
 //! public** and fix the working width (limbs). Every operation scans all
@@ -274,6 +274,162 @@ pub fn bit(magnitude: &[u8], n: usize) -> bool {
         .is_some_and(|b| (b >> (n % 8)) & 1 == 1)
 }
 
+/// Bits of `b` moved up by `n` places (`BN_lshift`); the shift count is
+/// public, the time depends on it and on the operand length only.
+///
+/// # Errors
+///
+/// [`Error::InvalidLength`] if the operand or the result exceeds
+/// [`MAX_BYTES`].
+pub fn shl(a: Operand<'_>, n: usize) -> Result<CtInt, Error> {
+    check(&a)?;
+    let (skip, bits) = (n / 8, n % 8);
+    let width = a.magnitude.len().saturating_add(skip).saturating_add(1);
+    if width > MAX_BYTES {
+        return Err(Error::InvalidLength);
+    }
+    let mut out = vec![0u8; width];
+    for (i, &b) in a.magnitude.iter().enumerate() {
+        let [hi, lo] = (u16::from(b) << bits).to_be_bytes();
+        if let Some(d) = out.get_mut(i) {
+            *d |= hi;
+        }
+        if let Some(d) = out.get_mut(i + 1) {
+            *d |= lo;
+        }
+    }
+    Ok(signed(out, a.negative))
+}
+
+/// Bits of `a` moved down by `n` places (`BN_rshift`): the absolute value
+/// is truncated, the sign kept (zero is never negative). The shift count is
+/// public.
+///
+/// # Errors
+///
+/// [`Error::InvalidLength`] beyond [`MAX_BYTES`].
+pub fn shr(a: Operand<'_>, n: usize) -> Result<CtInt, Error> {
+    check(&a)?;
+    let (skip, bits) = (n / 8, n % 8);
+    let kept = a.magnitude.len().saturating_sub(skip);
+    let mut out = Vec::with_capacity(kept);
+    let mut high = 0u8;
+    for &b in a.magnitude.iter().take(kept) {
+        out.push((u16::from_be_bytes([high, b]) >> bits) as u8);
+        high = b;
+    }
+    Ok(signed(out, a.negative))
+}
+
+/// Absolute value with bit `n` set (`BN_set_bit`): the index is public.
+///
+/// # Errors
+///
+/// [`Error::InvalidLength`] if the operand or the bit is beyond
+/// [`MAX_BYTES`].
+pub fn set_bit(a: Operand<'_>, n: usize) -> Result<CtInt, Error> {
+    check(&a)?;
+    let width = a.magnitude.len().max(n / 8 + 1);
+    if width > MAX_BYTES {
+        return Err(Error::InvalidLength);
+    }
+    let mut out = vec![0u8; width];
+    if let Some(d) = out.get_mut(width - a.magnitude.len()..) {
+        d.copy_from_slice(a.magnitude);
+    }
+    if let Some(d) = out.get_mut(width - 1 - n / 8) {
+        *d |= 1 << (n % 8);
+    }
+    Ok(signed(out, a.negative))
+}
+
+/// Result with the sign `negative` (cleared for zero, without branching on
+/// the value).
+fn signed(magnitude: Vec<u8>, negative: bool) -> CtInt {
+    let any = magnitude.iter().fold(0u64, |acc, &b| acc | u64::from(b));
+    CtInt {
+        negative: mask(negative) & mask_nonzero(any) & 1 == 1,
+        magnitude,
+    }
+}
+
+/// Top bits imposed by [`random`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TopBits {
+    /// None: the value may be shorter than requested.
+    Any,
+    /// The most significant bit: exactly the requested size.
+    One,
+    /// The two most significant bits.
+    Two,
+}
+
+/// Uniform integer of at most `bits` bits from the private random
+/// generator (`BN_rand`), with the `top` bits imposed and, if `odd`, the
+/// lowest bit set.
+///
+/// # Errors
+///
+/// [`Error::InvalidParameter`] if `bits` is too small for the bits imposed;
+/// [`Error::InvalidLength`] beyond [`MAX_BYTES`]; [`Error::EntropySource`]
+/// if the generator fails.
+pub fn random(bits: usize, top: TopBits, odd: bool) -> Result<CtInt, Error> {
+    if (bits == 0 && (top != TopBits::Any || odd)) || (bits == 1 && top == TopBits::Two) {
+        return Err(Error::InvalidParameter);
+    }
+    let len = bits.div_ceil(8);
+    if len > MAX_BYTES {
+        return Err(Error::InvalidLength);
+    }
+    // Built first, so that the buffer is wiped on every path.
+    let mut out = CtInt {
+        magnitude: vec![0u8; len],
+        negative: false,
+    };
+    crate::rand::priv_bytes(&mut out.magnitude)?;
+    if let Some(b) = out.magnitude.first_mut() {
+        *b &= 0xff >> (len * 8 - bits);
+    }
+    let imposed = match top {
+        TopBits::Any => 0,
+        TopBits::One => 1,
+        TopBits::Two => 2,
+    };
+    for bit in (0..imposed).filter_map(|i| bits.checked_sub(1 + i)) {
+        if let Some(b) = out.magnitude.get_mut(len - 1 - bit / 8) {
+            *b |= 1 << (bit % 8);
+        }
+    }
+    if odd && let Some(b) = out.magnitude.last_mut() {
+        *b |= 1;
+    }
+    Ok(out)
+}
+
+/// Probabilistic primality test (`BN_is_prime_ex`): the sieve and the
+/// Miller–Rabin rounds (random bases) of the RSA key generation, with at
+/// least the 64 rounds (128 above 2048 bits) OpenSSL imposes.
+///
+/// **Variable time**, like every primality test here: the duration reveals
+/// why a composite was rejected and the size of the candidate.
+///
+/// # Errors
+///
+/// [`Error::InvalidLength`] beyond [`MAX_BYTES`]; [`Error::EntropySource`]
+/// if the random generator fails.
+pub fn is_probable_prime(magnitude: &[u8], rounds: usize) -> Result<bool, Error> {
+    if magnitude.len() > MAX_BYTES {
+        return Err(Error::InvalidLength);
+    }
+    let n = limbs(magnitude, words(magnitude.len()));
+    let floor = if crate::bigint::bit_len_vartime(&n) > 2048 {
+        128
+    } else {
+        64
+    };
+    crate::bigint::is_probable_prime(&n, rounds.max(floor))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
@@ -338,6 +494,75 @@ mod tests {
         let one = op(1);
         let r = sub(o(&one), o(&one)).unwrap();
         assert!(!r.is_negative());
+    }
+
+    #[test]
+    fn shifts_and_set_bit() {
+        for v in [0i128, 1, -1, 0xF0F1, -0x1234_5678_9abc, i64::MAX as i128] {
+            let x = op(v);
+            for n in [0usize, 1, 7, 8, 9, 31, 47, 60] {
+                assert_eq!(val(&shl(o(&x), n).unwrap()), v << n, "{v} << {n}");
+                let want = (v.abs() >> n) * v.signum();
+                assert_eq!(val(&shr(o(&x), n).unwrap()), want, "{v} >> {n}");
+                let set = v.abs() | (1 << n);
+                let want = if v < 0 { -set } else { set };
+                assert_eq!(val(&set_bit(o(&x), n).unwrap()), want, "{v} | 2^{n}");
+            }
+        }
+        let zero = op(0);
+        assert!(!shr(o(&op(-3)), 2).unwrap().is_negative());
+        assert!(shr(o(&zero), 100_000).unwrap().magnitude().is_empty());
+        assert!(shl(o(&op(1)), MAX_BYTES * 8).is_err());
+        assert!(set_bit(o(&zero), MAX_BYTES * 8).is_err());
+        assert!(shl(o(&op(1)), usize::MAX).is_err());
+    }
+
+    #[test]
+    fn random_shapes() {
+        for bits in [1usize, 2, 7, 8, 9, 64, 65, 511] {
+            for (top, need) in [(TopBits::Any, 0), (TopBits::One, 1), (TopBits::Two, 2)] {
+                for odd in [false, true] {
+                    let r = random(bits, top, odd);
+                    if bits < need {
+                        assert_eq!(r.unwrap_err(), Error::InvalidParameter);
+                        continue;
+                    }
+                    let r = r.unwrap();
+                    assert!(!bit(r.magnitude(), bits), "{bits}");
+                    for i in 0..need {
+                        assert!(bit(r.magnitude(), bits - 1 - i), "{bits} {top:?}");
+                    }
+                    assert!(!odd || bit(r.magnitude(), 0));
+                }
+            }
+        }
+        assert!(
+            random(0, TopBits::Any, false)
+                .unwrap()
+                .magnitude()
+                .is_empty()
+        );
+        assert!(random(0, TopBits::One, false).is_err());
+        assert!(random(0, TopBits::Any, true).is_err());
+        assert!(random(MAX_BYTES * 8 + 1, TopBits::Any, false).is_err());
+    }
+
+    #[test]
+    fn primality() {
+        for (v, want) in [
+            (0u32, false),
+            (1, false),
+            (2, true),
+            (97, true),
+            (561, false),
+        ] {
+            assert_eq!(is_probable_prime(&v.to_be_bytes(), 0).unwrap(), want, "{v}");
+        }
+        // 2^127 − 1 (prime) and 2^128 − 1 (composite).
+        let mut m127 = [0xffu8; 16];
+        m127[0] = 0x7f;
+        assert!(is_probable_prime(&m127, 1).unwrap());
+        assert!(!is_probable_prime(&[0xff; 16], 1).unwrap());
     }
 
     #[test]

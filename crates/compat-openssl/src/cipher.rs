@@ -40,7 +40,9 @@
 //!   provide the tag on encryption.
 //! - AES-KW with a custom IV: refused (not provided).
 //! - Copying a context in the middle of an encryption: refused.
+//! - Generated GCM nonces never repeat (`cipher/ivgen.rs`).
 
+mod ivgen;
 pub mod oneshot;
 
 use core::ffi::{CStr, c_char, c_int, c_uchar, c_ulong, c_void};
@@ -1154,6 +1156,8 @@ pub struct EvpCipherCtx {
     key: Option<SecretBytes>,
     /// Message IV.
     iv: Option<Vec<u8>>,
+    /// Next IV of the context's own generation (AES-GCM, [`ivgen`]).
+    next_iv: Option<Vec<u8>>,
     /// Current IV length.
     iv_len: usize,
     /// Tag length (`EVP_CIPHER_CTX_get_tag_length`), `None`: the algorithm's
@@ -1195,6 +1199,7 @@ impl EvpCipherCtx {
             encrypt: true,
             key: None,
             iv: None,
+            next_iv: None,
             iv_len: 0,
             tag_len: None,
             tag: None,
@@ -1323,6 +1328,8 @@ fn duplicate(src: &EvpCipherCtx) -> Option<EvpCipherCtx> {
         encrypt: src.encrypt,
         key: src.key.as_ref().map(SecretBytes::duplicate),
         iv: src.iv.clone(),
+        // Never two contexts producing the same nonces.
+        next_iv: None,
         iv_len: src.iv_len,
         tag_len: src.tag_len,
         tag: src.tag,
@@ -1674,6 +1681,7 @@ fn set_iv_len(c: &mut EvpCipherCtx, cipher: &EvpCipher, len: usize) -> bool {
     if len != c.iv_len {
         c.iv_len = len;
         c.iv = None;
+        c.next_iv = None;
         c.restart();
     }
     true
@@ -1759,7 +1767,9 @@ fn set_tag(c: &mut EvpCipherCtx, cipher: &EvpCipher, len: usize, tag: Option<&[u
 /// # Safety
 ///
 /// `ctx`: see [`EVP_CIPHER_CTX_free`]; `ptr` must suit the command (`arg`
-/// bytes for tags, a key for `EVP_CTRL_RAND_KEY`).
+/// bytes for tags and generated IVs, the IV length for a zero `arg` of
+/// `EVP_CTRL_GCM_IV_GEN` and for `EVP_CTRL_GCM_SET_IV_FIXED` with -1, a key
+/// for `EVP_CTRL_RAND_KEY`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn EVP_CIPHER_CTX_ctrl(
     ctx: *mut EvpCipherCtx,
@@ -1820,16 +1830,23 @@ pub unsafe extern "C" fn EVP_CIPHER_CTX_ctrl(
                     None => 0,
                 }
             }
-            CTRL_GCM_IV_GEN if cipher.kind == Kind::Gcm => 0,
-            CTRL_AEAD_SET_IV_FIXED | CTRL_AEAD_TLS1_AAD | CTRL_GCM_SET_IV_INV
-                if cipher.kind == Kind::Gcm =>
-            {
+            CTRL_GCM_IV_GEN if cipher.kind == Kind::Gcm => {
+                // SAFETY: `ptr`: null or writable over the bytes requested
+                // (contract).
+                c_int::from(unsafe { ivgen::generate(c, arg, ptr.cast()) })
+            }
+            CTRL_AEAD_SET_IV_FIXED if cipher.kind == Kind::Gcm => {
+                // SAFETY: `ptr`: null or readable over the fixed field, the
+                // whole IV if `arg` is -1 (contract).
+                c_int::from(unsafe { ivgen::set_fixed(c, arg, ptr.cast_const().cast()) })
+            }
+            CTRL_AEAD_TLS1_AAD | CTRL_GCM_SET_IV_INV if cipher.kind == Kind::Gcm => {
                 raise!(
                     lib::EVP,
                     reason::EVP_CTRL_NOT_IMPLEMENTED,
                     FUNC,
-                    "TLS record helpers (fixed/invocation IV, TLS 1.2 AAD) are not provided by \
-                     OpenTLS: TLS 1.2 is prohibited"
+                    "TLS 1.2 record helpers (explicit invocation field, record AAD) are not \
+                     provided by OpenTLS: libssl handles TLS records"
                 );
                 0
             }
@@ -2101,6 +2118,11 @@ unsafe fn init(
             return 0;
         };
         c.iv = Some(v.to_vec());
+        c.next_iv = None;
+    }
+    if c.next_iv.is_some() {
+        // A generated IV serves one message: the next one needs `IV_GEN`.
+        c.iv = None;
     }
     c.restart();
     // SAFETY: (a)–(c) the pointer arguments come unchanged from this function's

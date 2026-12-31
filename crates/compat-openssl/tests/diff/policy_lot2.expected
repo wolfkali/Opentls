@@ -251,6 +251,6 @@ tag before final=0 [early tag] {error:1C80006E:Provider routines::invalid tag|}
 copy mid-stream=1 [copy]
 == misc
 wrap custom iv=0 [wrap iv] {error:0308010C:digital envelope routines::unsupported|a custom AES key-wrap IV is not provided by OpenTLS (default RFC 3394/5649 IV only)}
-gcm TLS1_AAD=0 [tls] {error:03000085:digital envelope routines::ctrl operation not implemented|TLS record helpers (fixed/invocation IV, TLS 1.2 AAD) are not provided by OpenTLS: TLS 1.2 is prohibited}
-gcm SET_IV_FIXED=0 [tls] {error:03000085:digital envelope routines::ctrl operation not implemented|TLS record helpers (fixed/invocation IV, TLS 1.2 AAD) are not provided by OpenTLS: TLS 1.2 is prohibited}
+gcm TLS1_AAD=0 [tls] {error:03000085:digital envelope routines::ctrl operation not implemented|TLS 1.2 record helpers (explicit invocation field, record AAD) are not provided by OpenTLS: libssl handles TLS records}
+gcm SET_IV_INV=0 [tls] {error:03000085:digital envelope routines::ctrl operation not implemented|TLS 1.2 record helpers (explicit invocation field, record AAD) are not provided by OpenTLS: libssl handles TLS records}
 siv setivlen(16)=0 [siv iv] {error:1C80006D:Provider routines::invalid iv length|OpenTLS supports AES-GCM-SIV with 12-byte nonces only}

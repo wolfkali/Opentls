@@ -59,6 +59,8 @@ use crate::err::{self, lib, raise, reason};
 use crate::ffi;
 use crate::pkey::{EvpPkey, Family, from_store_private, from_store_public, pkey_ref};
 
+pub mod lowlevel;
+
 /// `pem_password_cb`.
 pub type PemPasswordCb = Option<
     unsafe extern "C" fn(buf: *mut c_char, size: c_int, rwflag: c_int, u: *mut c_void) -> c_int,

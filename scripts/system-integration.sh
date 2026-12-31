@@ -32,7 +32,7 @@
 #   --keep                keep the working directory (certificates, logs).
 # Environment: INTEG_DIR (working directory, default: mktemp -d), INTEG_ONLY
 # (groups to run: curl python server nginx lighttpd httpd haproxy postgres
-# valkey other online), HAPROXY_BIN, POSTGRES_BINDIR, VALKEY_BIN,
+# valkey ssh other online), HAPROXY_BIN, POSTGRES_BINDIR, VALKEY_BIN, SSH_BINDIR,
 # NGINX_BIN, LIGHTTPD_BIN, LIGHTTPD_MODDIR, HTTPD_BIN, MOD_SSL,
 # CARGO_TARGET_DIR (as scripts/build-libssl.sh).
 # Prerequisite: target/opentls built (scripts/build-libssl.sh). No root, no
@@ -1990,6 +1990,416 @@ $(cat "$d/crl2.pem")
     for p in "$hp" "${bpids[@]}"; do stop "$p"; done
 }
 
+# OpenSSH, "modern profile" (docs/compat-openssl-abi.md, OpenSSH section):
+# ssh, sshd (with its sshd-session / sshd-auth and their seccomp sandbox),
+# ssh-keygen, ssh-agent, scp, sftp, against the same programs on the system
+# OpenSSL, both directions, then both sides under test. Current user, high
+# port of 127.0.0.1, own configuration (`-F`), keys, known_hosts and agent
+# socket: nothing of ~/.ssh, /etc/ssh or the user's agent is used.
+# SSH_BINDIR: directory of the programs under test (default: from PATH).
+ssh_profile_kex=mlkem768x25519-sha256,sntrup761x25519-sha512,curve25519-sha256,ecdh-sha2-nistp256,ecdh-sha2-nistp384
+ssh_profile_sig=ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,rsa-sha2-512,rsa-sha2-256
+ssh_profile_cert=ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com
+ssh_profile_cipher=aes256-gcm@openssh.com,aes128-gcm@openssh.com
+# ssh_tool SIDE PROGRAM ARGS...: SIDE is `ut` (libraries under test) or `sys`.
+ssh_tool() {
+    local side=$1 prog=$2 bin
+    shift 2
+    bin=$(command -v "$prog")
+    [[ $side == ut && -n ${SSH_BINDIR:-} ]] && bin=$SSH_BINDIR/$prog
+    "$side" timeout 60 "$bin" "$@" < /dev/null
+}
+# ssh_daemon SIDE LOG PROGRAM ARGS...: background process, its own pid (not
+# that of a subshell) in DPID.
+ssh_daemon() {
+    local side=$1 log=$2 cmd=(env -u LD_LIBRARY_PATH)
+    shift 2
+    [[ $side == ut ]] && cmd=(env "${utenv[@]}")
+    "${cmd[@]}" "$@" > "$log" 2>&1 < /dev/null &
+    DPID=$!
+    pids+=("$DPID")
+}
+# sshd_start SIDE NAME [extra configuration lines]: sets SSH_PORT, SSHD_PID.
+sshd_start() {
+    local side=$1 d=$work/ssh conf=$work/ssh/sshd_$2.conf bin k
+    bin=$(command -v sshd)
+    [[ $side == ut && -n ${SSH_BINDIR:-} ]] && bin=$SSH_BINDIR/sshd
+    SSH_PORT=$(free_port)
+    {
+        # First value wins: the extra lines come first.
+        [[ -n ${3:-} ]] && printf '%s\n' "$3"
+        printf '%s\n' "Port $SSH_PORT" "ListenAddress 127.0.0.1" "PidFile none" "UsePAM no" \
+            "StrictModes no" "AuthorizedKeysFile $d/authorized_keys" \
+            "TrustedUserCAKeys $d/ca.pub" "PasswordAuthentication no" \
+            "KbdInteractiveAuthentication no" "PermitUserRC no" "PrintMotd no" \
+            "Subsystem sftp internal-sftp" "LogLevel VERBOSE" "KexAlgorithms $ssh_profile_kex" \
+            "Ciphers $ssh_profile_cipher" "HostKeyAlgorithms $ssh_profile_sig" \
+            "PubkeyAcceptedAlgorithms $ssh_profile_sig,$ssh_profile_cert" \
+            "CASignatureAlgorithms $ssh_profile_sig"
+        for k in ed25519 p256 p384 rsa; do printf 'HostKey %s\n' "$d/host_$k"; done
+    } > "$conf"
+    ssh_daemon "$side" "$d/sshd_$2.log" "$bin" -D -e -f "$conf"
+    SSHD_PID=$DPID
+    wait_port "$SSH_PORT"
+}
+# ssh_conf PORT [KEY]: client configuration (modern profile) in ssh.conf.
+ssh_conf() {
+    local d=$work/ssh
+    printf '%s\n' "Host *" "Port $1" "User $(id -un)" "IdentityFile $d/${2:-user_ed25519}" \
+        "IdentitiesOnly yes" "IdentityAgent none" "BatchMode yes" "StrictHostKeyChecking yes" \
+        "UserKnownHostsFile $d/known_hosts" "GlobalKnownHostsFile /dev/null" \
+        "UpdateHostKeys no" "ConnectTimeout 15" "PreferredAuthentications publickey" \
+        "KexAlgorithms $ssh_profile_kex" "Ciphers $ssh_profile_cipher" \
+        "HostKeyAlgorithms $ssh_profile_sig" \
+        "PubkeyAcceptedAlgorithms $ssh_profile_sig,$ssh_profile_cert" \
+        "CASignatureAlgorithms $ssh_profile_sig" > "$d/ssh.conf"
+}
+# ssh_run SIDE ARGS...: one connection (options before the command).
+ssh_run() {
+    local side=$1
+    shift
+    ssh_tool "$side" ssh -F "$work/ssh/ssh.conf" "$@"
+}
+# ssh_ok NAME SIDE EXPECTED [options]: a command runs, and the debug output
+# shows the EXPECTED negotiation (extended regular expression).
+ssh_ok() {
+    local name=$1 side=$2 want=$3 out
+    shift 3
+    out=$(ssh_run "$side" -v "$@" 127.0.0.1 'echo in$((40+2))out' 2>&1)
+    if grep -q '^in42out' <<< "$out" && grep -qE "$want" <<< "$out"; then
+        ok "$name"
+    else
+        fail "$name" "$(grep -vE '^debug1|^OpenSSH' <<< "$out" | tail -3 | tr '\n' ' ')"
+    fi
+}
+# ssh_refused NAME SIDE REASON [options]: exit 255 (no signal), nothing
+# executed, REASON (extended regular expression) in the output.
+ssh_refused() {
+    local name=$1 side=$2 want=$3 out rc
+    shift 3
+    out=$(ssh_run "$side" "$@" 127.0.0.1 'echo in$((40+2))out' 2>&1)
+    rc=$?
+    if ((rc == 255)) && ! grep -q in42out <<< "$out" && grep -qE "$want" <<< "$out"; then
+        ok "$name"
+    else
+        fail "$name" "exit $rc: $(tail -2 <<< "$out" | tr '\n' ' ')"
+    fi
+}
+# Keys and offline operations of ssh-keygen under test.
+ssh_keygen_cases() {
+    local d=$work/ssh k opt who other f m out wrong
+    kg() { ssh_tool ut ssh-keygen "$@"; }
+    skg() { ssh_tool sys ssh-keygen "$@"; }
+    for k in "ed25519 -t ed25519" "p256 -t ecdsa -b 256" "p384 -t ecdsa -b 384" "rsa -t rsa -b 3072"; do
+        opt=${k#* } k=${k%% *}
+        for who in host user; do
+            kg -q $opt -N '' -C "$who-$k" -f "$d/${who}_$k" > "$d/kg.log" 2>&1 \
+                || fail "ssh-keygen $opt" "$(tail -2 "$d/kg.log")"
+        done
+        f=$d/user_$k
+        [[ -s $f ]] || continue
+        [[ $(kg -l -f "$f") == "$(skg -l -f "$f")" && $(skg -y -f "$f") == "$(< "$f.pub")" ]] \
+            && ok "ssh-keygen $k: generation, fingerprint (same with the system library)" \
+            || fail "ssh-keygen $k: generation, fingerprint"
+        # Passphrase: OpenSSH format with AES-256-GCM, then PKCS#8.
+        for m in "-Z aes256-gcm@openssh.com" "-m PKCS8"; do
+            wrong='incorrect passphrase'
+            # OpenTLS rejects a wrong GCM tag at the data step (decisions.md
+            # §1.16), before the step ssh-keygen translates into words.
+            [[ $under == opentls && $m == -Z* ]] && wrong='error in libcrypto: cipher operation failed'
+            cp "$f" "$d/enc"
+            chmod 600 "$d/enc"
+            if kg -q -p $m -P '' -N 'pass one' -f "$d/enc" > /dev/null 2>&1 \
+                && ! grep -q "$(sed -n 3p "$f")" "$d/enc" \
+                && [[ $(kg -y -P 'pass one' -f "$d/enc") == "$(cut -d' ' -f1,2 "$f.pub")"* ]] \
+                && [[ $(skg -y -P 'pass one' -f "$d/enc") == "$(cut -d' ' -f1,2 "$f.pub")"* ]] \
+                && out=$(kg -p $m -P 'pass one' -N 'pass two' -f "$d/enc" 2>&1) \
+                && ! out=$(kg -p $m -P 'pass one' -N '' -f "$d/enc" 2>&1) \
+                && grep -qE "$wrong" <<< "$out" \
+                && kg -q -p $m -P 'pass two' -N '' -f "$d/enc" > /dev/null 2>&1 \
+                && [[ $(skg -y -f "$d/enc") == "$(cut -d' ' -f1,2 "$f.pub")"* ]]; then
+                ok "ssh-keygen $k: passphrase set, changed, wrong one refused ($m)"
+            else
+                fail "ssh-keygen $k: passphrase ($m)" "$out"
+            fi
+        done
+        [[ $k == ed25519 ]] && continue
+        # Traditional PEM in clear, public key exports and imports.
+        cp "$f" "$d/pem"
+        chmod 600 "$d/pem"
+        kg -q -p -m PEM -P '' -N '' -f "$d/pem" > /dev/null 2>&1
+        [[ $(head -1 "$d/pem") =~ (EC|RSA)\ PRIVATE\ KEY && $(skg -y -f "$d/pem") == "$(cut -d' ' -f1,2 "$f.pub")"* ]] \
+            && ok "ssh-keygen $k: private key to PEM" || fail "ssh-keygen $k: private key to PEM"
+        for m in PKCS8 RFC4716; do
+            kg -e -m $m -f "$f.pub" > "$d/exp"
+            [[ -s $d/exp ]] && skg -e -m $m -f "$f.pub" | sed 's/@.*//;s/ by .*//' \
+                | cmp -s - <(sed 's/@.*//;s/ by .*//' "$d/exp") \
+                && [[ $(kg -i -m $m -f "$d/exp") == "$(cut -d' ' -f1,2 "$f.pub")" ]] \
+                && ok "ssh-keygen $k: public key to $m and back" \
+                || fail "ssh-keygen $k: public key to $m and back"
+        done
+    done
+    # Policy: MD5 and P-521 with OpenTLS; the system library accepts them.
+    if [[ $under == opentls ]]; then
+        out=$(kg -t ecdsa -b 521 -N '' -f "$d/p521" 2>&1) && fail "ssh-keygen refuses P-521" \
+            || { [[ ! -e $d/p521 ]] && ok "ssh-keygen refuses P-521" || fail "ssh-keygen refuses P-521" "$out"; }
+        cp "$d/user_p256" "$d/enc"
+        chmod 600 "$d/enc"
+        out=$(kg -p -m PEM -P '' -N 'pass one' -f "$d/enc" 2>&1) \
+            && fail "ssh-keygen refuses legacy PEM encryption (MD5)" \
+            || { cmp -s "$d/enc" "$d/user_p256" && ok "ssh-keygen refuses legacy PEM encryption (MD5), key file unchanged" \
+                || fail "ssh-keygen refuses legacy PEM encryption (MD5)" "key file modified"; }
+        out=$(kg -p -Z aes256-ctr -P '' -N 'pass one' -f "$d/enc" 2>&1) \
+            && fail "ssh-keygen refuses aes256-ctr for a key file" \
+            || { cmp -s "$d/enc" "$d/user_p256" && ok "ssh-keygen refuses aes256-ctr for a key file, file unchanged" \
+                || fail "ssh-keygen refuses aes256-ctr for a key file" "key file modified"; }
+    fi
+    # Certificates: each CA type, read and checked by the other library.
+    kg -q -t ed25519 -N '' -C ca -f "$d/ca" > /dev/null 2>&1
+    for k in ca user_p256 user_p384 user_rsa; do
+        cp "$d/user_ed25519.pub" "$d/c.pub"
+        kg -q -s "$d/$k" -I "id-$k" -n "$(id -un)" -V -1h:+1h "$d/c.pub" > /dev/null 2>&1
+        [[ $(skg -L -f "$d/c-cert.pub" 2>&1) == *"Key ID: \"id-$k\""* ]] \
+            && ok "ssh-keygen: certificate signed by $k" || fail "ssh-keygen: certificate signed by $k"
+        rm -f "$d/c-cert.pub"
+    done
+    # sshsig: signature and verification crossed between the libraries.
+    echo "signed text" > "$d/msg"
+    echo "other text" > "$d/msg2"
+    for k in ed25519 p256 p384 rsa; do
+        f=$d/user_$k
+        printf 'me %s\n' "$(cut -d' ' -f1,2 "$f.pub")" > "$d/allowed"
+        rm -f "$d/msg.sig"
+        out=ok
+        for who in kg skg; do
+            other=skg
+            [[ $who == skg ]] && other=kg
+            rm -f "$d/msg.sig"
+            $who -q -Y sign -f "$f" -n file "$d/msg" > /dev/null 2>&1
+            ssh_verify $other msg || out="$who signature refused by $other"
+            ssh_verify $other msg2 && out="$other accepts another text"
+        done
+        [[ $out == ok ]] && ok "ssh-keygen $k: sshsig signed / verified across the libraries, altered text refused" \
+            || fail "ssh-keygen $k: sshsig" "$out"
+    done
+}
+# ssh_verify kg|skg FILE: verifies msg.sig over FILE.
+ssh_verify() {
+    local d=$work/ssh side=ut bin
+    [[ $1 == skg ]] && side=sys
+    bin=$(command -v ssh-keygen)
+    [[ $side == ut && -n ${SSH_BINDIR:-} ]] && bin=$SSH_BINDIR/ssh-keygen
+    "$side" timeout 60 "$bin" -Y verify -f "$d/allowed" -I me -n file -s "$d/msg.sig" \
+        < "$d/$2" > /dev/null 2>&1
+}
+# ssh_matrix CLIENT SERVER LABEL: every algorithm of the profile.
+ssh_matrix() {
+    local c=$1 s=$2 l=$3 d=$work/ssh k a out p
+    sshd_start "$s" "$c$s" || { fail "$l: sshd" "$(tail -2 "$d/sshd_$c$s.log")"; return; }
+    p=$SSH_PORT
+    ssh_conf "$p"
+    for k in ${ssh_profile_kex//,/ }; do
+        ssh_ok "$l: $k" "$c" "kex: algorithm: $k" -o "KexAlgorithms=$k"
+    done
+    for k in ${ssh_profile_cipher//,/ }; do
+        ssh_ok "$l: $k" "$c" "server->client cipher: $k" -o "Ciphers=$k"
+    done
+    for a in ${ssh_profile_sig//,/ }; do
+        ssh_ok "$l: host key $a" "$c" "kex: host key algorithm: $a" -o "HostKeyAlgorithms=$a"
+    done
+    for a in ed25519:ssh-ed25519 p256:ecdsa-sha2-nistp256 p384:ecdsa-sha2-nistp384 \
+        rsa:rsa-sha2-256 rsa:rsa-sha2-512; do
+        ssh_conf "$p" "user_${a%%:*}"
+        ssh_ok "$l: user key ${a#*:}" "$c" 'Authenticated to .* using "publickey"' \
+            -o "PubkeyAcceptedAlgorithms=${a#*:}"
+    done
+    ssh_conf "$p" user_cert
+    ssh_ok "$l: user certificate" "$c" 'Server accepts key: .*ED25519-CERT'
+    ssh_conf "$p"
+    # Files, checksum, rekeying every MiB.
+    for a in "scp -q" "scp -O -q" "sftp -q"; do
+        rm -f "$d/got"
+        if [[ $a == sftp* ]]; then
+            printf 'put %s %s\nget %s %s\n' "$work/body.bin" "$d/remote" "$d/remote" "$d/got" > "$d/batch"
+            ssh_tool "$c" sftp -q -F "$d/ssh.conf" -o RekeyLimit=1M -S "$(ssh_bin "$c")" \
+                -b "$d/batch" 127.0.0.1 > "$d/copy.log" 2>&1
+        else
+            ssh_tool "$c" $a -F "$d/ssh.conf" -o RekeyLimit=1M -S "$(ssh_bin "$c")" \
+                "$work/body.bin" "127.0.0.1:$d/remote" > "$d/copy.log" 2>&1 \
+                && ssh_tool "$c" $a -F "$d/ssh.conf" -o RekeyLimit=1M -S "$(ssh_bin "$c")" \
+                    "127.0.0.1:$d/remote" "$d/got" >> "$d/copy.log" 2>&1
+        fi
+        cmp -s "$work/body.bin" "$d/got" && ok "$l: ${a% -q} 5 MiB both ways, same content, rekeying" \
+            || fail "$l: ${a% -q} 5 MiB" "$(tail -2 "$d/copy.log")"
+        rm -f "$d/remote"
+    done
+    # One rekey per MiB at most: the data already in flight does not count.
+    out=$(ssh_run "$c" -v -o RekeyLimit=1M 127.0.0.1 "cat '$work/body.bin'" 2> "$d/rekey.log" | sha256sum)
+    k=$(grep -c 'SSH2_MSG_NEWKEYS received' "$d/rekey.log")
+    [[ $out == "$(sha256sum < "$work/body.bin")" ]] && ((k >= 3)) \
+        && ok "$l: rekeying during a transfer (at least 2 rekeys)" \
+        || fail "$l: rekeying" "$k key exchanges, checksum $out"
+    # Refusals.
+    ssh_refused "$l: unknown host key refused" "$c" 'Host key verification failed' \
+        -o "UserKnownHostsFile=/dev/null"
+    ssh_refused "$l: changed host key refused" "$c" 'Host key verification failed' \
+        -o "UserKnownHostsFile=$d/known_wrong" -o HostKeyAlgorithms=ssh-ed25519
+    ssh_conf "$p" ca
+    ssh_refused "$l: wrong user key refused" "$c" 'Permission denied'
+    ssh_conf "$p"
+    grep -qE 'killed|signal|sandbox' "$d/sshd_$c$s.log" \
+        && fail "$l: sandboxed sshd-auth" "$(grep -E 'killed|signal|sandbox' "$d/sshd_$c$s.log" | head -2)" \
+        || ok "$l: no process killed by the seccomp sandbox"
+    stop "$SSHD_PID"
+}
+# ssh_bin SIDE: path of the ssh program (for scp / sftp).
+ssh_bin() {
+    [[ $1 == ut && -n ${SSH_BINDIR:-} ]] && echo "$SSH_BINDIR/ssh" || command -v ssh
+}
+# Agent under test: keys added, listed, used to sign, removed.
+ssh_agent_cases() {
+    local d=$work/ssh bin k out pid
+    bin=$(command -v ssh-agent)
+    [[ -n ${SSH_BINDIR:-} ]] && bin=$SSH_BINDIR/ssh-agent
+    ssh_daemon ut "$d/agent.log" "$bin" -D -a "$d/agent"
+    pid=$DPID
+    for k in $(seq 50); do [[ -S $d/agent ]] && break; sleep 0.05; done
+    sa() { # SIDE ARGS...: ssh-add on this agent
+        local side=$1 b
+        shift
+        b=$(command -v ssh-add)
+        [[ $side == ut && -n ${SSH_BINDIR:-} ]] && b=$SSH_BINDIR/ssh-add
+        "$side" SSH_AUTH_SOCK="$d/agent" timeout 30 "$b" "$@" < /dev/null 2>&1
+    }
+    # ssh-agent keeps its keys encrypted in memory with raw AES-256-CTR
+    # (sshkey_shield_private), refused by OpenTLS: no key can be added.
+    out=$(sa ut "$d/user_ed25519")
+    if [[ $under == opentls && $(sa sys -l) == *"no identities"* ]]; then
+        gap "ssh-agent" "in-memory key shielding needs raw AES-256-CTR, refused (CLAUDE.md §0.2): $(tail -1 <<< "$out")"
+        kill -0 "$pid" && ok "ssh-agent without AES-CTR: key refused, not kept in clear, agent alive" \
+            || fail "ssh-agent without AES-CTR: agent alive"
+        stop "$pid"
+        return
+    fi
+    for k in ed25519 p256 p384 rsa; do
+        sa ut -q "$d/user_$k" > /dev/null
+        out=$(sa sys -T "$d/user_$k.pub") && ok "ssh-agent: signature with $k, verified by the system library" \
+            || fail "ssh-agent: signature with $k" "$out"
+        sa ut -T "$d/user_$k.pub" > /dev/null || fail "ssh-add -T $k under test"
+    done
+    [[ $(sa sys -l | wc -l) == 4 ]] && ok "ssh-agent: 4 keys listed" || fail "ssh-agent: list" "$(sa sys -l)"
+    sa ut -q -D > /dev/null
+    [[ $(sa sys -l) == *"no identities"* ]] && ok "ssh-agent: keys removed" || fail "ssh-agent: keys removed"
+    stop "$pid"
+}
+# Algorithms outside the profile, offered alone by both ends: with OpenTLS,
+# clean failure; with the system OpenSSL, success (validates the case).
+ssh_refusal_cases() {
+    local d=$work/ssh c s a name opts all want
+    local -A label=([ut]="ssh under test" [sys]="system ssh")
+    all="KexAlgorithms $ssh_profile_kex,diffie-hellman-group14-sha256,diffie-hellman-group16-sha512,diffie-hellman-group-exchange-sha256
+Ciphers $ssh_profile_cipher,chacha20-poly1305@openssh.com,aes128-ctr,aes256-ctr
+MACs hmac-sha2-256,umac-64@openssh.com,umac-128-etm@openssh.com"
+    for a in "ut sys" "sys ut"; do
+        c=${a% *} s=${a#* }
+        [[ $s == ut && -n $ssh_server_gap ]] && continue
+        sshd_start "$s" "refuse_$s" "$all" || { fail "sshd (permissive)" "$(tail -2 "$d/sshd_refuse_$s.log")"; continue; }
+        ssh_conf "$SSH_PORT"
+        for name in kex:diffie-hellman-group14-sha256 kex:diffie-hellman-group16-sha512 \
+            kex:diffie-hellman-group-exchange-sha256 cipher:chacha20-poly1305@openssh.com \
+            cipher:aes256-ctr mac:umac-64@openssh.com mac:umac-128-etm@openssh.com; do
+            case $name in
+                kex:*) opts=(-o "KexAlgorithms=${name#*:}") ;;
+                cipher:*) opts=(-o "Ciphers=${name#*:}" -o MACs=hmac-sha2-256) ;;
+                mac:*) opts=(-o Ciphers=aes128-ctr -o "MACs=${name#*:}") ;;
+            esac
+            if [[ $under == system ]]; then
+                ssh_ok "${label[$c]} -> ${s/ut/tested} sshd: ${name#*:}" "$c" "${name#*:}" "${opts[@]}"
+            else
+                want='error in libcrypto|memory allocation failed|invalid argument|Connection (closed|reset)|Broken pipe'
+                ssh_refused "${label[$c]} -> ${s/ut/tested} sshd: ${name#*:} alone refused, clean failure" \
+                    "$c" "$want" "${opts[@]}"
+            fi
+        done
+        if [[ -z ${ssh_transport_gap:-} ]]; then
+            ssh_ok "${label[$c]} -> ${s/ut/tested} sshd: profile still accepted afterwards" "$c" 'Authenticated to'
+        elif kill -0 "$SSHD_PID" 2> /dev/null; then
+            ok "${s/ut/tested} sshd: sshd still running after the refusals"
+        else
+            fail "${s/ut/tested} sshd: sshd still running after the refusals"
+        fi
+        grep -qE 'killed|signal' "$d/sshd_refuse_$s.log" \
+            && fail "${s/ut/tested} sshd: no crash" "$(grep -E 'killed|signal' "$d/sshd_refuse_$s.log" | head -2)"
+        stop "$SSHD_PID"
+    done
+}
+ssh_cases() {
+    local b d=$work/ssh k out dir
+    # Never the user's agent, never a graphical passphrase prompt.
+    unset SSH_AUTH_SOCK SSH_AGENT_PID
+    export SSH_ASKPASS_REQUIRE=never
+    for b in ssh sshd ssh-keygen ssh-agent ssh-add scp sftp; do
+        have "$b" || { skip "OpenSSH" "$b is not installed"; return; }
+    done
+    dir=${SSH_BINDIR:-}
+    for b in ssh sshd; do
+        k=${dir:+$dir/$b}
+        k=${k:-$(command -v $b)}
+        can_load "$b" "$(readlink -f "$(command -v $b)")" "$k" -V || return
+    done
+    b=$(command -v ssh-keygen)
+    can_load ssh-keygen "$b" "${dir:+$dir/}$(basename "$b")" -l -f /dev/null || return
+    mkdir -p -m 700 "$d"
+    ssh_keygen_cases
+    for k in ed25519 p256 p384 rsa; do
+        [[ -s $d/host_$k && -s $d/user_$k ]] || { fail "OpenSSH test keys"; return; }
+        printf '[127.0.0.1]:* %s\n' "$(cut -d' ' -f1,2 "$d/host_$k.pub")"
+    done > "$d/known_hosts"
+    printf '[127.0.0.1]:* %s\n' "$(cut -d' ' -f1,2 "$d/user_ed25519.pub")" > "$d/known_wrong"
+    cat "$d"/user_{ed25519,p256,p384,rsa}.pub > "$d/authorized_keys"
+    # Certificate of a key absent from authorized_keys.
+    ssh_tool ut ssh-keygen -q -t ed25519 -N '' -C cert -f "$d/user_cert" > /dev/null 2>&1
+    ssh_tool ut ssh-keygen -q -s "$d/ca" -I login -n "$(id -un)" -V -1h:+1h "$d/user_cert.pub" > /dev/null 2>&1
+    ssh_agent_cases
+    # Fedora's ssh and sshd derive every session key with EVP_KDF "SSHKDF",
+    # removed from OpenTLS (decisions.md §1.12): no transport until this is
+    # decided otherwise. The failure must be clean.
+    ssh_transport_gap=
+    if [[ $under == opentls ]]; then
+        sshd_start sys probe || { fail "sshd (system)" "$(tail -2 "$d/sshd_probe.log")"; return; }
+        ssh_conf "$SSH_PORT"
+        out=$(ssh_run ut 127.0.0.1 'echo in$((40+2))out' 2>&1)
+        k=$?
+        stop "$SSHD_PID"
+        if [[ $out != *in42out* ]]; then
+            ssh_transport_gap=1
+            ((k == 255)) && ok "ssh without SSHKDF: clean failure, nothing sent" \
+                || fail "ssh without SSHKDF: clean failure" "exit $k: $out"
+            gap "OpenSSH transport" "EVP_KDF SSHKDF refused (decisions.md §1.12): $(tail -1 <<< "$out")"
+        fi
+    fi
+    # sshd shields its host keys like ssh-agent.
+    ssh_server_gap=
+    if ! sshd_start ut hostkeys; then
+        if [[ $under == opentls ]] && grep -q 'no hostkeys available' "$d/sshd_hostkeys.log" \
+            && ! kill -0 "$SSHD_PID" 2> /dev/null; then
+            ssh_server_gap=1
+            gap "sshd" "host keys not loaded: in-memory shielding needs raw AES-256-CTR, refused (CLAUDE.md §0.2)"
+            ok "sshd without AES-CTR: refuses to start, no port opened"
+        else
+            fail "sshd" "$(tail -2 "$d/sshd_hostkeys.log")"
+            return
+        fi
+    fi
+    stop "$SSHD_PID"
+    [[ -z $ssh_transport_gap ]] && ssh_matrix ut sys "ssh -> system sshd"
+    if [[ -z $ssh_transport_gap && -z $ssh_server_gap ]]; then
+        ssh_matrix sys ut "system ssh -> sshd"
+        ssh_matrix ut ut "ssh -> sshd"
+    fi
+    ssh_refusal_cases
+}
+
 online_cases() {
     if ((!online)); then
         skip "public HTTPS GETs" "needs --online"
@@ -2004,7 +2414,7 @@ online_cases() {
 }
 
 # INTEG_ONLY="nginx python…": run only these groups of cases.
-for g in curl python server nginx lighttpd httpd haproxy postgres valkey other online; do
+for g in curl python server nginx lighttpd httpd haproxy postgres valkey ssh other online; do
     [[ -z ${INTEG_ONLY:-} || " $INTEG_ONLY " == *" $g "* ]] && "${g}_cases"
 done
 

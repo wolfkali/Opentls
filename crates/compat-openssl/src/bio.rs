@@ -1861,6 +1861,29 @@ pub unsafe extern "C" fn BIO_new_fp(stream: *mut CFile, close_flag: c_int) -> *m
     })
 }
 
+/// Runs `f` on a temporary BIO over the caller's `FILE *`, which is not
+/// closed (`PEM_*` and `BN_*` functions taking a `FILE *`); `None` with
+/// an error if `fp` is null.
+///
+/// # Safety
+///
+/// `fp`: null or an open `FILE *`, not used elsewhere during the call.
+pub(crate) unsafe fn with_fp<R>(fp: *mut CFile, f: impl FnOnce(*mut Bio) -> R) -> Option<R> {
+    if fp.is_null() {
+        raise!(lib::BIO, reason::PASSED_NULL_PARAMETER, c"BIO_new_fp");
+        return None;
+    }
+    // SAFETY: open `FILE *` (contract), left open (`BIO_NOCLOSE`).
+    let b = unsafe { BIO_new_fp(fp, 0) };
+    if b.is_null() {
+        return None;
+    }
+    let r = f(b);
+    // SAFETY: BIO created above, given to nobody.
+    unsafe { BIO_free(b) };
+    Some(r)
+}
+
 /// `BIO_free`: 1 if the BIO existed (reference released), 0 otherwise.
 ///
 /// # Safety

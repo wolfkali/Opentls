@@ -1,0 +1,36 @@
+== generated GCM IVs never repeat
+fixed=1 data before IV_GEN=-1 [gcm] {error:1C800066:Provider routines::cipher operation failed|no IV set: OpenTLS refuses to process data with an implicit IV}
+copy=1 IV_GEN of the copy=0 [gcm]
+IV_GEN=1 data=16 [gcm]
+data after a new Init=-1 [gcm] {error:1C800066:Provider routines::cipher operation failed|no IV set: OpenTLS refuses to process data with an implicit IV}
+IV_GEN after an explicit IV=0 [gcm]
+== raw AES blocks
+AES_set_encrypt_key=-1 schedule_zeroed=1 [aes] {error:0308010C:digital envelope routines::unsupported|AES-128-ECB (ECB mode) is prohibited by the OpenTLS security policy: ECB leaks plaintext patterns; use an AEAD}
+[aes] {error:0308010C:digital envelope routines::unsupported|AES-128-ECB (ECB mode) is prohibited by the OpenTLS security policy: ECB leaks plaintext patterns; use an AEAD}
+plaintext=0 zero=0 repeated=0
+== finite-field DH
+DH_new=NULL [dh] {error:0308010C:digital envelope routines::unsupported|DH (finite-field Diffie-Hellman) is prohibited by the OpenTLS security policy: finite-field Diffie-Hellman removed from OpenTLS; use X25519, X448, ECDH P-256/384 or a hybrid ML-KEM group}
+DH_set0_pqg=0 [dh] {error:0308010C:digital envelope routines::unsupported|DH (finite-field Diffie-Hellman) is prohibited by the OpenTLS security policy: finite-field Diffie-Hellman removed from OpenTLS; use X25519, X448, ECDH P-256/384 or a hybrid ML-KEM group}
+DH_set0_key=0 [dh] {error:0308010C:digital envelope routines::unsupported|DH (finite-field Diffie-Hellman) is prohibited by the OpenTLS security policy: finite-field Diffie-Hellman removed from OpenTLS; use X25519, X448, ECDH P-256/384 or a hybrid ML-KEM group}
+DH_get0_pqg null=1 [dh] {error:0308010C:digital envelope routines::unsupported|DH (finite-field Diffie-Hellman) is prohibited by the OpenTLS security policy: finite-field Diffie-Hellman removed from OpenTLS; use X25519, X448, ECDH P-256/384 or a hybrid ML-KEM group}
+DH_get0_key null=1 [dh] {error:0308010C:digital envelope routines::unsupported|DH (finite-field Diffie-Hellman) is prohibited by the OpenTLS security policy: finite-field Diffie-Hellman removed from OpenTLS; use X25519, X448, ECDH P-256/384 or a hybrid ML-KEM group}
+== EC forms
+[asn1_flag] {error:0308010C:digital envelope routines::unsupported|explicit EC parameters is prohibited by the OpenTLS security policy: explicit curve parameters are refused (CLAUDE.md §0.2); the group stays a named curve}
+set1=1
+set_params(compressed)=0 [form] {error:0308010C:digital envelope routines::unsupported|point format compressed is not provided by OpenTLS (outside the supported algorithm set)}
+set_params(hybrid)=0 [form] {error:0308010C:digital envelope routines::unsupported|point format hybrid is not provided by OpenTLS (outside the supported algorithm set)}
+set_params(explicit)=0 [form] {error:0308010C:digital envelope routines::unsupported|explicit EC parameters is prohibited by the OpenTLS security policy: explicit curve parameters are refused (CLAUDE.md §0.2)}
+set_params(public of a private key)=0 [encoded] {error:030000B4:digital envelope routines::key setup failed|}
+encrypted EC PEM=0 written=0 [pem] {error:0308010C:digital envelope routines::unsupported|traditional PEM encryption (Proc-Type: 4,ENCRYPTED, EVP_BytesToKey) (MD5) is prohibited by the OpenTLS security policy: broken hash function (practical collisions); use SHA-256/384/512 or SHA3-256/384/512}
+group replaced=1 set1=0 [mismatch] {error:0800007C:elliptic curve routines::missing parameters|}
+PEM=0 written=0 [pem] {error:0800007C:elliptic curve routines::missing parameters|}
+== RSA-1024
+set1=0 [set1] {error:0308010C:digital envelope routines::unsupported|RSA < 2048 bits is prohibited by the OpenTLS security policy: RSA keys shorter than 2048 bits are too weak}
+PEM_write_RSAPublicKey=0 [pem] {error:0308010C:digital envelope routines::unsupported|RSA < 2048 bits is prohibited by the OpenTLS security policy: RSA keys shorter than 2048 bits are too weak}
+PEM_write_RSA_PUBKEY=0 size=0 [pem] {error:0308010C:digital envelope routines::unsupported|RSA < 2048 bits is prohibited by the OpenTLS security policy: RSA keys shorter than 2048 bits are too weak}
+PEM_write_RSAPublicKey(NULL file)=0 [file] {error:100C0102:BIO routines::passed a null parameter|}
+== transport algorithms
+SSHKDF=NULL [sshkdf] {error:0308010C:digital envelope routines::unsupported|SSHKDF (scrypt / specialised KDF) is prohibited by the OpenTLS security policy: key derivation function removed from OpenTLS (out of scope); use HKDF, Argon2id or PBKDF2-HMAC-SHA-256}
+ChaCha20=NULL [cipher] {error:0308010C:digital envelope routines::unsupported|ChaCha20 (raw ChaCha20 / AES-CBC-HMAC (MAC-then-encrypt)) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+AES-128-CTR=NULL [cipher] {error:0308010C:digital envelope routines::unsupported|AES-128-CTR (unauthenticated cipher mode (CBC, CTS, CTR, CFB, OFB, XTS)) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}
+AES-256-CTR=NULL [cipher] {error:0308010C:digital envelope routines::unsupported|AES-256-CTR (unauthenticated cipher mode (CBC, CTS, CTR, CFB, OFB, XTS)) is prohibited by the OpenTLS security policy: unauthenticated or fragile cipher mode removed from OpenTLS; use AES-GCM, AES-GCM-SIV or ChaCha20-Poly1305}

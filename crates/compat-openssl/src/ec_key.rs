@@ -1,5 +1,6 @@
 //! Low-level elliptic-curve objects: `EC_GROUP`, `EC_POINT`, `EC_KEY`,
-//! `ECDSA_SIG` (libssh, libfido2, mod_ssl; decisions.md §1.28).
+//! `ECDSA_SIG` (libssh, libfido2, mod_ssl; decisions.md §1.28), and the
+//! accessors used by OpenSSH ([`objects`]).
 //!
 //! Curves of the base only (P-256, P-384): any other curve gives `NULL`
 //! (removed curves with the policy text). Every point is validated on
@@ -27,6 +28,8 @@ use crypto_core::ec::{EcCurve, EcPoint, PointForm, Scalar};
 use crate::bn::{Bignum, OwnedBn};
 use crate::err::{lib, raise, reason};
 use crate::ffi;
+
+pub mod objects;
 
 /// `NID_X9_62_prime256v1`.
 pub(crate) const NID_P256: c_int = 415;
@@ -597,8 +600,9 @@ pub unsafe extern "C" fn EC_POINT_mul(
 pub struct EcKey {
     /// References.
     refs: AtomicU32,
-    /// Group (handed out by `EC_KEY_get0_group`).
-    group: Box<EcGroup>,
+    /// Group (handed out by `EC_KEY_get0_group`); absent after
+    /// `EC_KEY_new`.
+    group: Option<Box<EcGroup>>,
     /// Private scalar.
     d: Option<OwnedBn>,
     /// Public point.
@@ -611,21 +615,26 @@ impl EcKey {
     pub(crate) fn from_parts(curve: EcCurve, d: Option<&[u8]>, q: Option<EcPoint>) -> Self {
         Self {
             refs: AtomicU32::new(1),
-            group: Box::new(EcGroup { curve }),
+            group: Some(Box::new(EcGroup { curve })),
             d: d.map(OwnedBn::from_be),
             q: q.map(|p| Box::new(EcPointObj { p })),
         }
     }
 
+    /// Curve, if a group is set.
+    fn curve(&self) -> Option<EcCurve> {
+        self.group.as_ref().map(|g| g.curve)
+    }
+
     /// Curve, private scalar (big-endian magnitude; `None` if absent or
     /// negative: a negative value is never a valid scalar) and public point.
-    pub(crate) fn parts(
-        &self,
-    ) -> (
-        EcCurve,
-        Option<crypto_core::secret::SecretBytes>,
-        Option<EcPoint>,
-    ) {
+    /// `None` without a group, or if the point is on another curve (the
+    /// group was replaced after the point was set).
+    pub(crate) fn parts(&self) -> Option<EcParts> {
+        let curve = self.curve()?;
+        if self.q.as_ref().is_some_and(|q| q.p.curve() != curve) {
+            return None;
+        }
         let d = self.d.as_ref().map(|b| {
             let (mut v, neg) = b.value();
             // A negative scalar is kept by `EC_KEY_set_private_key` (as
@@ -635,9 +644,16 @@ impl EcKey {
             crate::bn::wipe_vec(&mut v);
             s
         });
-        (self.group.curve, d, self.q.as_ref().map(|p| p.p.clone()))
+        Some((curve, d, self.q.as_ref().map(|p| p.p.clone())))
     }
 }
+
+/// Curve, private scalar and public point of an `EC_KEY`.
+pub(crate) type EcParts = (
+    EcCurve,
+    Option<crypto_core::secret::SecretBytes>,
+    Option<EcPoint>,
+);
 
 /// Gives back a reference to an `EC_KEY`; frees it on the last one.
 ///
@@ -653,6 +669,18 @@ pub(crate) unsafe fn eckey_release(k: *mut EcKey) {
     if r.refs.fetch_sub(1, Ordering::AcqRel) == 1 {
         // SAFETY: last reference: no other access remains.
         unsafe { ffi::free(k) };
+    }
+}
+
+/// Takes one more reference to an `EC_KEY`.
+///
+/// # Safety
+///
+/// `k`: null or a valid key.
+pub(crate) unsafe fn eckey_up_ref(k: *mut EcKey) {
+    // SAFETY: contract forwarded; atomic counter.
+    if let Some(r) = unsafe { eckey(k) } {
+        r.refs.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -697,7 +725,9 @@ pub unsafe extern "C" fn EC_KEY_free(k: *mut EcKey) {
 pub unsafe extern "C" fn EC_KEY_get0_group(k: *const EcKey) -> *const EcGroup {
     ffi::guard(core::ptr::null(), || {
         // SAFETY: contract forwarded.
-        unsafe { eckey(k) }.map_or(core::ptr::null(), |k| core::ptr::from_ref(k.group.as_ref()))
+        unsafe { eckey(k) }
+            .and_then(|k| k.group.as_deref())
+            .map_or(core::ptr::null(), core::ptr::from_ref)
     })
 }
 
@@ -747,6 +777,10 @@ pub unsafe extern "C" fn EC_KEY_set_private_key(k: *mut EcKey, priv_: *const Big
         let Some(key) = (unsafe { ffi::handle_mut(k) }) else {
             return 0;
         };
+        // As OpenSSL: no scalar without a group.
+        if key.group.is_none() {
+            return 0;
+        }
         // SAFETY: `priv_` null or valid (contract).
         let Some((mut d, neg)) = (unsafe { crate::bn::value(priv_) }) else {
             key.d = None;
@@ -776,7 +810,11 @@ pub unsafe extern "C" fn EC_KEY_set_public_key(k: *mut EcKey, pub_: *const EcPoi
         let Some(key) = (unsafe { ffi::handle_mut(k) }) else {
             return 0;
         };
-        if p.curve() != key.group.curve {
+        let Some(curve) = key.curve() else {
+            raise!(lib::EC, reason::PASSED_NULL_PARAMETER, c"EC_POINT_new");
+            return 0;
+        };
+        if p.curve() != curve {
             raise!(lib::EC, EC_R_INCOMPATIBLE_OBJECTS, c"EC_POINT_copy");
             return 0;
         }

@@ -13,6 +13,7 @@
 //!   anonymous one-shot hash). Functions returning `void` leave their
 //!   outputs zeroed (digest, schedule, output block) or untouched
 //!   (`DES_set_odd_parity`) and raise the error;
+//! - raw AES blocks and finite-field DH objects ([`refused`]);
 //! - `DH_free` (finite-field DH objects never exist: accepts anything,
 //!   frees nothing) and `DH_check` (refused);
 //! - `EVP_default_properties_enable_fips`: 0 succeeds, 1 fails (no FIPS
@@ -24,6 +25,8 @@ use crypto_core::digest::{Sha256, Sha256State, Sha384};
 
 use crate::err::{self, lib, raise, reason};
 use crate::ffi;
+
+pub mod refused;
 
 /// Records the policy refusal of `name`.
 fn refuse(func: &CStr, name: &str) {

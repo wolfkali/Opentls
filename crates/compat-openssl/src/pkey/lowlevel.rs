@@ -1,6 +1,7 @@
 //! `EVP_PKEY` bridges to the low-level objects and legacy entry points
-//! (decisions.md §1.28): `EVP_PKEY_assign`, `EVP_PKEY_get0_RSA` /
-//! `get1_RSA` / `get0_EC_KEY`, `EVP_PKEY_todata`,
+//! (decisions.md §1.28): `EVP_PKEY_assign`, `EVP_PKEY_set1_RSA` /
+//! `set1_EC_KEY`, `EVP_PKEY_get0_RSA` / `get1_RSA` / `get0_EC_KEY` /
+//! `get1_EC_KEY`, `EVP_PKEY_todata`,
 //! `EVP_PKEY_copy_parameters`, `EVP_PKEY_get_group_name`,
 //! `EVP_PKEY_paramgen*`, `EVP_PKEY_new_mac_key` (HMAC through
 //! `EVP_DigestSign*`), HKDF through `EVP_PKEY_derive`
@@ -58,6 +59,8 @@ const EVP_R_EXPECTING_A_EC_KEY: c_int = 142;
 const EVP_R_MISSING_PARAMETERS: c_int = 103;
 /// `EVP_R_DIFFERENT_PARAMETERS`.
 const EVP_R_DIFFERENT_PARAMETERS: c_int = 153;
+/// `EC_R_MISSING_PARAMETERS`.
+const EC_R_MISSING_PARAMETERS: c_int = 124;
 /// Maximum HKDF `info` accumulated by `EVP_PKEY_CTX_add1_hkdf_info`
 /// (OpenSSL's `HKDF_MAXINFO`).
 const HKDF_MAXINFO: usize = 32 * 1024;
@@ -203,6 +206,76 @@ pub unsafe extern "C" fn EVP_PKEY_get0_EC_KEY(p: *const EvpPkey) -> *const EcKey
     })
 }
 
+/// `EVP_PKEY_get1_EC_KEY`: same object, one more reference (to be freed by
+/// `EC_KEY_free`).
+///
+/// # Safety
+///
+/// `p`: null or a valid key.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn EVP_PKEY_get1_EC_KEY(p: *mut EvpPkey) -> *mut EcKey {
+    ffi::guard(core::ptr::null_mut(), || {
+        // SAFETY: contract forwarded.
+        match unsafe { pkey(p) }.and_then(ec_view) {
+            Some(k) => {
+                // SAFETY: live object held by the key's cache.
+                unsafe { ec_key::eckey_up_ref(k) };
+                k
+            }
+            None => {
+                raise!(lib::EVP, EVP_R_EXPECTING_A_EC_KEY, c"EVP_PKEY_get0_EC_KEY");
+                core::ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// `EVP_PKEY_set1_RSA`: `EVP_PKEY_assign` with one more reference to
+/// `key`, given back on failure (RSA below 2048 bits: refused).
+///
+/// # Safety
+///
+/// `p`: as [`EVP_PKEY_assign`]; `key`: null or a valid `RSA` (possibly the
+/// cached view of `p`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn EVP_PKEY_set1_RSA(p: *mut EvpPkey, key: *mut Rsa) -> c_int {
+    ffi::guard(0, || {
+        // SAFETY: null (nothing) or live object (contract).
+        unsafe { rsa_key::rsa_up_ref(key) };
+        // SAFETY: contract forwarded; the reference just taken is handed
+        // over on success.
+        let r = unsafe { EVP_PKEY_assign(p, NID_RSA, key.cast()) };
+        if r != 1 {
+            // SAFETY: reference taken above, not handed over.
+            unsafe { rsa_key::RSA_free(key) };
+        }
+        r
+    })
+}
+
+/// `EVP_PKEY_set1_EC_KEY`: `EVP_PKEY_assign` with one more reference to
+/// `key`, given back on failure.
+///
+/// # Safety
+///
+/// `p`: as [`EVP_PKEY_assign`]; `key`: null or a valid `EC_KEY` (possibly
+/// the cached view of `p`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn EVP_PKEY_set1_EC_KEY(p: *mut EvpPkey, key: *mut EcKey) -> c_int {
+    ffi::guard(0, || {
+        // SAFETY: null (nothing) or live object (contract).
+        unsafe { ec_key::eckey_up_ref(key) };
+        // SAFETY: contract forwarded; the reference just taken is handed
+        // over on success.
+        let r = unsafe { EVP_PKEY_assign(p, NID_EC, key.cast()) };
+        if r != 1 {
+            // SAFETY: reference taken above, not handed over.
+            unsafe { ec_key::eckey_release(key) };
+        }
+        r
+    })
+}
+
 /// Replaces the material of a key in place, shared or not (as OpenSSL:
 /// decisions.md §1.29); the old material is dropped (its secrets wiped,
 /// its `RSA` / `EC_KEY` views given back) after the replacement.
@@ -212,7 +285,7 @@ pub unsafe extern "C" fn EVP_PKEY_get0_EC_KEY(p: *const EvpPkey) -> *const EcKey
 /// `k`: a valid key that no one uses during the call, in this thread or
 /// another (C API rule, see [`InPlace`](super::InPlace)); no reference to
 /// its material is alive.
-unsafe fn replace_material(k: &EvpPkey, key: Key, legacy: Legacy) {
+pub(super) unsafe fn replace_material(k: &EvpPkey, key: Key, legacy: Legacy) {
     // SAFETY: no reference to the material is alive and no concurrent use
     // (contract forwarded).
     let old_key = unsafe { k.key.replace(key) };
@@ -229,8 +302,7 @@ fn key_of_rsa(r: &Rsa, func: &CStr) -> Option<Key> {
         raise!(lib::RSA, reason::PASSED_NULL_PARAMETER, func);
         return None;
     };
-    let crt = p.crt.as_ref();
-    let get = |i: usize| crt.and_then(|c| c.get(i)).map(SecretBytes::expose_secret);
+    let get = |i: usize| p.crt.get(i)?.as_ref().map(SecretBytes::expose_secret);
     let parts = RsaParts {
         n: Some(&p.n),
         e: Some(&p.e),
@@ -264,7 +336,10 @@ fn key_of_rsa(r: &Rsa, func: &CStr) -> Option<Key> {
 /// `EC_KEY` itself, with its scalar, stays reachable through
 /// `EVP_PKEY_get0_EC_KEY`.
 fn key_of_ec(k: &EcKey, func: &CStr) -> Option<Key> {
-    let (curve, d, q) = k.parts();
+    let Some((curve, d, q)) = k.parts() else {
+        raise!(lib::EC, EC_R_MISSING_PARAMETERS, func);
+        return None;
+    };
     let pk = match q {
         Some(q) => match q.to_public_key() {
             Ok(pk) => Some(pk),

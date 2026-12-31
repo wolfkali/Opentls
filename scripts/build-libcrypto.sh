@@ -54,7 +54,7 @@ archive="$tgt/$profile/libopentls_crypto.a"
 # (`opentls_*`) and Rust standard library symbols stay local.
 cc -c -fPIC -O2 -ffile-prefix-map="$root"=. -Wall -Wextra -Werror -o "$out/varargs.o" crates/compat-openssl/c/varargs.c
 syms=$(nm -g --defined-only "$archive" "$out/varargs.o" 2>/dev/null \
-        | awk '$2 == "T" && $3 ~ /^([A-Z]|d2i_|i2d_|i2t_|i2a_|a2i_)/ {print $3}' | sort -u)
+        | awk '$2 == "T" && $3 ~ /^([A-Z]|d2i_|i2d_|i2t_|i2a_|a2i_|o2i_)/ {print $3}' | sort -u)
 
 # Safeguard: every exported symbol must exist in the OpenSSL 4.0 ABI (if the
 # system libcrypto is available for comparison).

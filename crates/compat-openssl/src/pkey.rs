@@ -49,6 +49,7 @@ use crate::err::{self, lib, raise, reason};
 use crate::ffi;
 use crate::params::{self, OsslParam};
 
+pub mod checks;
 pub mod lowlevel;
 #[cfg(test)]
 mod s136_tests;
