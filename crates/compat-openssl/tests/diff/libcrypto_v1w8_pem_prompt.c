@@ -12,6 +12,8 @@
  * default UI method, and OSSL_STORE with no UI method (no prompt in
  * OpenSSL 4.0 either: "No password method specified").
  */
+#include <signal.h>
+#include <errno.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -164,7 +166,8 @@ static void run(const char *label, const char *input, void (*f)(void))
     }
     close(in[0]);
     close(err[1]);
-    if (input != NULL && write(in[1], input, strlen(input)) < 0)
+    /* A child that asks for nothing may already have exited (EPIPE). */
+    if (input != NULL && write(in[1], input, strlen(input)) < 0 && errno != EPIPE)
         exit(1);
     close(in[1]);
     char out[2048];
@@ -184,6 +187,7 @@ static void run(const char *label, const char *input, void (*f)(void))
 
 int main(void)
 {
+    signal(SIGPIPE, SIG_IGN);
     /* Encrypted PKCS#8 key (password "secret1"). */
     EVP_PKEY *k = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
     BIO *m = BIO_new(BIO_s_mem());
