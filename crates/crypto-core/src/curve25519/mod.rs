@@ -1431,6 +1431,34 @@ impl core::fmt::Debug for Ed25519PrivateKey {
 mod tests {
     use super::{clamp, x25519_base, x25519_ladder, x25519_ladder_ifma, x25519_ladder_portable};
 
+    /// After X25519 and Ed25519 operations, the stack holds no word of the
+    /// private keys nor of the shared secret.
+    #[test]
+    fn private_operations_leave_no_secret_on_the_stack() {
+        use super::{Ed25519PrivateKey, Ed25519Variant, X25519PrivateKey};
+        let sk: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(0x4d) ^ 0x91);
+        let x = X25519PrivateKey::from_bytes(&sk);
+        let peer = X25519PrivateKey::from_bytes(&[0x42; 32]).public_key();
+        let ed = Ed25519PrivateKey::from_seed(&sk);
+        let left = crate::sys::stack_probe::residue(|| {
+            assert!(x.diffie_hellman(&peer).is_ok());
+            assert!(ed.sign(b"message", Ed25519Variant::Pure).is_ok());
+        });
+        let ss = x.diffie_hellman(&peer).unwrap();
+        let az = <crate::digest::Sha512 as crate::digest::Digest>::digest(&sk);
+        let found = |b: &[u8]| {
+            let w = b.as_chunks::<8>().0;
+            w.iter()
+                .filter(|w| left.contains(&u64::from_le_bytes(**w)))
+                .count()
+        };
+        assert_eq!(
+            [found(&sk), found(ss.expose_secret()), found(&az)],
+            [0; 3],
+            "words of k, shared secret, SHA-512(seed) left on the stack"
+        );
+    }
+
     /// The public key via Ed25519's fixed table ([`x25519_base`]) equals the
     /// Montgomery ladder on `u = 9`, for pseudo-random scalars and the clamping
     /// edge cases.

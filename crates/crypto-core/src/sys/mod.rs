@@ -14,6 +14,8 @@ pub(crate) mod entropy;
 ))]
 pub(crate) mod ktls;
 pub(crate) mod locked;
+#[cfg(test)]
+pub(crate) mod stack_probe;
 
 use core::sync::atomic::{Ordering, compiler_fence};
 

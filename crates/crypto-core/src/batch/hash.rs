@@ -4,7 +4,9 @@
 //! - SHA-256: 16 lanes (`arch::sha256_x16_lanes`, AVX-512F/BW; AVX2: two
 //!   passes of 8 lanes), used only where it beats one SHA-NI compression per
 //!   block (`arch::sha256_mb_preferred`, `arch::sha256_mb_breakeven`).
-//! - SHA-384 / SHA-512: 8 lanes (`arch::sha512_x8_lanes`, AVX-512F/BW).
+//!   aarch64: two messages at a time with the SHA-2 instructions, else NEON.
+//! - SHA-384 / SHA-512: 8 lanes (`arch::sha512_x8_lanes`, AVX-512F/BW;
+//!   aarch64: two at a time with `SHA512H`).
 //! - SHA3-256 / 384 / 512, SHAKE128 / 256: 8 Keccak states
 //!   (`arch::keccak_f1600_x8`, AVX-512F, else two times four in AVX2).
 //!
@@ -21,9 +23,14 @@ use crate::digest::sha3::{DOMAIN_SHA3, DOMAIN_SHAKE};
 use crate::digest::{DigestAlgorithm, Hasher};
 use crate::sys::{zeroize, zeroize_bytes};
 
-/// Fewest messages for which the SHA-512 8-lane kernel beats one AVX-512
-/// compression per block (measured, `benches/batch.rs`).
-const SHA512_MIN_LANES: usize = 3;
+/// Fewest messages for which the SHA-512 8-lane kernel beats one compression
+/// per block (x86_64: measured, `benches/batch.rs`; aarch64: see
+/// [`arch::SHA512_MB_BREAKEVEN`]).
+const SHA512_MIN_LANES: usize = if arch::SHA512_MB_BREAKEVEN > 3 {
+    arch::SHA512_MB_BREAKEVEN
+} else {
+    3
+};
 /// Fewest messages for which the 8-state Keccak kernel beats single
 /// permutations (measured, `benches/batch.rs`).
 const KECCAK_MIN_LANES: usize = 3;

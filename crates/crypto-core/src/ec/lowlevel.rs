@@ -347,6 +347,35 @@ mod tests {
         }
     }
 
+    /// After an ECDH and a signature, the stack holds no word of the private
+    /// scalar nor of the shared secret.
+    #[test]
+    fn private_operations_leave_no_secret_on_the_stack() {
+        use crate::ec::{EcPrivateKey, EcdsaNonce};
+        for curve in [EcCurve::P256, EcCurve::P384] {
+            let k = EcPrivateKey::generate(curve).unwrap();
+            let peer = EcPrivateKey::generate(curve).unwrap().public_key().clone();
+            let left = crate::sys::stack_probe::residue(|| {
+                assert!(k.ecdh(&peer).is_ok());
+                assert!(k.sign(&[7; 32], EcdsaNonce::Random).is_ok());
+            });
+            let ss = k.ecdh(&peer).unwrap();
+            let words = ss.expose_secret().as_chunks::<8>().0;
+            let found = [
+                k.d.iter().filter(|w| left.contains(w)).count(),
+                words
+                    .iter()
+                    .filter(|w| left.contains(&u64::from_be_bytes(**w)))
+                    .count(),
+                words
+                    .iter()
+                    .filter(|w| left.contains(&u64::from_le_bytes(**w)))
+                    .count(),
+            ];
+            assert_eq!(found, [0; 3], "{curve:?}: d, x, x (bytes)");
+        }
+    }
+
     #[test]
     fn generator_multiples() {
         for curve in [EcCurve::P256, EcCurve::P384] {

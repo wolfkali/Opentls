@@ -891,18 +891,19 @@ impl MlKemEncapsKey {
 
     /// `ML-KEM.Encaps_internal` (FIPS 203 algorithm 17), without gate.
     pub(crate) fn encaps_internal(&self, m: &[u8; 32]) -> (Vec<u8>, SecretArray<32>) {
-        // Stack of the secret calls wiped on exit (all paths).
-        let _scrub = crate::secret::StackScrub::<{ crate::secret::SCRUB_LARGE }>;
-        let mut gin = Wiped::new([0u8; 64]);
-        gin.0[..32].copy_clamped(m);
-        gin.0[32..].copy_clamped(&self.exp.h);
-        let g = Wiped::new(Sha3_512::digest(&gin.0));
-        let mut key = SecretArray::<32>::zeroed();
-        key.expose_secret_mut().copy_clamped(&g.0[..32]);
-        let mut r = Wiped::new([0u8; 32]);
-        r.0.copy_clamped(&g.0[32..]);
-        let c = kpke_encrypt(self.params, &self.exp, m, &r.0);
-        (c, key)
+        // Stack wiped on exit (all paths), the frame of the closure included.
+        crate::secret::scrubbed::<{ crate::secret::SCRUB_LARGE }, _>(|| {
+            let mut gin = Wiped::new([0u8; 64]);
+            gin.0[..32].copy_clamped(m);
+            gin.0[32..].copy_clamped(&self.exp.h);
+            let g = Wiped::new(Sha3_512::digest(&gin.0));
+            let mut key = SecretArray::<32>::zeroed();
+            key.expose_secret_mut().copy_clamped(&g.0[..32]);
+            let mut r = Wiped::new([0u8; 32]);
+            r.0.copy_clamped(&g.0[32..]);
+            let c = kpke_encrypt(self.params, &self.exp, m, &r.0);
+            (c, key)
+        })
     }
 }
 
@@ -1046,44 +1047,45 @@ impl MlKemDecapsKey {
     ///
     /// [`Error::InvalidLength`] if the ciphertext does not have the right size.
     pub fn decapsulate(&self, c: &[u8]) -> Result<SecretArray<32>, Error> {
-        // Stack of the secret calls wiped on exit (all paths).
-        let _scrub = crate::secret::StackScrub::<{ crate::secret::SCRUB_LARGE }>;
-        crate::selftest::gate(crate::selftest::Family::MlKem)?;
-        let p = self.params;
-        let k = p.k();
-        if c.len() != p.ct_len() {
-            return Err(Error::InvalidLength);
-        }
-        let dk = self.dk.expose_secret();
-        let dk_pke = dk.get(..384 * k).unwrap_or(&[]);
-        let h = dk.get(768 * k + 32..768 * k + 64).unwrap_or(&[]);
-        let z = dk.get(768 * k + 64..).unwrap_or(&[]);
-        let m = Wiped::new(kpke_decrypt(p, dk_pke, c));
-        let mut gin = Wiped::new([0u8; 64]);
-        gin.0[..32].copy_clamped(&m.0);
-        gin.0[32..].copy_clamped(h);
-        let g = Wiped::new(Sha3_512::digest(&gin.0));
-        let mut r = Wiped::new([0u8; 32]);
-        r.0.copy_clamped(&g.0[32..]);
-        // K̄ = J(z ‖ c)
-        let mut kbar = Wiped::new([0u8; 32]);
-        let mut j = Shake256::new();
-        j.update(z);
-        j.update(c);
-        j.finalize_xof_into(&mut kbar.0);
-        let c2 = kpke_encrypt(p, &self.exp, &m.0, &r.0);
-        let same = crate::ct::eq(&c2, c);
-        let mask = 0u8.wrapping_sub(u8::from(same));
-        let mut key = SecretArray::<32>::zeroed();
-        for ((o, &a), &b) in key
-            .expose_secret_mut()
-            .iter_mut()
-            .zip(&g.0[..32])
-            .zip(&kbar.0)
-        {
-            *o = (a & mask) | (b & !mask);
-        }
-        Ok(key)
+        // Stack wiped on exit (all paths), the frame of the closure included.
+        crate::secret::scrubbed::<{ crate::secret::SCRUB_LARGE }, _>(|| {
+            crate::selftest::gate(crate::selftest::Family::MlKem)?;
+            let p = self.params;
+            let k = p.k();
+            if c.len() != p.ct_len() {
+                return Err(Error::InvalidLength);
+            }
+            let dk = self.dk.expose_secret();
+            let dk_pke = dk.get(..384 * k).unwrap_or(&[]);
+            let h = dk.get(768 * k + 32..768 * k + 64).unwrap_or(&[]);
+            let z = dk.get(768 * k + 64..).unwrap_or(&[]);
+            let m = Wiped::new(kpke_decrypt(p, dk_pke, c));
+            let mut gin = Wiped::new([0u8; 64]);
+            gin.0[..32].copy_clamped(&m.0);
+            gin.0[32..].copy_clamped(h);
+            let g = Wiped::new(Sha3_512::digest(&gin.0));
+            let mut r = Wiped::new([0u8; 32]);
+            r.0.copy_clamped(&g.0[32..]);
+            // K̄ = J(z ‖ c)
+            let mut kbar = Wiped::new([0u8; 32]);
+            let mut j = Shake256::new();
+            j.update(z);
+            j.update(c);
+            j.finalize_xof_into(&mut kbar.0);
+            let c2 = kpke_encrypt(p, &self.exp, &m.0, &r.0);
+            let same = crate::ct::eq(&c2, c);
+            let mask = 0u8.wrapping_sub(u8::from(same));
+            let mut key = SecretArray::<32>::zeroed();
+            for ((o, &a), &b) in key
+                .expose_secret_mut()
+                .iter_mut()
+                .zip(&g.0[..32])
+                .zip(&kbar.0)
+            {
+                *o = (a & mask) | (b & !mask);
+            }
+            Ok(key)
+        })
     }
 }
 
@@ -1101,6 +1103,37 @@ mod tests {
     /// identical bit for bit to the portable ones: random inputs in the
     /// domain of each caller (`|x| ≤ q` forward, reduced for the
     /// inverse), extremes, round trips.
+    /// After a decapsulation, the stack holds no word of the shared secret,
+    /// of the decapsulation key nor of the implicit rejection value `z`.
+    #[test]
+    fn decapsulation_leaves_no_secret_on_the_stack() {
+        for ps in [MlKemParams::MlKem768, MlKemParams::MlKem1024] {
+            let k = MlKemDecapsKey::generate(ps).unwrap();
+            let (c, _) = k.encaps_key().encapsulate().unwrap();
+            let left = crate::sys::stack_probe::residue(|| {
+                assert!(k.decapsulate(&c).is_ok());
+            });
+            let bytes = |b: &[u8]| {
+                let w = b.as_chunks::<8>().0;
+                w.iter()
+                    .filter(|w| left.contains(&u64::from_le_bytes(**w)))
+                    .count()
+            };
+            let ss = k.decapsulate(&c).unwrap();
+            let dk = k.to_bytes();
+            let dk = dk.expose_secret();
+            assert_eq!(
+                [
+                    bytes(ss.expose_secret()),
+                    bytes(&dk[..384 * ps.k()]),
+                    bytes(&dk[dk.len() - 32..])
+                ],
+                [0; 3],
+                "{ps:?}: words of the shared secret, s, z left on the stack"
+            );
+        }
+    }
+
     #[test]
     fn ntt_hw_matches_portable() {
         let mut x = 0x1357_9bdf_2468_ace0u64;

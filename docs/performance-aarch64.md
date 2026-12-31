@@ -21,12 +21,16 @@ below are to be filled on real hardware.
 | GHASH (AES-GCM), POLYVAL (AES-GCM-SIV) | `aes` + `pmull` | `arch::aarch64::polyval_pmull`: four `PMULL` per product, 8-block aggregation with `H⁸ … H¹`, Montgomery reduction by two `PMULL` by `0xC2…00` | portable `mac::polyval` |
 | ChaCha20 (ChaCha20-Poly1305) | `neon` (baseline) | `arch::aarch64::chacha20_neon`: 4 blocks per iteration, word-sliced, `REV32` / `TBL` / `SHL`+`SRI` rotations, `TRN1`/`TRN2` transposition | portable scalar |
 | SHA-256 (and HMAC, HKDF, PBKDF2, SLH-DSA-SHA2) | `sha2` (FEAT_SHA256) | `arch::aarch64::sha256_ce`: `SHA256H`/`H2`/`SU0`/`SU1` | portable `digest::sha2::sha256` |
+| SHA-256 ×16 (batch hashing, SLH-DSA-SHA2) | `sha2`, else `neon` | eight passes of two interleaved messages (`sha256_ce::compress_x2`); without the SHA-2 instructions, four passes of four NEON lanes (`arch::aarch64::sha256_mb`) | sixteen portable compressions |
+| SHA-512 ×8 (batch hashing, SLH-DSA-SHA2 `H` for `n > 16`) | `sha3` | four passes of two interleaved messages (`sha512_ce::compress_x2`) | eight portable compressions |
+| Montgomery product and squaring, `L ≥ 8` words, multiple of 4 (RSA 2048 to 8192 bits and CRT halves) | none (base A64) | `arch::aarch64::mont_a64`: radix 2²⁵⁶ digits, `MUL` / `UMULH` / `ADCS` | portable `bigint` (other lengths) |
 | SHA-384 / SHA-512 | `sha3` (FEAT_SHA512 + FEAT_SHA3) | `arch::aarch64::sha512_ce`: `SHA512H`/`H2`/`SU0`/`SU1` | portable `digest::sha2::sha512` |
 | Keccak-f\[1600\] (SHA-3, SHAKE, ML-KEM, ML-DSA, SLH-DSA-SHAKE) | `sha3` | `arch::aarch64::keccak_sha3`: `EOR3`/`RAX1`/`XAR`/`BCAX`, one state in lane 0 | portable scalar |
 | Keccak-f\[1600\] ×8 (multi-buffer: SLH-DSA-SHAKE) | `sha3`, else `neon` | four passes of two states (one per 64-bit lane), SHA-3 instructions or plain NEON (`EOR`, `SHL`+`SRI`, `BIC`) | eight scalar permutations |
 
-Not accelerated on aarch64 (portable code): multi-buffer SHA-256 / SHA-512,
-Argon2, RSA. Poly1305 and stitched AES-GCM: section "AEAD kernels";
+Not accelerated on aarch64 (portable code), on static estimates: Argon2 and
+multi-buffer SHA-512 without `SHA512H` (section "RSA, multi-buffer SHA-2,
+Argon2"). Poly1305 and stitched AES-GCM: section "AEAD kernels";
 ML-KEM / ML-DSA: next section; curve fields: section "Field arithmetic";
 SVE / SVE2: section "SVE2".
 
@@ -93,6 +97,7 @@ OpenSSL is made.
 - The constant-time audit (`scripts/ct-audit.sh`, dudect) has **not** been run
   on aarch64: under QEMU, timing reflects the emulator's helpers, not the
   hardware. To run on real hardware.
+- Secrets left on the stack: section "Stack residue".
 - Miri cannot execute intrinsics: the portable twins stay covered by Miri
   (`scripts/check.sh`), the kernels by the bit-for-bit tests below.
 
@@ -303,3 +308,76 @@ Selection and thresholds must be confirmed on hardware.
   computed by OpenSSL 4.0.4; every tag bit, ciphertext and AAD tampering
   refused with the buffer unchanged;
 - the Wycheproof, ACVP and RFC vectors of `crates/crypto-core/tests/`.
+
+## RSA, multi-buffer SHA-2, Argon2
+
+**Static estimates, not measurements.** One whole call of each function was
+traced instruction by instruction under QEMU (release build, `-C lto=off`,
+static musl test binary) and the trace given to `llvm-mca` 23.1.8
+(8 iterations): simulated cycles per call, all loads hitting L1. The models are
+approximate (a call is charged 100 cycles, branches are assumed predicted).
+
+| Call | `cortex-a53` | `cortex-a72` | `neoverse-n1` | `neoverse-v2` | `apple-m1` |
+|---|---|---|---|---|---|
+| Montgomery product, 16 words: portable | 8824 | 2181 | 3428 | 972 | 1618 |
+| ... `mont_a64` | 4614 | 1179 | 3143 | 591 | 1536 |
+| ... `mont_a64`, squaring | 4222 | 1151 | 2556 | 619 | 1476 |
+| Montgomery product, 32 words: portable | 33730 | 8144 | 13894 | 3459 | 5673 |
+| ... `mont_a64` | 17478 | 4300 | 13376 | 2298 | 5091 |
+| ... `mont_a64`, squaring | 14280 | 3709 | 10237 | 2037 | 4449 |
+| SHA-256, 16 blocks of 16 messages: portable | 22016 | 12743 | 11608 | 6228 | 27953 |
+| ... NEON, 4 lanes | 24623 | 8425 | 8550 | 5016 | 5263 |
+| ... SHA-2 instructions, one message at a time | 6018 | 2113 | 1938 | 933 | 1376 |
+| ... SHA-2 instructions, two messages | 3478 | 1672 | 1260 | 907 | 967 |
+| SHA-512, 8 blocks of 8 messages: `SHA512H`, one at a time | 9441 | 2835 | 2181 | 1282 | 1905 |
+| ... two messages | 6712 | 2052 | 2040 | 1230 | 1427 |
+| Argon2 `G`: portable | 5363 | 2382 | 2818 | 1131 | 2838 |
+| ... NEON (discarded) | 9270 | 3118 | 2819 | 1402 | 1877 |
+
+Consequences:
+
+- **RSA**: retained; the estimate is favourable on the five models, by little
+  on Neoverse N1 and Apple M1.
+- **SHA-512**: the existing single-message kernel shifted arrays at each pair
+  of rounds, which the compiler left as register moves (10580 instructions for
+  eight blocks, 4124 now that the names rotate at compile time).
+- **Two messages with the SHA-2 instructions**: retained. The gain is small on
+  wide cores, which already overlap consecutive independent blocks. An idle
+  lane costs as much as a busy one, hence the thresholds (13 busy lanes of 16
+  for SHA-256, 8 of 8 for SHA-512; 12 of 16 for the NEON kernel).
+- **NEON SHA-256**: only selected without the SHA-2 instructions (Cortex-A72
+  of the Raspberry Pi 4). On a Cortex-A53 without them (Raspberry Pi 3) the
+  model expects a loss of about 12 %: not distinguished, to be measured.
+- **Argon2 in NEON**: written, tested, then removed: slower on three models of
+  five, equal on one (two vector pipes against three or four integer ones, and
+  no 64-bit rotation).
+- **SHA-512 in two NEON lanes**: not written; a C prototype gives, per message
+  and 16 rounds, 177 cycles against 176 for scalar code on Cortex-A72, 188
+  against 185 on Neoverse N1, 408 against 310 on Cortex-A53.
+
+**Tests**: `bigint::tests::mont_hw_matches_portable` (every supported length,
+extreme moduli and operands), `arch::tests::sha256_multibuffer_matches_portable`,
+`sha512_multibuffer_matches_portable`, `lane_state_kernels_match_portable`,
+`pqc::slhdsa::tests::multibuffer_matches_scalar` (the twelve sets), and the
+RSA, SHA-2 and SLH-DSA vectors of `crates/crypto-core/tests/`.
+
+## Stack residue
+
+`secret::StackScrub` wipes the stack **below** the function that declares it:
+the large local arrays of that function are out of its reach. The tests
+`*_on_the_stack` paint the stack, run an operation, then search what is left
+for the exact words of the secrets (`sys::stack_probe`, with a control that
+sees a planted residue). They run on both architectures and found:
+
+- aarch64: parts of `c·s₁` and `c·s₂` after an ML-DSA signature;
+- x86_64: the shared secret after ML-KEM decapsulation and after ECDH;
+- aarch64, by reading the assembly: AES round keys, gathered in an array of
+  vectors (`aes_ce` now loads them from the context at each round).
+
+These operations now run inside `secret::scrubbed`, whose guard sits above the
+frame of the whole computation. Covered, with nothing found any more: ML-DSA
+key generation and signature, ML-KEM decapsulation, ECDH and ECDSA (P-256,
+P-384), RSA signature, X25519, Ed25519; AES on aarch64. A test only sees exact
+64-bit words of the listed secrets, in the build under test. Not covered: SLH-DSA,
+FN-DSA, HQC, Classic McEliece, X448 and Ed448; AES on x86_64, where the round
+keys **are** left on the stack.

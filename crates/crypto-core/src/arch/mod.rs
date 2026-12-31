@@ -77,11 +77,17 @@ pub(crate) enum Sha256Mb {
     /// One pass of the 16-lane AVX-512F kernel.
     #[cfg(target_arch = "x86_64")]
     Avx512,
+    /// Four passes of the 4-lane NEON kernel.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    Neon,
+    /// Eight passes of the two-message kernel with the SHA-2 instructions.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    Ce,
 }
 
 /// Multi-buffer SHA-256 backend for this process (detected once): AVX-512F,
-/// else AVX2, else portable. Whether it beats one SHA-NI compression per
-/// block is the caller's choice ([`sha256_mb_preferred`]).
+/// else AVX2; on aarch64 the SHA-2 instructions, else NEON; else portable.
+/// Whether it beats one compression per block is the caller's choice ([`sha256_mb_preferred`]).
 pub(crate) fn sha256_mb() -> Sha256Mb {
     static IMPL: OnceLock<Sha256Mb> = OnceLock::new();
     *IMPL.get_or_init(|| {
@@ -93,6 +99,12 @@ pub(crate) fn sha256_mb() -> Sha256Mb {
         if x86_64::has_avx2() {
             return Sha256Mb::Avx2;
         }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if aarch64::has_sha2() {
+            return Sha256Mb::Ce;
+        } else if aarch64::has_neon() {
+            return Sha256Mb::Neon;
+        }
         Sha256Mb::Portable
     })
 }
@@ -100,7 +112,8 @@ pub(crate) fn sha256_mb() -> Sha256Mb {
 /// Is the multi-buffer path faster than one compression per block on this
 /// CPU? AVX-512F (16 lanes): yes; AVX2 (8 lanes): only without SHA-NI
 /// (measured: one SHA-NI block costs about as much as one AVX2 lane);
-/// portable: no.
+/// aarch64: yes (static estimates, `docs/performance-aarch64.md`); portable:
+/// no.
 pub(crate) fn sha256_mb_preferred() -> bool {
     match sha256_mb() {
         Sha256Mb::Portable => false,
@@ -108,13 +121,16 @@ pub(crate) fn sha256_mb_preferred() -> bool {
         Sha256Mb::Avx512 => true,
         #[cfg(target_arch = "x86_64")]
         Sha256Mb::Avx2 => !x86_64::has_sha_ni(),
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        Sha256Mb::Neon | Sha256Mb::Ce => true,
     }
 }
 
 /// Minimum number of useful lanes for which one [`sha256_x16`] call beats
 /// one compression per block (measured on an AVX-512F CPU with SHA-NI: a
 /// 16-lane call costs about six SHA-NI blocks; without SHA-NI, the portable
-/// compression costs more than half an AVX2 call).
+/// compression costs more than half an AVX2 call; aarch64: static estimates,
+/// `docs/performance-aarch64.md`).
 pub(crate) fn sha256_mb_breakeven() -> usize {
     #[cfg(target_arch = "x86_64")]
     if x86_64::has_sha_ni() {
@@ -122,6 +138,12 @@ pub(crate) fn sha256_mb_breakeven() -> usize {
             Sha256Mb::Avx512 => 6,
             _ => 9,
         };
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    match sha256_mb() {
+        Sha256Mb::Ce => return 13,
+        Sha256Mb::Neon => return 12,
+        Sha256Mb::Portable => {}
     }
     2
 }
@@ -156,6 +178,13 @@ pub(crate) fn sha256_x16(imp: Sha256Mb, state: &mut [[u32; 16]; 8], w: &[[u32; 1
                 }
             }
         }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        Sha256Mb::Neon => {
+            // SAFETY: only yielded by `sha256_mb` after detecting NEON, a
+            // baseline feature of every aarch64 Linux target anyway.
+            unsafe { aarch64::sha256_mb::compress_x16(state, w) };
+        }
+        // `Ce` works on byte blocks (`sha256_x16_blocks`, `sha256_x16_lanes`).
         _ => sha256_x16_portable(state, w),
     }
 }
@@ -177,6 +206,12 @@ pub(crate) fn sha256_x16_blocks(
         unsafe { x86_64::sha256_mb::compress_x16_blocks(init, blocks, out) };
         return;
     }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if imp == Sha256Mb::Ce {
+        *out = [*init; 16];
+        sha256_x16_lanes(imp, out, blocks);
+        return;
+    }
     let mut st: [[u32; 16]; 8] = init.map(|v| [v; 16]);
     let mut w = [[0u32; 16]; 16];
     for (l, b) in blocks.iter().enumerate() {
@@ -196,8 +231,8 @@ pub(crate) fn sha256_x16_blocks(
     crate::sys::zeroize(st.as_flattened_mut());
 }
 
-/// Is the 8-lane SHA-512 kernel ([`sha512_x8_blocks`]) available (AVX-512F
-/// and AVX-512BW)?
+/// Is a multi-buffer SHA-512 kernel ([`sha512_x8_blocks`]) available
+/// (AVX-512F and AVX-512BW; FEAT_SHA512 on aarch64, two messages at a time)?
 pub(crate) fn sha512_mb_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
@@ -205,16 +240,29 @@ pub(crate) fn sha512_mb_available() -> bool {
         {
             x86_64::has_avx512bw()
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            aarch64::has_sha3()
+        }
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        )))]
         {
             false
         }
     })
 }
 
+/// Fewest useful lanes for which one 8-lane SHA-512 call beats one
+/// compression per block, for a caller whose other costs do not depend on it:
+/// 2 with AVX-512 (measured); 8 on aarch64, where eight lanes cost four
+/// two-message passes (static estimates, `docs/performance-aarch64.md`).
+pub(crate) const SHA512_MB_BREAKEVEN: usize = if cfg!(target_arch = "aarch64") { 8 } else { 2 };
+
 /// One SHA-512 block for each of 8 independent messages, all starting from
 /// the state `init`, blocks given as bytes; `out[l]` = new state of lane `l`.
-/// AVX-512F/BW kernel if [`sha512_mb_available`], else eight calls of the
+/// Multi-buffer kernel if [`sha512_mb_available`], else eight calls of the
 /// selected compression (same result).
 #[allow(unsafe_code)]
 pub(crate) fn sha512_x8_blocks(init: &[u64; 8], blocks: &[[u8; 128]; 8], out: &mut [[u64; 8]; 8]) {
@@ -222,6 +270,12 @@ pub(crate) fn sha512_x8_blocks(init: &[u64; 8], blocks: &[[u8; 128]; 8], out: &m
     if sha512_mb_available() {
         // SAFETY: AVX-512F and AVX-512BW detected (`sha512_mb_available`).
         unsafe { x86_64::sha512_mb::compress_x8_blocks(init, blocks, out) };
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if sha512_mb_available() {
+        *out = [*init; 8];
+        sha512_x8_lanes(out, blocks);
         return;
     }
     let c = sha512_compress();
@@ -242,6 +296,15 @@ pub(crate) fn sha256_x16_lanes(imp: Sha256Mb, state: &mut [[u32; 8]; 16], blocks
     if imp == Sha256Mb::Avx512 && x86_64::has_avx512bw() {
         // SAFETY: AVX-512F and AVX-512BW detected just above.
         unsafe { x86_64::sha256_mb::compress_x16_lanes(state, blocks) };
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if imp == Sha256Mb::Ce && aarch64::has_sha2() {
+        let pairs = state.as_chunks_mut::<2>().0.iter_mut();
+        for (s, b) in pairs.zip(blocks.as_chunks::<2>().0) {
+            // SAFETY: FEAT_SHA256 detected just above.
+            unsafe { aarch64::sha256_ce::compress_x2(s, b) };
+        }
         return;
     }
     if imp == Sha256Mb::Portable {
@@ -277,7 +340,7 @@ pub(crate) fn sha256_x16_lanes(imp: Sha256Mb, state: &mut [[u32; 8]; 16], blocks
 
 /// One SHA-512 block for each of 8 independent messages, each from its own
 /// state (`state[l]` = state of lane `l`, updated in place; batch hashing,
-/// decisions.md §1.38): AVX-512F/BW kernel if [`sha512_mb_available`], else
+/// decisions.md §1.38): multi-buffer kernel if [`sha512_mb_available`], else
 /// one compression per lane (same result).
 #[allow(unsafe_code)]
 pub(crate) fn sha512_x8_lanes(state: &mut [[u64; 8]; 8], blocks: &[[u8; 128]; 8]) {
@@ -285,6 +348,15 @@ pub(crate) fn sha512_x8_lanes(state: &mut [[u64; 8]; 8], blocks: &[[u8; 128]; 8]
     if sha512_mb_available() {
         // SAFETY: AVX-512F and AVX-512BW detected (`sha512_mb_available`).
         unsafe { x86_64::sha512_mb::compress_x8_lanes(state, blocks) };
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if sha512_mb_available() {
+        let pairs = state.as_chunks_mut::<2>().0.iter_mut();
+        for (s, b) in pairs.zip(blocks.as_chunks::<2>().0) {
+            // SAFETY: FEAT_SHA512 detected (`sha512_mb_available`).
+            unsafe { aarch64::sha512_ce::compress_x2(s, b) };
+        }
         return;
     }
     let c = sha512_compress();
@@ -1193,6 +1265,62 @@ pub(crate) fn argon2_fill_block_hw(
     false
 }
 
+/// Is there a dedicated Montgomery kernel ([`mont_mul_hw`], [`mont_sqr_hw`])
+/// for moduli of `len` words? aarch64 only: x86_64 has its own exponentiation
+/// path ([`modexp_hw`]).
+pub(crate) const fn mont_hw(len: usize) -> bool {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        aarch64::mont_a64::supported(len)
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    {
+        let _ = len;
+        false
+    }
+}
+
+/// `out ← a·b·2^(−64·L) mod n`, `nn = −n⁻¹ mod 2²⁵⁶`, `scratch` of at least
+/// `2L` words (secret on return, wiped by the caller); `false` doing nothing
+/// unless [`mont_hw`] and equal lengths.
+pub(crate) fn mont_mul_hw(
+    a: &[u64],
+    b: &[u64],
+    n: &[u64],
+    nn: &[u64; 4],
+    out: &mut [u64],
+    scratch: &mut [u64],
+) -> bool {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        aarch64::mont_a64::mul(a, b, n, nn, out, scratch)
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    {
+        let _ = (a, b, n, nn, out, scratch);
+        false
+    }
+}
+
+/// `out ← a²·2^(−64·L) mod n`, same conventions as [`mont_mul_hw`].
+pub(crate) fn mont_sqr_hw(
+    a: &[u64],
+    n: &[u64],
+    nn: &[u64; 4],
+    out: &mut [u64],
+    scratch: &mut [u64],
+) -> bool {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        aarch64::mont_a64::sqr(a, n, nn, out, scratch)
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    {
+        let _ = (a, n, nn, out, scratch);
+        false
+    }
+}
+
 /// ML-DSA NTT via the AVX2 kernel (fallback without AVX-512, and tests of this
 /// kernel); `false` without AVX2.
 #[allow(unsafe_code)]
@@ -1807,13 +1935,14 @@ mod tests {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
-    /// Multi-buffer SHA-256 (AVX-512F and AVX2 kernels) ≡ sixteen portable
+    /// Multi-buffer SHA-256 (every kernel of this CPU) ≡ sixteen portable
     /// compressions, on random states and blocks.
     #[test]
     fn sha256_multibuffer_matches_portable() {
         use super::Sha256Mb;
         let mut imps = vec![Sha256Mb::Portable];
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        imps.extend([Sha256Mb::Neon, Sha256Mb::Ce]);
         #[cfg(target_arch = "x86_64")]
         {
             if super::x86_64::has_avx2() {
@@ -1918,8 +2047,13 @@ mod tests {
                 sha256::compress(&mut s, &[blk256[l]]);
                 s
             });
-            #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+            #[cfg_attr(
+                not(any(target_arch = "x86_64", target_arch = "aarch64")),
+                allow(unused_mut)
+            )]
             let mut imps = vec![super::Sha256Mb::Portable];
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            imps.extend([super::Sha256Mb::Neon, super::Sha256Mb::Ce]);
             #[cfg(target_arch = "x86_64")]
             {
                 if super::x86_64::has_avx2() {

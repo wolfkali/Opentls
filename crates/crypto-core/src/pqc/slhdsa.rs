@@ -599,8 +599,13 @@ impl Ctx<'_> {
                 self.run_sha256(imp, lz, ilen);
             }
             // H with SHA-512 (`n > 16`): eight lanes per call, which costs
-            // about as much as one or two single compressions.
-            Mb::Sha256(_) if big && n > 16 && useful >= 2 && arch::sha512_mb_available() => {
+            // about as much as one or two single compressions with AVX-512.
+            Mb::Sha256(_)
+                if big
+                    && n > 16
+                    && useful >= arch::SHA512_MB_BREAKEVEN
+                    && arch::sha512_mb_available() =>
+            {
                 self.run_sha512(lz, act);
             }
             // Eight permutations cost about two single ones.
@@ -1882,7 +1887,10 @@ mod tests {
     #[test]
     fn multibuffer_matches_scalar() {
         use crate::arch::Sha256Mb;
-        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+        #[cfg_attr(
+            not(any(target_arch = "x86_64", target_arch = "aarch64")),
+            allow(unused_mut)
+        )]
         let mut sha = vec![Mb::Sha256(Sha256Mb::Portable)];
         #[cfg(target_arch = "x86_64")]
         {
@@ -1893,6 +1901,8 @@ mod tests {
                 }
             }
         }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        sha.extend([Mb::Sha256(Sha256Mb::Neon), Mb::Sha256(Sha256Mb::Ce)]);
         let with = |mb: Mb, ps: SlhDsaParams, seed: &[u8]| {
             FORCE_MB.with(|f| f.set(Some(mb)));
             let k = SlhDsaPrivateKey::from_seed(ps, seed).unwrap();

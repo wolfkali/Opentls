@@ -1191,8 +1191,22 @@ fn sign_internal(
     input: Input<'_>,
     rnd: &[u8; 32],
 ) -> Vec<u8> {
-    // Stack of the secret calls wiped on exit (all paths).
-    let _scrub = crate::secret::StackScrub::<{ crate::secret::SCRUB_LARGE }>;
+    // Stack wiped on exit, the frame of `sign_core` included: the compiler
+    // leaves parts of `c·s₁` and `c·s₂` there (seen on aarch64).
+    crate::secret::scrubbed::<{ crate::secret::SCRUB_SIGN }, _>(|| {
+        sign_core(ps, skb, sn, a, input, rnd)
+    })
+}
+
+/// [`sign_internal`] without the final stack wipe.
+fn sign_core(
+    ps: MlDsaParams,
+    skb: &[u8],
+    sn: &SecNtt,
+    a: &[Poly],
+    input: Input<'_>,
+    rnd: &[u8; 32],
+) -> Vec<u8> {
     let p = ps.p();
     let (k, l) = (p.k, p.l);
     let mut key = Wiped::new([0u8; 32]);
@@ -1891,6 +1905,101 @@ impl core::fmt::Debug for MlDsaPrivateKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After key generation, the stack holds none of: the seed `ξ`, `K`, `ŝ₁`,
+    /// `ŝ₂`.
+    #[test]
+    fn key_generation_leaves_no_secret_on_the_stack() {
+        let xi: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(0x4d) ^ 0x91);
+        for ps in [MlDsaParams::MlDsa44, MlDsaParams::MlDsa87] {
+            let left = crate::sys::stack_probe::residue(|| {
+                drop(MlDsaPrivateKey::from_seed(ps, &xi));
+            });
+            let k = MlDsaPrivateKey::from_seed(ps, &xi);
+            let sn = k.ntt.get().unwrap();
+            let polys = |v: &[Poly]| {
+                v.iter()
+                    .flat_map(|p| p.as_chunks::<2>().0)
+                    .map(|&[a, b]| u64::from(a) | (u64::from(b) << 32))
+                    .filter(|w| *w >> 32 > 0xffff && *w & 0xffff_ffff > 0xffff)
+                    .filter(|w| left.contains(w))
+                    .count()
+            };
+            let bytes = |b: &[u8]| {
+                let w = b.as_chunks::<8>().0;
+                w.iter()
+                    .filter(|w| left.contains(&u64::from_le_bytes(**w)))
+                    .count()
+            };
+            assert_eq!(
+                [
+                    bytes(&xi),
+                    bytes(&k.sk.expose_secret()[32..64]),
+                    polys(sn.s1()),
+                    polys(sn.s2())
+                ],
+                [0; 4],
+                "{ps:?}: words of xi, K, s1, s2 left on the stack"
+            );
+        }
+    }
+
+    /// After a signature, the stack holds none of: the mask `y` (which gives
+    /// `s₁` once `z` is public), `c·s₁`, `c·s₂`, `ŝ₁`, `ŝ₂`, the key `K`.
+    #[test]
+    fn signing_leaves_no_secret_on_the_stack() {
+        for ps in [
+            MlDsaParams::MlDsa44,
+            MlDsaParams::MlDsa65,
+            MlDsaParams::MlDsa87,
+        ] {
+            let k = MlDsaPrivateKey::from_seed(ps, &[0x37; 32]);
+            let sig = k.sign(b"message", b"", true).unwrap();
+            let left = crate::sys::stack_probe::residue(|| {
+                assert!(k.sign(b"message", b"", true).is_ok());
+            });
+            let parsed = parse_sig(ps, &sig).unwrap();
+            let mut ch = sample_in_ball(parsed.ctilde, ps.p().tau);
+            ntt(&mut ch);
+            let sn = k.ntt.get().unwrap();
+            let mul = |v: &Poly| {
+                let mut r = pointwise(&ch, v);
+                inv_ntt(&mut r);
+                r
+            };
+            let cs1: Vec<Poly> = sn.s1().iter().map(mul).collect();
+            let cs2: Vec<Poly> = sn.s2().iter().map(mul).collect();
+            let y: Vec<Poly> = (parsed.z.iter().zip(&cs1))
+                .map(|(z, c)| core::array::from_fn(|i| subq(z[i], c[i])))
+                .collect();
+            let count = |v: &[Poly]| {
+                v.iter()
+                    .flat_map(|p| p.as_chunks::<2>().0)
+                    .map(|&[a, b]| u64::from(a) | (u64::from(b) << 32))
+                    // Words of two small values can occur by chance.
+                    .filter(|w| *w >> 32 > 0xffff && *w & 0xffff_ffff > 0xffff)
+                    .filter(|w| left.contains(w))
+                    .count()
+            };
+            let key = k.sk.expose_secret()[32..64].as_chunks::<8>().0;
+            let keys = key
+                .iter()
+                .filter(|w| left.contains(&u64::from_le_bytes(**w)))
+                .count();
+            assert_eq!(
+                [
+                    count(&y),
+                    count(&cs1),
+                    count(&cs2),
+                    count(sn.s1()),
+                    count(sn.s2()),
+                    keys
+                ],
+                [0; 6],
+                "{ps:?}: words of y, cs1, cs2, s1, s2, K left on the stack"
+            );
+        }
+    }
 
     #[test]
     fn ntt_round_trip_and_sizes() {

@@ -11,8 +11,10 @@
 //!   memory order) and the `cipher::aes` code that builds it.
 //! - **8 interleaved blocks** per iteration (independent `AESE`/`AESMC` pairs,
 //!   which most cores fuse), then block by block; GCM **CTR32** with counters
-//!   incremented in registers; CBC encryption, CBC-MAC and AES-KW sequential
-//!   with keys kept in registers; parallel CBC decryption.
+//!   incremented in registers; CBC encryption, CBC-MAC and AES-KW sequential;
+//!   parallel CBC decryption. Round keys are loaded from the context at each
+//!   round, never copied to the stack (test
+//!   `cipher::aes::batch_tests::processing_leaves_no_round_key_on_the_stack`).
 //! - **Key schedule**: FIPS 197 §5.2 word by word, `SubWord` by `AESE` with a
 //!   zero key on the word broadcast to the four columns (all columns equal:
 //!   `ShiftRows` is the identity, only `SubBytes` acts). Table-free: constant
@@ -92,18 +94,14 @@ pub(crate) fn expand_key(key: &[u8], rk: &mut RoundKeys) -> bool {
     true
 }
 
-/// Round keys in registers (first `rounds + 1` used).
+/// Round key `i` (`i` ≤ 14), loaded from the caller's context.
+///
+/// The keys are never gathered in an array of vectors: indexed by the round
+/// count, it would live on the stack, a copy that nothing wipes.
 #[inline]
 #[target_feature(enable = "neon")]
-fn keys(rk: &RoundKeys) -> [uint8x16_t; 15] {
-    core::array::from_fn(|i| rk.get(i).map_or_else(|| vdupq_n_u8(0), |b| load(b)))
-}
-
-/// Round key `i` (`i` ≤ 14).
-#[inline]
-#[target_feature(enable = "neon")]
-fn key(k: &[uint8x16_t; 15], i: usize) -> uint8x16_t {
-    *k.get(i).unwrap_or(&k[14])
+fn key(k: &RoundKeys, i: usize) -> uint8x16_t {
+    load(k.get(i).unwrap_or(&k[14]))
 }
 
 /// Decryption keys (equivalent inverse form) from the encryption keys.
@@ -111,11 +109,11 @@ fn key(k: &[uint8x16_t; 15], i: usize) -> uint8x16_t {
 pub(crate) fn dec_keys(ek: &RoundKeys, rounds: usize) -> RoundKeys {
     let mut dk = [[0u8; 16]; 15];
     for (i, d) in dk.iter_mut().enumerate().take(rounds + 1) {
-        let src = ek.get(rounds - i).copied().unwrap_or_default();
+        let src = ek.get(rounds - i).unwrap_or(&ek[0]);
         if i == 0 || i == rounds {
-            *d = src;
+            *d = *src;
         } else {
-            store(d, vaesimcq_u8(load(&src)));
+            store(d, vaesimcq_u8(load(src)));
         }
     }
     dk
@@ -124,9 +122,10 @@ pub(crate) fn dec_keys(ek: &RoundKeys, rounds: usize) -> RoundKeys {
 /// Encrypts one block in a register.
 #[inline]
 #[target_feature(enable = "aes")]
-fn enc(k: &[uint8x16_t; 15], rounds: usize, mut x: uint8x16_t) -> uint8x16_t {
+fn enc(k: &RoundKeys, rounds: usize, mut x: uint8x16_t) -> uint8x16_t {
     for kr in k.iter().take(rounds.saturating_sub(1)) {
-        x = vaesmcq_u8(vaeseq_u8(x, *kr));
+        let kr = load(kr);
+        x = vaesmcq_u8(vaeseq_u8(x, kr));
     }
     veorq_u8(
         vaeseq_u8(x, key(k, rounds.saturating_sub(1))),
@@ -137,9 +136,10 @@ fn enc(k: &[uint8x16_t; 15], rounds: usize, mut x: uint8x16_t) -> uint8x16_t {
 /// Decrypts one block in a register (decryption keys).
 #[inline]
 #[target_feature(enable = "aes")]
-fn dec(k: &[uint8x16_t; 15], rounds: usize, mut x: uint8x16_t) -> uint8x16_t {
+fn dec(k: &RoundKeys, rounds: usize, mut x: uint8x16_t) -> uint8x16_t {
     for kr in k.iter().take(rounds.saturating_sub(1)) {
-        x = vaesimcq_u8(vaesdq_u8(x, *kr));
+        let kr = load(kr);
+        x = vaesimcq_u8(vaesdq_u8(x, kr));
     }
     veorq_u8(
         vaesdq_u8(x, key(k, rounds.saturating_sub(1))),
@@ -150,10 +150,11 @@ fn dec(k: &[uint8x16_t; 15], rounds: usize, mut x: uint8x16_t) -> uint8x16_t {
 /// Encrypts 8 blocks in registers, rounds interleaved.
 #[inline]
 #[target_feature(enable = "aes")]
-fn enc8(k: &[uint8x16_t; 15], rounds: usize, x: &mut [uint8x16_t; 8]) {
+fn enc8(k: &RoundKeys, rounds: usize, x: &mut [uint8x16_t; 8]) {
     for kr in k.iter().take(rounds.saturating_sub(1)) {
+        let kr = load(kr);
         for v in x.iter_mut() {
-            *v = vaesmcq_u8(vaeseq_u8(*v, *kr));
+            *v = vaesmcq_u8(vaeseq_u8(*v, kr));
         }
     }
     let (kp, kl) = (key(k, rounds.saturating_sub(1)), key(k, rounds));
@@ -165,10 +166,11 @@ fn enc8(k: &[uint8x16_t; 15], rounds: usize, x: &mut [uint8x16_t; 8]) {
 /// Decrypts 8 blocks in registers, rounds interleaved (decryption keys).
 #[inline]
 #[target_feature(enable = "aes")]
-fn dec8(k: &[uint8x16_t; 15], rounds: usize, x: &mut [uint8x16_t; 8]) {
+fn dec8(k: &RoundKeys, rounds: usize, x: &mut [uint8x16_t; 8]) {
     for kr in k.iter().take(rounds.saturating_sub(1)) {
+        let kr = load(kr);
         for v in x.iter_mut() {
-            *v = vaesimcq_u8(vaesdq_u8(*v, *kr));
+            *v = vaesimcq_u8(vaesdq_u8(*v, kr));
         }
     }
     let (kp, kl) = (key(k, rounds.saturating_sub(1)), key(k, rounds));
@@ -181,34 +183,34 @@ fn dec8(k: &[uint8x16_t; 15], rounds: usize, x: &mut [uint8x16_t; 8]) {
 /// `rounds` is 10, 12 or 14.
 #[target_feature(enable = "aes")]
 pub(crate) fn encrypt(rk: &RoundKeys, rounds: usize, blocks: &mut [[u8; 16]]) {
-    let k = keys(rk);
     let (groups, rest) = blocks.as_chunks_mut::<8>();
     for g in groups {
-        let mut x: [uint8x16_t; 8] = core::array::from_fn(|i| g.get(i).map_or(k[0], |b| load(b)));
-        enc8(&k, rounds, &mut x);
+        let mut x: [uint8x16_t; 8] =
+            core::array::from_fn(|i| g.get(i).map_or(key(rk, 0), |b| load(b)));
+        enc8(rk, rounds, &mut x);
         for (b, v) in g.iter_mut().zip(x) {
             store(b, v);
         }
     }
     for b in rest {
-        store(b, enc(&k, rounds, load(b)));
+        store(b, enc(rk, rounds, load(b)));
     }
 }
 
 /// Decrypts a batch of blocks in place ([`dec_keys`] keys).
 #[target_feature(enable = "aes")]
 pub(crate) fn decrypt(dk: &RoundKeys, rounds: usize, blocks: &mut [[u8; 16]]) {
-    let k = keys(dk);
     let (groups, rest) = blocks.as_chunks_mut::<8>();
     for g in groups {
-        let mut x: [uint8x16_t; 8] = core::array::from_fn(|i| g.get(i).map_or(k[0], |b| load(b)));
-        dec8(&k, rounds, &mut x);
+        let mut x: [uint8x16_t; 8] =
+            core::array::from_fn(|i| g.get(i).map_or(key(dk, 0), |b| load(b)));
+        dec8(dk, rounds, &mut x);
         for (b, v) in g.iter_mut().zip(x) {
             store(b, v);
         }
     }
     for b in rest {
-        store(b, dec(&k, rounds, load(b)));
+        store(b, dec(dk, rounds, load(b)));
     }
 }
 
@@ -240,7 +242,6 @@ fn ctr_block(base: uint8x16_t, j: u32) -> uint8x16_t {
 /// XORed into `buf`, 8 lanes then block by block; `ctr` is advanced.
 #[target_feature(enable = "aes")]
 pub(crate) fn ctr32_xor(rk: &RoundKeys, rounds: usize, ctr: &mut [u8; 16], buf: &mut [u8]) {
-    let k = keys(rk);
     let base = vrev32q_u8(load(ctr));
     let (groups, _) = buf.as_chunks_mut::<128>();
     let ngroups = groups.len();
@@ -248,7 +249,7 @@ pub(crate) fn ctr32_xor(rk: &RoundKeys, rounds: usize, ctr: &mut [u8; 16], buf: 
         let off = (8 * gi) as u32;
         let mut x: [uint8x16_t; 8] =
             core::array::from_fn(|j| ctr_block(base, off.wrapping_add(j as u32)));
-        enc8(&k, rounds, &mut x);
+        enc8(rk, rounds, &mut x);
         let (blocks, _) = g.as_chunks_mut::<16>();
         for (b, v) in blocks.iter_mut().zip(x) {
             store(b, veorq_u8(load(b), v));
@@ -258,19 +259,21 @@ pub(crate) fn ctr32_xor(rk: &RoundKeys, rounds: usize, ctr: &mut [u8; 16], buf: 
     let rest = buf.get_mut(128 * ngroups..).unwrap_or_default();
     let base = vrev32q_u8(load(ctr));
     let mut used = 0u32;
+    // Wiped once, after the loop: a call inside it would make the compiler
+    // save the round keys it holds in registers to the stack.
+    let mut ks = [0u8; 16];
     for chunk in rest.chunks_mut(16) {
-        let mut ks = [0u8; 16];
-        store(&mut ks, enc(&k, rounds, ctr_block(base, used)));
+        store(&mut ks, enc(rk, rounds, ctr_block(base, used)));
         for (b, s) in chunk.iter_mut().zip(ks) {
             *b ^= s;
         }
-        crate::sys::zeroize(&mut ks);
         used = used.wrapping_add(1);
     }
+    crate::sys::zeroize(&mut ks);
     ctr32_advance(ctr, used as usize);
 }
 
-/// CBC encryption (inherently sequential), keys kept in registers; `iv` is
+/// CBC encryption (inherently sequential); `iv` is
 /// updated.
 #[target_feature(enable = "aes")]
 pub(crate) fn cbc_encrypt(
@@ -279,10 +282,9 @@ pub(crate) fn cbc_encrypt(
     iv: &mut [u8; 16],
     blocks: &mut [[u8; 16]],
 ) {
-    let k = keys(rk);
     let mut c = load(iv);
     for b in blocks.iter_mut() {
-        c = enc(&k, rounds, veorq_u8(load(b), c));
+        c = enc(rk, rounds, veorq_u8(load(b), c));
         store(b, c);
     }
     store(iv, c);
@@ -297,13 +299,12 @@ pub(crate) fn cbc_decrypt(
     iv: &mut [u8; 16],
     blocks: &mut [[u8; 16]],
 ) {
-    let k = keys(dk);
     let mut prev = load(iv);
     let (groups, rest) = blocks.as_chunks_mut::<8>();
     for g in groups {
         let c: [uint8x16_t; 8] = core::array::from_fn(|i| g.get(i).map_or(prev, |b| load(b)));
         let mut x = c;
-        dec8(&k, rounds, &mut x);
+        dec8(dk, rounds, &mut x);
         for ((b, v), ci) in g.iter_mut().zip(x).zip(c) {
             store(b, veorq_u8(v, prev));
             prev = ci;
@@ -311,20 +312,19 @@ pub(crate) fn cbc_decrypt(
     }
     for b in rest {
         let ci = load(b);
-        store(b, veorq_u8(dec(&k, rounds, ci), prev));
+        store(b, veorq_u8(dec(dk, rounds, ci), prev));
         prev = ci;
     }
     store(iv, prev);
 }
 
-/// CBC-MAC: `state ← E(state ⊕ bᵢ)` for each block, keys in registers (CMAC,
+/// CBC-MAC: `state ← E(state ⊕ bᵢ)` for each block (CMAC,
 /// AES-SIV S2V).
 #[target_feature(enable = "aes")]
 pub(crate) fn cbc_mac(rk: &RoundKeys, rounds: usize, state: &mut [u8; 16], blocks: &[[u8; 16]]) {
-    let k = keys(rk);
     let mut x = load(state);
     for b in blocks {
-        x = enc(&k, rounds, veorq_u8(x, load(b)));
+        x = enc(rk, rounds, veorq_u8(x, load(b)));
     }
     store(state, x);
 }
@@ -351,7 +351,7 @@ fn split(b: uint8x16_t) -> (u64, [u8; 8]) {
 /// [`dec_keys`] keys if `dec`.
 #[inline]
 #[target_feature(enable = "aes")]
-fn kw_block(k: &[uint8x16_t; 15], rounds: usize, dec_mode: bool, b: uint8x16_t) -> uint8x16_t {
+fn kw_block(k: &RoundKeys, rounds: usize, dec_mode: bool, b: uint8x16_t) -> uint8x16_t {
     if dec_mode {
         dec(k, rounds, b)
     } else {
@@ -360,7 +360,7 @@ fn kw_block(k: &[uint8x16_t; 15], rounds: usize, dec_mode: bool, b: uint8x16_t) 
 }
 
 /// SP 800-38F algorithm W (AES-KW / KWP, RFC 3394 / 5649) over `a` and the
-/// semiblocks `r`, keys in registers; `dec`: decryption block function
+/// semiblocks `r`; `dec`: decryption block function
 /// (inverse variants, [`dec_keys`] keys). `t` is XORed big-endian into `A`.
 #[target_feature(enable = "aes")]
 pub(crate) fn kw_wrap(
@@ -370,12 +370,11 @@ pub(crate) fn kw_wrap(
     a: &mut [u8; 8],
     r: &mut [[u8; 8]],
 ) {
-    let k = keys(rk);
     let n = r.len() as u64;
     let mut av = u64::from_le_bytes(*a);
     for j in 0..6u64 {
         for (i, ri) in r.iter_mut().enumerate() {
-            let (na, nr) = split(kw_block(&k, rounds, dec_mode, ar_block(av, ri)));
+            let (na, nr) = split(kw_block(rk, rounds, dec_mode, ar_block(av, ri)));
             *ri = nr;
             av = na ^ (n * j + i as u64 + 1).swap_bytes();
         }
@@ -392,13 +391,12 @@ pub(crate) fn kw_unwrap(
     a: &mut [u8; 8],
     r: &mut [[u8; 8]],
 ) {
-    let k = keys(rk);
     let n = r.len() as u64;
     let mut av = u64::from_le_bytes(*a);
     for j in (0..6u64).rev() {
         for (i, ri) in r.iter_mut().enumerate().rev() {
             av ^= (n * j + i as u64 + 1).swap_bytes();
-            let (na, nr) = split(kw_block(&k, rounds, dec_mode, ar_block(av, ri)));
+            let (na, nr) = split(kw_block(rk, rounds, dec_mode, ar_block(av, ri)));
             *ri = nr;
             av = na;
         }

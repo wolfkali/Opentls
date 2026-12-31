@@ -1017,6 +1017,31 @@ mod tests {
     /// Generated keys: `check` (including d ≡ dᵢ mod rᵢ − 1) over several
     /// draws (`lcm_even` regression: exact quotient kept beyond
     /// its validity width when the GCD of the odd parts is > 1).
+    /// After a signature, the stack holds no word of the CRT components nor of
+    /// `d`.
+    #[test]
+    fn private_operation_leaves_no_secret_on_the_stack() {
+        let k = RsaPrivateKey::generate(2048, &[1, 0, 1]).unwrap();
+        let left = crate::sys::stack_probe::residue(|| {
+            let mut sig = [0u8; 256];
+            let alg = Some(DigestAlgorithm::Sha256);
+            assert!(k.sign_pkcs1v15(alg, &[1; 32], &mut sig).is_ok());
+        });
+        let crt = k.crt.as_ref().unwrap();
+        let found = |w: &[u64]| w.iter().filter(|w| left.contains(w)).count();
+        assert_eq!(
+            [
+                found(crt.mp.modulus()),
+                found(crt.mq.modulus()),
+                found(&crt.dp),
+                found(&crt.dq),
+                found(&k.d)
+            ],
+            [0; 5],
+            "words of p, q, dP, dQ, d left on the stack"
+        );
+    }
+
     #[test]
     fn generated_keys_are_consistent() {
         for _ in 0..6 {

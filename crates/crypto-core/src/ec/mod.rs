@@ -656,20 +656,21 @@ impl EcPrivateKey {
     /// [`Error::InvalidInput`] if the curves differ or if the result
     /// is the point at infinity.
     pub fn ecdh(&self, peer: &EcPublicKey) -> Result<SecretBytes, Error> {
-        // Stack of the secret calls wiped on exit (all paths).
-        let _scrub = crate::secret::StackScrub::<{ crate::secret::SCRUB_MEDIUM }>;
-        crate::selftest::gate(crate::selftest::Family::Ec)?;
-        if peer.curve != self.curve {
-            return Err(Error::InvalidInput);
-        }
-        let flen = self.curve.field_len();
-        with_curve!(self.curve, c => {
-            let d = limbs_array(&self.d)?;
-            let q = validated_point(c, &load(&peer.x)?, &load(&peer.y)?)?;
-            let (x, _) = secret_mul(c, &q, &d.0)?.ok_or(Error::InvalidInput)?;
-            let mut out = SecretBytes::zeroed(flen);
-            to_be_bytes(&x.0, out.expose_secret_mut())?;
-            Ok(out)
+        // Stack wiped on exit (all paths), the frame of the closure included.
+        crate::secret::scrubbed::<{ crate::secret::SCRUB_LARGE }, _>(|| {
+            crate::selftest::gate(crate::selftest::Family::Ec)?;
+            if peer.curve != self.curve {
+                return Err(Error::InvalidInput);
+            }
+            let flen = self.curve.field_len();
+            with_curve!(self.curve, c => {
+                let d = limbs_array(&self.d)?;
+                let q = validated_point(c, &load(&peer.x)?, &load(&peer.y)?)?;
+                let (x, _) = secret_mul(c, &q, &d.0)?.ok_or(Error::InvalidInput)?;
+                let mut out = SecretBytes::zeroed(flen);
+                to_be_bytes(&x.0, out.expose_secret_mut())?;
+                Ok(out)
+            })
         })
     }
 
@@ -680,13 +681,14 @@ impl EcPrivateKey {
     ///
     /// Random generator errors.
     pub fn sign(&self, digest: &[u8], nonce: EcdsaNonce) -> Result<(Vec<u8>, Vec<u8>), Error> {
-        // Stack of the secret calls wiped on exit (all paths).
-        let _scrub = crate::secret::StackScrub::<{ crate::secret::SCRUB_MEDIUM }>;
-        crate::selftest::gate(crate::selftest::Family::Ec)?;
-        with_curve!(self.curve, c => {
-            let d = limbs_array(&self.d)?;
-            let (x, y) = (load(&self.public.x)?, load(&self.public.y)?);
-            ecdsa_sign(c, &d.0, (&x, &y), digest, nonce)
+        // Stack wiped on exit (all paths), the frame of the closure included.
+        crate::secret::scrubbed::<{ crate::secret::SCRUB_LARGE }, _>(|| {
+            crate::selftest::gate(crate::selftest::Family::Ec)?;
+            with_curve!(self.curve, c => {
+                let d = limbs_array(&self.d)?;
+                let (x, y) = (load(&self.public.x)?, load(&self.public.y)?);
+                ecdsa_sign(c, &d.0, (&x, &y), digest, nonce)
+            })
         })
     }
 }

@@ -444,12 +444,30 @@ fn scrub_stack<const W: usize>() {
     core::hint::black_box(&a);
 }
 
+/// Runs `f` out of line, then scrubs `W` words of stack (every exit path):
+/// unlike a guard declared inside a function, this also covers **that
+/// function's own frame**, where the compiler keeps copies of temporaries that
+/// no `Drop` reaches. For operations with large local arrays.
+#[inline(always)]
+pub(crate) fn scrubbed<const W: usize, R>(f: impl FnOnce() -> R) -> R {
+    /// Keeps the frame of `f` below the one of the guard.
+    #[inline(never)]
+    fn outlined<R>(f: impl FnOnce() -> R) -> R {
+        f()
+    }
+    let _scrub = StackScrub::<W>;
+    outlined(f)
+}
+
 /// 4 KiB: X25519, X448 (Montgomery ladder, field elements on the stack).
 pub(crate) const SCRUB_SMALL: usize = 512;
 /// 16 KiB: EdDSA, ECDSA/ECDH (point tables), RSA, DH, Argon2.
 pub(crate) const SCRUB_MEDIUM: usize = 2048;
 /// 32 KiB: ML-KEM, ML-DSA, SLH-DSA (polynomials and vectors on the stack).
 pub(crate) const SCRUB_LARGE: usize = 4096;
+/// 80 KiB: ML-DSA signing, own frame of about 64 KiB included
+/// ([`scrubbed`]).
+pub(crate) const SCRUB_SIGN: usize = 10240;
 
 #[cfg(test)]
 mod tests {

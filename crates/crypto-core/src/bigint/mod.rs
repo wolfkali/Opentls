@@ -329,6 +329,9 @@ pub(crate) struct Monty {
     n: SecretLimbs,
     /// −n⁻¹ mod 2⁶⁴.
     n0: u64,
+    /// −n⁻¹ mod 2²⁵⁶ for the dedicated kernel (`arch::mont_hw`), else empty;
+    /// wiped like `n`, whose low words it reveals.
+    nn: SecretLimbs,
     /// R² mod n.
     rr: SecretLimbs,
     /// `2^(104·L) mod n` for the hardware exponentiation path (radix 2⁵²),
@@ -353,6 +356,13 @@ impl Monty {
         }
         let n = resized(n, len);
         let n0 = inv_mod_2_64(n.first().copied().unwrap_or(1)).wrapping_neg();
+        let mut nn = SecretLimbs::zeroed(if crate::arch::mont_hw(len) { 4 } else { 0 });
+        if !nn.is_empty() {
+            // −x = 0 − x.
+            let mut inv = SecretLimbs::zeroed(4);
+            inv_mod_pow2(&n, &mut inv);
+            sub_assign(&mut nn, &inv);
+        }
         // R² mod n by repeated doubling of 1 (2·64·L times).
         let mut x = SecretLimbs::zeroed(len);
         if let Some(w) = x.first_mut() {
@@ -369,6 +379,7 @@ impl Monty {
         Ok(Self {
             n,
             n0,
+            nn,
             rr: x,
             hw_rr: std::sync::OnceLock::new(),
         })
@@ -405,10 +416,22 @@ impl Monty {
     /// Like [`Monty::mul`], with a scratch buffer of at least `2·L` limbs
     /// supplied by the caller (neither zeroed nor wiped here).
     ///
-    /// Common sizes (256 to 4096 bits) go through a constant-length kernel
+    /// aarch64: dedicated kernel (`arch::mont_mul_hw`). Otherwise, common sizes
+    /// (256 to 4096 bits) go through a constant-length kernel
     /// ([`mont_mul_fixed`]) that the compiler unrolls; others through the generic
     /// kernel.
     pub(crate) fn mul_with(&self, a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut [u64]) {
+        if let Some(nn) = self.nn.first_chunk()
+            && crate::arch::mont_mul_hw(a, b, &self.n, nn, out, scratch)
+        {
+            return;
+        }
+        self.mul_with_portable(a, b, out, scratch);
+    }
+
+    /// [`Monty::mul_with`] without the dedicated kernel (reference of its
+    /// tests).
+    fn mul_with_portable(&self, a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut [u64]) {
         macro_rules! fixed {
             ($($l:literal),*) => {
                 match self.len() {
@@ -479,6 +502,11 @@ impl Monty {
     /// (L² multiplications), i.e. ≈ 25 % fewer than [`Monty::mul_with`].
     /// `scratch`: at least `2·L + 1` limbs.
     pub(crate) fn sqr_with(&self, a: &[u64], out: &mut [u64], scratch: &mut [u64]) {
+        if let Some(nn) = self.nn.first_chunk()
+            && crate::arch::mont_sqr_hw(a, &self.n, nn, out, scratch)
+        {
+            return;
+        }
         macro_rules! fixed {
             ($($l:literal),*) => {
                 match self.len() {
@@ -705,7 +733,8 @@ impl Monty {
                     // Fixed-kernel lengths: `sqr_with` and `mul_with` use the
                     // same kernel. Generic lengths: the dedicated squaring
                     // only wins from 32 limbs up (measured).
-                    if len >= 32 {
+                    // The dedicated kernel has a real squaring.
+                    if len >= 32 || crate::arch::mont_hw(len) {
                         self.sqr_with(&acc, &mut tmp, &mut scratch);
                     } else {
                         self.mul_with(&acc, &acc, &mut tmp, &mut scratch);
@@ -854,7 +883,11 @@ impl Monty {
         let mut tmp = SecretLimbs::zeroed(len);
         let mut scratch = SecretLimbs::zeroed(2 * len);
         for i in (0..bit_len_vartime(exp)).rev() {
-            self.mul_with(&acc, &acc, &mut tmp, &mut scratch);
+            if crate::arch::mont_hw(len) {
+                self.sqr_with(&acc, &mut tmp, &mut scratch);
+            } else {
+                self.mul_with(&acc, &acc, &mut tmp, &mut scratch);
+            }
             if bit(exp, i) == 1 {
                 self.mul_with(&tmp, &bm, &mut acc, &mut scratch);
             } else {
@@ -1097,6 +1130,69 @@ mod oracle_tests;
 mod tests {
 
     use super::*;
+
+    /// Dedicated Montgomery kernel (aarch64) against the portable code: product
+    /// and squaring for every supported length up to 64 words, extreme moduli
+    /// (`2^(64L) − 1`, `2^(64L−1) + 1`, sparse, random) and operands (0, 1,
+    /// `n − 1`, all-ones first operand, alternating words, random).
+    #[test]
+    fn mont_hw_matches_portable() {
+        let mut st = 0x0bad_c0de_5eed_0a64u64;
+        let mut rnd = || {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            st
+        };
+        let mut checked = 0;
+        for len in (1..=64).filter(|&l| crate::arch::mont_hw(l)) {
+            let mut moduli = vec![vec![u64::MAX; len], vec![0; len], vec![0; len]];
+            moduli[1][0] = 1;
+            moduli[1][len - 1] = 1 << 63;
+            moduli[2][0] = u64::MAX;
+            moduli[2][len - 1] = 1;
+            for _ in 0..3 {
+                let mut n: Vec<u64> = (0..len).map(|_| rnd()).collect();
+                n[0] |= 1;
+                n[len - 1] |= 1;
+                moduli.push(n);
+            }
+            for n in moduli {
+                let m = Monty::new(&n).unwrap();
+                let mut nm1 = n.clone();
+                nm1[0] -= 1;
+                let mut one = vec![0; len];
+                one[0] = 1;
+                let mut alt: Vec<u64> = (0..len).map(|i| [u64::MAX, 0][i % 2]).collect();
+                alt[len - 1] = 0;
+                let mut ops = vec![vec![0; len], one, nm1, alt];
+                for _ in 0..4 {
+                    let mut x: Vec<u64> = (0..len).map(|_| rnd()).collect();
+                    x[len - 1] %= n[len - 1];
+                    ops.push(x);
+                }
+                let mut firsts = ops.clone();
+                firsts.push(vec![u64::MAX; len]); // a < R, not < n
+                let mut s = vec![0xa5a5; 2 * len + 1];
+                for a in &firsts {
+                    for b in &ops {
+                        let (mut want, mut got) = (vec![0; len], vec![7; len]);
+                        m.mul_with_portable(a, b, &mut want, &mut s);
+                        m.mul_with(a, b, &mut got, &mut s);
+                        assert_eq!(got, want, "mul, {len} words");
+                        checked += 1;
+                    }
+                }
+                for a in &ops {
+                    let (mut want, mut got) = (vec![0; len], vec![7; len]);
+                    m.mul_with_portable(a, a, &mut want, &mut s);
+                    m.sqr_with(a, &mut got, &mut s);
+                    assert_eq!(got, want, "sqr, {len} words");
+                }
+            }
+        }
+        assert_eq!(checked > 0, cfg!(target_arch = "aarch64"));
+    }
 
     #[test]
     fn small_inverse_and_pow() {
