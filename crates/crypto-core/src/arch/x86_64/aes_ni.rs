@@ -305,7 +305,7 @@ fn dec1(k: &RoundKeys, rounds: usize, b: &mut [u8; 16]) {
     store(b, _mm_aesdeclast_si128(x, key(k, rounds)));
 }
 
-/// CBC-MAC: `state ← E(state ⊕ bᵢ)` for each block, (CMAC,
+/// CBC-MAC: `state ← E(state ⊕ bᵢ)` for each block (CMAC,
 /// AES-SIV S2V). The chain is inherently sequential:
 /// one block at a time.
 #[target_feature(enable = "aes,sse2")]

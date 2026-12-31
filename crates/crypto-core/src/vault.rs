@@ -1,4 +1,4 @@
-//! Secret vault (decisions.md §1.23): secrets stay inside; callers hold
+//! Secret vault (decisions.md §1.23, §1.39): secrets stay inside; callers hold
 //! only handles (`SecretId`) and ask the vault to sign, seal, MAC or derive.
 //!
 //! Meant for API boundaries (CLI, PASETO, `compat-openssl`); internal code
@@ -24,7 +24,9 @@
 //! duration of one operation.
 //!
 //! - **Master seed**: 32 bytes from the DRBG, one per vault, in its own
-//!   buffer (`IsolatedBuf`), never exported nor persisted, wiped on drop.
+//!   buffer (`sys::isolated`: outside the kernel's direct map through
+//!   `memfd_secret` when the system allows it, locked memory otherwise),
+//!   never exported nor persisted, wiped on drop.
 //! - **Entry key**: HKDF-SHA-256 (RFC 5869) of the seed; `info` binds a
 //!   domain label, the vault id, slot index, generation, kind, export policy
 //!   and signature algorithm. Derived again for each operation, then wiped.
@@ -71,9 +73,14 @@
 //! - lengths, kinds, export policies, algorithms and public keys stay in
 //!   clear (the length of a stored password is visible).
 //!
-//! `fork()`: when the seed buffer is not readable in a child process,
-//! operations on secrets return its error there; only `remove`, `public_key`,
-//! `len` and `is_empty` work. Create a new vault in the child.
+//! `fork()`: a `memfd_secret` seed does not exist in a child process.
+//! Operations on secrets return [`Error::Unsupported`] there; only `remove`,
+//! `public_key`, `len` and `is_empty` work. Create a new vault in the child.
+//! With the locked-memory fallback, the child has its own copy of the seed.
+//!
+//! **Hibernation**: the kernel refuses to hibernate while a `memfd_secret`
+//! area exists, hence as long as an encrypted vault lives. This is one reason
+//! why the mode is opt-in.
 //!
 //! Tests: module tests, run in both modes (revocation, generation, foreign
 //! vault, kinds, operations); encrypted mode: equality with the ordinary
@@ -89,42 +96,9 @@ use crate::digest::DigestAlgorithm;
 use crate::ec::{EcCurve, EcPrivateKey, EcdsaNonce};
 use crate::pqc::{MlDsaParams, MlDsaPrivateKey, SlhDsaParams, SlhDsaPrivateKey};
 use crate::secret::{SCRUB_MEDIUM, SecretArray, SecretBytes, scrubbed};
+use crate::sys::isolated::IsolatedBuf;
 use core::fmt;
 use core::marker::PhantomData;
-
-// Buffer of the master seed. STAND-IN: to be replaced by
-// `use crate::sys::isolated::IsolatedBuf;` (then delete `isolated_standin`).
-use isolated_standin::IsolatedBuf;
-
-/// Temporary stand-in for `crate::sys::isolated::IsolatedBuf`, same interface
-/// over [`SecretBytes`]: no isolation from the kernel, no `fork()` detection.
-mod isolated_standin {
-    use crate::Error;
-    use crate::secret::SecretBytes;
-
-    /// Fixed-size secret buffer reached through closures only.
-    pub(super) struct IsolatedBuf(SecretBytes);
-
-    impl IsolatedBuf {
-        /// `len` zero bytes.
-        #[allow(clippy::unnecessary_wraps)]
-        pub(super) fn new(len: usize) -> Result<Self, Error> {
-            Ok(Self(SecretBytes::zeroed(len)))
-        }
-
-        /// Runs `f` on the bytes.
-        #[allow(clippy::unnecessary_wraps)]
-        pub(super) fn with<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Result<R, Error> {
-            Ok(f(self.0.expose_secret()))
-        }
-
-        /// Runs `f` on the bytes, writable.
-        #[allow(clippy::unnecessary_wraps)]
-        pub(super) fn with_mut<R>(&mut self, f: impl FnOnce(&mut [u8]) -> R) -> Result<R, Error> {
-            Ok(f(self.0.expose_secret_mut()))
-        }
-    }
-}
 
 /// Maximum number of secrets per vault.
 pub const MAX_ENTRIES: usize = 1 << 16;
@@ -681,7 +655,8 @@ impl SecretVault {
     /// Same operations and results as [`SecretVault::new`]; each one costs a
     /// key derivation and a decryption more, and signing rebuilds the key
     /// object. Operations can additionally return [`Error::FaultDetected`] if
-    /// the stored entry was altered.
+    /// the stored entry was altered, and [`Error::Unsupported`] in a forked
+    /// child. While the vault lives, the machine may refuse to hibernate.
     ///
     /// # Errors
     ///
@@ -1905,5 +1880,37 @@ mod tests {
                 "{alg:?}"
             );
         }
+    }
+
+    /// A forked child cannot use the seed, and dropping its copy of it leaves
+    /// the parent's vault working. The child only does async-signal-safe work
+    /// (`sys::isolated` tests), hence the call to the seed rather than to a
+    /// whole operation, which would allocate.
+    #[test]
+    #[cfg(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[cfg_attr(miri, ignore = "Miri does not emulate fork")]
+    fn forked_child_is_refused_and_spares_the_parent() {
+        use crate::sys::isolated::tests::area::in_child;
+        let mut v = SecretVault::encrypted().unwrap();
+        if !v.master.as_ref().is_some_and(|m| m.0.is_isolated()) {
+            eprintln!("skipped: memfd_secret unavailable (kernel, seccomp or RLIMIT_MEMLOCK)");
+            return;
+        }
+        let id = v.insert_symmetric(&[0x5A; 32], Export::Never).unwrap();
+        let mut master = v.master.take();
+        let code = in_child(|| {
+            let refused = master
+                .as_ref()
+                .is_some_and(|m| matches!(m.0.with(|_| ()), Err(Error::Unsupported)));
+            drop(master.take());
+            i32::from(!refused)
+        });
+        assert_eq!(code, 0);
+        v.master = master;
+        assert_eq!(v.ct_eq(id, &[0x5A; 32]), Ok(true));
     }
 }

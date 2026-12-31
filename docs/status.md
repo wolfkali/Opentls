@@ -108,6 +108,6 @@ Legend: ✅ done · 🟡 partial · ❌ not done · ⛔ refused by design
 | Vault with typed handles, export refused by default | ✅ |
 | Ticket key rotation | ✅ (§1.30) |
 | Encrypted PKCS#8 / PKCS#12 keys at rest (PBES2) | ✅ |
-| Ephemeral master seed and HKDF-encrypted RAM | ❌ |
-| `memfd_secret` | ❌ |
-| TPM 2.0 required for persistent storage | ❌ |
+| Ephemeral master seed and HKDF-encrypted RAM | ✅ opt-in, `SecretVault::encrypted` (§1.39); not used by the CLI, whose processes are short-lived |
+| `memfd_secret` | ✅ for the master seed of the encrypted vault, fallback to locked memory (§1.39); blocks hibernation while in use, hence not the general pool; aarch64: fallback only tested |
+| TPM 2.0 for persistent storage, required at the caller's choice | ✅ `formats_store::tpm` (§1.39, formats-store.md §1.6), tested against `swtpm` and `tpm2-tools`; 🟡 not on a hardware TPM, not exposed in `opentls`, the CLI or the C ABIs |

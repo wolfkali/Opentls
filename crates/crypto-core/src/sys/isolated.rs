@@ -1,5 +1,5 @@
 //! Secret buffer whose pages are removed from the kernel's direct map
-//! (`memfd_secret(2)`, Linux 5.14; decisions.md §1.1, §1.4).
+//! (`memfd_secret(2)`, Linux 5.14; decisions.md §1.4, §1.39).
 //!
 //! [`super::locked`] keeps secrets out of swap and core dumps, but its pages
 //! stay mapped in the kernel's linear map: a kernel read gadget, `ptrace`,
@@ -488,7 +488,7 @@ mod imp {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::IsolatedBuf;
     use crate::Error;
 
@@ -564,7 +564,7 @@ mod tests {
         target_pointer_width = "64",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    mod area {
+    pub(crate) mod area {
         use core::ffi::{c_int, c_void};
         use core::mem::ManuallyDrop;
         use std::os::unix::fs::FileExt;
@@ -608,7 +608,7 @@ mod tests {
 
         /// Exit code of a forked child running `f` (async-signal-safe, no
         /// panic), or 1000 + the signal that killed it.
-        fn in_child(f: impl FnOnce() -> c_int) -> c_int {
+        pub(crate) fn in_child(f: impl FnOnce() -> c_int) -> c_int {
             // SAFETY: the child only runs `f`, async-signal-safe by contract,
             // and never returns from this function.
             let pid = unsafe { fork() };
