@@ -265,14 +265,17 @@ impl X25519PrivateKey {
     /// like `ossl_x25519`.
     pub fn diffie_hellman(&self, peer: &[u8; 32]) -> Result<SecretArray<32>, Error> {
         // Stack wiped on exit (all paths), the frame of the closure included.
+        // The result goes through a capture (see `scrubbed`).
+        let mut out = SecretArray::zeroed();
         crate::secret::scrubbed::<{ crate::secret::SCRUB_SMALL }, _>(|| {
             crate::selftest::gate(crate::selftest::Family::Xdh)?;
-            let out = SecretArray::new(x25519_ladder(self.k.expose_secret(), peer));
+            *out.expose_secret_mut() = x25519_ladder(self.k.expose_secret(), peer);
             if crate::ct::eq(out.expose_secret(), &[0u8; 32]) {
                 return Err(Error::InvalidInput);
             }
-            Ok(out)
-        })
+            Ok(())
+        })?;
+        Ok(out)
     }
 }
 

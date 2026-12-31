@@ -150,6 +150,9 @@ step test-debug cargo test --workspace
 # (`release-test` profile, Cargo.toml): catches what only shows when
 # optimised, much faster to build than the shipped `release` profile.
 step test-release cargo test --workspace --profile release-test
+# Secrets left on the stack depend on the optimiser: also checked in the profile
+# that ships.
+step stack-release cargo test --release -p crypto-core --lib -- on_the_stack
 
 # Fuzz crate (own workspace, nightly): the targets must keep compiling.
 fuzz_check() {

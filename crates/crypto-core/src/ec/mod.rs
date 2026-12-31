@@ -657,21 +657,21 @@ impl EcPrivateKey {
     /// is the point at infinity.
     pub fn ecdh(&self, peer: &EcPublicKey) -> Result<SecretBytes, Error> {
         // Stack wiped on exit (all paths), the frame of the closure included.
+        // The result goes through a capture (see `scrubbed`).
+        let mut out = SecretBytes::zeroed(self.curve.field_len());
         crate::secret::scrubbed::<{ crate::secret::SCRUB_LARGE }, _>(|| {
             crate::selftest::gate(crate::selftest::Family::Ec)?;
             if peer.curve != self.curve {
                 return Err(Error::InvalidInput);
             }
-            let flen = self.curve.field_len();
             with_curve!(self.curve, c => {
                 let d = limbs_array(&self.d)?;
                 let q = validated_point(c, &load(&peer.x)?, &load(&peer.y)?)?;
                 let (x, _) = secret_mul(c, &q, &d.0)?.ok_or(Error::InvalidInput)?;
-                let mut out = SecretBytes::zeroed(flen);
-                to_be_bytes(&x.0, out.expose_secret_mut())?;
-                Ok(out)
+                to_be_bytes(&x.0, out.expose_secret_mut())
             })
-        })
+        })?;
+        Ok(out)
     }
 
     /// Signs the digest `digest` (ECDSA); returns `(r, s)` over the order
@@ -682,14 +682,18 @@ impl EcPrivateKey {
     /// Random generator errors.
     pub fn sign(&self, digest: &[u8], nonce: EcdsaNonce) -> Result<(Vec<u8>, Vec<u8>), Error> {
         // Stack wiped on exit (all paths), the frame of the closure included.
+        // The result goes through a capture (see `scrubbed`).
+        let mut out = (Vec::new(), Vec::new());
         crate::secret::scrubbed::<{ crate::secret::SCRUB_LARGE }, _>(|| {
             crate::selftest::gate(crate::selftest::Family::Ec)?;
             with_curve!(self.curve, c => {
                 let d = limbs_array(&self.d)?;
                 let (x, y) = (load(&self.public.x)?, load(&self.public.y)?);
-                ecdsa_sign(c, &d.0, (&x, &y), digest, nonce)
+                out = ecdsa_sign(c, &d.0, (&x, &y), digest, nonce)?;
+                Ok(())
             })
-        })
+        })?;
+        Ok(out)
     }
 }
 

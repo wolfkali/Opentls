@@ -448,6 +448,12 @@ fn scrub_stack<const W: usize>() {
 /// unlike a guard declared inside a function, this also covers **that
 /// function's own frame**, where the compiler keeps copies of temporaries that
 /// no `Drop` reaches. For operations with large local arrays.
+///
+/// `R` leaves the scrubbed area: it must have no byte that `f` may leave
+/// uninitialised (padding, unused bytes of an enum variant such as `Err`). The
+/// compiler may build it where a secret was and copies those bytes too, above
+/// the scrubbed area. Return `()`, a plain array or a small error, and write
+/// anything else through a capture.
 #[inline(always)]
 pub(crate) fn scrubbed<const W: usize, R>(f: impl FnOnce() -> R) -> R {
     /// Keeps the frame of `f` below the one of the guard.

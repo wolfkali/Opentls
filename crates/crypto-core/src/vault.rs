@@ -552,50 +552,63 @@ impl Master {
 
     /// Encrypts `secret` for the slot described by `ctx`.
     fn seal(&self, ctx: Context, secret: Secret) -> Result<SealedEntry, Error> {
-        scrubbed::<SCRUB_MEDIUM, _>(|| {
-            let (mut buf, signing) = match secret {
-                Secret::Bytes(b) => (b, None),
-                Secret::Signing(alg, key) => (
-                    key.to_compact(),
-                    Some(SigningInfo {
-                        alg,
-                        public: key.public_key(),
-                    }),
-                ),
-            };
-            let (info, aad) = bind(ctx, signing.as_ref());
-            let mut nonce = [0u8; 12];
-            crate::rand::bytes(&mut nonce)?;
-            let key = self.entry_key(&info)?;
+        let (mut buf, signing) = match secret {
+            Secret::Bytes(b) => (b, None),
+            Secret::Signing(alg, key) => {
+                let public = key.public_key();
+                let mut compact = None;
+                scrubbed::<SCRUB_MEDIUM, _>(|| {
+                    compact = Some(key.to_compact());
+                    drop(key);
+                });
+                let compact = compact.ok_or(Error::InvalidInput)?;
+                (compact, Some(SigningInfo { alg, public }))
+            }
+        };
+        let (info, aad) = bind(ctx, signing.as_ref());
+        let mut nonce = [0u8; 12];
+        crate::rand::bytes(&mut nonce)?;
+        let mut tag = [0u8; 16];
+        self.crypt(&info, |cipher| {
             // In place in protected memory: only the ciphertext is copied out.
-            let tag = ChaCha20Poly1305::new(key.expose_secret()).seal_in_place(
-                &nonce,
-                &aad,
-                buf.expose_secret_mut(),
-            )?;
-            Ok(SealedEntry {
-                signing,
-                nonce,
-                ct: buf.expose_secret().into(),
-                tag,
-            })
+            tag = cipher.seal_in_place(&nonce, &aad, buf.expose_secret_mut())?;
+            Ok(())
+        })?;
+        Ok(SealedEntry {
+            signing,
+            nonce,
+            ct: buf.expose_secret().into(),
+            tag,
         })
     }
 
     /// Decrypts `e`, read from the slot described by `ctx`, into protected
     /// memory; [`Error::FaultDetected`] if the entry was altered.
     fn open(&self, ctx: Context, e: &SealedEntry) -> Result<SecretBytes, Error> {
-        scrubbed::<SCRUB_MEDIUM, _>(|| {
-            let (info, aad) = bind(ctx, e.signing.as_ref());
-            let key = self.entry_key(&info)?;
-            let mut buf = SecretBytes::from_slice(&e.ct);
-            ChaCha20Poly1305::new(key.expose_secret())
+        let (info, aad) = bind(ctx, e.signing.as_ref());
+        let mut buf = SecretBytes::from_slice(&e.ct);
+        self.crypt(&info, |cipher| {
+            cipher
                 .open_in_place(&e.nonce, &aad, buf.expose_secret_mut(), &e.tag)
                 .map_err(|e| match e {
                     Error::VerificationFailed => Error::FaultDetected,
                     e => e,
-                })?;
-            Ok(buf)
+                })
+        })?;
+        Ok(buf)
+    }
+
+    /// Runs `f` with the cipher of the entry described by `info`, then scrubs
+    /// the stack. `f` hands its results over through its captures: see
+    /// [`scrubbed`] for why nothing larger than an error is returned.
+    fn crypt(
+        &self,
+        info: &[u8],
+        f: impl FnOnce(&ChaCha20Poly1305) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        scrubbed::<SCRUB_MEDIUM, _>(|| {
+            let key = self.entry_key(info)?;
+            f(&ChaCha20Poly1305::new(key.expose_secret()))
         })
     }
 }
@@ -798,10 +811,13 @@ impl SecretVault {
                 let private = self.unseal(id, x, e)?;
                 // Stack wiped on exit: the key object is built there before
                 // it moves to the heap.
-                let key = scrubbed::<SCRUB_MEDIUM, _>(|| {
-                    SigningKey::from_compact(info.alg, private.expose_secret())
+                let mut key = None;
+                scrubbed::<SCRUB_MEDIUM, _>(|| {
+                    key = Some(SigningKey::from_compact(info.alg, private.expose_secret())?);
+                    Ok::<_, Error>(())
                 })?;
                 drop(private);
+                let key = key.ok_or(Error::InvalidInput)?;
                 // Fault countermeasure: signing with a mismatched pair could
                 // reveal the private key (public values, ordinary comparison).
                 if key.public_key() != info.public {
